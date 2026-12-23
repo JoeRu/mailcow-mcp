@@ -286,6 +286,7 @@ def test_page_shows_that_it_is_working(maximum: Permission) -> None:
         html, response = render(language, max_permission=maximum)
         [button] = Outline(html).find("button", id="allow")
         assert button["data-busy"] == busy
+        assert "setTimeout(ready,60000)" in html  # nothing tells it that the user stopped
         [script] = hashes(html, "script")
         assert f"script-src 'sha256-{script}'" in response.headers["content-security-policy"]
 

@@ -87,6 +87,9 @@ TEXTS: dict[Language, dict[str, str]] = {
         "temporary": "The mail server did not answer in time",
         "temporary_help": "Your password could not be checked, and nothing was stored. Wait a "
         "moment and try again.",
+        "busy": "Not checked yet",
+        "busy_help": "The previous attempt is still being checked. Please wait a few seconds "
+        "and try again.",
         "problem_title": "Sign-in not possible",
         "problem_refused": "The application sent a request that this server cannot accept. Close "
         "this page and try to connect again from the application.",
@@ -161,6 +164,9 @@ TEXTS: dict[Language, dict[str, str]] = {
         "temporary": "Der Mailserver hat nicht rechtzeitig geantwortet",
         "temporary_help": "Ihr Passwort konnte nicht geprüft werden, und es wurde nichts "
         "gespeichert. Warten Sie einen Moment und versuchen Sie es erneut.",
+        "busy": "Noch nicht geprüft",
+        "busy_help": "Der vorherige Versuch wird noch geprüft. Bitte warten Sie einige Sekunden "
+        "und versuchen Sie es erneut.",
         "problem_title": "Anmeldung nicht möglich",
         "problem_refused": "Die Anwendung hat eine Anfrage gesendet, die dieser Server nicht "
         "annehmen kann. Schließen Sie diese Seite und stellen Sie die Verbindung in der "
@@ -226,6 +232,7 @@ button:disabled{opacity:.7;cursor:progress}
 
 # Only a convenience: the server treats "send" as including "organise" and shares the check
 # between two clicks anyway. "pageshow" also comes when the user goes back to the page.
+# Nothing tells the page that the user stopped loading, so the button also returns by itself.
 _SCRIPT = """
 const o=document.getElementById("organise"),s=document.getElementById("send");
 if(s){
@@ -233,8 +240,11 @@ s.addEventListener("change",()=>{if(s.checked)o.checked=true});
 o.addEventListener("change",()=>{if(!o.checked)s.checked=false});
 }
 const b=document.getElementById("allow"),t=b.textContent;
-b.form.addEventListener("submit",()=>{b.disabled=true;b.textContent=b.dataset.busy});
-addEventListener("pageshow",()=>{b.disabled=false;b.textContent=t});
+let timer;
+const ready=()=>{clearTimeout(timer);b.disabled=false;b.textContent=t};
+b.form.addEventListener("submit",()=>{
+b.disabled=true;b.textContent=b.dataset.busy;timer=setTimeout(ready,60000)});
+addEventListener("pageshow",ready);
 """
 
 
@@ -346,6 +356,9 @@ def return_page(request: Request, url: str, host: str, loopback: bool) -> Respon
     return _response(language, text["done_title"], body, 200, refresh=refresh)
 
 
+_NOT_ABOUT_FIELDS = ("temporary", "busy")
+
+
 @dataclass(frozen=True, slots=True)
 class SignInPage:
     """Everything the sign-in page shows. There is no place for a password."""
@@ -360,7 +373,7 @@ class SignInPage:
     max_permission: Permission
     permission: Permission = Permission.ORGANISE
     mailbox: str = ""
-    reason: Reason | None = None
+    reason: Reason | Literal["busy"] | None = None
 
     def response(self, request: Request) -> Response:
         if self.reason == "certificate":  # the user cannot do anything about it
@@ -392,7 +405,7 @@ class SignInPage:
             title,
             body,
             # Log readers such as CrowdSec may count 403, so only for wrong passwords.
-            403 if self.reason == "bad_credentials" else 200,
+            {"bad_credentials": 403, "busy": 409}.get(self.reason or "", 200),
             form_action="'self'",
             script=_SCRIPT,
         )
@@ -404,7 +417,7 @@ class SignInPage:
         if self.reason is None:
             return ""
         link = ""
-        if self.reason != "temporary":
+        if self.reason not in _NOT_ABOUT_FIELDS:
             field = "mailbox" if self.reason == "bad_credentials" else "password"
             link = f'<p><a href="#{field}">{text[f"{self.reason}_link"]}</a></p>\n'
         return (
@@ -431,7 +444,7 @@ class SignInPage:
         described = "password-help"
         if self.reason == "bad_credentials":
             mailbox_state = f'{wrong} aria-describedby="error"'
-        if self.reason not in (None, "temporary"):
+        if self.reason is not None and self.reason not in _NOT_ABOUT_FIELDS:
             password_state = wrong
             described = "error password-help"
         may_send = self.max_permission >= Permission.SEND

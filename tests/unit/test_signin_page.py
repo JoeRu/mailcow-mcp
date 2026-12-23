@@ -353,6 +353,22 @@ def test_origin(headers: dict[str, str], accepted: bool, site: Site, capsys: Cap
         assert site.http.post(path, data={"cancel": "1"}, headers=headers).status_code == 403
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [("Origin", ORIGIN), ("Origin", "https://evil.example")],
+        [("Origin", ORIGIN), ("Origin", ORIGIN)],
+        [("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")],
+    ],
+)
+def test_repeated_origin(headers: list[tuple[str, str]], site: Site, capsys: Capture) -> None:
+    path, token, _ = site.open()
+    data = {"csrf": token, "mailbox": MAILBOX, "password": PASSWORD}
+    assert site.http.post(path, data=data, headers=headers).status_code == 403
+    assert events(capsys) == request_rejected("origin_refused")
+    assert site.method.calls == []
+
+
 def test_requests_of_the_wrong_form(site: Site, capsys: Capture) -> None:
     path, token, _ = site.open()
     form = {"Content-Type": "application/x-www-form-urlencoded"} | SAME

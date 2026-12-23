@@ -12,10 +12,12 @@ from typing import Any
 import httpx2
 import pytest
 from oauth_server import ORIGIN, PASSWORD, events, query
-from signin_site import IP, MAILBOX, SAME, Site, returned
+from signin_site import IP, MAILBOX, SAME, Site, check_headers, returned, ticked, token_in
 
+from mailcow_mcp.mail.errors import CredentialsRejected
 from mailcow_mcp.oauth.browser import cookie_name, csrf_token
-from mailcow_mcp.signin import attempts
+from mailcow_mcp.signin import attempts, method
+from mailcow_mcp.signin.page import signin_routes
 
 type Capture = pytest.CaptureFixture[str]
 
@@ -56,10 +58,11 @@ class Clicks:
 
         site.provider.pending = pending  # type: ignore[method-assign]
 
-    def post(self, cookie: str | None = None, **fields: Any) -> Any:
+    def post(self, cookie: str | None = None, language: str = "en", **fields: Any) -> Any:
         """Send a form from a browser window that has only the sign-in's cookie."""
         data = {"csrf": self.token, "mailbox": MAILBOX, "password": PASSWORD} | fields
         headers = SAME | {"X-Real-IP": IP, "Cookie": cookie or self.cookie}
+        headers["Accept-Language"] = language
         assert self.site.http.portal
 
         async def send() -> Any:
@@ -137,27 +140,163 @@ def test_finished_result_is_not_given_for_other_values(
     assert len(site.method.calls) == 1
 
 
-def test_other_values_during_a_successful_check(
+BUSY = {"event": "request_rejected", "ip": IP, "reason": "signin_busy"}
+BUSY_TEXTS = {
+    "en": "The previous attempt is still being checked. Please wait a few seconds and try again.",
+    "de": "Der vorherige Versuch wird noch geprüft. Bitte warten Sie einige Sekunden und "
+    "versuchen Sie es erneut.",
+}
+
+
+def many(site: Site, forms: list[tuple[Clicks, str]], then: Callable[[], None]) -> list[Any]:
+    """Send forms with these passwords at once, and disconnect all clients after then()."""
+    assert site.http.portal
+
+    async def send(browser: httpx2.AsyncClient, clicks: Clicks, password: str) -> Any:
+        data = {"csrf": clicks.token, "mailbox": MAILBOX, "password": password}
+        headers = SAME | {"X-Real-IP": IP, "Cookie": clicks.cookie}
+        return await browser.post(clicks.path, data=data, headers=headers)
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        """Go on after a disconnect, like uvicorn."""
+        await asyncio.shield(asyncio.ensure_future(site.app(scope, receive, send)))
+
+    async def run() -> list[Any]:
+        transport = httpx2.ASGITransport(app=app, client=("10.249.77.7", 40000))
+        async with httpx2.AsyncClient(transport=transport, base_url=ORIGIN) as browser:
+            tasks = [asyncio.create_task(send(browser, *form)) for form in forms]
+            await asyncio.to_thread(then)
+            for task in tasks:
+                task.cancel()
+            done = await asyncio.gather(*tasks, return_exceptions=True)
+        return [answer for answer in done if not isinstance(answer, asyncio.CancelledError)]
+
+    return site.http.portal.call(run)
+
+
+@pytest.mark.parametrize("reason", [None, "bad_credentials"])
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_other_values_during_a_check_are_not_checked(
+    language: str, reason: Any, clicks: Clicks, site: Site, capsys: Capture
+) -> None:
+    site.method.reason = reason
+    first = clicks.click()
+    data = {"password": "0ther", "permission": ["organise"], "language": language}
+    answer = clicks.pool.submit(clicks.post, **data).result(5)
+    assert not first.done()
+    assert answer.status_code == 409
+    check_headers(answer)
+    assert BUSY_TEXTS[language] in answer.text
+    assert "code=" not in answer.text and "0ther" not in answer.text
+    assert token_in(answer.text) == clicks.token and f'value="{MAILBOX}"' in answer.text
+    assert ticked(answer.text) == {"organise"}
+    assert "set-cookie" not in answer.headers  # the sign-in goes on
+    assert events(capsys) == [BUSY]
+    clicks.gate.set()
+    assert first.result(5).status_code == (403 if reason else 200)
+    assert [call[1] for call in site.method.calls] == [PASSWORD]
+    # The next one is checked again, if the sign-in still exists.
+    assert clicks.post(password="other").status_code == (403 if reason else 404)
+    assert len(site.method.calls) == (2 if reason else 1)
+
+
+def test_other_values_after_a_success_are_logged(
     clicks: Clicks, site: Site, capsys: Capture
 ) -> None:
-    first, second = clicks.click(), clicks.click(password="other")
-    assert len(site.method.calls) == 1
     clicks.gate.set()
-    assert returned(first.result(5)) == returned(second.result(5))
-    assert [call[1] for call in site.method.calls] == [PASSWORD]
-    assert events(capsys) == [OK] and site.rows("connections") == 1
+    returned(clicks.post())
+    assert clicks.post(password="other").status_code == 404
+    rejected = {"event": "request_rejected", "ip": IP, "reason": "signin_expired"}
+    assert events(capsys) == [OK, rejected]
 
 
-def test_other_values_during_a_failing_check(clicks: Clicks, site: Site, capsys: Capture) -> None:
-    site.method.reasons = {"wrong": "bad_credentials"}
-    first, second = clicks.click(password="wrong"), clicks.click()
-    third = clicks.click()  # the same as the second
-    assert len(site.method.calls) == 1
+def test_many_passwords_at_once(clicks: Clicks, site: Site, capsys: Capture) -> None:
+    site.method.reason = "bad_credentials"
+    seen: list[dict[str, Any]] = []
+
+    def refused() -> None:
+        wait_until(lambda: bool(seen.extend(events(capsys))) or len(seen) == 199)
+
+    answers = many(site, [(clicks, f"guess {n}") for n in range(200)], refused)
+    assert [answer.status_code for answer in answers] == [409] * 199
+    assert seen == [BUSY] * 199
     clicks.gate.set()
-    assert first.result(5).status_code == 403
-    assert returned(second.result(5)) == returned(third.result(5))
-    assert [call[1] for call in site.method.calls] == ["wrong", PASSWORD]
-    assert events(capsys) == [failed("bad_credentials"), OK]
+    wait_until(lambda: bool(seen.extend(events(capsys))) or len(seen) == 200)
+    assert seen[-1] == failed("bad_credentials")
+    time.sleep(0.05)
+    assert len(site.method.calls) == 1
+
+
+def test_no_check_starts_after_its_time_limit(
+    site: Site, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    """1,000 guesses for 20 sign-ins, while there are threads for 5 logins."""
+    go, logins = threading.Event(), []
+
+    class Imap:
+        @staticmethod
+        def login(settings: Any, mailbox: str, password: str, ip: str) -> Any:
+            logins.append(password)
+            go.wait(10)
+            raise CredentialsRejected
+
+    monkeypatch.setattr(method, "ImapSession", Imap)
+    monkeypatch.setattr(method, "_IMAP_THREADS", 5)
+    monkeypatch.setattr(method, "IMAP_SECONDS", 0.5)
+    site.method = method.AppPasswordMethod(site.settings)  # type: ignore[assignment]
+    routes = signin_routes(site.provider, site.method, site.settings, site.clock)
+    opened = [Clicks(site) for _ in range(20)]
+    site.serve(list(routes))
+    seen: list[dict[str, Any]] = []
+
+    def failures(count: int) -> bool:
+        seen.extend(events(capsys))
+        return sum(event["event"] == "signin_failed" for event in seen) >= count
+
+    with site.http:
+        many(
+            site,
+            [(opened[n % 20], f"guess {n}") for n in range(1000)],
+            lambda: wait_until(lambda: len(logins) == 5),
+        )
+        wait_until(lambda: failures(20))
+        assert [event for event in seen if event["event"] == "signin_failed"] == (
+            [failed("temporary")] * 20
+        )
+        go.set()
+        time.sleep(0.1)
+        assert len(logins) == 5 and not events(capsys)
+
+
+def test_requests_that_share_a_check_are_limited(
+    clicks: Clicks, site: Site, capsys: Capture
+) -> None:
+    answers = [clicks.click() for _ in range(attempts.MAX_SHARING)]
+    assert attempts.MAX_SHARING == 10
+    refused = ThreadPoolExecutor(1).submit(clicks.post)
+    assert refused.result(5).status_code == 409
+    assert events(capsys) == [BUSY]
+    clicks.gate.set()
+    assert len({returned(answer.result(5)) for answer in answers}) == 1
+    returned(clicks.post())  # nobody waits any more
+    assert events(capsys) == [OK] and len(site.method.calls) == 1
+
+
+def test_no_check_starts_for_a_cancelled_signin(site: Site, capsys: Capture) -> None:
+    """The sign-in may end between the first look at it and the start of the check."""
+    path, token, _ = site.open()
+    original = site.provider.pending
+
+    async def pending(pending_id: str, secret: str | None) -> Any:
+        view = await original(pending_id, secret)
+        if view is not None:
+            await site.provider.cancel_signin(pending_id, secret)
+        return view
+
+    site.provider.pending = pending  # type: ignore[method-assign]
+    assert site.submit(path, token).status_code == 404
+    assert site.method.calls == [] and site.rows("connections") == 0
+    assert events(capsys) == [failed("signin_expired")]
 
 
 def test_wrong_password_twice(clicks: Clicks, site: Site, capsys: Capture) -> None:
@@ -188,18 +327,18 @@ def test_trying_again_after_a_temporary_failure_checks_again(
     assert events(capsys) == [OK]
 
 
-@pytest.mark.parametrize("password", [PASSWORD, "other"])
 @pytest.mark.parametrize("leaving", [0, 1])
 def test_one_client_disconnects(
-    leaving: int, password: str, clicks: Clicks, site: Site, capsys: Capture
+    leaving: int, clicks: Clicks, site: Site, capsys: Capture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Neither the first nor a later one may take the check away from the other."""
     assert site.http.portal
+    monkeypatch.setattr(attempts, "MAX_SHARING", 2)
     requests: list[asyncio.Task[Any]] = []
 
-    async def begin(password: str) -> None:
+    async def begin() -> None:
         transport = httpx2.ASGITransport(app=site.app, client=("10.249.77.7", 40000))
-        data = {"csrf": clicks.token, "mailbox": MAILBOX, "password": password}
+        data = {"csrf": clicks.token, "mailbox": MAILBOX, "password": PASSWORD}
         headers = SAME | {"X-Real-IP": IP, "Cookie": clicks.cookie}
         browser = httpx2.AsyncClient(transport=transport, base_url=ORIGIN)
         request = browser.post(clicks.path, data=data, headers=headers)
@@ -214,16 +353,18 @@ def test_one_client_disconnects(
     async def answer() -> Any:
         return await asyncio.wait_for(requests[1 - leaving], 5)
 
-    site.http.portal.call(begin, PASSWORD)
+    site.http.portal.call(begin)
     wait_until(lambda: len(site.method.calls) == 1)
     before = clicks.arrived
-    site.http.portal.call(begin, password)
+    site.http.portal.call(begin)
     wait_until(lambda: clicks.arrived > before)
     time.sleep(0.05)
     site.http.portal.call(disconnect)
     time.sleep(0.05)
     assert not requests[1 - leaving].done()
+    third = clicks.click()  # takes the free place
     clicks.gate.set()
+    returned(third.result(5))
     returned(site.http.portal.call(answer))
     assert [call[1] for call in site.method.calls] == [PASSWORD]
     assert site.rows("connections") == 1
@@ -336,3 +477,35 @@ def test_no_password_is_kept(clicks: Clicks) -> None:
     for entry in entries:
         assert entry.running is None  # the check, which had the password
         assert PASSWORD not in repr([getattr(entry, name) for name in entry.__slots__])
+
+
+def test_results_are_forgotten_in_time(clicks: Clicks, monkeypatch: pytest.MonkeyPatch) -> None:
+    """They contain a code, so they must not stay until somebody sends the next form."""
+
+    def kept() -> bool:
+        everything = gc.get_objects()
+        found = [each for each in everything if isinstance(each, attempts.Attempts)]
+        return any(clicks.pending in each._attempts for each in found)
+
+    monkeypatch.setattr(attempts, "SHARED_SECONDS", 0.3)
+    clicks.gate.set()
+    returned(clicks.post())
+    assert kept()
+    time.sleep(0.5)
+    assert not kept()
+
+
+def test_old_timer_does_not_end_a_newer_check(
+    clicks: Clicks, site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(attempts, "SHARED_SECONDS", 0.3)
+    site.method.reason = "temporary"
+    clicks.gate.set()
+    clicks.post()
+    clicks.gate.clear()
+    second = clicks.click()
+    time.sleep(0.5)
+    assert clicks.pool.submit(clicks.post, password="other").result(5).status_code == 409
+    clicks.gate.set()
+    second.result(5)
+    assert len(site.method.calls) == 2

@@ -1,7 +1,8 @@
 """Lets submissions of one sign-in that overlap share one check.
 
 People click twice, and browsers then drop the answer to the first click. Without this, the
-second click would find the sign-in used up. Everything is kept in memory only.
+second click would find the sign-in used up. There is no queue: while a check runs, other
+values are refused. Everything is kept in memory only.
 """
 
 import asyncio
@@ -16,6 +17,8 @@ from mailcow_mcp.signin.method import FailureReason
 
 SHARED_SECONDS = 30
 MAX_ATTEMPTS = 1000
+MAX_SHARING = 10
+"""How many requests may wait for one check."""
 
 # The other failures may be gone at once, or they ended the sign-in.
 _LASTING: frozenset[FailureReason] = frozenset(
@@ -27,6 +30,14 @@ _LASTING: frozenset[FailureReason] = frozenset(
         "invalid_password",
     }
 )
+
+
+class Busy(Exception):
+    """Another check for this sign-in is still running."""
+
+
+class UsedUp(Exception):
+    """The sign-in has just succeeded, with other values."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +57,9 @@ class _Attempt:
     running: asyncio.Task[Outcome] | None = None
     outcome: Outcome | None = None
     finished_at: float = 0.0
+    sharing: int = 0
+    timer: asyncio.TimerHandle | None = None
+    """Removes the finished attempt, because its result contains a code."""
 
 
 class Attempts:
@@ -67,9 +81,14 @@ class Attempts:
             and attempt.running is None
             and self._clock() - attempt.finished_at > SHARED_SECONDS
         ):
-            del self._attempts[pending_id]
+            self._drop(pending_id)
             return None
         return attempt
+
+    def _drop(self, pending_id: str) -> None:
+        attempt = self._attempts.pop(pending_id, None)
+        if attempt and attempt.timer:
+            attempt.timer.cancel()
 
     def _make_room(self) -> bool:
         """Drop old results. Return whether another check may start."""
@@ -78,7 +97,7 @@ class Attempts:
         finished = [key for key, each in self._attempts.items() if each.running is None]
         surplus = len(self._attempts) - MAX_ATTEMPTS + 1
         for pending_id in finished[: max(0, surplus)]:
-            del self._attempts[pending_id]
+            self._drop(pending_id)
         return len(self._attempts) < MAX_ATTEMPTS
 
     def view(self, pending_id: str, secret: str | None) -> PendingView | None:
@@ -105,26 +124,25 @@ class Attempts:
         """Return the result of check, or of an earlier one with the same values.
 
         The caller must have checked that secret and view belong to the sign-in. check must
-        not raise. While a check with other values runs, this waits for it; its success
-        counts for everybody. Returns None if too many checks are running.
+        not raise. Returns None if too many checks are running. Raises Busy or UsedUp if the
+        values differ from those of the latest check, and Busy if too many requests wait.
         """
         digest = self._digest(secret, *values)
-        while attempt := self._get(pending_id):
+        if attempt := self._get(pending_id):
             same = hmac.compare_digest(attempt.values, digest)
             if attempt.running is not None:
-                # Shielded: the client of one request may go away without the others.
-                outcome = await asyncio.shield(attempt.running)
-                if same or outcome.url is not None:
-                    return outcome
-                continue
-            outcome = attempt.outcome or Outcome(failure="internal_error")
-            if outcome.url is not None:
-                return outcome if same else Outcome(failure="signin_expired")
-            if same and outcome.failure in _LASTING:
+                if not same:
+                    raise Busy
+                return await self._share(attempt, attempt.running)
+            outcome = attempt.outcome
+            if outcome and outcome.url is not None:
+                if not same:
+                    raise UsedUp
                 return outcome
-            break
+            if outcome and same and outcome.failure in _LASTING:
+                return outcome
 
-        self._attempts.pop(pending_id, None)  # so that the new one counts as the newest
+        self._drop(pending_id)  # so that the new one counts as the newest
         if not self._make_room():
             return None
         attempt = _Attempt(self._digest(secret), digest, view)
@@ -136,8 +154,22 @@ class Attempts:
             finally:
                 attempt.finished_at = self._clock()
                 attempt.running = None  # it refers to the password
+                attempt.timer = asyncio.get_running_loop().call_later(
+                    SHARED_SECONDS, self._drop, pending_id
+                )
 
         # The entry keeps the task alive if nobody waits any more.
         attempt.running = asyncio.create_task(run())
         self._attempts[pending_id] = attempt
-        return await asyncio.shield(attempt.running)
+        return await self._share(attempt, attempt.running)
+
+    @staticmethod
+    async def _share(attempt: _Attempt, running: asyncio.Task[Outcome]) -> Outcome:
+        if attempt.sharing >= MAX_SHARING:
+            raise Busy
+        attempt.sharing += 1
+        try:
+            # Shielded: the client of one request may go away without the others.
+            return await asyncio.shield(running)
+        finally:
+            attempt.sharing -= 1

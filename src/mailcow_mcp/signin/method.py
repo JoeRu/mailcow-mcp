@@ -78,13 +78,18 @@ class AppPasswordMethod:
         deadline = loop.time() + TOTAL_SECONDS
         need_app_password = self._settings.require_app_password
 
+        imap_deadline = loop.time() + IMAP_SECONDS
+
         def imap() -> None:
+            # The login may have waited for a thread, and nobody may have stopped it in time.
+            if loop.time() >= imap_deadline:
+                raise TimeoutError
             # Closed here, because nobody may be waiting for the result any more.
             ImapSession.login(self._settings, form.mailbox, form.password, client_ip).close()
 
         rejected: Reason = "bad_credentials"
         try:
-            async with asyncio.timeout(IMAP_SECONDS):
+            async with asyncio.timeout_at(imap_deadline):
                 await loop.run_in_executor(self._threads, imap)
             if form.permission >= Permission.SEND:
                 rejected = "smtp_not_allowed"

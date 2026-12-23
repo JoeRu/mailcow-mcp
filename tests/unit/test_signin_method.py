@@ -2,6 +2,7 @@ import asyncio
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
 
@@ -256,6 +257,23 @@ def test_slow_imap_is_temporary_and_its_session_is_closed(
     assert [call[0] for call in mailcow.calls] == ["imap"]
     go.set()
     assert closed.wait(5)
+
+
+def test_login_does_not_start_after_its_time_limit(
+    mailcow: Mailcow, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also if the event loop is too busy to stop it in time."""
+
+    class Full(ThreadPoolExecutor):
+        def submit(self, *args: Any, **kwargs: Any) -> Any:
+            loop = asyncio.get_running_loop()
+            late = loop.time() + method.IMAP_SECONDS + 1
+            monkeypatch.setattr(loop, "time", lambda: late)
+            return super().submit(*args, **kwargs)
+
+    monkeypatch.setattr(method, "ThreadPoolExecutor", Full)
+    assert reason(settings) == "temporary"
+    assert mailcow.calls == []
 
 
 def test_waiting_imap_logins_do_not_use_the_threads_of_others(

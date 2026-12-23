@@ -26,7 +26,7 @@ from mailcow_mcp.oauth.errors import REASONS, Rejected
 from mailcow_mcp.oauth.forms import Parameters, read_form
 from mailcow_mcp.oauth.provider import InvalidCredentials, PendingView, Provider, SignInExpired
 from mailcow_mcp.signin.address import canonical_mailbox, client_ip
-from mailcow_mcp.signin.attempts import Attempts, Outcome
+from mailcow_mcp.signin.attempts import Attempts, Busy, Outcome, UsedUp
 from mailcow_mcp.signin.method import FailureReason, SignInFailed, SignInForm, SignInMethod
 from mailcow_mcp.signin.templates import Problem, SignInPage, problem_page, return_page
 
@@ -51,9 +51,8 @@ def _check_origin(request: Request, own: str) -> None:
     Browsers send the origin "null" from our page, because of its policy no-referrer, and
     older ones do not send Sec-Fetch-Site. Then the CSRF token decides.
     """
-    if request.headers.get("origin", "null") not in ("null", own) or (
-        request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
-    ):
+    origins, sites = (request.headers.getlist(name) for name in ("origin", "sec-fetch-site"))
+    if origins not in ([], ["null"], [own]) or sites not in ([], ["same-origin"]):
         raise _Refused("origin_refused", Problem.FOREIGN, 403)
 
 
@@ -127,6 +126,9 @@ def signin_routes(
         if not _password_possible(password):
             return _failed("invalid_password", ip, mailbox)
         try:
+            # It may have ended since the request was looked at.
+            if await provider.pending(pending_id, secret) is None:
+                raise SignInExpired
             verified = await method.verify(SignInForm(mailbox, password, permission), ip)
             url = await provider.finish_signin(
                 pending_id, secret, verified.mailbox, verified.password, permission
@@ -156,13 +158,20 @@ def signin_routes(
             _failed("client_address_unknown", None)
             return problem_page(request, Problem.SETUP, 400)
         entered, password = form.get("mailbox") or "", form.get("password") or ""
-        outcome = await attempts.run(
-            pending_id,
-            secret,
-            view,
-            (entered, password, permission.name),
-            lambda: check(pending_id, secret, entered, password, permission, ip),
-        )
+        shown = replace(page(pending_id, secret, view), permission=permission, mailbox=entered)
+        try:
+            outcome = await attempts.run(
+                pending_id,
+                secret,
+                view,
+                (entered, password, permission.name),
+                lambda: check(pending_id, secret, entered, password, permission, ip),
+            )
+        except Busy:
+            log_event("request_rejected", ip=ip, reason="signin_busy")
+            return replace(shown, reason="busy").response(request)
+        except UsedUp:
+            raise _Refused("signin_expired", Problem.EXPIRED, 404) from None
         if outcome is None:  # too many checks at once
             outcome = _failed("temporary", ip, canonical_mailbox(entered))
         if outcome.url is not None:
@@ -183,9 +192,7 @@ def signin_routes(
                 return response
             case "internal_error" | "client_address_unknown" | None:
                 return problem_page(request, Problem.UNAVAILABLE, 500)
-        shown = page(pending_id, secret, view)
-        shown = replace(shown, permission=permission, mailbox=entered, reason=reason)
-        return shown.response(request)
+        return replace(shown, reason=reason).response(request)
 
     async def handle(request: Request) -> Response:
         form = None
