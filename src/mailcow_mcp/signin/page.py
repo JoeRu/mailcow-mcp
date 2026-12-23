@@ -1,0 +1,202 @@
+"""The sign-in page: who gets access, what it may do, and the app password (spec 4.2).
+
+Anyone on the internet can open it. Nothing changes without a form from this page, sent by
+the browser that started the sign-in.
+"""
+
+import re
+from dataclasses import replace
+from urllib.parse import quote
+
+from starlette.requests import Request
+from starlette.responses import RedirectResponse, Response
+from starlette.routing import Route
+
+from mailcow_mcp.config import Permission, Settings
+from mailcow_mcp.logging import log_event
+from mailcow_mcp.oauth.browser import (
+    csrf_token,
+    csrf_valid,
+    delete_signin_cookie,
+    signin_secret,
+)
+from mailcow_mcp.oauth.errors import Rejected
+from mailcow_mcp.oauth.forms import Parameters, read_form
+from mailcow_mcp.oauth.provider import InvalidCredentials, PendingView, Provider, SignInExpired
+from mailcow_mcp.signin.address import canonical_mailbox, client_ip
+from mailcow_mcp.signin.method import SignInFailed, SignInForm, SignInMethod
+from mailcow_mcp.signin.templates import Problem, SignInPage, problem_page, return_page
+
+_PATH = "/mcp/signin"
+_METHODS = ("GET", "HEAD", "POST")
+# Encoded together with the address, more would not fit into one ManageSieve string.
+_MAX_PASSWORD_BYTES = 500
+_TICKS = {level.name.lower(): level for level in Permission}
+_REDIRECT_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+class _Refused(Exception):
+    """A request that our page would not have sent."""
+
+    def __init__(self, reason: str, problem: Problem, status: int) -> None:
+        super().__init__(reason)
+        self.reason, self.problem, self.status = reason, problem, status
+
+
+def _check_origin(request: Request, own: str) -> None:
+    """Refuse forms from other sites. Raises _Refused."""
+    origin = request.headers.get("origin")
+    # Browsers send "null" from our page, because of its policy no-referrer.
+    if origin is None or origin == "null":
+        accepted = request.headers.get("sec-fetch-site") == "same-origin"
+    else:
+        accepted = origin == own
+    if not accepted:
+        raise _Refused("origin_refused", Problem.FOREIGN, 403)
+
+
+async def _read(request: Request) -> Parameters:
+    try:
+        form = await read_form(request)
+        for name in ("csrf", "cancel", "mailbox", "password"):
+            form.get(name)  # refuses repeated fields
+    except Rejected as error:
+        status = 413 if error.reason == "request_too_large" else 400
+        raise _Refused(error.reason, Problem.FOREIGN, status) from None
+    return form
+
+
+def _permission(form: Parameters, maximum: Permission) -> Permission:
+    """Return the highest level that was ticked; it includes the others. Raises _Refused."""
+    permission = Permission.READ
+    for value in form.get_all("permission"):
+        level = _TICKS.get(value)
+        if level is None or level > maximum:
+            raise _Refused("permission_refused", Problem.FOREIGN, 400)
+        permission = max(permission, level)
+    return permission
+
+
+def _password_possible(password: str) -> bool:
+    return 0 < len(password.encode()) <= _MAX_PASSWORD_BYTES and "\0" not in password
+
+
+def signin_routes(provider: Provider, method: SignInMethod, settings: Settings) -> list[Route]:
+    """Return the route of the sign-in page."""
+    own_origin = re.sub(r"/mcp$", "", settings.public_url)
+
+    def go_back(request: Request, url: str, pending_id: str, view: PendingView) -> Response:
+        response = return_page(request, url, view.redirect_origin)
+        if response is None:
+            response = RedirectResponse(url, 303, _REDIRECT_HEADERS)
+        delete_signin_cookie(response, pending_id)
+        return response
+
+    def page(pending_id: str, secret: str, view: PendingView) -> SignInPage:
+        return SignInPage(
+            action=f"{_PATH}?id={quote(pending_id, safe='')}",
+            csrf=csrf_token(secret),
+            client_name=view.client_name,
+            client_id_host=view.client_id_host,
+            redirect_host=view.redirect_host,
+            redirect_origin=view.redirect_origin,
+            loopback=view.loopback,
+            mail_hostname=settings.mail_hostname,
+            max_permission=settings.max_permission,
+        )
+
+    async def sign_in(
+        request: Request, pending_id: str, secret: str, form: Parameters, view: PendingView
+    ) -> Response:
+        """Check the credentials and log exactly one event."""
+        permission = _permission(form, settings.max_permission)
+        ip = client_ip(request)
+        if ip is None:
+            # mailcow would count a wrong password against us, and nobody could ban the
+            # one who sent it.
+            raise _Refused("client_address_unknown", Problem.SETUP, 400)
+        entered, password = form.get("mailbox") or "", form.get("password") or ""
+        shown = replace(page(pending_id, secret, view), permission=permission, mailbox=entered)
+        mailbox = canonical_mailbox(entered)
+        if mailbox is None:
+            log_event("signin_failed", ip=ip, reason="invalid_address")
+            return replace(shown, reason="bad_credentials").response(request)
+
+        def failed(reason: str) -> None:
+            log_event("signin_failed", ip=ip, mailbox=mailbox, reason=reason)
+
+        try:
+            if not _password_possible(password):
+                raise InvalidCredentials
+            verified = await method.verify(SignInForm(mailbox, password, permission), ip)
+            url = await provider.finish_signin(
+                pending_id, secret, verified.mailbox, verified.password, permission
+            )
+        except SignInFailed as error:
+            failed(error.reason)
+            return replace(shown, reason=error.reason).response(request)
+        except InvalidCredentials:
+            failed("invalid_password")
+            return replace(shown, reason="bad_credentials").response(request)
+        except SignInExpired:
+            failed("signin_expired")
+            return problem_page(request, Problem.EXPIRED, 404)
+        except Rejected as error:
+            failed(error.reason)
+            unavailable = error.reason == "storage_unavailable"
+            problem = Problem.UNAVAILABLE if unavailable else Problem.REFUSED
+            response = problem_page(
+                request, problem, 503 if unavailable else 400, detail=error.description
+            )
+            delete_signin_cookie(response, pending_id)  # it may be used up
+            return response
+        log_event("signin_ok", ip=ip, mailbox=verified.mailbox)
+        return go_back(request, url, pending_id, view)
+
+    async def handle(request: Request) -> Response:
+        form = None
+        if request.method not in _METHODS:
+            raise _Refused("method_refused", Problem.FOREIGN, 405)
+        if request.method == "POST":
+            _check_origin(request, own_origin)
+            form = await _read(request)
+        pending_id = request.query_params.get("id", "")
+        secret = signin_secret(request, pending_id)
+        view = await provider.pending(pending_id, secret)
+        if secret is None or view is None:
+            if form is None:
+                return problem_page(request, Problem.EXPIRED, 404)
+            raise _Refused("signin_unknown", Problem.EXPIRED, 404)
+        if form is None:
+            return page(pending_id, secret, view).response(request)
+        if not csrf_valid(secret, form.get("csrf")):
+            raise _Refused("csrf_failed", Problem.FOREIGN, 403)
+        if form.get("cancel") is None:
+            return await sign_in(request, pending_id, secret, form, view)
+        try:
+            url = await provider.cancel_signin(pending_id, secret)
+        except SignInExpired:  # ended by a parallel request
+            raise _Refused("signin_unknown", Problem.EXPIRED, 404) from None
+        return go_back(request, url, pending_id, view)
+
+    async def endpoint(request: Request) -> Response:
+        try:
+            return await handle(request)
+        except _Refused as error:
+            log_event("request_rejected", ip=client_ip(request), reason=error.reason)
+            response = problem_page(request, error.problem, error.status)
+            if error.status == 405:
+                response.headers["Allow"] = ", ".join(_METHODS)
+            return response
+        except Rejected as error:  # the store failed
+            log_event("oauth_rejected", ip=client_ip(request), reason=error.reason)
+            return problem_page(request, Problem.UNAVAILABLE, 503, detail=error.description)
+
+    route = Route(_PATH, endpoint)
+    route.methods = None  # all, because Starlette's own refusal has no headers and no event
+    return [route]

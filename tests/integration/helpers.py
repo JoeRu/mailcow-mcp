@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
+from typing import Any
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail import tls
@@ -56,14 +57,24 @@ class _Web(http.client.HTTPSConnection):
         self.sock = self._tls.wrap_socket(sock, server_hostname=self.host)
 
 
-def api(settings: Settings, path: str, data: object) -> None:
-    """Change something through the API of the test mailcow."""
+def _call(settings: Settings, method: str, path: str, data: object = None) -> Any:
     name, _, key = (RUN / "api-header").read_text().strip().partition(": ")
     web = _Web(settings)
     headers = {name: key, "Content-Type": "application/json"}
-    web.request("POST", f"/api/v1/{path}", json.dumps(data), headers)
-    answers = json.loads(web.getresponse().read())
+    web.request(method, f"/api/v1/{path}", json.dumps(data) if data else None, headers)
+    answer = json.loads(web.getresponse().read())
     web.close()
+    return answer
+
+
+def dovecot_log(settings: Settings) -> list[str]:
+    """Return the latest messages of Dovecot as the mailcow UI shows them."""
+    return [entry["message"] for entry in _call(settings, "GET", "get/logs/dovecot/200")]
+
+
+def api(settings: Settings, path: str, data: object) -> None:
+    """Change something through the API of the test mailcow."""
+    answers = _call(settings, "POST", path, data)
     # Deleting a mailbox gives an additional warning, because the test stack has no dockerapi.
     kinds = [answer["type"] for answer in answers]
     assert "success" in kinds and not {"danger", "error"} & set(kinds), f"API {path}: {kinds}"

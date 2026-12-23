@@ -168,3 +168,27 @@ def test_parallel_finishes_give_one_connection(server: OAuthServer) -> None:
 
     with ThreadPoolExecutor(6) as pool:
         assert sorted(pool.map(finish, range(6))) == [False] * 5 + [True]
+
+
+def test_a_browser_keeps_only_the_five_newest_signins(server: OAuthServer) -> None:
+    """The cookies also reach mailcow's own pages, whose nginx limits the headers."""
+    server.http.cookies.set("other", "1", domain="mail.example.org")
+    signins = [server.start()[0] for _ in range(8)]
+    kept = [pending for pending in signins if server.secret(pending)]
+    assert kept == signins[-5:]
+    assert server.http.cookies.get("other") == "1"
+    for pending in kept:
+        assert server.http.get(page(pending)).status_code == 200
+
+
+def test_surplus_cookies_are_deleted_in_small_numbers(server: OAuthServer) -> None:
+    """Too many Set-Cookie headers would exceed nginx's buffer for the response."""
+    names = [cookie_name(str(number)) for number in range(60)]
+    sent = "; ".join([f"{name}=x" for name in names] + ["__Host-mcp-signin-other=x", "a=b"])
+    url = str(server.authorize("v").request.url)
+    answer = server.browser().get(url, headers={"Cookie": sent})
+    cookies = answer.headers.get_list("set-cookie")
+    deleted = [cookie.partition("=")[0] for cookie in cookies if "Max-Age=0" in cookie]
+    assert deleted == names[:10]  # browsers send the oldest first
+    assert len(cookies) == 11
+    assert all("Secure" in cookie and "Path=/" in cookie for cookie in cookies)

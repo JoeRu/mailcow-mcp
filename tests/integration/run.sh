@@ -4,6 +4,9 @@
 #
 # That network has no internet access, so the Python packages are installed here first,
 # for the C library of the image, and mounted read-only.
+#
+# With MCPTEST_FORWARDING=1, Dovecot trusts the address of the test container during the run
+# (login_trusted_networks in extra.conf). Refuses to start if extra.conf exists.
 set -eu
 
 image=${MCPTEST_IMAGE:-python:3.13-alpine}
@@ -18,8 +21,20 @@ case $image in
     *) libc=gnu ;;
 esac
 
+dovecot=mcptest-dovecot-mailcow-1
+extra=$stack/mailcow/data/conf/dovecot/extra.conf
+created=
+
 site=$(mktemp -d)
-trap 'rm -rf "$site"' EXIT
+cleanup() {
+    rm -rf "$site"
+    if [ -n "$created" ]; then
+        rm -f "$extra"
+        docker exec "$dovecot" doveadm reload
+        echo "extra.conf removed; $(docker exec "$dovecot" doveconf login_trusted_networks)"
+    fi
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 cd "$repo"
@@ -30,8 +45,20 @@ uv pip install --quiet --target "$site/packages" --python-version 3.13 \
     -r "$site/requirements.txt" -c "$site/dev.txt" pytest
 uv pip install --quiet --target "$site/packages" --python-version 3.13 --no-deps "$repo"
 
+address=
+if [ "${MCPTEST_FORWARDING:-}" = 1 ]; then
+    address=10.249.77.77
+    # noclobber: fails if the file exists.
+    (set -C; echo "login_trusted_networks = $address" >"$extra") 2>/dev/null ||
+        { echo "$extra exists or cannot be written" >&2; exit 1; }
+    created=1
+    docker exec "$dovecot" doveadm reload
+    sleep 2
+    docker exec "$dovecot" doveconf login_trusted_networks
+fi
+
 # --tb=short: longer tracebacks print function arguments, which include passwords.
-docker run --rm --network mcptest_mailcow-network \
+docker run --rm --network mcptest_mailcow-network ${address:+--ip "$address"} \
     --label com.docker.compose.project=mcptest \
     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
     -v "$site/packages:/site:ro" \
@@ -40,6 +67,7 @@ docker run --rm --network mcptest_mailcow-network \
     -v "$stack/ca.pem:/run/mcptest/ca.pem:ro" \
     -v "$stack/credentials.env:/run/mcptest/credentials.env:ro" \
     -v "$stack/api-header:/run/mcptest/api-header:ro" \
+    -e MCPTEST_FORWARDING="${MCPTEST_FORWARDING:-}" \
     -e PYTHONPATH=/site -e PYTHONDONTWRITEBYTECODE=1 \
     -w /repo "$image" \
     python3 -m pytest -p no:cacheprovider -m mailcow --tb=short tests/integration "$@"

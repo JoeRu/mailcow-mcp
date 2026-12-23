@@ -109,9 +109,19 @@ class OAuthServer:
         self.documents = Documents()
         self.provider = self.make_provider(self.settings)
         page = Route("/mcp/signin", signin_page(self.provider), methods=["GET", "POST"])
-        self.app = Starlette(routes=[*oauth_routes(self.provider, self.settings), page])
-        self.http = TestClient(self.app, base_url=ORIGIN, follow_redirects=False)
-        self.http.headers["X-Real-IP"] = "203.0.113.7"
+        self.serve([page])
+
+    def serve(self, pages: list[Route]) -> None:
+        """Mount the endpoints together with other pages."""
+        self.app = Starlette(routes=[*oauth_routes(self.provider, self.settings), *pages])
+        self.http = self.browser()
+
+    def browser(self) -> TestClient:
+        """Return a browser of its own. Its requests come through nginx."""
+        nginx = ("10.249.77.7", 40000)
+        http = TestClient(self.app, base_url=ORIGIN, follow_redirects=False, client=nginx)
+        http.headers["X-Real-IP"] = "203.0.113.7"
+        return http
 
     def make_provider(self, settings: Settings, secret: bytes = SERVER_SECRET) -> Provider:
         return Provider(settings, self.store, secret, self.documents, self.clock)

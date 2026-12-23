@@ -432,7 +432,8 @@ def _summary_items(fields: str, limit: int) -> str:
     return f"FLAGS INTERNALDATE RFC822.SIZE {_header_item(fields, limit)}"
 
 
-def _client_address(client_ip: str) -> str:
+def client_address(client_ip: str) -> str:
+    """Return the address as Dovecot expects it, or raise InvalidInput."""
     try:
         address = ipaddress.ip_address(client_ip)
     except ValueError:
@@ -559,7 +560,7 @@ class ImapSession:
     ) -> Self:
         """Sign in. Pass client_ip only when the user signs in, never for tool calls (3.5)."""
         check_credentials(mailbox, password)
-        address = None if client_ip is None else _client_address(client_ip)
+        address = None if client_ip is None else client_address(client_ip)
         failure: MailError
         try:
             return cls(_connect(settings, mailbox, password, address, clock), settings)

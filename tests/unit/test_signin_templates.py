@@ -1,0 +1,282 @@
+import base64
+import hashlib
+import re
+from html.parser import HTMLParser
+from typing import Any
+
+import pytest
+from starlette.requests import Request
+
+from mailcow_mcp.config import Permission
+from mailcow_mcp.signin import templates
+from mailcow_mcp.signin.templates import Problem, SignInPage, choose_language, problem_page
+
+EVIL = "\"'><script>alert(1)</script>&amp;{x}"
+
+
+def request(language: str | None = None) -> Request:
+    headers = [(b"accept-language", language.encode())] if language is not None else []
+    return Request({"type": "http", "headers": headers})
+
+
+def page(**changes: Any) -> SignInPage:
+    values: dict[str, Any] = {
+        "action": "/mcp/signin?id=abc",
+        "csrf": "token",
+        "client_name": "Example",
+        "client_id_host": "app.example.com",
+        "redirect_host": "callback.example.com",
+        "redirect_origin": "https://callback.example.com:8443",
+        "loopback": False,
+        "mail_hostname": "mail.example.org",
+        "max_permission": Permission.SEND,
+    }
+    return SignInPage(**(values | changes))
+
+
+def render(language: str = "en", **changes: Any) -> tuple[str, Any]:
+    response = page(**changes).response(request(language))
+    return bytes(response.body).decode(), response
+
+
+class Outline(HTMLParser):
+    """Collects elements and fails on tags that are not closed properly."""
+
+    VOID = {"meta", "input", "link", "br"}
+
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.elements: list[tuple[str, dict[str, str | None]]] = []
+        self.open: list[str] = []
+        self.feed(html)
+        self.close()
+        assert self.open == []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.elements.append((tag, dict(attrs)))
+        if tag not in self.VOID:
+            self.open.append(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        assert self.open.pop() == tag
+
+    def find(self, tag: str, **attributes: str) -> list[dict[str, str | None]]:
+        return [
+            found
+            for name, found in self.elements
+            if name == tag and attributes.items() <= found.items()
+        ]
+
+
+@pytest.mark.parametrize(
+    ("header", "language"),
+    [
+        (None, "en"),
+        ("", "en"),
+        ("de", "de"),
+        ("de-AT,de;q=0.9,en;q=0.8", "de"),
+        ("DE-de", "de"),
+        ("en-GB,en;q=0.9,de;q=0.8", "en"),
+        ("en;q=0.5, de;q=0.8", "de"),
+        ("fr, de;q=0.5", "de"),
+        ("fr,es", "en"),
+        ("*", "en"),
+        ("de;q=0", "en"),
+        ("de;q=x", "en"),
+        ("de;q=nan", "en"),
+        ("den", "en"),
+        (";;;,,,", "en"),
+        ("x," * 50_000 + "de", "en"),
+    ],
+)
+def test_language(header: str | None, language: str) -> None:
+    assert choose_language(request(header)) == language
+
+
+def test_both_languages_have_the_same_texts() -> None:
+    english, german = templates.TEXTS["en"], templates.TEXTS["de"]
+    assert english.keys() == german.keys()
+    for name in english:
+        assert english[name] and german[name]
+        holes = re.compile(r"\{\w*\}")
+        assert sorted(holes.findall(english[name])) == sorted(holes.findall(german[name])), name
+    # Formal address: no "du" anywhere.
+    assert not re.search(r"\b(du|dein\w*|dir|dich)\b", " ".join(german.values()), re.I)
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_page_is_accessible_and_needs_nothing_else(language: str) -> None:
+    html, response = render(language, reason="bad_credentials", client_id_host=None)
+    outline = Outline(html)
+    assert outline.find("html", lang=language)
+    assert response.headers["content-language"] == language
+    assert outline.find("meta", name="viewport")
+    ids = [values["id"] for _, values in outline.elements if "id" in values]
+    assert len(ids) == len(set(ids))
+    labels = {label["for"] for label in outline.find("label")}
+    for field in outline.find("input"):
+        if field["type"] != "hidden":
+            assert field["id"] in labels
+        for described in (field.get("aria-describedby") or "").split():
+            assert described in ids
+    for name, values in outline.elements:
+        assert not {"src", "style", "onclick"} & values.keys(), name
+        if (values.get("href") or "").startswith("#"):
+            assert (values["href"] or "")[1:] in ids
+    assert "http://" not in html
+
+
+def test_mailbox_and_password_fields() -> None:
+    html, _ = render(mailbox=EVIL, reason="bad_credentials")
+    outline = Outline(html)
+    [mailbox] = outline.find("input", name="mailbox")
+    assert mailbox["value"] == EVIL
+    assert mailbox["autocomplete"] == "username"
+    [password] = outline.find("input", name="password")
+    assert password["type"] == "password" and password["autocomplete"] == "off"
+    assert "value" not in password
+
+
+def test_link_to_the_app_passwords() -> None:
+    [link] = Outline(render()[0]).find("a")
+    assert link["href"] == "https://mail.example.org/user#AppPasswds"
+    assert link["target"] == "_blank" and link["rel"] == "noopener noreferrer"
+
+
+@pytest.mark.parametrize("field", ["client_name", "client_id_host", "redirect_host", "mailbox"])
+def test_everything_is_escaped(field: str) -> None:
+    html, _ = render(**{field: EVIL})
+    assert "<script>alert" not in html and "'><" not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;&amp;amp;{x}" in html
+    Outline(html)
+
+
+def test_who_gets_access() -> None:
+    html, _ = render()
+    assert "<strong>callback.example.com</strong>" in html
+    assert "app.example.com" in html and "not verified" in html
+    warning = "only if you have just started this connection yourself"
+    assert warning not in html
+    html, _ = render(client_id_host=None)
+    assert warning in html
+    html, _ = render(client_name=None)
+    assert "did not give a name" in html
+    html, _ = render(loopback=True, redirect_host="127.0.0.1")
+    assert "<strong>an application on this computer</strong> (127.0.0.1)" in html
+
+
+def test_permissions() -> None:
+    boxes = Outline(render()[0])
+    [read] = boxes.find("input", id="read")
+    assert "checked" in read and "disabled" in read and "name" not in read
+    [organise] = boxes.find("input", name="permission", value="organise")
+    [send] = boxes.find("input", name="permission", value="send")
+    assert "checked" in organise and "checked" not in send
+    for maximum, shown in ((Permission.READ, set()), (Permission.ORGANISE, {"organise"})):
+        html, _ = render(max_permission=maximum)
+        assert {box["value"] for box in Outline(html).find("input", name="permission")} == shown
+        assert "<script" not in html
+
+
+@pytest.mark.parametrize(
+    ("permission", "ticked"),
+    [
+        (Permission.READ, set()),
+        (Permission.ORGANISE, {"organise"}),
+        (Permission.SEND, {"organise", "send"}),
+    ],
+)
+def test_ticks_are_kept(permission: Permission, ticked: set[str]) -> None:
+    boxes = Outline(render(permission=permission)[0]).find("input", name="permission")
+    assert {box["value"] for box in boxes if "checked" in box} == ticked
+
+
+def test_each_reason_has_its_own_message() -> None:
+    summaries = set()
+    for reason in ("bad_credentials", "smtp_not_allowed", "main_password", "temporary"):
+        html, response = render(reason=reason)
+        [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
+        summaries.add(summary)
+        assert 'role="alert"' in summary and "autofocus" in summary
+        assert (f'href="#{"password"}"' in summary) == (
+            reason in ("smtp_not_allowed", "main_password")
+        )
+        assert html.count("autofocus") == 1
+        assert "<title>Error: " in html
+        # Only a wrong password may look like an attack to log readers.
+        assert response.status_code == (403 if reason == "bad_credentials" else 200)
+    assert len(summaries) == 4
+    html, response = render()
+    assert 'class="error"' not in html and response.status_code == 200
+
+
+def hashes(html: str, tag: str) -> list[str]:
+    return [
+        base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()
+        for text in re.findall(f"<{tag}>(.*?)</{tag}>", html, re.S)
+    ]
+
+
+def test_content_security_policy() -> None:
+    html, response = render()
+    policy = dict(
+        directive.split(" ", 1)
+        for directive in response.headers["content-security-policy"].split("; ")
+    )
+    [style], [script] = hashes(html, "style"), hashes(html, "script")
+    assert policy == {
+        "default-src": "'none'",
+        "style-src": f"'sha256-{style}'",
+        "script-src": f"'sha256-{script}'",
+        "form-action": "'self' https://callback.example.com:8443",
+        "frame-ancestors": "'none'",
+        "base-uri": "'none'",
+    }
+    problem = problem_page(request(), Problem.EXPIRED, 404)
+    policy_text = problem.headers["content-security-policy"]
+    assert "script-src" not in policy_text and "form-action 'none'" in policy_text
+    assert hashes(bytes(problem.body).decode(), "style") == [style]
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+@pytest.mark.parametrize("problem", list(Problem))
+def test_problem_pages(problem: Problem, language: str) -> None:
+    response = problem_page(
+        request(language), problem, 400, detail=EVIL, host=EVIL, url=f"https://a.example/?{EVIL}"
+    )
+    html = bytes(response.body).decode()
+    outline = Outline(html)
+    assert outline.find("html", lang=language) and outline.find("p", lang="en")
+    assert "<script" not in html and "{" not in html.split("</style>")[1].replace("{x}", "")
+    [link] = outline.find("a")
+    assert link["href"] == f"https://a.example/?{EVIL}"
+    for name, value in {
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+        "content-language": language,
+        "vary": "Accept-Language",
+    }.items():
+        assert response.headers[name] == value
+
+
+def luminance(colour: str) -> float:
+    parts = [int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+    linear = [p / 12.92 if p <= 0.04045 else ((p + 0.055) / 1.055) ** 2.4 for p in parts]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def test_contrast_in_light_and_dark_mode() -> None:
+    schemes = re.findall(r":root\{(.*?)\}", templates.STYLE, re.S)
+    assert len(schemes) == 2
+    for scheme in schemes:
+        colours = dict(re.findall(r"--(\w+):(#[0-9a-f]{6})", scheme))
+        pairs = {
+            **dict.fromkeys(["text/page", "text/card", "muted/card", "link/card"], 4.5),
+            **dict.fromkeys(["text/errorbg", "link/errorbg", "text/warnbg"], 4.5),
+            **dict.fromkeys(["buttontext/button"], 4.5),
+            **dict.fromkeys(["line/card", "error/card", "warn/card", "link/page"], 3.0),
+        }
+        for pair, minimum in pairs.items():
+            a, b = sorted((luminance(colours[name]) for name in pair.split("/")), reverse=True)
+            assert (a + 0.05) / (b + 0.05) >= minimum, pair

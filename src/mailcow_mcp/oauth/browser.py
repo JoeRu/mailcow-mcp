@@ -6,11 +6,16 @@ else, can neither open nor finish that sign-in.
 
 import hashlib
 import hmac
+import re
 
 from starlette.requests import Request
 from starlette.responses import Response
 
 PENDING_SECONDS = 10 * 60
+
+_PREFIX = "__Host-mcp-signin-"
+_MAX_SIGNINS = 5  # in one browser
+_MAX_DELETIONS = 10  # in one response, whose headers must fit into nginx's buffer
 
 _CSRF_LABEL = b"mailcow-mcp/signin-csrf"
 
@@ -18,7 +23,7 @@ _CSRF_LABEL = b"mailcow-mcp/signin-csrf"
 def cookie_name(pending_id: str) -> str:
     """Return the name of a sign-in's cookie. Each sign-in in a browser has its own."""
     digest = hashlib.sha256(pending_id.encode(errors="backslashreplace")).hexdigest()
-    return f"__Host-mcp-signin-{digest[:16]}"
+    return f"{_PREFIX}{digest[:16]}"
 
 
 def set_signin_cookie(response: Response, pending_id: str, secret: str) -> None:
@@ -38,10 +43,25 @@ def signin_secret(request: Request, pending_id: str) -> str | None:
     return request.cookies.get(cookie_name(pending_id))
 
 
+def _delete(response: Response, name: str) -> None:
+    response.delete_cookie(name, path="/", secure=True, httponly=True, samesite="lax")
+
+
 def delete_signin_cookie(response: Response, pending_id: str) -> None:
-    response.delete_cookie(
-        cookie_name(pending_id), path="/", secure=True, httponly=True, samesite="lax"
-    )
+    _delete(response, cookie_name(pending_id))
+
+
+def delete_surplus_cookies(request: Request, response: Response) -> None:
+    """Delete the oldest of the browser's cookies before a new sign-in adds another one.
+
+    The browser also sends them to mailcow's own pages, and nginx refuses large headers.
+    """
+    pattern = re.compile(rf"{_PREFIX}[0-9a-f]{{16}}")
+    names = [name for name in request.cookies if pattern.fullmatch(name)]
+    # Browsers send older cookies first (RFC 6265 section 5.4).
+    surplus = max(0, len(names) + 1 - _MAX_SIGNINS)
+    for name in names[:surplus][:_MAX_DELETIONS]:
+        _delete(response, name)
 
 
 def csrf_token(secret: str) -> str:

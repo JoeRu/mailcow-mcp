@@ -35,6 +35,7 @@ from oauth_server import (
     signin_page,
 )
 from starlette.routing import Route
+from starlette.testclient import TestClient
 
 from mailcow_mcp.config import Permission
 from mailcow_mcp.oauth.cimd import MetadataFetcher
@@ -933,3 +934,18 @@ def test_logs_only_a_valid_address_from_nginx(
     headers = {"X-Forwarded-For": "198.51.100.1"} | ({"X-Real-IP": header} if header else {})
     server.http.post("/mcp/token", headers=headers)
     assert [event["ip"] for event in events(capsys)] == [logged]
+
+
+def test_address_counts_only_from_a_private_peer(server: OAuthServer, capsys: Capture) -> None:
+    browser = TestClient(server.app, base_url=ORIGIN, client=("8.8.8.8", 1))
+    browser.post("/mcp/token", headers={"X-Real-IP": "203.0.113.7"})
+    assert [event["ip"] for event in events(capsys)] == [None]
+
+
+def test_error_page_in_german(server: OAuthServer) -> None:
+    server.http.headers["Accept-Language"] = "de"
+    answer = server.authorize("v", response_type="x")
+    assert '<html lang="de">' in answer.text and "Zurück zur Anwendung" in answer.text
+    assert answer.headers["content-language"] == "de"
+    assert answer.headers["vary"] == "Accept-Language"
+    assert "viewport" in answer.text and "Only the type code is supported" in answer.text

@@ -1,0 +1,452 @@
+"""The pages that users see: sign-in and errors, in English and German.
+
+All values are escaped here. The pages load nothing and work without JavaScript.
+"""
+
+import base64
+import hashlib
+import re
+from dataclasses import dataclass
+from enum import Enum
+from html import escape
+from typing import Literal
+
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, Response
+
+from mailcow_mcp.config import Permission
+from mailcow_mcp.signin.method import Reason
+
+Language = Literal["en", "de"]
+
+
+class Problem(Enum):
+    """Why there is no sign-in page. Each has a text called problem_<value>."""
+
+    REFUSED = "refused"
+    """The application's request is not valid."""
+    EXPIRED = "expired"
+    """The sign-in cannot go on. The page must not say why."""
+    FOREIGN = "foreign"
+    """The form does not come from our page, or it was changed."""
+    UNAVAILABLE = "unavailable"
+    SETUP = "setup"
+    """The proxy does not report the user's address."""
+
+
+# The texts are HTML. Values are escaped before they are filled in.
+TEXTS: dict[Language, dict[str, str]] = {
+    "en": {
+        "title": "Allow access to your mailbox",
+        "error_title": "Error: {title}",
+        "intro": "An application wants to access your mailbox on <strong>{host}</strong>.",
+        "who": "Who gets access",
+        "name": "Name",
+        "name_note": "chosen by the application, not verified",
+        "no_name": "The application did not give a name",
+        "publisher": "Published by",
+        "target": "Access is sent to",
+        "loopback": "<strong>an application on this computer</strong> ({host})",
+        "warning": "<strong>It is not known who runs this application.</strong> Continue only "
+        "if you have just started this connection yourself.",
+        "mailbox": "Mailbox address",
+        "password": "App password",
+        "password_help": "Do not use your main password. Create an app password for this "
+        "application in mailcow. Under “Allowed protocols”, select only IMAP.",
+        "password_help_send": "Do not use your main password. Create an app password for this "
+        "application in mailcow. Under “Allowed protocols”, select only IMAP, plus SMTP if the "
+        "application may send mail.",
+        "password_link": "Open app passwords in mailcow (new tab)",
+        "permissions": "What the application may do",
+        "read": "Read",
+        "read_help": "See folders, messages and attachments, and search your mail. Always "
+        "included.",
+        "organise": "Organise",
+        "organise_help": "Mark messages, move them to other folders or to the trash, and save "
+        "drafts. Cannot delete anything permanently.",
+        "send": "Send",
+        "send_help": "Send, answer and forward mail in your name. Includes “Organise”.",
+        "allow": "Allow access",
+        "cancel": "Cancel",
+        "bad_credentials": "Sign-in failed",
+        "bad_credentials_help": "Address or app password is wrong, or the app password is not "
+        "allowed to use IMAP.",
+        "bad_credentials_link": "Check address and app password",
+        "smtp_not_allowed": "This app password cannot send mail",
+        "smtp_not_allowed_help": "Use an app password with IMAP and SMTP, or remove the tick at "
+        "“Send”.",
+        "smtp_not_allowed_link": "Enter another app password",
+        "main_password": "This password allows too much",
+        "main_password_help": "It is your main password or an app password that is also allowed "
+        "to use Sieve. Nothing was stored. Create an app password with only IMAP, plus SMTP for "
+        "sending.",
+        "main_password_link": "Enter another app password",
+        "temporary": "The mail server did not answer in time",
+        "temporary_help": "Your password could not be checked, and nothing was stored. Wait a "
+        "moment and try again.",
+        "problem_title": "Sign-in not possible",
+        "problem_refused": "The application sent a request that this server cannot accept. Close "
+        "this page and try to connect again from the application.",
+        "problem_expired": "This sign-in is no longer valid. Sign-ins must be finished within 10 "
+        "minutes and in the browser in which they were started. Go back to the application and "
+        "connect again.",
+        "problem_foreign": "The form could not be accepted, because it was changed or did not "
+        "come from this page. Nothing was checked or stored. Go back to the application and "
+        "connect again.",
+        "problem_unavailable": "The server cannot complete the sign-in at the moment. Wait a "
+        "moment and connect again from the application.",
+        "problem_setup": "The server is not set up completely: its web server does not report "
+        "your network address. Please tell the administrator. Your password was not checked.",
+        "detail": "Technical detail:",
+        "receives": "The application receives answers at <strong>{host}</strong>.",
+        "return": "Return to the application",
+        "done_title": "Back to the application",
+        "done": "The application on this computer takes over now. If nothing happens, use this "
+        "link:",
+    },
+    "de": {
+        "title": "Zugriff auf Ihr Postfach erlauben",
+        "error_title": "Fehler: {title}",
+        "intro": "Eine Anwendung möchte auf Ihr Postfach bei <strong>{host}</strong> zugreifen.",
+        "who": "Wer Zugriff erhält",
+        "name": "Name",
+        "name_note": "von der Anwendung gewählt, nicht geprüft",
+        "no_name": "Die Anwendung hat keinen Namen angegeben",
+        "publisher": "Veröffentlicht von",
+        "target": "Der Zugriff geht an",
+        "loopback": "<strong>eine Anwendung auf diesem Computer</strong> ({host})",
+        "warning": "<strong>Es ist nicht bekannt, wer diese Anwendung betreibt.</strong> Fahren "
+        "Sie nur fort, wenn Sie diese Verbindung gerade selbst gestartet haben.",
+        "mailbox": "E-Mail-Adresse des Postfachs",
+        "password": "App-Passwort",
+        "password_help": "Verwenden Sie nicht Ihr Hauptpasswort. Erstellen Sie in mailcow ein "
+        "App-Passwort für diese Anwendung. Wählen Sie bei „Zugelassene Protokolle“ nur IMAP.",
+        "password_help_send": "Verwenden Sie nicht Ihr Hauptpasswort. Erstellen Sie in mailcow "
+        "ein App-Passwort für diese Anwendung. Wählen Sie bei „Zugelassene Protokolle“ nur IMAP "
+        "und zusätzlich SMTP, wenn die Anwendung E-Mails senden darf.",
+        "password_link": "App-Passwörter in mailcow öffnen (neuer Tab)",
+        "permissions": "Was die Anwendung darf",
+        "read": "Lesen",
+        "read_help": "Ordner, Nachrichten und Anhänge ansehen und Ihre E-Mails durchsuchen. "
+        "Immer enthalten.",
+        "organise": "Organisieren",
+        "organise_help": "Nachrichten markieren, in andere Ordner oder in den Papierkorb "
+        "verschieben und Entwürfe speichern. Kann nichts endgültig löschen.",
+        "send": "Senden",
+        "send_help": "E-Mails in Ihrem Namen senden, beantworten und weiterleiten. Schließt "
+        "„Organisieren“ ein.",
+        "allow": "Zugriff erlauben",
+        "cancel": "Abbrechen",
+        "bad_credentials": "Anmeldung fehlgeschlagen",
+        "bad_credentials_help": "Adresse oder App-Passwort ist falsch, oder das App-Passwort ist "
+        "nicht für IMAP zugelassen.",
+        "bad_credentials_link": "Adresse und App-Passwort prüfen",
+        "smtp_not_allowed": "Mit diesem App-Passwort können keine E-Mails gesendet werden",
+        "smtp_not_allowed_help": "Verwenden Sie ein App-Passwort mit IMAP und SMTP, oder "
+        "entfernen Sie das Häkchen bei „Senden“.",
+        "smtp_not_allowed_link": "Anderes App-Passwort eingeben",
+        "main_password": "Dieses Passwort erlaubt zu viel",
+        "main_password_help": "Es ist Ihr Hauptpasswort oder ein App-Passwort, das auch für Sieve "
+        "zugelassen ist. Es wurde nichts gespeichert. Erstellen Sie ein App-Passwort nur mit "
+        "IMAP und zum Senden zusätzlich SMTP.",
+        "main_password_link": "Anderes App-Passwort eingeben",
+        "temporary": "Der Mailserver hat nicht rechtzeitig geantwortet",
+        "temporary_help": "Ihr Passwort konnte nicht geprüft werden, und es wurde nichts "
+        "gespeichert. Warten Sie einen Moment und versuchen Sie es erneut.",
+        "problem_title": "Anmeldung nicht möglich",
+        "problem_refused": "Die Anwendung hat eine Anfrage gesendet, die dieser Server nicht "
+        "annehmen kann. Schließen Sie diese Seite und stellen Sie die Verbindung in der "
+        "Anwendung erneut her.",
+        "problem_expired": "Diese Anmeldung ist nicht mehr gültig. Anmeldungen müssen innerhalb "
+        "von 10 Minuten und in dem Browser abgeschlossen werden, in dem sie begonnen wurden. "
+        "Gehen Sie zurück zur Anwendung und stellen Sie die Verbindung erneut her.",
+        "problem_foreign": "Das Formular konnte nicht angenommen werden, weil es verändert wurde "
+        "oder nicht von dieser Seite stammt. Es wurde nichts geprüft oder gespeichert. Gehen Sie "
+        "zurück zur Anwendung und stellen Sie die Verbindung erneut her.",
+        "problem_unavailable": "Der Server kann die Anmeldung im Moment nicht abschließen. Warten "
+        "Sie einen Moment und stellen Sie die Verbindung in der Anwendung erneut her.",
+        "problem_setup": "Der Server ist nicht vollständig eingerichtet: Sein Webserver "
+        "übermittelt Ihre Netzwerkadresse nicht. Bitte informieren Sie den Administrator. Ihr "
+        "Passwort wurde nicht geprüft.",
+        "detail": "Technische Angabe:",
+        "receives": "Die Anwendung empfängt Antworten unter <strong>{host}</strong>.",
+        "return": "Zurück zur Anwendung",
+        "done_title": "Zurück zur Anwendung",
+        "done": "Die Anwendung auf diesem Computer übernimmt jetzt. Falls nichts geschieht, "
+        "verwenden Sie diesen Link:",
+    },
+}
+
+STYLE = """
+:root{color-scheme:light dark;--page:#f3f4f6;--card:#ffffff;--text:#1c1f23;--muted:#50565e;
+--line:#6b727b;--link:#0b57d0;--button:#0b57d0;--buttontext:#ffffff;--error:#b3261e;
+--errorbg:#fdecea;--warn:#8a5a00;--warnbg:#fff4d6}
+@media (prefers-color-scheme:dark){:root{--page:#15171a;--card:#1f2226;--text:#e8eaed;
+--muted:#b4bac2;--line:#8b929b;--link:#8ab4f8;--button:#8ab4f8;--buttontext:#10243e;
+--error:#f2b8b5;--errorbg:#3b1d1b;--warn:#e6c15c;--warnbg:#3a2f12}}
+*{box-sizing:border-box}
+body{margin:0;padding:1rem;background:var(--page);color:var(--text);
+font:1rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+main{max-width:34rem;margin:0 auto;padding:1.25rem;background:var(--card);border-radius:.5rem}
+h1{margin:0 0 .75rem;font-size:1.5rem;line-height:1.25}
+h2,legend{margin:0;padding:0;font-size:1.1rem;font-weight:600}
+p{margin:.5rem 0}
+a{color:var(--link)}
+dl{margin:.5rem 0}
+dt{color:var(--muted)}
+dd{margin:0 0 .5rem}
+dd strong{font-size:1.15rem}
+fieldset{margin:1.25rem 0;padding:0;border:0;min-width:0}
+.error,.warning{margin:1rem 0;padding:.75rem 1rem;border-left:.3rem solid}
+.error{border-color:var(--error);background:var(--errorbg)}
+.warning{border-color:var(--warn);background:var(--warnbg)}
+.field{margin:1.25rem 0}
+.field label,.choice label{font-weight:600}
+.field input{display:block;width:100%;margin:.25rem 0;padding:.6rem;font:inherit;
+color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:.3rem}
+.field input[aria-invalid]{border:2px solid var(--error)}
+.help{margin:.25rem 0;color:var(--muted)}
+.choice{display:flex;gap:.75rem;margin:.75rem 0}
+.choice input{flex:none;width:1.25rem;height:1.25rem;margin:.15rem 0 0}
+.choice p{margin:0}
+button{width:100%;margin:.5rem 0 0;padding:.7rem;font:inherit;font-weight:600;cursor:pointer;
+color:var(--link);background:transparent;border:1px solid var(--line);border-radius:.3rem}
+button.main{color:var(--buttontext);background:var(--button);border-color:var(--button)}
+:focus-visible{outline:3px solid var(--link);outline-offset:2px}
+"""
+
+# Only a convenience: the server treats "send" as including "organise" anyway.
+_SCRIPT = """
+const o=document.getElementById("organise"),s=document.getElementById("send");
+s.addEventListener("change",()=>{if(s.checked)o.checked=true});
+o.addEventListener("change",()=>{if(!o.checked)s.checked=false});
+"""
+
+
+def _hash(text: str) -> str:
+    return f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
+
+
+_LANGUAGE = re.compile(r"\s*(en|de)(?:-[a-z0-9-]*)?\s*(?:;\s*q=([01](?:\.[0-9]{0,3})?)\s*)?", re.I)
+
+
+def choose_language(request: Request) -> Language:
+    """Return the language the browser prefers among ours, or English."""
+    best: Language = "en"
+    best_quality = 0.0
+    for entry in request.headers.get("accept-language", "")[:1000].split(","):
+        match = _LANGUAGE.fullmatch(entry)
+        quality = float(match[2] or 1) if match else 0.0
+        if match and quality > best_quality:
+            best, best_quality = "de" if match[1].lower() == "de" else "en", quality
+    return best
+
+
+def _response(
+    language: Language,
+    title: str,
+    body: str,
+    status: int,
+    *,
+    form_action: str = "'none'",
+    script: str = "",
+    refresh: str = "",
+) -> Response:
+    policy = [
+        "default-src 'none'",
+        f"style-src {_hash(STYLE)}",
+        *([f"script-src {_hash(script)}"] if script else []),
+        f"form-action {form_action}",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+    ]
+    html = (
+        f'<!DOCTYPE html>\n<html lang="{language}">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"{refresh}<title>{title}</title>\n<style>{STYLE}</style>\n</head>\n"
+        f"<body>\n<main>\n{body}</main>\n"
+        f"{f'<script>{script}</script>' if script else ''}</body>\n</html>\n"
+    )
+    headers = {
+        "Cache-Control": "no-store",
+        "Content-Language": language,
+        "Content-Security-Policy": "; ".join(policy),
+        "Referrer-Policy": "no-referrer",
+        "Vary": "Accept-Language",
+        "X-Content-Type-Options": "nosniff",
+    }
+    return HTMLResponse(html, status, headers)
+
+
+def problem_page(
+    request: Request,
+    problem: Problem,
+    status: int,
+    *,
+    detail: str = "",
+    host: str = "",
+    url: str = "",
+) -> Response:
+    """Return a page without a form. If there is a url on host, the page links to it.
+
+    detail is English, for the developer of the application.
+    """
+    language = choose_language(request)
+    text = TEXTS[language]
+    body = f"<h1>{text['problem_title']}</h1>\n<p>{text[f'problem_{problem.value}']}</p>\n"
+    if detail:
+        body += (
+            f'<p class="help">{text["detail"]}</p>\n'
+            f'<p class="help" lang="en">{escape(detail)}.</p>\n'
+        )
+    if url:
+        body += (
+            f"<p>{text['receives'].format(host=escape(host))}\n"
+            f'<a href="{escape(url)}" rel="noreferrer">{text["return"]}</a></p>\n'
+        )
+    return _response(language, text["problem_title"], body, status)
+
+
+def _in_policy(origin: str) -> bool:
+    """Whether a CSP can name an origin. It cannot name IPv6 addresses."""
+    return "[" not in origin
+
+
+def return_page(request: Request, url: str, origin: str) -> Response | None:
+    """Return a page that goes on to url, or None if a redirect works.
+
+    Chromium blocks a redirect after a form if the policy does not name its target.
+    """
+    if _in_policy(origin):
+        return None
+    language = choose_language(request)
+    text = TEXTS[language]
+    body = (
+        f"<h1>{text['done_title']}</h1>\n<p>{text['done']}\n"
+        f'<a href="{escape(url)}" rel="noreferrer">{text["return"]}</a></p>\n'
+    )
+    refresh = f'<meta http-equiv="refresh" content="0;url={escape(url)}">\n'
+    return _response(language, text["done_title"], body, 200, refresh=refresh)
+
+
+@dataclass(frozen=True, slots=True)
+class SignInPage:
+    """Everything the sign-in page shows. There is no place for a password."""
+
+    action: str
+    csrf: str
+    client_name: str | None
+    client_id_host: str | None
+    redirect_host: str
+    redirect_origin: str
+    loopback: bool
+    mail_hostname: str
+    max_permission: Permission
+    permission: Permission = Permission.ORGANISE
+    mailbox: str = ""
+    reason: Reason | None = None
+
+    def response(self, request: Request) -> Response:
+        language = choose_language(request)
+        text = TEXTS[language]
+        title = text["title"]
+        body = "".join(
+            [
+                f"<h1>{title}</h1>\n",
+                self._error(text),
+                f"<p>{text['intro'].format(host=escape(self.mail_hostname))}</p>\n",
+                self._client(text),
+                f'<form method="post" action="{escape(self.action)}">\n{self._hidden()}',
+                self._fields(text),
+                self._permissions(text),
+                f'<button class="main">{text["allow"]}</button>\n</form>\n',
+                # A form of its own, so that cancelling does not send the password.
+                f'<form method="post" action="{escape(self.action)}">\n{self._hidden()}',
+                f'<button name="cancel" value="1">{text["cancel"]}</button>\n</form>\n',
+            ]
+        )
+        if self.reason:
+            title = text["error_title"].format(title=title)
+        return _response(
+            language,
+            title,
+            body,
+            # Log readers such as CrowdSec may count 403, so only for wrong passwords.
+            403 if self.reason == "bad_credentials" else 200,
+            # Chromium applies form-action to the redirect that follows the form, too.
+            form_action=f"'self' {self.redirect_origin}"
+            if _in_policy(self.redirect_origin)
+            else "'self'",
+            script=_SCRIPT if self.max_permission >= Permission.SEND else "",
+        )
+
+    def _hidden(self) -> str:
+        return f'<input type="hidden" name="csrf" value="{escape(self.csrf)}">\n'
+
+    def _error(self, text: dict[str, str]) -> str:
+        if self.reason is None:
+            return ""
+        link = ""
+        if self.reason != "temporary":
+            field = "mailbox" if self.reason == "bad_credentials" else "password"
+            link = f'<p><a href="#{field}">{text[f"{self.reason}_link"]}</a></p>\n'
+        return (
+            '<div class="error" id="error" role="alert" tabindex="-1" autofocus>\n'
+            f"<h2>{text[self.reason]}</h2>\n<p>{text[f'{self.reason}_help']}</p>\n{link}</div>\n"
+        )
+
+    def _client(self, text: dict[str, str]) -> str:
+        name = text["no_name"]
+        if self.client_name is not None:
+            name = f"<bdi>{escape(self.client_name)}</bdi> ({text['name_note']})"
+        host = escape(self.redirect_host)
+        target = text["loopback"].format(host=host) if self.loopback else f"<strong>{host}</strong>"
+        rows = [(text["name"], name)]
+        if self.client_id_host is not None:
+            rows.append((text["publisher"], escape(self.client_id_host)))
+        rows.append((text["target"], target))
+        listed = "".join(f"<dt>{term}</dt>\n<dd>{value}</dd>\n" for term, value in rows)
+        warning = f'<p class="warning">{text["warning"]}</p>\n' if not self.client_id_host else ""
+        return f"<h2>{text['who']}</h2>\n<dl>\n{listed}</dl>\n{warning}"
+
+    def _fields(self, text: dict[str, str]) -> str:
+        wrong = ' aria-invalid="true"'
+        mailbox_state = password_state = ""
+        described = "password-help"
+        if self.reason == "bad_credentials":
+            mailbox_state = f'{wrong} aria-describedby="error"'
+        if self.reason not in (None, "temporary"):
+            password_state = wrong
+            described = "error password-help"
+        may_send = self.max_permission >= Permission.SEND
+        return (
+            f'<div class="field">\n<label for="mailbox">{text["mailbox"]}</label>\n'
+            '<input type="email" id="mailbox" name="mailbox" required maxlength="254" '
+            'autocomplete="username" autocapitalize="none" spellcheck="false" '
+            f'value="{escape(self.mailbox)}"{mailbox_state}>\n</div>\n'
+            f'<div class="field">\n<label for="password">{text["password"]}</label>\n'
+            '<input type="password" id="password" name="password" required autocomplete="off" '
+            f'aria-describedby="{described}"{password_state}>\n'
+            f'<p class="help" id="password-help">'
+            f"{text['password_help_send' if may_send else 'password_help']}</p>\n"
+            f'<p><a href="https://{escape(self.mail_hostname)}/user#AppPasswds" target="_blank" '
+            f'rel="noopener noreferrer">{text["password_link"]}</a></p>\n</div>\n'
+        )
+
+    def _permissions(self, text: dict[str, str]) -> str:
+        choices = ""
+        for level in Permission:
+            if level > self.max_permission:
+                break
+            name = level.name.lower()
+            if level is Permission.READ:
+                state = " checked disabled"
+            else:
+                state = f' name="permission" value="{name}"'
+                state += " checked" if level <= self.permission else ""
+            choices += (
+                f'<div class="choice">\n<input type="checkbox" id="{name}"{state} '
+                f'aria-describedby="{name}-help">\n<div><label for="{name}">{text[name]}</label>\n'
+                f'<p class="help" id="{name}-help">{text[f"{name}_help"]}</p></div>\n</div>\n'
+            )
+        return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"

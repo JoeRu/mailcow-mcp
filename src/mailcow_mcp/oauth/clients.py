@@ -52,6 +52,15 @@ def redirect_host(uri: str) -> str:
     return match["host"]
 
 
+def redirect_origin(uri: str) -> str:
+    """Return scheme, host and port of a valid redirect URI."""
+    match = _match_redirect_uri(uri)
+    if not match:
+        raise ValueError("not a valid redirect URI")
+    port = f":{match['port']}" if match["port"] else ""
+    return match["origin"].lower() + port
+
+
 def is_loopback(uri: str) -> bool:
     """Whether a valid redirect URI leads to the user's own computer."""
     return redirect_host(uri) in _LOOPBACK

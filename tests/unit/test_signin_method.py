@@ -1,0 +1,268 @@
+import asyncio
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
+
+import pytest
+from starlette.requests import Request
+
+from mailcow_mcp.config import ConfigError, Permission, Settings
+from mailcow_mcp.mail.errors import (
+    CredentialsRejected,
+    InvalidInput,
+    MailError,
+    TemporaryFailure,
+)
+from mailcow_mcp.signin import method
+from mailcow_mcp.signin.address import canonical_mailbox, client_ip
+from mailcow_mcp.signin.method import AppPasswordMethod, SignInFailed, SignInForm
+
+MAILBOX = "user@example.org"
+PASSWORD = "correct horse"
+IP = "203.0.113.7"
+
+
+# --- addresses
+
+
+@pytest.mark.parametrize(
+    ("given", "canonical"),
+    [
+        ("user@example.org", MAILBOX),
+        ("  User@Example.ORG \t", MAILBOX),
+        ("a.b-c_d+e@example.org", "a.b-c_d+e@example.org"),
+        ("user@Bücher.example", "user@xn--bcher-kva.example"),
+        ("user@XN--BCHER-KVA.example", "user@xn--bcher-kva.example"),
+        (f"{'a' * 242}@example.org", f"{'a' * 242}@example.org"),  # 254 characters
+    ],
+)
+def test_canonical_mailbox(given: str, canonical: str) -> None:
+    assert canonical_mailbox(given) == canonical
+    assert canonical_mailbox(canonical) == canonical
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        *("", " ", "user", "@example.org", "user@", "user@@example.org", "a@b@example.org"),
+        *("user*master@example.org", "user@example.org*master", "*@example.org"),
+        *('"user"@example.org', '"a b"@example.org', "us er@example.org", "user @example.org"),
+        *("us\ter@example.org", "user\n@example.org", "us\x00er@example.org", "user@exa mple.org"),
+        *("üser@example.org", "\u212aelvin@example.org", "user\u00a0x@example.org"),
+        *("user@example.org.", "user@.example.org", "user@localhost", "user@127.0.0.1"),
+        *("user@[127.0.0.1]", "user@-a.example", "user@straße.example", "user\uff20example.org"),
+        *("user@exam\u200dple.org", "user@exam\u00adple.org", "User <user@example.org>"),
+        *("a..b@example.org", ".a@example.org", "a.@example.org", "\ud800@example.org"),
+        *("user@\ud800.org", "a%b@example.org", "a!b@example.org", "a,b@example.org"),
+        *(f"{'a' * 243}@example.org", "a" * 100_000 + "@example.org", "ü" * 100_000),
+    ],
+)
+def test_other_addresses_are_refused(given: str) -> None:
+    assert canonical_mailbox(given) is None
+
+
+def request(peer: str | None, *real_ip: str) -> Request:
+    headers = [(b"x-real-ip", value.encode("latin-1")) for value in real_ip]
+    headers.append((b"x-forwarded-for", b"198.51.100.1"))
+    client = (peer, 1234) if peer is not None else None
+    return Request({"type": "http", "headers": headers, "client": client})
+
+
+@pytest.mark.parametrize("peer", ["10.249.77.7", "172.22.1.2", "127.0.0.1", "fd00::1"])
+@pytest.mark.parametrize(
+    ("header", "address"),
+    [
+        (IP, IP),
+        ("2001:DB8:0::7", "2001:db8::7"),
+        ("::ffff:203.0.113.7", IP),
+        ("192.168.1.5", "192.168.1.5"),
+        ("fe80::1%eth0", None),
+        ("203.0.113.7, 10.0.0.1", None),
+        ("203.0.113.7:80", None),
+        ("unknown", None),
+        ("", None),
+    ],
+)
+def test_address_reported_by_nginx(peer: str, header: str, address: str | None) -> None:
+    assert client_ip(request(peer, header)) == address
+
+
+@pytest.mark.parametrize("peer", ["8.8.8.8", "2606:4700::1", "::ffff:8.8.8.8", "testclient", None])
+def test_address_from_others_does_not_count(peer: str | None) -> None:
+    assert client_ip(request(peer, IP)) is None
+
+
+def test_missing_or_repeated_header() -> None:
+    assert client_ip(request("10.0.0.1")) is None
+    assert client_ip(request("10.0.0.1", IP, "198.51.100.1")) is None
+
+
+# --- checks
+
+
+class Mailcow:
+    """Records the checks. An exception as the answer is raised."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.imap: Exception | None = None
+        self.smtp: Exception | None = None
+        self.sieve: Exception | bool = True
+        self.sieve_timeout = 0.0
+        self.closed = 0
+        self.wait: Callable[[], None] = lambda: None
+
+    def login(self, settings: Settings, mailbox: str, password: str, client_ip: str) -> Any:
+        self.calls.append(("imap", mailbox, password, client_ip))
+        self.wait()
+        if self.imap:
+            raise self.imap
+        return self
+
+    def close(self) -> None:
+        self.closed += 1
+
+    async def check_login(self, settings: Settings, mailbox: str, password: str) -> None:
+        self.calls.append(("smtp", mailbox, password))
+        if isinstance(self.smtp, TimeoutError):
+            await asyncio.Event().wait()
+        if self.smtp:
+            raise self.smtp
+
+    async def login_refused(
+        self, settings: Settings, mailbox: str, password: str, ip: str, *, timeout: float
+    ) -> bool:
+        self.calls.append(("sieve", mailbox, password, ip))
+        self.sieve_timeout = timeout
+        if isinstance(self.sieve, Exception):
+            raise self.sieve
+        return self.sieve
+
+
+@pytest.fixture
+def mailcow(monkeypatch: pytest.MonkeyPatch) -> Mailcow:
+    mailcow = Mailcow()
+    monkeypatch.setattr(method, "ImapSession", mailcow)
+    monkeypatch.setattr(method, "check_login", mailcow.check_login)
+    monkeypatch.setattr(method, "login_refused", mailcow.login_refused)
+    return mailcow
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings.from_env({"MAILCOW_HOSTNAME": "mail.example.org"})
+
+
+def verify(settings: Settings, permission: Permission = Permission.SEND) -> Any:
+    form = SignInForm(MAILBOX, PASSWORD, permission)
+    return asyncio.run(AppPasswordMethod(settings).verify(form, IP))
+
+
+def reason(settings: Settings, permission: Permission = Permission.SEND) -> str:
+    with pytest.raises(SignInFailed) as caught:
+        verify(settings, permission)
+    assert PASSWORD not in repr(caught.value)
+    return caught.value.reason
+
+
+IMAP = ("imap", MAILBOX, PASSWORD, IP)
+SMTP = ("smtp", MAILBOX, PASSWORD)
+SIEVE = ("sieve", MAILBOX, PASSWORD, IP)
+
+
+def test_order_of_the_checks(mailcow: Mailcow, settings: Settings) -> None:
+    verified = verify(settings)
+    assert (verified.mailbox, verified.password) == (MAILBOX, PASSWORD)
+    assert mailcow.calls == [IMAP, SMTP, SIEVE]
+    assert mailcow.closed == 1
+
+
+@pytest.mark.parametrize("permission", [Permission.READ, Permission.ORGANISE])
+def test_smtp_is_checked_only_for_sending(
+    permission: Permission, mailcow: Mailcow, settings: Settings
+) -> None:
+    mailcow.smtp = CredentialsRejected()
+    verify(settings, permission)
+    assert mailcow.calls == [IMAP, SIEVE]
+
+
+def test_main_passwords_may_be_allowed(mailcow: Mailcow, settings: Settings) -> None:
+    mailcow.sieve = False
+    verify(replace(settings, require_app_password=False))
+    assert mailcow.calls == [IMAP, SMTP]
+
+
+@pytest.mark.parametrize(
+    ("step", "answer", "expected", "calls"),
+    [
+        ("imap", CredentialsRejected(), "bad_credentials", 1),
+        ("imap", InvalidInput(), "bad_credentials", 1),
+        ("imap", TemporaryFailure(), "temporary", 1),
+        ("imap", MailError(), "temporary", 1),
+        ("imap", ConfigError("ca"), "temporary", 1),
+        ("smtp", CredentialsRejected(), "smtp_not_allowed", 2),
+        ("smtp", TemporaryFailure(), "temporary", 2),
+        ("smtp", ConfigError("ca"), "temporary", 2),
+        ("sieve", False, "main_password", 3),
+        ("sieve", TemporaryFailure(), "temporary", 3),
+        ("sieve", ConfigError("ca"), "temporary", 3),
+    ],
+)
+def test_first_failure_ends_the_attempt(
+    step: str, answer: Any, expected: str, calls: int, mailcow: Mailcow, settings: Settings
+) -> None:
+    setattr(mailcow, step, answer)
+    assert reason(settings) == expected
+    assert len(mailcow.calls) == calls
+
+
+def test_main_password_is_not_reported_before_the_password_is_known_to_be_right(
+    mailcow: Mailcow, settings: Settings
+) -> None:
+    mailcow.imap, mailcow.sieve = CredentialsRejected(), False
+    assert reason(settings) == "bad_credentials"
+    mailcow.imap = TemporaryFailure()
+    assert reason(settings) == "temporary"
+
+
+def test_time_limits(mailcow: Mailcow, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert (method.TOTAL_SECONDS, method.IMAP_SECONDS, method.LATER_SECONDS) == (50, 30, 10)
+    verify(settings)
+    assert 40 < mailcow.sieve_timeout <= 50  # nothing used so far
+    # Even if IMAP and SMTP use all their time, ManageSieve has the rest.
+    monkeypatch.setattr(method, "TOTAL_SECONDS", 10.2)
+    mailcow.smtp = TimeoutError()
+    started = time.monotonic()
+    assert reason(settings) == "temporary"
+    assert time.monotonic() - started < 5
+    assert mailcow.calls[-1][0] == "smtp"
+
+
+def test_slow_imap_is_temporary_and_its_session_is_closed(
+    mailcow: Mailcow, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(method, "IMAP_SECONDS", 0.1)
+    go, closed = threading.Event(), threading.Event()
+    mailcow.wait = lambda: None if go.wait(5) else None
+    monkeypatch.setattr(mailcow, "close", closed.set)
+    assert reason(settings) == "temporary"
+    assert [call[0] for call in mailcow.calls] == ["imap"]
+    go.set()
+    assert closed.wait(5)
+
+
+def test_waiting_imap_logins_do_not_use_the_threads_of_others(
+    mailcow: Mailcow, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise attackers with wrong passwords could stop the whole server."""
+    names: list[str] = []
+    mailcow.wait = lambda: names.append(threading.current_thread().name)
+    verify(settings)
+    assert names[0].startswith("signin")
+
+
+def test_passwords_do_not_show_in_repr() -> None:
+    assert PASSWORD not in repr(SignInForm(MAILBOX, PASSWORD, Permission.READ))
+    assert PASSWORD not in repr(method.VerifiedMailbox(MAILBOX, PASSWORD))

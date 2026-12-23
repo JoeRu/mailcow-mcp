@@ -28,7 +28,7 @@ from mailcow_mcp.config import Permission, Settings
 from mailcow_mcp.logging import log_event
 from mailcow_mcp.oauth.browser import PENDING_SECONDS
 from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, is_client_url
-from mailcow_mcp.oauth.clients import Client, redirect_host
+from mailcow_mcp.oauth.clients import Client, is_loopback, redirect_host, redirect_origin
 from mailcow_mcp.oauth.errors import Rejected
 from mailcow_mcp.store import Connection, Kind, SecretRow, Store
 from mailcow_mcp.vault import (
@@ -81,6 +81,9 @@ class PendingView:
     client_id_host: str | None
     """Host that published the client's metadata. None for a registered client."""
     redirect_host: str
+    redirect_origin: str
+    loopback: bool
+    """Whether the answer goes to a program on the user's own computer."""
     expires_at: float
 
 
@@ -236,6 +239,8 @@ class Provider:
             client_name=values["client_name"],
             client_id_host=client_url_host(client_id) if is_client_url(client_id) else None,
             redirect_host=redirect_host(values["redirect_uri"]),
+            redirect_origin=redirect_origin(values["redirect_uri"]),
+            loopback=is_loopback(values["redirect_uri"]),
             expires_at=values["expires_at"],
         )
 

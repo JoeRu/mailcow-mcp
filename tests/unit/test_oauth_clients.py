@@ -7,6 +7,7 @@ from mailcow_mcp.oauth.clients import (
     clean_name,
     is_redirect_uri,
     parse_registration,
+    redirect_origin,
 )
 from mailcow_mcp.oauth.errors import Rejected
 
@@ -201,3 +202,17 @@ def test_registrations_with_a_bad_redirect_uri_are_refused(uris: object) -> None
         register(redirect_uris=uris)
     assert caught.value.reason == "registration_redirect_uri_refused"
     assert caught.value.error == "invalid_redirect_uri"
+
+
+@pytest.mark.parametrize(
+    ("uri", "origin"),
+    [
+        ("https://App.Example.com/cb?a=https://x.example", "https://app.example.com"),
+        ("https://app.example.com:8443/cb", "https://app.example.com:8443"),
+        ("http://127.0.0.1:51234", "http://127.0.0.1:51234"),
+        ("http://localhost/cb", "http://localhost"),
+        ("http://[::1]:4000/cb", "http://[::1]:4000"),
+    ],
+)
+def test_redirect_origin(uri: str, origin: str) -> None:
+    assert redirect_origin(uri) == origin
