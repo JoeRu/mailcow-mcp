@@ -31,7 +31,8 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 | Dovecot caches successful logins for 300 s, and longer while mailcow's login backend is down | Revocation takes up to 5 minutes, longer during a backend outage |
 | Open IMAP sessions survived deletion of the app password for as long as tested (268 s) | IMAP connections need a maximum age |
 | Postfix checks the envelope sender but not the `From:` header | We must keep both identical |
-| mailcow's netfilter never bans private addresses | It cannot protect our sign-in page |
+| mailcow's netfilter never bans private addresses | It protects our sign-in page only if Dovecot learns the client's address (3.5) |
+| Dovecot delays logins per client address after failures; after six wrong passwords another user's correct login took 15 s | All our logins share one address, so one attacker could slow down everyone (3.5, 6) |
 | Postfix trusts its Docker subnet (`mynetworks_style = subnet`) | Unauthenticated submission would bypass sender checks, so it must be impossible in our code |
 | nginx includes `conf.d/site.*.custom` in its HTTPS sites; the pattern is git-ignored | Supported hook for our routes **(verify)** |
 | `.env` is a symlink to `mailcow.conf` | `MAILCOW_HOSTNAME` is available to the compose override |
@@ -48,13 +49,14 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 |---|---|
 | `docker-compose.override.yml` | Service definition, to copy, or to merge into an existing file |
 | `data/conf/nginx/site.mailcow-mcp.custom` | nginx routes |
+| `data/conf/dovecot/extra.conf` | One line to add (3.5); mailcow ignores this file in git |
 | `post_update_hook.sh` | Optional: pulls and restarts the service after `update.sh`; to copy or merge |
 | `crowdsec/...` | Optional parser, scenario and acquisition snippet |
 
 ### 3.2 Container
 
 - Image `ghcr.io/joeru/mailcow-mcp`, for amd64 and arm64, tagged by version and `latest`.
-- Joins `mailcow-network` with alias `mailcow-mcp`; no static IP and no published ports.
+- Joins `mailcow-network` with alias `mailcow-mcp`; fixed address `${IPV4_NETWORK}.211`, changeable through `MCP_IPV4_ADDRESS`; no published ports.
 - Memory limit 512 MB.
 - Runs as non-root with a read-only root filesystem, `cap_drop: ALL`, `no-new-privileges` and a tmpfs `/tmp`.
 - Two volumes: `mailcow-mcp-data` (SQLite) and `mailcow-mcp-secret` (server secret, generated on first start with mode 0600). They are separate so a database backup does not contain the secret.
@@ -88,9 +90,20 @@ Environment variables with working defaults:
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
 | `MCP_ATTACHMENT_MAX_MB` | `5` | Largest attachment `get_attachment` returns; protects the AI client's context |
 | `MCP_REFRESH_TOKEN_DAYS` | `90` | Sign-in expires after this many days without use |
+| `MCP_IPV4_ADDRESS` | `${IPV4_NETWORK}.211` | Fixed address of the container, used by the compose file only |
 | `MCP_TLS_CA_FILE` | unset | Extra CA for installations with a private certificate |
 
 Invalid configuration stops startup with a clear message. TLS verification cannot be disabled.
+
+### 3.5 Client address forwarding
+
+`extra.conf` gets `login_trusted_networks = <the add-on's fixed address>`. Dovecot then accepts the client address we send with IMAP `ID` (`x-originating-ip`) and ManageSieve `XCLIENT`. Its login delay applies to that client instead of to everyone, and mailcow logs the address in the form its netfilter bans.
+
+- The address is forwarded **only during sign-in**. Tool calls come from the AI provider's servers, which must not be banned when an app password is revoked.
+- Connections to mailcow use IPv4 only, because only the IPv4 address is trusted.
+- The setting also lets this address log in without TLS. Our code always uses TLS.
+- A compromised add-on container could report false addresses and get them banned. This is documented for admins.
+- The service checks at startup and every 5 minutes whether forwarding is accepted, using ManageSieve `XCLIENT` without a login. If it is not, it logs a warning and applies the global limit in section 6.
 
 ## 4. Sign-in and authorization
 
@@ -212,6 +225,7 @@ Certificates are verified against `MAILCOW_HOSTNAME`. IMAP connections are reuse
 |---|---|
 | Failed sign-ins per IP (IPv6: per /64) | 5 in 15 minutes |
 | Failed sign-ins per mailbox | 10 per hour |
+| Failed sign-ins in total, only while forwarding (3.5) is not accepted | 5 in 10 minutes, then new sign-ins pause for 10 minutes |
 | Sends per mailbox | `MCP_SEND_LIMIT_PER_HOUR` |
 
 The mailbox limit blocks new sign-ins only, so an attacker cannot interrupt existing connections. Limits are stored in SQLite and survive restarts.
