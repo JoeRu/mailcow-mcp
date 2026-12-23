@@ -1,0 +1,247 @@
+import dataclasses
+from pathlib import Path
+
+import pytest
+
+from mailcow_mcp.config import ConfigError, Permission, Settings
+
+HOST = "mail.example.org"
+
+
+def load(**env: str) -> Settings:
+    return Settings.from_env({"MAILCOW_HOSTNAME": HOST} | env)
+
+
+def test_hostname_alone_gives_every_default() -> None:
+    assert load() == Settings(
+        mail_hostname=HOST,
+        public_url=f"https://{HOST}/mcp",
+        max_permission=Permission.SEND,
+        require_app_password=True,
+        allow_dcr=True,
+        send_limit_per_hour=20,
+        max_recipients=20,
+        attachment_max_bytes=5 * 1024 * 1024,
+        refresh_token_days=90,
+        tls_ca_file=None,
+        data_dir=Path("/data"),
+        secret_dir=Path("/secret"),
+        imap_host="dovecot",
+        smtp_host="postfix",
+    )
+
+
+def test_settings_are_immutable() -> None:
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        load().allow_dcr = False  # type: ignore[misc]
+
+
+def test_every_variable_is_read(tmp_path: Path) -> None:
+    ca = tmp_path / "ca.pem"
+    ca.write_text("certificate")
+    settings = load(
+        MCP_PUBLIC_URL="https://other.example.org:8443/mcp",
+        MCP_MAX_PERMISSION="organise",
+        MCP_REQUIRE_APP_PASSWORD="false",
+        MCP_ALLOW_DCR="false",
+        MCP_SEND_LIMIT_PER_HOUR="7",
+        MCP_MAX_RECIPIENTS="8",
+        MCP_ATTACHMENT_MAX_MB="9",
+        MCP_REFRESH_TOKEN_DAYS="10",
+        MCP_TLS_CA_FILE=str(ca),
+        MCP_DATA_DIR="/srv/data",
+        MCP_SECRET_DIR="/srv/secret",
+        MCP_IMAP_HOST="imap.internal",
+        MCP_SMTP_HOST="smtp.internal",
+    )
+    assert settings == Settings(
+        mail_hostname=HOST,
+        public_url="https://other.example.org:8443/mcp",
+        max_permission=Permission.ORGANISE,
+        require_app_password=False,
+        allow_dcr=False,
+        send_limit_per_hour=7,
+        max_recipients=8,
+        attachment_max_bytes=9 * 1024 * 1024,
+        refresh_token_days=10,
+        tls_ca_file=ca,
+        data_dir=Path("/srv/data"),
+        secret_dir=Path("/srv/secret"),
+        imap_host="imap.internal",
+        smtp_host="smtp.internal",
+    )
+
+
+def test_compose_only_address_is_ignored() -> None:
+    assert load(MCP_IPV4_ADDRESS="not an address") == load()
+
+
+def test_empty_strings_count_as_unset() -> None:
+    names = [
+        "MCP_PUBLIC_URL",
+        "MCP_MAX_PERMISSION",
+        "MCP_REQUIRE_APP_PASSWORD",
+        "MCP_ALLOW_DCR",
+        "MCP_SEND_LIMIT_PER_HOUR",
+        "MCP_MAX_RECIPIENTS",
+        "MCP_ATTACHMENT_MAX_MB",
+        "MCP_REFRESH_TOKEN_DAYS",
+        "MCP_TLS_CA_FILE",
+        "MCP_DATA_DIR",
+        "MCP_SECRET_DIR",
+        "MCP_IMAP_HOST",
+        "MCP_SMTP_HOST",
+    ]
+    assert load(**dict.fromkeys(names, "")) == load()
+
+
+@pytest.mark.parametrize("env", [{}, {"MAILCOW_HOSTNAME": ""}])
+def test_missing_hostname_is_rejected(env: dict[str, str]) -> None:
+    with pytest.raises(ConfigError, match="MAILCOW_HOSTNAME"):
+        Settings.from_env(env)
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    [
+        "https://mail.example.org",
+        "mail.example.org/x",
+        "mail.example.org:8443",
+        "a b",
+        "a@b",
+        "a\n",
+    ],
+)
+def test_hostname_that_is_not_a_name_is_rejected(hostname: str) -> None:
+    with pytest.raises(ConfigError, match="MAILCOW_HOSTNAME"):
+        Settings.from_env({"MAILCOW_HOSTNAME": hostname})
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://mail.example.org/mcp",
+        "mail.example.org/mcp",
+        "https:///mcp",
+        "https://mail.example.org",
+        "https://mail.example.org/",
+        "https://mail.example.org/mcp/",
+        "https://mail.example.org/api",
+        "https://mail.example.org/x/mcp",
+        "https://mail.example.org/mcp?a=1",
+        "https://mail.example.org/mcp?",
+        "https://mail.example.org/mcp#top",
+        "https://mail.example.org/mcp#",
+        "https://user@mail.example.org/mcp",
+        "https://user:secret@mail.example.org/mcp",
+        "https://@mail.example.org/mcp",
+        "https://mail.example.org:port/mcp",
+        "https://mail.example.org:70000/mcp",
+        "https://mail.example .org/mcp",
+        "https://mail.example.org/mcp\n",
+        "https://[::1/mcp",
+    ],
+)
+def test_bad_public_url_is_rejected(url: str) -> None:
+    with pytest.raises(ConfigError, match="MCP_PUBLIC_URL"):
+        load(MCP_PUBLIC_URL=url)
+
+
+def test_rejection_does_not_echo_url_credentials() -> None:
+    with pytest.raises(ConfigError) as error:
+        load(MCP_PUBLIC_URL="https://user:hunter2@mail.example.org/mcp")
+    assert "hunter2" not in str(error.value)
+
+
+@pytest.mark.parametrize("value", ["write", "Send", "mail:send", "3"])
+def test_unknown_permission_is_rejected(value: str) -> None:
+    with pytest.raises(ConfigError, match="MCP_MAX_PERMISSION"):
+        load(MCP_MAX_PERMISSION=value)
+
+
+NUMBERS = [
+    "MCP_SEND_LIMIT_PER_HOUR",
+    "MCP_MAX_RECIPIENTS",
+    "MCP_ATTACHMENT_MAX_MB",
+    "MCP_REFRESH_TOKEN_DAYS",
+]
+
+
+@pytest.mark.parametrize("name", NUMBERS)
+@pytest.mark.parametrize("value", ["many", "-1", "1.5", "1_000", "+1", " 1", "\u0661", "9" * 5000])
+def test_bad_number_is_rejected(name: str, value: str) -> None:
+    with pytest.raises(ConfigError, match=name):
+        load(**{name: value})
+
+
+def test_send_limit_may_be_zero() -> None:
+    assert load(MCP_SEND_LIMIT_PER_HOUR="0").send_limit_per_hour == 0
+
+
+@pytest.mark.parametrize("name", NUMBERS[1:])
+def test_other_numbers_must_be_positive(name: str) -> None:
+    with pytest.raises(ConfigError, match=name):
+        load(**{name: "0"})
+
+
+@pytest.mark.parametrize("name", ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR"])
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        *[(v, True) for v in ("true", "TRUE", "True", "1", "yes", "YeS", "y", "Y")],
+        *[(v, False) for v in ("false", "FALSE", "False", "0", "no", "No", "n", "N")],
+    ],
+)
+def test_booleans(name: str, value: str, expected: bool) -> None:
+    settings = load(**{name: value})
+    field = {"MCP_REQUIRE_APP_PASSWORD": "require_app_password", "MCP_ALLOW_DCR": "allow_dcr"}
+    assert getattr(settings, field[name]) is expected
+
+
+@pytest.mark.parametrize("name", ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR"])
+@pytest.mark.parametrize("value", ["maybe", "on", "2"])
+def test_bad_boolean_is_rejected(name: str, value: str) -> None:
+    with pytest.raises(ConfigError, match=name):
+        load(**{name: value})
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_unreadable_ca_file_is_rejected(tmp_path: Path, kind: str) -> None:
+    path = tmp_path / "missing.pem" if kind == "missing" else tmp_path
+    with pytest.raises(ConfigError, match="MCP_TLS_CA_FILE"):
+        load(MCP_TLS_CA_FILE=str(path))
+
+
+@pytest.mark.parametrize(
+    ("permission", "scopes"),
+    [
+        (Permission.READ, ("mail:read",)),
+        (Permission.ORGANISE, ("mail:read", "mail:organise")),
+        (Permission.SEND, ("mail:read", "mail:organise", "mail:send")),
+    ],
+)
+def test_scopes_round_trip(permission: Permission, scopes: tuple[str, ...]) -> None:
+    assert permission.scopes == scopes
+    assert Permission.from_scopes(scopes) is permission
+    assert Permission.from_scopes(reversed(scopes)) is permission
+    assert Permission.from_scopes(iter(scopes)) is permission
+
+
+@pytest.mark.parametrize(
+    ("scopes", "expected"),
+    [
+        ([], None),
+        (["mail:send"], None),
+        (["mail:organise"], None),
+        (["mail:organise", "mail:send"], None),
+        (["offline_access"], None),
+        (["mail:read", "mail:send"], Permission.READ),
+        (["mail:read", "offline_access", "other"], Permission.READ),
+    ],
+)
+def test_only_complete_levels_count(scopes: list[str], expected: Permission | None) -> None:
+    assert Permission.from_scopes(scopes) is expected
+
+
+def test_levels_are_ordered() -> None:
+    assert Permission.READ < Permission.ORGANISE < Permission.SEND

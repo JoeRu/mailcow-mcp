@@ -1,0 +1,41 @@
+[project]
+name = "mailcow-mcp"
+version = "0.1.0.dev0"
+description = "Remote MCP server that gives AI clients access to a mailcow mailbox"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Johannes Rumpf" }]
+requires-python = ">=3.13"
+dependencies = [
+    "mcp>=2.4,<3",
+    "IMAPClient>=4.3,<5",
+    "aiosmtplib>=5.1,<6",
+    "selectolax>=1.0,<2",
+    "cryptography",
+    "starlette",
+    "uvicorn",
+]
+
+[dependency-groups]
+dev = ["pytest", "ruff", "mypy"]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config", "-m", "not mailcow"]
+markers = ["mailcow: needs the test stack from tests/mailcow/stack.sh"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
