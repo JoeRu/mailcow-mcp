@@ -20,7 +20,7 @@ A community add-on for [mailcow: dockerized](https://github.com/mailcow/mailcow-
 
 ## 2. Facts the design rests on
 
-Read from mailcow source (December 2026) and the MCP specification 2026-07-28. Items marked **(verify)** must be confirmed on a running mailcow before release.
+Read from mailcow source (December 2026) and the MCP specification 2026-07-28. Items marked **(verify)** were tested on a disposable mailcow on 2026-12-23; see `docs/spike-results.md`. Corrections from those tests are included below.
 
 | Fact | Consequence |
 |---|---|
@@ -28,7 +28,9 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 | App passwords have separate IMAP, SMTP, DAV, EAS, POP3 and Sieve switches | We can require narrow app passwords |
 | Main passwords work over IMAP for accounts without 2FA and are denied for accounts with 2FA | We need our own check to enforce app passwords |
 | A correct app password lacking a protocol is "denied", not "failed" | The ManageSieve check (4.3) does not count as an attack **(verify)** |
-| Dovecot caches successful logins for 300 s | Revocation can take about 5 minutes |
+| Dovecot caches successful logins for 300 s, and longer while mailcow's login backend is down | Revocation takes up to 5 minutes, longer during a backend outage |
+| Open IMAP sessions survived deletion of the app password for as long as tested (268 s) | IMAP connections need a maximum age |
+| Postfix checks the envelope sender but not the `From:` header | We must keep both identical |
 | mailcow's netfilter never bans private addresses | It cannot protect our sign-in page |
 | Postfix trusts its Docker subnet (`mynetworks_style = subnet`) | Unauthenticated submission would bypass sender checks, so it must be impossible in our code |
 | nginx includes `conf.d/site.*.custom` in its HTTPS sites; the pattern is git-ignored | Supported hook for our routes **(verify)** |
@@ -68,7 +70,7 @@ nginx forwards only these paths, without rewriting them:
 - `/.well-known/oauth-protected-resource/mcp`
 - `/.well-known/oauth-authorization-server/mcp`
 
-The upstream is a variable resolved through Docker DNS (`127.0.0.11`), so nginx starts and reloads when the container is absent **(verify)**. In that case these paths return 503.
+The upstream is a variable resolved through Docker DNS (`127.0.0.11`), so nginx starts and reloads when the container is absent **(verify)**. In that case these paths return 503, which the snippet must set itself (`error_page 502 504 =503`); mailcow's default would be a 502 page.
 
 nginx overwrites `X-Real-IP` with its own `$remote_addr`. The application uses only that header for the client address. The application rejects any `Host` other than the public one, because the nginx hook also applies to other site names.
 
@@ -127,7 +129,7 @@ Run in this order; the first failure ends the attempt.
 2. **SMTP AUTH** must succeed, only if Send is ticked.
 3. **ManageSieve login** must be refused, if `MCP_REQUIRE_APP_PASSWORD` is on. If it succeeds, the password is a main password or an overly broad app password. The page explains how to create a suitable one.
 
-If a service is unreachable, sign-in reports a temporary error and stores nothing.
+If a service is unreachable or answers with a temporary error (IMAP `[UNAVAILABLE]`, SMTP `454`, ManageSieve `TRYLATER`), sign-in reports "try again" and stores nothing. In particular, `TRYLATER` never counts as a refused ManageSieve login.
 
 **Known gap:** a main password goes undetected if the mailbox has ManageSieve access disabled.
 
@@ -187,7 +189,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 ### 5.3 Sending
 
 - Submission goes to Postfix port 465 and always authenticates. The SMTP module has no unauthenticated code path.
-- `From` defaults to the mailbox address. Aliases are allowed; Postfix enforces mailcow's sender rules.
+- `From` defaults to the mailbox address. Aliases are allowed. The envelope sender and the `From:` header always carry the same address, so Postfix's check of the envelope covers both. No `Sender:` or `Reply-To:` header is set.
 - At most `MCP_MAX_RECIPIENTS` recipients per message. Header values containing line breaks are rejected.
 - A copy is saved to Sent. If that fails, the tool reports the message as sent with a warning.
 - Message size is checked against the `SIZE` limit Postfix announces on connect (mailcow default 100 MB, changeable in `extra.cf`). We set no limit of our own.
@@ -202,7 +204,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 | SMTP | `postfix:465` | TLS |
 | ManageSieve | `dovecot:4190` | STARTTLS, required before login |
 
-Certificates are verified against `MAILCOW_HOSTNAME`. IMAP connections are reused per connection for up to 60 seconds idle, with at most 3 per connection. Operations time out after 30 seconds.
+Certificates are verified against `MAILCOW_HOSTNAME`. IMAP connections are reused per connection for up to 60 seconds idle, with at most 3 per connection, and are closed after 5 minutes at the latest. Operations time out after 30 seconds.
 
 ## 6. Abuse protection and logging
 
