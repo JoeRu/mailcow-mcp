@@ -32,7 +32,7 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 | Open IMAP sessions survived deletion of the app password for as long as tested (268 s) | IMAP connections need a maximum age |
 | Postfix checks the envelope sender but not the `From:` header | We must keep both identical |
 | mailcow's netfilter never bans private addresses | It protects our sign-in page only if Dovecot learns the client's address (3.5) |
-| Dovecot delays logins per client address after failures; after six wrong passwords another user's correct login took 15 s | All our logins share one address, so one attacker could slow down everyone (3.5, 6) |
+| Dovecot delays logins per client address after failures; after six wrong passwords another user's correct login took 15 s | All our logins share one address, so one attacker could slow down everyone (3.5) |
 | Postfix trusts its Docker subnet (`mynetworks_style = subnet`) | Unauthenticated submission would bypass sender checks, so it must be impossible in our code |
 | nginx includes `conf.d/site.*.custom` in its HTTPS sites; the pattern is git-ignored | Supported hook for our routes **(verify)** |
 | `.env` is a symlink to `mailcow.conf` | `MAILCOW_HOSTNAME` is available to the compose override |
@@ -103,7 +103,7 @@ Invalid configuration stops startup with a clear message. TLS verification canno
 - Connections to mailcow use IPv4 only, because only the IPv4 address is trusted.
 - The setting also lets this address log in without TLS. Our code always uses TLS.
 - A compromised add-on container could report false addresses and get them banned. This is documented for admins.
-- The service checks at startup and every 5 minutes whether forwarding is accepted, using ManageSieve `XCLIENT` without a login. If it is not, it logs a warning and applies the global limit in section 6.
+- The service checks at startup and every 5 minutes whether forwarding is accepted, using ManageSieve `XCLIENT` without a login. If it is not, it logs `forwarding_inactive` (section 6).
 
 ## 4. Sign-in and authorization
 
@@ -151,7 +151,7 @@ This step sits behind a `SignInMethod` interface that returns a verified mailbox
 ### 4.4 Client registration
 
 - **CIMD:** HTTPS on port 443 only; no redirects, credentials in URLs or IP literals. The host must resolve only to public addresses, and the connection goes to the address that was checked. 5-second total timeout and 10 KB limit. The document's `client_id` must equal its URL. Cached for at most 24 hours.
-- **DCR (deprecated fallback):** rate-limited per IP, with size limits. Unused registrations are deleted after 24 hours and the total is capped.
+- **DCR (deprecated fallback):** size limits apply. Unused registrations are deleted after 24 hours.
 - **Redirect URIs:** HTTPS, or HTTP on loopback, where the port may vary. Other schemes are refused.
 
 ### 4.5 Tokens and stored credentials
@@ -219,29 +219,41 @@ The database alone, or the database plus the server secret, cannot reveal an app
 
 Certificates are verified against `MAILCOW_HOSTNAME`. IMAP connections are reused per connection for up to 60 seconds idle, with at most 3 per connection, and are closed after 5 minutes at the latest. Operations time out after 30 seconds.
 
-## 6. Abuse protection and logging
+## 6. Security logging and responsibilities
 
-| Limit | Value |
-|---|---|
-| Failed sign-ins per IP (IPv6: per /64), while forwarding (3.5) is accepted | 30 in 15 minutes |
-| Failed sign-ins per IP (IPv6: per /64), while it is not | 5 in 15 minutes |
-| Failed sign-ins per mailbox | 10 per hour |
-| Failed sign-ins in total, only while forwarding (3.5) is not accepted | 5 in 10 minutes, then new sign-ins pause for 10 minutes |
-| Sends per mailbox | `MCP_SEND_LIMIT_PER_HOUR` |
+Blocking attackers is the job of mailcow's netfilter, CrowdSec or a web application firewall. The add-on has no sign-in, registration or request rate limits of its own. It gives those tools what they need: the client's real address and a stable log.
 
-With forwarding, mailcow's netfilter is the first line of defence and its settings in the mailcow UI apply (default: ban after 10 failures). Our own limit per IP must therefore be higher; at 5 it would stop attempts before mailcow counts enough of them to ban.
+| Threat | Handled by | Our part |
+|---|---|---|
+| Password guessing on the sign-in page | netfilter, with the settings in the mailcow UI | Forward the client address to Dovecot (3.5) and log each failure |
+| The same, across addresses or over long periods | CrowdSec | Log, parser and scenario |
+| Request floods, scanners | CrowdSec or a WAF on nginx | Log rejected requests |
+| An AI client sending too much mail | The add-on: `MCP_SEND_LIMIT_PER_HOUR`, plus mailcow's own limits | Only the add-on knows that an AI is sending |
 
-The mailbox limit blocks new sign-ins only, so an attacker cannot interrupt existing connections. Limits are stored in SQLite and survive restarts.
+What no outside tool can do stays in the add-on: encryption, token checks, CSRF protection, redirect and client document checks, size limits, timeouts and expiry of unused data.
 
-Logs are JSON lines on stdout. Tool calls record time, connection ID, mailbox, tool, result count and outcome. Passwords, tokens, subjects, recipients, search terms and message content are never logged.
+If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays all sign-ins together. The add-on then logs `forwarding_inactive` at startup and on every check, and the README states that the `extra.conf` line is needed for this protection.
 
-Failed sign-ins use a stable format, treated as a public interface:
+**Log format.** JSON lines on stdout, one per event. Event names, fields and reasons are a public interface.
+
+| Event | When | Address is |
+|---|---|---|
+| `signin_failed` | A sign-in was refused | the user's |
+| `signin_ok` | A connection was created | the user's |
+| `oauth_rejected` | Invalid client, redirect URI, code, refresh token or registration | the user's or the AI provider's |
+| `token_rejected` | A request to `/mcp` carried an invalid or expired token | the AI provider's |
+| `request_rejected` | Wrong `Host`, `Origin`, method or size, or failed CSRF check | either |
+| `tool_call` | A tool ran | not logged |
+| `connection_ended` | A connection was deleted, with the reason | not logged |
+| `forwarding_inactive` | See above | none |
 
 ```json
 {"event":"signin_failed","ip":"203.0.113.7","mailbox":"user@example.org","reason":"bad_credentials"}
 ```
 
-The CrowdSec parser reads this event, and the scenario counts only `bad_credentials`. Outages, main-password refusals and app passwords without SMTP access are logged with other reasons.
+The CrowdSec scenario counts only `signin_failed` with reason `bad_credentials`. Outages, main-password refusals and app passwords without SMTP access have other reasons. Events that may carry an AI provider's address must not lead to bans by default; the README says so.
+
+Tool calls record connection ID, mailbox, tool, result count, outcome and duration. Passwords, tokens, subjects, recipients, search terms and message content are never logged.
 
 ## 7. Code structure
 
@@ -253,8 +265,8 @@ Python 3.13, official `mcp` SDK 2.x, Starlette, uvicorn, `cryptography`. IMAP an
 | `store` | SQLite schema and queries | none |
 | `vault` | Encrypt and wrap credentials | none |
 | `oauth` | Metadata, CIMD, DCR, codes, tokens | `store`, `vault` |
-| `signin` | Page, `SignInMethod`, app password checks | `mail`, `limits` |
-| `limits` | Rate limits | `store` |
+| `signin` | Page, `SignInMethod`, app password checks | `mail` |
+| `limits` | Hourly send limit | `store` |
 | `mail` | IMAP, SMTP and ManageSieve clients, parsing, composing | none |
 | `tools` | MCP tools and permission checks | `mail`, `limits` |
 | `app` | Wiring, HTTP server, logging | all |
@@ -265,7 +277,7 @@ No code is copied from the GPL, AGPL or LGPL projects studied (`mrworf/imap-smtp
 
 ## 8. Testing
 
-- **Unit:** vault, token rotation and reuse, CIMD address checks, permission checks, limits, message parsing, header injection.
+- **Unit:** vault, token rotation and reuse, CIMD address checks, permission checks, send limit, message parsing, header injection.
 - **Integration in CI:** Dovecot and Postfix containers configured with mailcow-like users: a narrow app password, a main password and an IMAP-only app password. Covers every tool, credential check and failure path.
 - **Protocol in CI:** full OAuth flow and tool calls with an MCP client on the 2026-07-28 revision and on 2025-11-25.
 - **Deployment in CI:** compose merge check, and nginx start with the add-on container absent.

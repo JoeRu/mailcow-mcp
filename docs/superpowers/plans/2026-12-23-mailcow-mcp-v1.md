@@ -15,6 +15,7 @@
 - Licence MIT. Copy no code from `mrworf/imap-smtp-mcp`, `wadejbeckett/mcp-server-imap-smtp` or `codefuturist/email-mcp`. No GPL, AGPL or LGPL dependencies.
 - Dependencies: `mcp>=2.4,<3`, `IMAPClient>=4.3,<5`, `aiosmtplib>=5.1,<6`, `selectolax>=1.0,<2`, `cryptography`, `starlette`, `uvicorn`. A new runtime dependency needs a ruling.
 - Never log or return passwords, tokens, codes, subjects, recipients, search terms or message content.
+- No sign-in, registration or request rate limits: netfilter, CrowdSec or a WAF block, we log (spec section 6). The hourly send limit is the only limit of our own.
 - TLS verification cannot be disabled. Passwords are sent only after TLS is established and the certificate matches `MAILCOW_HOSTNAME`.
 - SMTP code has no unauthenticated path.
 - A failure or timeout is an error, never an empty result.
@@ -40,7 +41,7 @@ src/mailcow_mcp/
   logging.py       JSON event log
   store.py         SQLite schema and queries
   vault.py         encryption and key wrapping
-  limits.py        rate limits
+  limits.py        hourly send limit
   mail/  tls.py errors.py ids.py imap.py parse.py compose.py smtp.py sieve.py
   oauth/ metadata.py clients.py cimd.py provider.py
   signin/ method.py page.py forwarding.py templates.py
@@ -107,20 +108,17 @@ def token_hash(token: str) -> str                     # SHA-256 hex
 # store.py: one Store per process, WAL, foreign keys on, secure_delete on, writes in BEGIN IMMEDIATE
 class Store:
     def __init__(self, path: Path, clock: Callable[[], float] = time.time) -> None: ...
-    # tables: clients, pending, connections, secrets(kind: code|access|refresh), attempts
+    # tables: clients, pending, connections, secrets(kind: code|access|refresh), sends
 # limits.py
 class Limits:
-    def check_signin(self, ip: str, mailbox: str, forwarding: bool) -> None   # raises Limited(retry_after)
-    def record_failed_signin(self, ip: str, mailbox: str, forwarding: bool) -> None
-    def take_send(self, mailbox: str) -> None                                 # atomic check and count
-    def take_registration(self, ip: str) -> None
+    def take_send(self, mailbox: str) -> None      # atomic check and count; raises Limited(retry_after)
 ```
 
 Wrapping key: `HKDF-SHA256(ikm=token, salt=server_secret, info="mailcow-mcp/" + purpose)`. Context for the app password: `"password|<connection id>|<mailbox>"`. `secrets` rows hold hash, kind, connection, wrapped key, expiry, `used_at`; deleting a connection cascades.
 
-**Test cases:** wrong key, token, server secret, purpose or context each fail to open; flipping any single byte fails; the raw database file and its WAL contain neither the password nor any token; secret file is reused on restart, and a wrong size stops startup; two processes creating it at once agree. Limits: exact values from spec 6; IPv6 addresses in one /64 share a limit, IPv4-mapped IPv6 counts as IPv4; mailbox comparison ignores case; the total limit applies only with `forwarding=False`; windows expire by the injected clock; limits survive reopening the database; 50 threads calling `take_send` with limit 20 give exactly 20 successes; limit 0 never blocks.
+**Test cases:** wrong key, token, server secret, purpose or context each fail to open; flipping any single byte fails; the raw database file and its WAL contain neither the password nor any token; secret file is reused on restart, and a wrong size stops startup; two processes creating it at once agree. Send limit: mailbox comparison ignores case; the window expires by the injected clock; counts survive reopening the database; 50 threads calling `take_send` with limit 20 give exactly 20 successes; limit 0 never blocks.
 
-- [ ] Tests first, implement, all checks, commit `feat: add encrypted storage and rate limits`
+- [ ] Tests first, implement, all checks, commit `feat: add encrypted storage and send limit`
 
 ### Task 4: Reading mail
 
@@ -205,7 +203,7 @@ Wiring: `MCPServer(token_verifier=provider, auth=AuthSettings(issuer_url=PUBLIC_
 
 **Rules:** spec 4.4 and 4.5 exactly. Requested scopes never limit or extend what the user ticks; unknown scopes are ignored. A missing `resource` means our own; any other value is `invalid_target`. Permission is capped by `max_permission` at verification time. Code exchange and refresh are single transactions. CIMD: resolve all addresses, refuse unless every one is globally routable, connect to a checked address with the original name for TLS and `Host`.
 
-**Test cases:** full flow; code reused, expired, wrong verifier, wrong client, wrong redirect URI; plain PKCE refused; refresh rotation; old refresh token within 30 s refused but connection lives, after 30 s connection deleted; two simultaneous refreshes give one success and a living connection; access token for another resource refused; lowering `max_permission` takes effect on an existing token; `iss` present in success and error redirects. CIMD refused for: HTTP, port 8443, IP literal, credentials in URL, fragment, `localhost`, names resolving to 127.0.0.1, 10/8, 169.254.169.254, `::1`, `fd00::/8`, `::ffff:10.0.0.1`, or a mix of public and private; redirect; 10 KB + 1 byte; slow drip beyond 5 s; `client_id` mismatch; DNS answer changing between check and connect. Redirect URIs: loopback port may vary, `http://example.com`, custom schemes, `https://localhost.evil.example` handled by exact host. DCR limits and 24 h cleanup.
+**Test cases:** full flow; code reused, expired, wrong verifier, wrong client, wrong redirect URI; plain PKCE refused; refresh rotation; old refresh token within 30 s refused but connection lives, after 30 s connection deleted; two simultaneous refreshes give one success and a living connection; access token for another resource refused; lowering `max_permission` takes effect on an existing token; `iss` present in success and error redirects. CIMD refused for: HTTP, port 8443, IP literal, credentials in URL, fragment, `localhost`, names resolving to 127.0.0.1, 10/8, 169.254.169.254, `::1`, `fd00::/8`, `::ffff:10.0.0.1`, or a mix of public and private; redirect; 10 KB + 1 byte; slow drip beyond 5 s; `client_id` mismatch; DNS answer changing between check and connect. Redirect URIs: loopback port may vary, `http://example.com`, custom schemes, `https://localhost.evil.example` handled by exact host. DCR size limits and 24 h cleanup. Every rejection logs `oauth_rejected` with a fixed reason.
 
 - [ ] Tests first, implement, all checks, commit `feat: add OAuth authorization server`
 
@@ -219,14 +217,14 @@ Wiring: `MCPServer(token_verifier=provider, auth=AuthSettings(issuer_url=PUBLIC_
 class SignInMethod(Protocol):
     async def verify(self, form: SignInForm, client_ip: str) -> VerifiedMailbox   # raises SignInFailed(reason)
 class AppPasswordMethod: ...
-Reason = Literal["bad_credentials", "smtp_not_allowed", "main_password", "temporary", "limited"]
+Reason = Literal["bad_credentials", "smtp_not_allowed", "main_password", "temporary"]
 # sieve.py
 async def probe_forwarding(settings) -> bool                # STARTTLS, XCLIENT, no login
 async def login_refused(settings, mailbox, password, client_ip) -> bool   # TRYLATER raises TemporaryFailure
 class Forwarding:  accepted: bool; async def refresh(self) -> None        # startup, then every 5 minutes
 ```
 
-Order: limits, IMAP, SMTP (if Send), ManageSieve. `client_ip` is passed to IMAP and ManageSieve only here. Sign-in attempts for one mailbox run one at a time. Only `bad_credentials` counts as a failure for limits. The page text is English, with German if `Accept-Language` prefers it. Security headers as in spec 4.2; CSRF token bound to the pending request by an `HttpOnly; Secure; SameSite=Lax; Path=/mcp` cookie. All values are HTML-escaped; the password is never sent back.
+Order: IMAP, SMTP (if Send), ManageSieve. `client_ip` is passed to IMAP and ManageSieve only here. Every outcome is logged as in spec 6. `Forwarding` logs `forwarding_inactive` when it is not accepted. The page text is English, with German if `Accept-Language` prefers it. Security headers as in spec 4.2; CSRF token bound to the pending request by an `HttpOnly; Secure; SameSite=Lax; Path=/mcp` cookie. All values are HTML-escaped; the password is never sent back.
 
 **Test cases:** defaults (Read fixed, Organise ticked, Send not); posting `permission=send` with the maximum at `organise` is refused; missing, wrong or foreign CSRF token; expired pending request; client name containing HTML; headers on every response; each reason shows its own message, and `bad_credentials` does not reveal whether the mailbox exists; `main_password` refused and nothing stored; `TRYLATER` stores nothing; the log line matches spec 6 exactly; the page shows the redirect host. **(mailcow):** alice `narrow` succeeds, `broad` and main give `main_password`, `imaponly` with Send gives `smtp_not_allowed`, forwarded address appears in mailcow's log with the setting and `probe_forwarding` is true, false without it.
 
@@ -238,7 +236,7 @@ Order: limits, IMAP, SMTP (if Send), ManageSieve. `client_ip` is passed to IMAP 
 
 **Produces:** `create_app(settings: Settings) -> Starlette`; the ten tools of spec 5.1; `GET /healthz` returning 200 with `{"status": "ok"}` without contacting mailcow.
 
-**Rules:** the tool list depends on the caller's permission, and `access.require(Permission)` checks again inside each call. Mail content is returned in fields named `untrusted_*`, and server instructions explain that they are data, not instructions. `CredentialsRejected` calls `drop_connection` and returns "sign in again". `Host` must equal the public host, `Origin` is checked if present. Stateless HTTP; `GET /mcp` gives 405. Request bodies at most 1 MB. Every call logs tool, connection, mailbox, count, outcome and duration.
+**Rules:** the tool list depends on the caller's permission, and `access.require(Permission)` checks again inside each call. Mail content is returned in fields named `untrusted_*`, and server instructions explain that they are data, not instructions. `CredentialsRejected` calls `drop_connection` and returns "sign in again". `Host` must equal the public host, `Origin` is checked if present. Stateless HTTP; `GET /mcp` gives 405. Request bodies at most 1 MB. Events are logged as in spec 6.
 
 **Test cases:** tool list for each permission; calling a hidden tool directly is refused; annotations correct; wrong `Host` and `Origin` refused; 401 carries `resource_metadata`; a client on 2026-07-28 and one on 2025-11-25 both complete list and call; password deleted during a call; temporary failure keeps the connection; a mail body containing fake tool instructions or closing markers stays inside its field; captured logs of a full session contain no subject, address of a correspondent, password or token. **(mailcow):** every tool once through HTTP with a real token.
 
@@ -258,7 +256,7 @@ Image: multi-stage, pinned base digest, non-root UID, no build tools, `HEALTHCHE
 
 **Files:** `tests/integration/test_e2e.py`, `docs/security-review.md`.
 
-Complete flow through nginx on the test mailcow: discovery, sign-in, every tool, refresh, revocation by deleting the app password (first refusal within 5 minutes, open sessions gone within 5 more), six wrong passwords from one address while another user signs in within 2 s. Then a separate security review of `vault`, `store`, `oauth`, `signin` and `tools/access`, with findings fixed or documented.
+Complete flow through nginx on the test mailcow: discovery, sign-in, every tool, refresh, revocation by deleting the app password (first refusal within 5 minutes, open sessions gone within 5 more), ten wrong passwords from one address produce ten lines on `F2B_CHANNEL` that match netfilter's rule with the client's address, while another user signs in within 2 s. Then a separate security review of `vault`, `store`, `oauth`, `signin` and `tools/access`, with findings fixed or documented.
 
 - [ ] Commit `test: add end-to-end run and security review`
 
