@@ -104,7 +104,8 @@ class MessageSummary:
     """`date` is the sender's claim, `received` the server's. `size` is in bytes.
 
     `partial`: some headers or addresses were left out because there were too many.
-    `sender_ambiguous`: the message names several senders; `sender` is only the first.
+    `sender_ambiguous`: the header does not clearly name one sender, or was cut off, so
+    that a second one may follow. `sender` is then only the first that was found.
     """
 
     id: MessageId
@@ -150,7 +151,7 @@ class AttachmentInfo:
 class Message:
     """`next_offset` is where the body continues, or None at its end.
 
-    `partial`: the message exceeds a limit, and what lies beyond it cannot be read.
+    `partial`: the message exceeds a limit or is damaged, and the rest cannot be read.
     `body_format` tells what the text was made from; None if there is no text.
     """
 
@@ -173,11 +174,14 @@ class Message:
 
 @dataclass(frozen=True, slots=True)
 class Attachment:
+    """`damaged`: the data ends where the encoding was broken; the rest is missing."""
+
     part: str
     filename: str | None = field(repr=False)
     content_type: str
     charset: str | None
     data: bytes = field(repr=False)
+    damaged: bool
 
     def text(self) -> str:
         return parse.clean_text(parse.decode_text(self.data, self.charset))
@@ -595,7 +599,9 @@ class ImapSession:
         return row
 
     def _section(self, uid: int, part: Part, start: int, count: int) -> bytes:
-        row = self._fetch_one(uid, f"BODY.PEEK[{part.number}]<{start}.{count}>", count + 64 * 1024)
+        row = self._fetch_one(
+            uid, f"BODY.PEEK[{part.number}]<{start}.{count}>", count + MAX_RESPONSE_BYTES
+        )
         data = row[_SECTION]
         if data is None:
             return b""
@@ -652,13 +658,14 @@ class ImapSession:
     def _summary(self, mid: MessageId, row: _Row, limit: int) -> MessageSummary:
         raw = row[_SECTION] or b""
         headers = parse.parse_headers(raw)
-        senders, more_senders = parse.parse_addresses(headers.get("from", []), 1)
+        sender, ambiguous = parse.parse_sender(headers.get("from", []))
+        cut = len(raw) >= limit
         to, more_to = parse.parse_addresses(headers.get("to", []), MAX_ADDRESSES)
         cc, more_cc = parse.parse_addresses(headers.get("cc", []), MAX_ADDRESSES)
         flags = {flag.lower() for flag in row[b"FLAGS"] if isinstance(flag, bytes)}
         return MessageSummary(
             id=mid,
-            sender=senders[0] if senders else None,
+            sender=sender,
             to=to,
             cc=cc,
             subject=parse.header_text(headers.get("subject", [""])[0]),
@@ -667,8 +674,8 @@ class ImapSession:
             unread=b"\\seen" not in flags,
             flagged=b"\\flagged" in flags,
             size=row[b"RFC822.SIZE"],
-            partial=more_to or more_cc or len(raw) >= limit,
-            sender_ambiguous=more_senders or len(headers.get("from", [])) > 1,
+            partial=more_to or more_cc or cut,
+            sender_ambiguous=ambiguous or cut,
         )
 
     def _summaries(
@@ -762,9 +769,9 @@ class ImapSession:
             for start in range(0, count, _CHUNK)
         )
         state.remaining -= count
-        text = parse.decode_text(
-            parse.decode_transfer([raw], part.encoding, len(raw)), part.charset
-        )
+        data, damaged = parse.decode_transfer([raw], part.encoding, len(raw))
+        state.partial = state.partial or damaged
+        text = parse.decode_text(data, part.charset)
         if part.content_type == "text/html":
             text, cut = parse.html_to_text(text)
             state.partial = state.partial or cut
@@ -840,8 +847,8 @@ class ImapSession:
             self._section(mid.uid, found, start, min(_CHUNK, found.size - start))
             for start in range(0, found.size, _CHUNK)
         )
-        data = parse.decode_transfer(chunks, found.encoding, limit)
-        return Attachment(part, found.filename, found.content_type, found.charset, data)
+        data, damaged = parse.decode_transfer(chunks, found.encoding, limit)
+        return Attachment(part, found.filename, found.content_type, found.charset, data, damaged)
 
     # Threads
 

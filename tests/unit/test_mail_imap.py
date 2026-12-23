@@ -797,6 +797,9 @@ def test_summary(server: Server, session: ImapSession) -> None:
     [
         b"From: a@example.org\r\nFrom: b@example.org\r\n\r\n",
         b"From: a@example.org, b@example.org\r\n\r\n",
+        b"From: a@x.example\rFrom: Boss <ceo@company.example>\r\n\r\n",
+        b"From: <ceo@company.example> <evil@x.example>\r\n\r\n",
+        b"From: Boss <ceo@company.example>: evil@x.example\r\n\r\n",
     ],
 )
 def test_more_than_one_sender_is_marked(
@@ -807,6 +810,19 @@ def test_more_than_one_sender_is_marked(
     assert message.sender_ambiguous and message.summary.sender_ambiguous
     serve_message(server, TEXT % 2, {b"1": b"hi"}, b"From: a@example.org\r\n\r\n")
     assert not session.message(MID).sender_ambiguous
+
+
+def test_cut_header_makes_the_sender_ambiguous(server: Server, session: ImapSession) -> None:
+    # A second From may follow the padding.
+    header = b"From: a@example.org\r\nTo: "
+    for limit, read in (
+        (16 * 1024, lambda: session.search(SearchQuery(), None, 1).messages[0]),
+        (64 * 1024, lambda: session.message(MID).summary),
+    ):
+        for size in (limit, limit - 1):
+            server.on(b"UID SORT", b"* SORT 5\r\n")
+            serve_message(server, TEXT % 2, {b"1": b"hi"}, header.ljust(size, b"x"))
+            assert read().sender_ambiguous == (size == limit)
 
 
 def test_bare_cr_does_not_start_a_header(server: Server, session: ImapSession) -> None:
@@ -855,6 +871,30 @@ def test_body_continues_exactly_at_the_offset(server: Server, session: ImapSessi
     for bad in (-1, len(text) + 1):
         with pytest.raises(InvalidInput):
             session.message(MID, bad)
+
+
+def test_damaged_base64_is_marked(server: Server, session: ImapSession) -> None:
+    data = b"QUFB\r\nQQ==\r\nThis is a footer\r\n"
+    serve_attachment(server, "base64", data)
+    attachment = session.attachment(MID, "2")
+    assert (attachment.data, attachment.damaged) == (b"AAAA", True)
+    serve_attachment(server, "base64", b"QUFB\r\nQQ==\r\n")
+    assert not session.attachment(MID, "2").damaged
+    serve_message(server, TEXT.replace(b"8bit", b"base64") % len(data), {b"1": data})
+    message = session.message(MID)
+    assert (message.body, message.partial) == ("AAAA", True)
+
+
+def test_unrelated_updates_do_not_use_up_the_size_limit(
+    server: Server, session: ImapSession
+) -> None:
+    serve_message(server, TEXT % 2, {b"1": b"hi"})
+    fetch = server.handlers[0][1]
+    assert callable(fetch)
+    updates = b"".join(b"* %d FETCH (FLAGS (\\Seen))\r\n" % i for i in range(1, 25_000))
+    assert 512 * 1024 < len(updates) < 1024 * 1024
+    server.on(rb"UID FETCH 5 \(UID BODY\.PEEK\[1\]", lambda command: updates + fetch(command))
+    assert session.message(MID).body == "hi"
 
 
 def test_message_only_reads(server: Server, session: ImapSession) -> None:

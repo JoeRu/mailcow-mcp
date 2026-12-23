@@ -15,6 +15,7 @@ from mailcow_mcp.mail.parse import (
     parse_date,
     parse_headers,
     parse_response,
+    parse_sender,
     read_structure,
 )
 
@@ -219,7 +220,10 @@ def test_character_cut_at_the_end_is_dropped() -> None:
 
 def test_transfer_encodings() -> None:
     def decode(data: bytes, encoding: str, limit: int = 1000) -> bytes:
-        return decode_transfer([data[i : i + 3] for i in range(0, len(data), 3)], encoding, limit)
+        chunks = [data[i : i + 3] for i in range(0, len(data), 3)]
+        decoded, damaged = decode_transfer(chunks, encoding, limit)
+        assert not damaged
+        return decoded
 
     assert decode(b"SGVs\r\nbG8g\r\nd29ybGQ=\r\n", "base64") == b"Hello world"
     assert decode(b"SGVsbG8gd29ybG", "base64") == b"Hello worl"
@@ -411,6 +415,7 @@ def test_header_parsing_is_linear(unit: str) -> None:
     start = time.process_time()
     parse_headers(b"To: " + value.encode())
     parse_addresses([value], 100)
+    parse_sender([value])
     parse.header_text(value)
     parse.message_ids(value)
     assert time.process_time() - start < 2
@@ -505,4 +510,114 @@ def test_joined_base64_blocks_are_decoded() -> None:
     data = b"QQ==\r\nQkM=\r\nREVG\r\nRw=="
     for size in (1, 2, 3, 5, 100):
         chunks = [data[i : i + size] for i in range(0, len(data), size)]
-        assert decode_transfer(chunks, "base64", 100) == b"ABCDEFG"
+        assert decode_transfer(chunks, "base64", 100) == (b"ABCDEFG", False)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        b"\r\nThis is a footer\r\n",  # letters only, but not base64
+        b"\r\nRegards\r\n",
+        b"\r\n--\r\nQkJC\r\n",
+        b"\r\nQ=\r\n",
+        b"\r\nQkJC\xff\r\n",
+    ],
+)
+@pytest.mark.parametrize("size", [1, 7, 1000])
+def test_text_after_base64_is_damage_not_data(tail: bytes, size: int) -> None:
+    data = b"QUFB\r\nQQ==" + tail
+    chunks = [data[i : i + size] for i in range(0, len(data), size)]
+    assert decode_transfer(chunks, "base64", 100) == (b"AAAA", True)
+
+
+def test_joined_base64_in_one_long_line() -> None:
+    data = b"QQ==" + b"QUFB" * 100_000 + b"QkI="
+    chunks = [data[i : i + 1000] for i in range(0, len(data), 1000)]
+    assert decode_transfer(chunks, "base64", 10**6) == (b"A" * 300_001 + b"BB", False)
+
+
+@pytest.mark.parametrize("unit", [b"A=", b"QQ==", b"QQ==\r\n", b"QUE=", b"QQ==\r\nQUFB", b"="])
+def test_many_joined_base64_blocks_are_cheap(unit: bytes) -> None:
+    size = 10 * 1024 * 1024
+    data = unit * (size // len(unit))
+    chunks = [data[i : i + 1024 * 1024] for i in range(0, len(data), 1024 * 1024)]
+    start = time.process_time()
+    decoded, damaged = decode_transfer(chunks, "base64", size)
+    assert time.process_time() - start < 1
+    assert len(decoded) < 100_000
+    assert damaged or unit == b"="  # nothing but padding
+
+
+def test_quoted_printable_in_one_line_is_decoded_in_chunks() -> None:
+    seen = []
+
+    def chunks():  # type: ignore[no-untyped-def]
+        for i in range(100):
+            seen.append(i)
+            yield b"=41B" * 100
+
+    with pytest.raises(TooLarge):
+        decode_transfer(chunks(), "quoted-printable", 1000)
+    assert len(seen) < 10
+    data = b"=C3=B6x=\r\ny=3D= " * 20
+    whole, _ = decode_transfer([data], "quoted-printable", 1000)
+    for size in range(1, 9):
+        pieces = [data[i : i + size] for i in range(0, len(data), size)]
+        assert decode_transfer(pieces, "quoted-printable", 1000) == (whole, False)
+
+
+# --- sender
+
+
+@pytest.mark.parametrize(
+    ("value", "sender"),
+    [
+        ("a@example.org", Address("", "a@example.org")),
+        ("John Q. Doe <a@example.org>", Address("John Q. Doe", "a@example.org")),
+        ('"Doe, John: x@y" < a@example.org >', Address("Doe, John: x@y", "a@example.org")),
+        ("=?utf-8?q?J=C3=B6rg?= <a@example.org> (home)", Address("Jörg", "a@example.org")),
+        ("Jörg <a@example.org>", Address("Jörg", "a@example.org")),
+        ("a@example.org (John (Q.) Doe)", Address("John (Q.) Doe", "a@example.org")),
+        ("<a@[192.0.2.1]>", Address("", "a@[192.0.2.1]")),
+    ],
+)
+def test_one_complete_mailbox_is_a_clear_sender(value: str, sender: Address) -> None:
+    assert parse_sender([value]) == (sender, False)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a@x.example From: Boss <ceo@company.example>",
+        "<ceo@company.example> <evil@x.example>",
+        "Boss <ceo@company.example>: evil@x.example",
+        "a@x.example, b@x.example",
+        "a@x.example; b@x.example",
+        "a@x.example,",
+        "Team: a@x.example;",
+        "ceo@company.example <evil@x.example>",
+        "<evil@x.example> ceo@company.example",
+        "Boss <ceo@company.example",
+        "Boss (<ceo@company.example>",
+        '"Boss <ceo@company.example>',
+        "<@company.example:evil@x.example>",
+        "<ceo@company.example@x.example>",
+        '"ceo@company.example"@x.example',
+        "ceo@company.example evil@x.example",
+        "ceo@company.example(x)evil@x.example",
+        "<ceo@company.example>>",
+        "<<ceo@company.example>",
+        "<ceo@company.example evil@x.example>",
+        "Boss",
+        "Boss <>",
+        "",
+    ],
+)
+def test_anything_else_is_an_ambiguous_sender(value: str) -> None:
+    assert parse_sender([value])[1]
+
+
+def test_number_of_sender_headers() -> None:
+    assert parse_sender([]) == (None, False)
+    sender = Address("", "a@example.org")
+    assert parse_sender(["a@example.org", "b@example.org"]) == (sender, True)

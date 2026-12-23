@@ -10,12 +10,12 @@ import codecs
 import encodings
 import pkgutil
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from encodings.aliases import aliases
-from itertools import islice
+from itertools import chain, islice
 from typing import Any
 from urllib.parse import unquote_to_bytes
 
@@ -144,9 +144,33 @@ def decode_text(data: bytes, charset: str | None) -> str:
     return data.decode("cp1252", "replace")
 
 
-_NOT_BASE64 = bytes(
-    b for b in range(256) if not re.match(rb"[A-Za-z0-9+/=]", bytes([b]), re.DOTALL)
-)
+_BASE64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+_NOT_BASE64 = bytes(b for b in range(256) if b not in _BASE64)
+_MAX_BASE64_BLOCKS = 10_000  # each ends with padding
+_MAX_BASE64_LINE = 64 * 1024  # longer ones are decoded in pieces
+
+
+class _Damaged(Exception):
+    """The rest of the data cannot be decoded."""
+
+
+def _joined_base64(line: bytes, blocks: int) -> tuple[bytes, int]:
+    """Decode a line after the first padding. Return the data and the number of paddings.
+
+    Such a line may just as well be text that somebody added, for example a footer. So it
+    must consist of complete groups; otherwise nothing of it is used.
+    """
+    if line.translate(None, _BASE64):
+        raise _Damaged
+    result = []
+    for match in re.finditer(rb"([^=]*)(=*)", line):
+        if len(match[0]) % 4 or len(match[2]) > 2:
+            raise _Damaged
+        blocks += bool(match[2])
+        if blocks > _MAX_BASE64_BLOCKS:
+            raise _Damaged
+        result.append(binascii.a2b_base64(match[0]))
+    return b"".join(result), blocks
 
 
 def _base64(chunks: Iterable[bytes]) -> Iterator[bytes]:
@@ -157,36 +181,68 @@ def _base64(chunks: Iterable[bytes]) -> Iterator[bytes]:
             data = data[:-1]
         return binascii.a2b_base64(data + b"=" * (-len(data) % 4))
 
+    chunks = iter(chunks)
     rest = b""
     for chunk in chunks:
-        *ended, rest = re.split(b"=+", rest + chunk.translate(None, _NOT_BASE64))
+        data, padding, after = chunk.partition(b"=")
+        rest += data.translate(None, _NOT_BASE64)
+        if padding:
+            break
         usable = len(rest) // 4 * 4
-        yield b"".join(map(block, [*ended, rest[:usable]]))
+        yield block(rest[:usable])
         rest = rest[usable:]
+    else:
+        yield block(rest)
+        return
     yield block(rest)
+
+    rest, blocks, started = b"", 1, False
+    for chunk in chain([after], chunks):
+        rest += chunk
+        if not started:
+            rest = rest.lstrip(b"= \t\r\n")  # what is left of the first padding
+            started = bool(rest)
+        *lines, rest = rest.split(b"\n")
+        if len(rest) > _MAX_BASE64_LINE:
+            usable = len(rest) // 4 * 4
+            lines.append(rest[:usable])
+            rest = rest[usable:]
+        for line in lines:
+            decoded, blocks = _joined_base64(line.strip(), blocks)
+            yield decoded
+    yield _joined_base64(rest.strip(), blocks)[0]
 
 
 def _quoted_printable(chunks: Iterable[bytes]) -> Iterator[bytes]:
     rest = b""
     for chunk in chunks:
-        # Cut after a line, so that no escape sequence is split.
-        lines, newline, rest = (rest + chunk).rpartition(b"\n")
-        yield binascii.a2b_qp(lines + newline)
+        rest += chunk
+        # Do not split an escape sequence.
+        cut = rest.rfind(b"=", max(len(rest) - 2, 0))
+        cut = len(rest) if cut < 0 else cut
+        yield binascii.a2b_qp(rest[:cut])
+        rest = rest[cut:]
     yield binascii.a2b_qp(rest)
 
 
-def decode_transfer(chunks: Iterable[bytes], encoding: str, limit: int) -> bytes:
-    """Undo the transfer encoding. Raise TooLarge as soon as the result exceeds limit."""
+def decode_transfer(chunks: Iterable[bytes], encoding: str, limit: int) -> tuple[bytes, bool]:
+    """Undo the transfer encoding. Return the data and whether the rest of it is damaged.
+
+    Raise TooLarge as soon as the result exceeds limit.
+    """
     decoder: dict[str, Callable[[Iterable[bytes]], Iterator[bytes]]] = {
         "base64": _base64,
         "quoted-printable": _quoted_printable,
     }
     result = bytearray()
-    for piece in decoder.get(encoding, iter)(chunks):
-        result += piece
-        if len(result) > limit:
-            raise TooLarge
-    return bytes(result)
+    try:
+        for piece in decoder.get(encoding, iter)(chunks):
+            result += piece
+            if len(result) > limit:
+                raise TooLarge
+    except _Damaged:
+        return bytes(result), True
+    return bytes(result), False
 
 
 # --- Headers
@@ -238,7 +294,7 @@ def _decode_words(text: str) -> str:
         charset = word_charset
         data = match[3].encode("utf-8", "replace")
         if match[2] in "bB":
-            pending.append(b"".join(_base64([data])))
+            pending.append(decode_transfer([data], "base64", len(data))[0])
         else:
             pending.append(binascii.a2b_qp(data, header=True))
         position = match.end()
@@ -331,6 +387,57 @@ def parse_addresses(values: Iterable[str], limit: int) -> tuple[tuple[Address, .
                 return tuple(result), True
             result.append(address)
     return tuple(result), False
+
+
+# One mailbox (RFC 5322, without routes), after _plain() has simplified the header.
+_MAILBOX = re.compile(r"[^<>@,;:]*<\s*{0}\s*>|{0}".format(r"[^\s<>@,;:]+@[^\s<>@,;:]+"))
+
+
+def _plain(value: str) -> str | None:
+    """Remove comments and quotes. Return None if one of them does not end."""
+    result: list[str] = []
+    quoted = escaped = False
+    depth = 0
+    for char in value:
+        if escaped:
+            escaped = False
+        elif char == "\\" and (quoted or depth):
+            escaped = True
+        elif char == '"' and not depth:
+            quoted = not quoted
+            if quoted:
+                result.append("q")  # stands for the whole string
+        elif quoted:
+            pass
+        elif char == "(":
+            depth += 1
+            result.append(" ")
+        elif char == ")" and depth:
+            depth -= 1
+        elif not depth:
+            result.append(char)
+    return None if quoted or depth else "".join(result).strip()
+
+
+def parse_sender(values: Sequence[str]) -> tuple[Address | None, bool]:
+    """Return the first sender in the From headers, and whether it is ambiguous.
+
+    It is clear only if there is one header that is completely one mailbox. Mail programs
+    disagree about everything else, so a forger could show each of them another sender.
+    """
+    if not values:
+        return None, False
+    senders, _ = parse_addresses(values, 1)
+    sender = senders[0] if senders else None
+    plain = _plain(values[0])
+    clear = (
+        len(values) == 1
+        and sender is not None
+        and sender.email.count("@") == 1
+        and plain is not None
+        and _MAILBOX.fullmatch(plain) is not None
+    )
+    return sender, not clear
 
 
 # --- MIME structure
