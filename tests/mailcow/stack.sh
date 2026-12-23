@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# Starts, seeds and destroys a throwaway mailcow for tests. See README.md.
+set -euo pipefail
+
+PROJECT=mcptest
+MAILCOW_REPO=https://github.com/mailcow/mailcow-dockerized
+MAILCOW_COMMIT=2dbcac6c142f57ee4f2e1ebb7f8fade0b1900be4 # release 2026-12a
+MAIL_HOST=mail.mcptest.example
+MAIL_DOMAIN=mcptest.example
+NET=10.249.77
+BRIDGE=br-mcptest
+SERVICES="dockerapi-stub dovecot-mailcow mysql-mailcow netfilter-mailcow nginx-mailcow php-fpm-mailcow postfix-mailcow rspamd-mailcow redis-mailcow unbound-mailcow"
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+DIR=$(realpath -m "${MCPTEST_DIR:-/var/tmp/mcptest}")
+CHECKOUT=$DIR/mailcow
+MARKER=$DIR/.mcptest-stack
+CREDENTIALS=$DIR/credentials.env
+LABEL=label=com.docker.compose.project=$PROJECT
+
+log() { printf '[mcptest] %s\n' "$*"; }
+die() { printf '[mcptest] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# An empty environment, so that nothing exported in the caller's shell can
+# override mailcow.conf or enable a compose profile.
+compose() {
+  env -i PATH="$PATH" HOME="$HOME" docker compose -p "$PROJECT" \
+    --project-directory "$CHECKOUT" \
+    -f "$CHECKOUT/docker-compose.yml" -f "$HERE/docker-compose.override.yml" "$@"
+}
+
+random() { openssl rand -hex 16; }
+
+check_resources() {
+  local disk ram
+  disk=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+  ram=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
+  [ "$disk" -ge 40 ] || die "only ${disk} GB free on /, need 40"
+  [ "$ram" -ge 8 ] || die "only ${ram} GB RAM available, need 8"
+}
+
+check_network_free() {
+  docker network inspect "${PROJECT}_mailcow-network" >/dev/null 2>&1 && return 0
+  ! ip link show "$BRIDGE" >/dev/null 2>&1 || die "interface $BRIDGE exists but is not ours"
+  python3 -I - "$NET.0/24" <<'PY' || die "subnet $NET.0/24 is already in use on this host"
+import ipaddress, json, subprocess, sys
+ours = ipaddress.ip_network(sys.argv[1])
+routes = json.loads(subprocess.check_output(["ip", "-j", "-4", "route", "show", "table", "all"]))
+used = [r["dst"] for r in routes if r["dst"] != "default"]
+sys.exit(any(ours.overlaps(ipaddress.ip_network(dst, strict=False)) for dst in used))
+PY
+}
+
+# Refuses to start unless the merged configuration is isolated from the host.
+check_config() {
+  local config
+  config=$(compose config --format json)
+  jq -e --arg services "$SERVICES" --arg net "$NET.0/24" --arg bridge "$BRIDGE" --arg project "$PROJECT" '
+    def must(cond; msg): if cond then . else error(msg) end;
+    must(.name == $project; "wrong project name")
+    | must((.services | keys | sort) == ($services | split(" ") | sort); "unexpected set of services")
+    | must([.services[] | select(.privileged)] == []; "privileged container")
+    | must([.services[] | select(.network_mode or .pid or .ipc or .devices)] == []; "host namespace or device")
+    | must([.services[].ports[]?] == []; "published port")
+    | must([.services[].cap_add[]?] - ["NET_BIND_SERVICE"] == []; "extra capability")
+    | must([.services[].volumes[]?.source | select(test("docker\\.sock|^/lib|^/etc"))] == []; "host path mounted")
+    | must([.services[].networks | keys[]] | unique == ["mailcow-network"]; "other network")
+    | must(.services["netfilter-mailcow"].image | startswith("python:"); "real netfilter image")
+    | must((.networks | keys) == ["mailcow-network"]; "extra network")
+    | .networks["mailcow-network"]
+    | must(.internal == true; "network is not internal")
+    | must((.enable_ipv6 // false) == false; "IPv6 is on")
+    | must(.driver_opts["com.docker.network.bridge.name"] == $bridge; "wrong bridge name")
+    | must([.ipam.config[].subnet] == [$net]; "wrong subnet")
+  ' <<<"$config" >/dev/null || die "merged compose configuration is not safe, refusing to start"
+}
+
+fetch_mailcow() {
+  if [ "$(git -C "$CHECKOUT" rev-parse HEAD 2>/dev/null)" = "$MAILCOW_COMMIT" ]; then return; fi
+  log "fetching mailcow $MAILCOW_COMMIT"
+  git init -q "$CHECKOUT"
+  git -C "$CHECKOUT" fetch -q --depth 1 "$MAILCOW_REPO" "$MAILCOW_COMMIT"
+  git -C "$CHECKOUT" -c advice.detachedHead=false checkout -q "$MAILCOW_COMMIT"
+}
+
+# Everything mailcow's generate_config.sh would create, without its host changes.
+write_config() {
+  [ ! -e "$DIR/configured" ] || return 0
+  log "writing configuration"
+  cat >"$CHECKOUT/mailcow.conf" <<CONF
+COMPOSE_PROJECT_NAME=$PROJECT
+MAILCOW_HOSTNAME=$MAIL_HOST
+MAILCOW_PASS_SCHEME=BLF-CRYPT
+DBNAME=mailcow
+DBUSER=mailcow
+DBPASS=$(random)
+DBROOT=$(random)
+REDISPASS=$(random)
+API_KEY=$(random)
+API_ALLOW_FROM=$NET.0/24
+SOGO_URL_ENCRYPTION_KEY=$(random | cut -c1-16)
+HTTP_PORT=80
+HTTPS_PORT=443
+HTTP_REDIRECT=y
+TZ=UTC
+LOG_LINES=9999
+MAILDIR_SUB=Maildir
+IPV4_NETWORK=$NET
+ENABLE_IPV6=false
+SKIP_FTS=y
+SKIP_LETS_ENCRYPT=y
+SKIP_CLAMD=y
+SKIP_OLEFY=y
+SKIP_SOGO=y
+SKIP_UNBOUND_HEALTHCHECK=y
+USE_WATCHDOG=n
+ADDITIONAL_SAN=
+CONF
+  chmod 600 "$CHECKOUT/mailcow.conf"
+  [ -L "$CHECKOUT/.env" ] || ln -s mailcow.conf "$CHECKOUT/.env"
+
+  cat >"$CHECKOUT/data/web/inc/app_info.inc.php" <<PHP
+<?php
+  \$MAILCOW_GIT_VERSION="2026-12a";
+  \$MAILCOW_LAST_GIT_VERSION="";
+  \$MAILCOW_GIT_OWNER="mailcow";
+  \$MAILCOW_GIT_REPO="mailcow-dockerized";
+  \$MAILCOW_GIT_URL="$MAILCOW_REPO";
+  \$MAILCOW_GIT_COMMIT="$MAILCOW_COMMIT";
+  \$MAILCOW_GIT_COMMIT_DATE="";
+  \$MAILCOW_BRANCH="master";
+  \$MAILCOW_UPDATEDAT=$(date +%s);
+?>
+PHP
+
+  # Offline DNS. mailcow.email must resolve or postfix and dovecot wait for it.
+  cat >"$CHECKOUT/data/conf/unbound/unbound.conf" <<CONF
+server:
+  interface: 0.0.0.0
+  access-control: $NET.0/24 allow
+  do-ip6: no
+  do-daemonize: no
+  logfile: /dev/console
+  directory: "/etc/unbound"
+  username: unbound
+  local-zone: "." static
+  local-data: "$MAIL_DOMAIN. IN MX 10 $MAIL_HOST."
+  local-data: "$MAIL_DOMAIN. IN A $NET.253"
+  local-data: "$MAIL_HOST. IN A $NET.253"
+  local-data: "mailcow.email. IN A 192.0.2.1"
+CONF
+
+  # Second barrier behind the internal network: discard every recipient outside
+  # the test domain. The "@" keeps the pattern off postfix's "*" lookup.
+  cat >"$CHECKOUT/data/conf/postfix/custom_transport.pcre" <<CONF
+/^(?!.*@(mcptest\\.example|localhost|localhost\\.localdomain)\$).*@.*\$/ discard:mcptest-no-outbound-mail
+CONF
+  echo 'clamav { enabled = false; }' >"$CHECKOUT/data/conf/rspamd/override.d/antivirus.conf"
+  echo '# Placeholder' >"$CHECKOUT/data/conf/rspamd/override.d/worker-controller-password.inc"
+  touch "$DIR/configured"
+}
+
+write_certificates() {
+  local ssl=$CHECKOUT/data/assets/ssl
+  [ ! -e "$ssl/cert.pem" ] || return 0
+  log "creating test CA and certificate"
+  mkdir -p "$ssl"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=mcptest CA" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "$DIR/ca-key.pem" -out "$DIR/ca.pem" 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=$MAIL_HOST" \
+    -keyout "$ssl/key.pem" -out "$DIR/server.csr" 2>/dev/null
+  openssl x509 -req -in "$DIR/server.csr" -CA "$DIR/ca.pem" -CAkey "$DIR/ca-key.pem" \
+    -CAcreateserial -days 365 -out "$DIR/server.pem" -extfile <(printf '%s\n' \
+      "subjectAltName=DNS:$MAIL_HOST" "basicConstraints=critical,CA:FALSE" \
+      "keyUsage=critical,digitalSignature,keyEncipherment" "extendedKeyUsage=serverAuth" \
+      "authorityKeyIdentifier=keyid" "subjectKeyIdentifier=hash") 2>/dev/null
+  cp "$CHECKOUT/data/assets/ssl-example/dhparams.pem" "$ssl/dhparams.pem"
+  cat "$DIR/server.pem" "$DIR/ca.pem" >"$ssl/cert.pem"
+}
+
+nginx_ip() {
+  docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${PROJECT}-nginx-mailcow-1"
+}
+
+http() { # path, further curl arguments
+  local path=$1
+  shift
+  curl -sS --noproxy '*' --max-time 60 --cacert "$DIR/ca.pem" \
+    --resolve "$MAIL_HOST:443:$(nginx_ip)" "https://$MAIL_HOST$path" "$@"
+}
+
+ready() {
+  local banner
+  banner=$(timeout 5 bash -c "exec 3<>/dev/tcp/$NET.253/587 && head -1 <&3" 2>/dev/null) || return 1
+  [[ $banner == 220* ]] || return 1
+  banner=$(timeout 5 bash -c "exec 3<>/dev/tcp/$NET.250/143 && head -1 <&3" 2>/dev/null) || return 1
+  [[ $banner == *OK* ]] || return 1
+  docker exec "${PROJECT}-postfix-mailcow-1" bash -c 'exec 3<>/dev/tcp/rspamd/9900' 2>/dev/null || return 1
+  http / -o /dev/null -f 2>/dev/null
+}
+
+cmd_up() {
+  for tool in docker git jq openssl curl python3; do
+    command -v "$tool" >/dev/null || die "$tool is missing"
+  done
+  if [ -e "$DIR" ] && [ ! -e "$MARKER" ] && [ -n "$(ls -A "$DIR")" ]; then
+    die "$DIR exists and was not created by this script"
+  fi
+  check_resources
+  check_network_free
+  mkdir -p "$DIR"
+  chmod 700 "$DIR"
+  touch "$MARKER"
+  umask 022
+  fetch_mailcow
+  write_config
+  write_certificates
+  check_config
+  log "pulling images"
+  compose pull -q
+  check_resources
+  log "starting"
+  compose up -d
+  log "waiting until mail and web answer (several minutes on first start)"
+  local deadline=$((SECONDS + 900))
+  until ready; do
+    [ "$SECONDS" -lt "$deadline" ] || die "not ready after 15 minutes, see: docker ps -a --filter $LABEL"
+    sleep 5
+  done
+  log "ready: https://$MAIL_HOST at $(nginx_ip), IMAP/Sieve $NET.250, SMTP $NET.253, CA $DIR/ca.pem"
+}
+
+cmd_down() {
+  local ids images
+  if [ -e "$DIR" ] && [ ! -e "$MARKER" ]; then die "$DIR was not created by this script"; fi
+  # By label, so it also works when the checkout is incomplete.
+  images=$(docker ps -a --filter "$LABEL" --format '{{.Image}}' | sort -u)
+  mapfile -t ids < <(docker ps -aq --filter "$LABEL")
+  [ ${#ids[@]} -eq 0 ] || docker rm -fv "${ids[@]}" >/dev/null
+  mapfile -t ids < <(docker volume ls -q --filter "$LABEL")
+  [ ${#ids[@]} -eq 0 ] || docker volume rm "${ids[@]}" >/dev/null
+  mapfile -t ids < <(docker network ls -q --filter "$LABEL")
+  [ ${#ids[@]} -eq 0 ] || docker network rm "${ids[@]}" >/dev/null
+  rm -rf --one-file-system "$DIR"
+  log "removed containers, volumes, network and $DIR"
+  [ -z "$images" ] || { log "images left in place:"; printf '%s\n' "$images"; }
+}
+
+cmd_status() {
+  docker ps -a --filter "$LABEL" --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
+  if [ -e "$CHECKOUT/mailcow.conf" ] && ready; then log "ready"; else log "not ready"; fi
+}
+
+# Calls the mailcow API and fails unless every returned message is a success.
+api() { # path [json]
+  local body args=(-H "@$DIR/api-header")
+  if [ $# -gt 1 ]; then
+    body=$(http "$1" "${args[@]}" -H 'Content-Type: application/json' --data-binary @- <<<"$2")
+    jq -e 'type == "array" and length > 0 and all(.[]; .type == "success")' <<<"$body" >/dev/null ||
+      die "API $1 failed: $(jq -c '[.[]? | {type, msg}]' <<<"$body" 2>/dev/null)"
+  else
+    http "$1" "${args[@]}"
+  fi
+}
+
+has() { # path, jq filter
+  api "$1" | jq -e "$2" >/dev/null 2>&1
+}
+
+add_mailbox() { # local part, password, sieve access
+  has "/api/v1/get/mailbox/$1@$MAIL_DOMAIN" '.username' && return 0
+  api /api/v1/add/mailbox "$(jq -n --arg user "$1" --arg domain "$MAIL_DOMAIN" --arg pw "$2" --arg sieve "$3" '
+    {local_part: $user, domain: $domain, name: $user, password: $pw, password2: $pw,
+     quota: 1024, active: 1, force_pw_update: 0, sieve_access: $sieve}')"
+  log "created $1@$MAIL_DOMAIN"
+}
+
+add_app_password() { # local part, name, password, protocols as JSON
+  has "/api/v1/get/app-passwd/all/$1@$MAIL_DOMAIN" "any(.[]; .name == \"$2\")" && return 0
+  api /api/v1/add/app-passwd "$(jq -n --arg user "$1@$MAIL_DOMAIN" --arg name "$2" --arg pw "$3" --argjson protocols "$4" '
+    {username: $user, app_name: $name, app_passwd: $pw, app_passwd2: $pw, active: 1, protocols: $protocols}')"
+  log "created app password $2 for $1@$MAIL_DOMAIN"
+}
+
+cmd_seed() {
+  if [ ! -e "$MARKER" ] || ! ready; then die "the stack is not ready, run: $0 up"; fi
+  (
+    umask 077
+    sed -n 's/^API_KEY=/X-API-Key: /p' "$CHECKOUT/mailcow.conf" >"$DIR/api-header"
+    if [ ! -e "$CREDENTIALS" ]; then
+      for name in ALICE_MAIN ALICE_NARROW ALICE_IMAPONLY ALICE_BROAD BOB_MAIN BOB_NARROW; do
+        echo "$name=$(random)"
+      done >"$CREDENTIALS.new"
+      mv "$CREDENTIALS.new" "$CREDENTIALS"
+    fi
+  )
+  # shellcheck source=/dev/null
+  . "$CREDENTIALS"
+
+  if ! has "/api/v1/get/domain/$MAIL_DOMAIN" '.domain_name'; then
+    api /api/v1/add/domain "$(jq -n --arg domain "$MAIL_DOMAIN" '
+      {domain: $domain, description: "mailcow-mcp test", aliases: 50, mailboxes: 10,
+       defquota: 1024, maxquota: 2048, quota: 10240, active: 1}')"
+    log "created domain $MAIL_DOMAIN"
+  fi
+  add_mailbox alice "$ALICE_MAIN" 1
+  add_mailbox bob "$BOB_MAIN" 0
+  if ! has /api/v1/get/alias/all "any(.[]; .address == \"alice-alias@$MAIL_DOMAIN\")"; then
+    api /api/v1/add/alias "$(jq -n --arg domain "$MAIL_DOMAIN" '
+      {address: "alice-alias@\($domain)", goto: "alice@\($domain)", active: 1, sender_allowed: 1}')"
+    log "created alias alice-alias@$MAIL_DOMAIN"
+  fi
+  add_app_password alice narrow "$ALICE_NARROW" '["imap_access","smtp_access"]'
+  add_app_password alice imaponly "$ALICE_IMAPONLY" '["imap_access"]'
+  add_app_password alice broad "$ALICE_BROAD" \
+    '["imap_access","smtp_access","pop3_access","sieve_access","dav_access","eas_access"]'
+  add_app_password bob narrow "$BOB_NARROW" '["imap_access","smtp_access"]'
+  log "seeded, passwords are in $CREDENTIALS"
+}
+
+case ${1:-} in
+  up) cmd_up ;;
+  down) cmd_down ;;
+  status) cmd_status ;;
+  seed) cmd_seed ;;
+  *)
+    echo "usage: $0 up|down|status|seed" >&2
+    exit 2
+    ;;
+esac

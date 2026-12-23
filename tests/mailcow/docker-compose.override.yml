@@ -1,0 +1,138 @@
+# Test stack only. Used by stack.sh together with mailcow's own docker-compose.yml.
+# Never copy this into a real mailcow installation.
+#
+# The network is internal: containers cannot reach any other machine, and Docker
+# publishes no ports. The host reaches the containers at their 10.249.77.x addresses.
+
+x-helper: &helper
+  image: python:3.13-alpine
+  restart: on-failure:5
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 64m
+
+services:
+
+  # Inert stand-in. mysql and redis depend on this service; the real one is
+  # privileged, uses the host network and rewrites the host firewall.
+  netfilter-mailcow:
+    <<: *helper
+    command: ["sleep", "infinity"]
+    stop_grace_period: 1s
+    privileged: !reset null
+    network_mode: !reset null
+    environment: !reset null
+    volumes: !reset null
+    networks:
+      mailcow-network:
+
+  # php-fpm does not start until dockerapi names the mysql container. This stub
+  # gives that fixed answer. It has no Docker socket and does nothing else.
+  dockerapi-stub:
+    <<: *helper
+    stop_grace_period: 1s
+    cap_add: [NET_BIND_SERVICE]
+    volumes:
+      - ./data/assets/ssl:/ssl:ro
+    networks:
+      mailcow-network:
+        aliases:
+          - dockerapi
+    command:
+      - python3
+      - -Ic
+      - |
+        import http.server, json, ssl
+        LIST = [{"Id": "stub", "Config": {"Labels": {
+            "com.docker.compose.service": "mysql-mailcow",
+            "com.docker.compose.project": "mcptest"}}}]
+        class Stub(http.server.BaseHTTPRequestHandler):
+            def reply(self, body):
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            def do_GET(self):
+                self.reply(LIST if self.path == "/containers/json" else {})
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.reply({"type": "success", "msg": "mcptest stub: nothing done"})
+        server = http.server.ThreadingHTTPServer(("", 443), Stub)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain("/ssl/cert.pem", "/ssl/key.pem")
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        server.serve_forever()
+
+  unbound-mailcow:
+    restart: on-failure:5
+    mem_limit: 256m
+
+  mysql-mailcow:
+    restart: on-failure:5
+    mem_limit: 1g
+    ports: !reset null
+
+  redis-mailcow:
+    restart: on-failure:5
+    mem_limit: 256m
+    ports: !reset null
+
+  php-fpm-mailcow:
+    restart: on-failure:5
+    mem_limit: 1g
+    depends_on:
+      - dockerapi-stub
+
+  dovecot-mailcow:
+    restart: on-failure:5
+    mem_limit: 1g
+    ports: !reset null
+
+  rspamd-mailcow:
+    restart: on-failure:5
+    mem_limit: 1g
+    depends_on: !override
+      - dovecot-mailcow
+
+  postfix-mailcow:
+    restart: on-failure:5
+    mem_limit: 512m
+    ports: !reset null
+    depends_on: !override
+      mysql-mailcow:
+        condition: service_started
+      unbound-mailcow:
+        condition: service_healthy
+
+  nginx-mailcow:
+    restart: on-failure:5
+    mem_limit: 256m
+    ports: !reset null
+    depends_on: !override
+      - redis-mailcow
+      - php-fpm-mailcow
+      - rspamd-mailcow
+
+  # Not part of the test stack. No profile is ever enabled, so these never start.
+  acme-mailcow: { profiles: [never] }
+  watchdog-mailcow: { profiles: [never] }
+  ofelia-mailcow: { profiles: [never] }
+  dockerapi-mailcow: { profiles: [never] }
+  clamd-mailcow: { profiles: [never] }
+  olefy-mailcow: { profiles: [never] }
+  sogo-mailcow: { profiles: [never] }
+  memcached-mailcow: { profiles: [never] }
+  postfix-tlspol-mailcow: { profiles: [never] }
+
+networks:
+  mailcow-network:
+    driver_opts:
+      com.docker.network.bridge.name: br-mcptest
+    internal: true
+    enable_ipv6: false
+    ipam: !override
+      config:
+        - subnet: 10.249.77.0/24
