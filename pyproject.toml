@@ -8,7 +8,8 @@ authors = [{ name = "Johannes Rumpf" }]
 requires-python = ">=3.13"
 dependencies = [
     "mcp>=2.4,<3",
-    "IMAPClient>=4.3,<5",
+    # Below 4.4, because ImapSession.append() uses the private method _raw_command().
+    "IMAPClient>=4.3,<4.4",
     "aiosmtplib>=5.1,<6",
     "selectolax>=1.0,<2",
     "cryptography",

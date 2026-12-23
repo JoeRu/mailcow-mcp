@@ -1134,7 +1134,7 @@ class ImapSession:
             answers = self._imap.untagged_responses
             answers.pop("COPYUID", None)
             refused = self._attempt(lambda: self._client.move(uids, target))
-            moved = _copied_uids(answers.pop("COPYUID", []))
+            moved, readable = _copied_uids(answers.pop("COPYUID", []))
             for uid in uids:
                 if uid in moved:
                     record(keys[uid], None, MessageId(target, *moved[uid]))
@@ -1146,11 +1146,11 @@ class ImapSession:
             for uid in rest:
                 if uid in left:
                     record(keys[uid], refused or MailError())
-                elif refused is None and moved:
+                elif refused is None and readable and moved:
                     record(keys[uid], NotFound())  # the server moved only the others
-                elif refused is None and not names_new_ids:
+                elif refused is None and readable and not names_new_ids:
                     record(keys[uid], None)
-                # else: gone, but the server did not say that it was moved: unknown
+                # else: gone, but the server did not say clearly that it was moved: unknown
 
         return change
 
@@ -1257,15 +1257,21 @@ def _uid_set(text: bytes) -> list[int]:
     return uids
 
 
-def _copied_uids(answers: list[bytes]) -> dict[int, tuple[int, int]]:
-    """Read COPYUID answers: old UID -> new UIDVALIDITY and UID. Leave out broken ones."""
+def _copied_uids(answers: list[bytes]) -> tuple[dict[int, tuple[int, int]], bool]:
+    """Read COPYUID answers: old UID -> new UIDVALIDITY and UID.
+
+    Return also whether all answers were readable.
+    """
     result: dict[int, tuple[int, int]] = {}
+    readable = True
     for answer in answers:
-        with suppress(ValueError):
+        try:
             uidvalidity, old, new = answer.split()
             targets = [(int(uidvalidity), uid) for uid in _uid_set(new)]
             result |= dict(zip(_uid_set(old), targets, strict=True))
-    return result
+        except ValueError:
+            readable = False
+    return result, readable
 
 
 def _arrival(row: _Row) -> datetime:

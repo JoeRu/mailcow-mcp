@@ -1,3 +1,5 @@
+import base64
+import random
 import time
 from datetime import UTC, datetime
 
@@ -634,6 +636,20 @@ def test_number_of_sender_headers() -> None:
         "Boss <ceo@comp\u00adany.example>",
         "c\u00adeo@company.example",
         "ceo@company\u3164.example",  # a letter by category, but blank
+        *(f"ceo@comp{char}any.example" for char in "\u115f\u1160\u3164\uffa0\u034f\u17b4\ufe0f"),
+        *(f'"c{char}eo"@company.example' for char in "\u115f\u1160\u3164\uffa0\u034f\ufe0f"),
+        "a" * 65 + "@company.example",
+        '"' + "a b" * 22 + '"@company.example',
+        "ceo@" + "a" * 64 + ".example",
+        "ceo@" + "ü" * 64 + ".example",
+        "ceo@" + "a." * 124 + "abcdef",  # 254 characters
+        "ceo@" + "ü." * 60 + "example",  # only 127 before the conversion
+        "ceo@[1]",
+        "ceo@[1.2.3.256]",
+        "ceo@[01.2.3.4]",
+        "ceo@[2001:db8::1]",
+        "ceo@[IPv6:1.2.3.4]",
+        "ceo@[IPv6:1::2::3]",
         "ceo@company\u3002example",
         "ceo@company\u2024example",
         'ceo@"company.example"',
@@ -672,9 +688,14 @@ def test_misleading_address_is_ambiguous(value: str) -> None:
         ("a@bücher.example", Address("", "a@bücher.example")),
         ("Boss <root@localhost>", Address("Boss", "root@localhost")),
         ("<a@[IPv6:2001:db8::1]>", Address("", "a@[IPv6:2001:db8::1]")),
+        ("a@[192.0.2.1]", Address("", "a@[192.0.2.1]")),
+        ("a" * 64 + "@x.example", Address("", "a" * 64 + "@x.example")),
+        ("a@" + "b" * 63 + ".example", Address("", "a@" + "b" * 63 + ".example")),
+        ("a@" + "b." * 123 + "example", Address("", "a@" + "b." * 123 + "example")),
         ('"john doe"@x.example', Address("", "john doe@x.example")),
         ("=?utf-8?q?Doe,_J:_a@b?= <a@x.example>", Address("Doe, J: a@b", "a@x.example")),
         ("=?utf-8?q?Doe,?= =?utf-8?Q?_J?= <a@x.example>", Address("Doe, J", "a@x.example")),
+        ('"\u2764\ufe0f Shop" <a@x.example>', Address("\u2764\ufe0f Shop", "a@x.example")),
         ("B\u00adoss <a@x.example>", Address("B\u00adoss", "a@x.example")),
     ],
 )
@@ -691,11 +712,9 @@ def test_usual_senders_stay_clear(value: str, sender: Address) -> None:
     [
         (b"QUJDR", b"ABC"),  # cut off
         (b"QUJDRk", b"ABCF"),  # the unused bits are not zero, so something is missing
-        (b"QUJD\r\nThis is a footer\r\n", b"ABC"),
-        (b"QUJDQUJD\r\nQUJD\r\nRegards\r\n", b"ABCABCABC"),
-        (b"QUJDQUJD\r\nQQ\r\nRegards\r\n", b"ABCABCA"),
-        (b"QUJDQUJD\r\nQQ\r\ntest\r\n", b"ABCABCA"),
         (b"QUJD\r\n-- \r\nQUJD\r\n", b"ABC"),
+        (b"QUJDQQ\r\nBest regards, x\r\n", b"ABCA"),
+        (b"QUJDR\r\nBest regards, x\r\n", b"ABC"),
     ],
 )
 def test_unpadded_base64_that_is_damaged(data: bytes, result: bytes, size: int) -> None:
@@ -710,6 +729,7 @@ def test_unpadded_base64_that_is_damaged(data: bytes, result: bytes, size: int) 
         (b"QUJDRA", b"ABCD"),  # only the padding is missing
         (b"QUJDQ\r\nUJDQU\r\nJD\r\n", b"ABCABCABC"),  # odd line length
         (b"QUJDQUJD\r\nQUJD\r\nQUJDQUJD\r\n\r\n", b"ABC" * 5),
+        (b"Q\r\nQ\r\n=\r\n=\r\nQ\r\n\r\nk\tM=\r\n", b"ABC"),  # joined blocks
         (b" QUJD \r\n\tQQ=\r\n=\r\n", b"ABCA"),
     ],
 )
@@ -729,7 +749,64 @@ def test_base64_lines_are_cheap(unit: bytes) -> None:
     assert time.process_time() - start < 8
 
 
+@pytest.mark.parametrize(
+    ("data", "decoded"),
+    [
+        (b"QUJD\r\nThis is a footer\r\n", True),
+        (b"QUJDQUJD\r\nQQ\r\nRegards\r\n", True),
+        (b"QUJDQUJD\r\nQQ\r\ntest\r\n", True),
+        (b"QUJD\r\nRegards\r\n", False),  # could be data, so it is
+    ],
+)
+def test_letters_after_unpadded_base64(data: bytes, decoded: bool) -> None:
+    result, damaged = decode_transfer([data], "base64", 100)
+    assert result.startswith(b"ABC")
+    assert damaged == decoded
+
+
+def folded(line: bytes, first: int, others: int) -> bytes:
+    """Break a line like Postfix does before it hands a message on."""
+    rest = range(first, len(line), others)
+    return b"\r\n ".join([line[:first], *(line[i : i + others] for i in rest)]) + b"\r\n"
+
+
+@pytest.mark.parametrize("size", [1000, 30_000, 30_001, 30_002, 200_000])
+@pytest.mark.parametrize("chunk", [100, 1000, 64 * 1024, 10**6])
+def test_base64_folded_by_a_mail_server(size: int, chunk: int) -> None:
+    content = random.Random(size).randbytes(size)
+    data = folded(base64.b64encode(content), 998, 997)
+    chunks = [data[i : i + chunk] for i in range(0, len(data), chunk)]
+    assert decode_transfer(chunks, "base64", size) == (content, False)
+
+
+def test_base64_with_any_line_breaks() -> None:
+    for seed in range(3000):
+        rng = random.Random(seed)
+        content = rng.randbytes(rng.randrange(300))
+        encoded = base64.b64encode(content)
+        longest = rng.choice([1, 2, 5, 80, 1000])
+        data = b""
+        while encoded:
+            length = rng.randint(1, longest)
+            data += encoded[:length] + rng.choice(
+                [b"\r\n", b"\n", b"\r\n\r\n", b" ", b"\t", b"\r\n ", b" \r\n"]
+            )
+            encoded = encoded[length:]
+        if rng.random() < 0.2:
+            data = data.rstrip()
+        size = rng.choice([1, 3, 50, 5000])
+        chunks = [data[i : i + size] for i in range(0, len(data), size)]
+        assert base64.b64decode(data) == content
+        assert decode_transfer(chunks, "base64", 300) == (content, False), seed
+
+
 def test_unknown_transfer_encoding_is_damage() -> None:
     assert decode_transfer([b"begin 644 a"], "x-uuencode", 100) == (b"begin 644 a", True)
     for encoding in ("", "7bit", "8bit", "binary"):
         assert decode_transfer([b"a"], encoding, 100) == (b"a", False)
+
+
+def test_long_sender_domain_is_cheap() -> None:
+    start = time.process_time()
+    assert parse_sender(["a@" + "ü" * 200_000 + ".example"])[1]
+    assert time.process_time() - start < 1

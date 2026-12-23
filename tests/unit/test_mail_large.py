@@ -1,5 +1,7 @@
 import asyncio
+import contextvars
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -99,3 +101,24 @@ def test_waiting_ends(monkeypatch: pytest.MonkeyPatch) -> None:
     asyncio.run(scenario())
     monkeypatch.setattr(large, "WAIT", 0.2)
     assert is_free()
+
+
+def test_waiting_requests_do_not_stall_the_holder(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(large, "WAIT", 60)
+
+    def in_thread() -> None:
+        with large.exclusive_in_thread(BIG):
+            pass
+
+    async def scenario() -> None:
+        # The default pool with room for a single thread.
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        outside = contextvars.copy_context()  # does not hold the place
+        async with large.exclusive(None):
+            loop = asyncio.get_running_loop()
+            waiting = loop.run_in_executor(None, outside.run, in_thread)
+            await asyncio.wait_for(asyncio.to_thread(in_thread), 5)
+            with pytest.raises(TemporaryFailure):
+                await waiting
+
+    asyncio.run(scenario())

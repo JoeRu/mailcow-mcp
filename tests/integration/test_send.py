@@ -1,6 +1,7 @@
 """Organising and sending mail with the test mailcow. Start with tests/integration/run.sh."""
 
 import asyncio
+import base64
 import re
 import secrets
 import time
@@ -224,6 +225,35 @@ def test_large_attachment_is_forwarded(
         received = wait_for(box, subject) if box is bob else find(box, subject, name)[0]
         (file,) = box.original(received.id, attachments=True).attachments
         assert file.data == content
+
+
+def test_attachment_in_one_long_line(
+    settings: Settings, credentials: dict[str, str], bob: ImapSession, subject: str
+) -> None:
+    """Postfix folds lines of more than 998 characters, anywhere."""
+    content = secrets.token_bytes(30_000)
+    token = subject.split()[0]
+    message = (
+        f"From: <{ALICE}>\r\nTo: <{BOB}>\r\nSubject: {token}\r\nMIME-Version: 1.0\r\n"
+        'Content-Type: multipart/mixed; boundary="=_x"\r\n\r\n'
+        "--=_x\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        f"{base64.b64encode(b'0123456789' * 500).decode()}\r\n"
+        "--=_x\r\nContent-Type: application/octet-stream\r\n"
+        'Content-Disposition: attachment; filename="a.bin"\r\n'
+        "Content-Transfer-Encoding: base64\r\n\r\n"
+        f"{base64.b64encode(content).decode()}\r\n--=_x--\r\n"
+    ).encode()
+    assert (
+        asyncio.run(send(settings, ALICE, credentials["ALICE_NARROW"], message, (BOB,)))
+        is SendResult.SENT
+    )
+    received = wait_for(bob, subject)
+    text = bob.message(received.id)
+    assert text.body == "0123456789" * 500 and not text.partial
+    (info,) = text.attachments
+    assert info.encoded_size > 40_000 + 100  # it was folded
+    attachment = bob.attachment(received.id, info.part)
+    assert attachment.data == content and not attachment.damaged
 
 
 def test_full_mailbox_and_rate_limit(

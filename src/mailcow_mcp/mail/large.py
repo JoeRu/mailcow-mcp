@@ -34,11 +34,15 @@ def _is_free_to_go(size: int | None) -> bool:
 
 @contextmanager
 def exclusive_in_thread(size: int | None) -> Iterator[None]:
-    """Like exclusive(), for worker threads. It blocks the thread while it waits."""
+    """Like exclusive(), for worker threads, but fail at once instead of waiting.
+
+    Waiting here could use up all threads of the pool, and the request that has the place
+    could not go on. So wait with exclusive() around the whole operation.
+    """
     if _is_free_to_go(size):
         yield
         return
-    if not _lock.acquire(timeout=WAIT):
+    if not _lock.acquire(blocking=False):
         raise _busy()
     token = _held.set(True)
     try:
@@ -52,9 +56,9 @@ def exclusive_in_thread(size: int | None) -> Iterator[None]:
 async def exclusive(size: int | None) -> AsyncIterator[None]:
     """Wait until no other large message is in work. None: it may become large.
 
-    original(), build() and send() do this themselves. To keep the place from the first to
-    the last of them, use it around all: inside, also in threads started with
-    asyncio.to_thread() or anyio, they do not wait again.
+    Use it around a whole forward: original(), build(), send() and append(). Inside, also in
+    threads started with asyncio.to_thread() or anyio, the place is kept. Without it, large
+    messages in original() and build() fail at once if the place is taken; send() waits.
     """
     if _is_free_to_go(size):
         yield

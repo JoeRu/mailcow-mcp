@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from encodings.aliases import aliases
-from itertools import islice
+from ipaddress import IPv4Address, IPv6Address
+from itertools import chain, islice
 from typing import Any
 from urllib.parse import unquote_to_bytes
 
@@ -155,118 +156,81 @@ class _Damaged(Exception):
     """The rest of the data cannot be decoded."""
 
 
-class _Base64Lines:
-    """Decodes whole lines of base64.
+def _base64_text(chunks: Iterable[bytes]) -> Iterator[tuple[bytes, bool]]:
+    """Return base64 text without whitespace, and whether something else follows it.
 
-    Text that somebody added below the data, for example a footer, often consists of
-    base64 characters, too. So after a line that may have been the last one (it has
-    padding or is shorter than the one before), a line must consist of complete groups.
-    If it does not, nothing of it is used.
+    Of a line with other characters, nothing is used: it is text that somebody added.
     """
-
-    def __init__(self) -> None:
-        self.rest = b""  # an incomplete group
-        self.length = 0  # of the line before
-        self.maybe_over = False
-        self.blocks = 0  # that ended with padding
-
-    def _take(self, data: bytes) -> bytes:
-        data = self.rest + data
-        usable = len(data) // 4 * 4
-        self.rest = data[usable:]
-        return binascii.a2b_base64(data[:usable])
-
-    def end(self) -> Iterator[bytes]:
-        """Decode the last group, whose padding may be missing."""
-        rest, self.rest = self.rest, b""
-        if len(rest) == 1:
-            raise _Damaged
-        data = binascii.a2b_base64(rest + b"=" * (-len(rest) % 4))
-        yield data
-        if binascii.b2a_base64(data).rstrip(b"=\n") != rest:  # unused bits are not zero
-            raise _Damaged
-
-    def lines(self, lines: list[bytes], open_end: bool = False) -> Iterator[bytes]:
-        """Decode lines. With open_end, the last one continues in the next call."""
-        lines = [line for line in map(bytes.strip, lines) if line]
-        same = b"".join(lines)
-        if (
-            not self.maybe_over
-            and not open_end
-            and set(map(len, lines)) == {self.length}
-            and not same.translate(None, _BASE64)
-            and b"=" not in same
-        ):  # the usual case, much faster
-            yield self._take(same)
+    buffer = b""
+    for chunk in chain(chunks, [b"\n"]):
+        buffer += chunk
+        end = buffer.rfind(b"\n") + 1
+        if not end:
+            if len(buffer) <= _MAX_BASE64_LINE:
+                continue
+            end = len(buffer)
+        text, buffer = buffer[:end], buffer[end:]
+        clean = text.translate(None, b" \t\r\n\v\f")
+        if clean.translate(None, _BASE64):
+            other = re.search(rb"[^A-Za-z0-9+/=\s]", text)
+            assert other
+            text = text[: text.rfind(b"\n", 0, other.start()) + 1]
+            yield text.translate(None, b" \t\r\n\v\f"), True
             return
-        run: list[bytes] = []  # lines without padding, decoded together
-        try:
-            for line in lines:
-                if line.translate(None, _BASE64):
-                    raise _Damaged
-                if self.maybe_over:
-                    if self.rest:
-                        yield from self.end()
-                        raise _Damaged
-                    if b"=" in line:
-                        yield self._take(b"".join(run))
-                        run.clear()
-                        yield self._blocks(line)
-                    elif len(line) % 4:
-                        raise _Damaged
-                    else:
-                        run.append(line)
-                    continue
-                data, padding, after = line.partition(b"=")
-                run.append(data)
-                if padding:
-                    yield self._take(b"".join(run))
-                    run.clear()
-                    yield from self.end()
-                    self.blocks = 1
-                    self.maybe_over = True
-                    if after := after.lstrip(b"="):
-                        yield self._blocks(after)
-                elif not open_end:
-                    self.maybe_over = len(line) < self.length
-                    self.length = len(line)
-                    if self.maybe_over:
-                        yield self._take(b"".join(run))
-                        run.clear()
-        except _Damaged:
-            yield self._take(b"".join(run))
-            raise
-        yield self._take(b"".join(run))
+        yield clean, False
 
-    def _blocks(self, line: bytes) -> bytes:
-        """Decode a line of complete groups with padding."""
-        if not line.strip(b"="):  # the rest of the padding, on a line of its own
-            return b""
-        result = []
-        for match in re.finditer(rb"([^=]*)(=*)", line):
-            if len(match[0]) % 4 or len(match[2]) > 2:
-                raise _Damaged
-            self.blocks += bool(match[2])
-            if self.blocks > _MAX_BASE64_BLOCKS:
-                raise _Damaged
-            result.append(binascii.a2b_base64(match[0]))
-        return b"".join(result)
+
+def _base64_block(body: bytes, padding: bytes, first: bool) -> tuple[bytes, bool]:
+    """Decode one block with its padding. Return the data and whether it is damaged."""
+    if not first:
+        if len(body + padding) % 4 or len(padding) > 2:
+            return b"", True
+        return binascii.a2b_base64(body + padding), False
+    # Here the padding may be missing or wrong.
+    usable = len(body) // 4 * 4
+    rest = body[usable:]
+    if len(rest) == 1:
+        return binascii.a2b_base64(body[:usable]), True
+    data = binascii.a2b_base64(body + b"=" * (-len(body) % 4))
+    # If the unused bits of the last group are not zero, something is missing.
+    return data, binascii.b2a_base64(data[usable // 4 * 3 :]).rstrip(b"=\n") != rest
 
 
 def _base64(chunks: Iterable[bytes]) -> Iterator[bytes]:
-    """Decode base64, also several padded blocks in a row."""
-    decoder = _Base64Lines()
-    buffer = b""
-    for chunk in chunks:
-        *lines, buffer = (buffer + chunk).split(b"\n")
-        yield from decoder.lines(lines)
-        if len(buffer) > _MAX_BASE64_LINE:
-            usable = len(buffer) // 4 * 4
-            yield from decoder.lines([buffer[:usable]], open_end=True)
-            buffer = buffer[usable:]
-    yield from decoder.lines([buffer])
-    if decoder.rest:
-        yield from decoder.end()
+    """Decode base64, also several padded blocks in a row, wherever the lines break.
+
+    Mail servers fold long lines anywhere, so line breaks and spaces mean nothing. That has
+    a limit: a footer of letters and digits only, below data without padding, looks like
+    more data. It is decoded, too, and is damage only if the end does not fit. After
+    padding, text is data only if it consists of complete groups.
+    """
+    rest = b""  # text that is not decoded yet
+    blocks = 0  # that ended with padding
+    broken = False
+    for text, followed in _base64_text(chunks):
+        broken = followed
+        rest += text
+        parts: list[bytes] = []
+        if b"=" in rest:  # re.split() is slow
+            *parts, rest = re.split(b"(=+)", rest, maxsplit=_MAX_BASE64_BLOCKS + 1)
+        if parts and not rest:  # the padding may continue
+            rest = parts.pop(-2) + parts.pop()[:3]
+        for body, padding in zip(parts[::2], parts[1::2], strict=True):
+            data, damaged = _base64_block(body, padding, blocks == 0)
+            yield data
+            blocks += 1
+            if damaged or blocks > _MAX_BASE64_BLOCKS:
+                raise _Damaged
+        # Something long after padding is no footer, so it need not wait for its end.
+        if b"=" not in rest and (blocks == 0 or len(rest) > _MAX_BASE64_LINE):
+            usable = len(rest) // 4 * 4
+            yield binascii.a2b_base64(rest[:usable])
+            rest = rest[usable:]
+    body = rest.rstrip(b"=")
+    data, damaged = _base64_block(body, rest[len(body) :], blocks == 0)
+    yield data
+    if damaged or broken:
+        raise _Damaged
 
 
 def _quoted_printable(chunks: Iterable[bytes]) -> Iterator[bytes]:
@@ -448,10 +412,21 @@ def parse_addresses(values: Iterable[str], limit: int) -> tuple[tuple[Address, .
     return tuple(result), False
 
 
+# Unicode property Default_Ignorable_Code_Point: programs show nothing for these. Some are
+# letters or marks by category. Taken from Unicode 16, which will hardly add to it.
+_IGNORABLE = re.compile(
+    r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
+    r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3"
+    r"\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+)
+
+
 def ascii_domain(domain: str) -> str | None:
     """Return a domain in punycode, or None if that is not possible without doubt."""
     if domain.isascii():
         return domain
+    if _IGNORABLE.search(domain):
+        return None
     domain = unicodedata.normalize("NFC", domain)
     try:
         result = domain.encode("idna")
@@ -476,8 +451,10 @@ _Q_ESCAPES = {ord(char): f"={ord(char):02X}" for char in ",:;@"}
 
 def _is_visible(text: str) -> bool:
     """Whether text looks like what it is: cleaning does not change it."""
-    return _clean_line(text) == text and not any(
-        unicodedata.category(char).startswith("C") for char in text
+    return (
+        _clean_line(text) == text
+        and not _IGNORABLE.search(text)
+        and not any(unicodedata.category(char).startswith("C") for char in text)
     )
 
 
@@ -518,6 +495,10 @@ def _lower_ascii(text: str) -> str:
     return re.sub("[A-Z]+", lambda match: match[0].lower(), text)
 
 
+def _fits_dns(domain: str) -> bool:
+    return len(domain) <= 253 and max(map(len, domain.split("."))) <= 63
+
+
 def _is_clear(value: str, sender: Address) -> bool:
     """Whether a From header is one complete mailbox with an address that looks right."""
     plain = _plain(value)
@@ -534,10 +515,23 @@ def _is_clear(value: str, sender: Address) -> bool:
             return False
     elif sender.email != address:
         return False
+    if len(sender.email.rpartition("@")[0].encode()) > 64:
+        return False
     if domain.startswith("["):
+        literal = domain[1:-1]
+        try:
+            if literal.startswith("IPv6:"):
+                IPv6Address(literal.removeprefix("IPv6:"))
+            else:
+                IPv4Address(literal)
+        except ValueError:
+            return False
         return True
+    # Before the conversion, which takes quadratic time.
+    if not _fits_dns(domain):
+        return False
     ascii_form = ascii_domain(domain)
-    return ascii_form is not None and _DOMAIN.fullmatch(ascii_form) is not None
+    return bool(ascii_form and _fits_dns(ascii_form) and _DOMAIN.fullmatch(ascii_form))
 
 
 def parse_sender(values: Sequence[str]) -> tuple[Address | None, bool]:

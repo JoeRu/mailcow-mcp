@@ -833,6 +833,22 @@ def test_body_continues_exactly_at_the_offset(server: Server, session: ImapSessi
             session.message(MID, bad)
 
 
+def test_folded_base64_is_complete(server: Server, session: ImapSession) -> None:
+    def fold(content: bytes) -> bytes:
+        line = base64.b64encode(content)
+        return b"\r\n ".join([line[:998], *(line[i : i + 997] for i in range(998, len(line), 997))])
+
+    content = bytes(range(250)) * 4  # 1000 bytes, the limit
+    serve_attachment(server, "base64", fold(content))
+    assert session.attachment(MID, "2").data == content
+    assert not session.attachment(MID, "2").damaged
+    text = "0123456789" * 400
+    data = fold(text.encode())
+    serve_message(server, TEXT.replace(b"8bit", b"base64") % len(data), {b"1": data})
+    message = session.message(MID)
+    assert message.body == text and not message.partial
+
+
 def test_damaged_base64_is_marked(server: Server, session: ImapSession) -> None:
     data = b"QUFB\r\nQQ==\r\nThis is a footer\r\n"
     serve_attachment(server, "base64", data)
@@ -1298,6 +1314,23 @@ def test_broken_new_ids_prove_nothing(
     server.on(b"UID MOVE", move)
     (result,) = organiser.move([MID], "Archive")
     assert result.success is None and result.new_id is None
+
+
+@pytest.mark.parametrize("uidplus", [True, False])
+def test_one_unreadable_answer_leaves_the_others_unknown(
+    server: Server, settings: Settings, store: Store, uidplus: bool
+) -> None:
+    store.announce(b"MOVE UIDPLUS" if uidplus else b"MOVE")
+    organiser = ImapSession.login(settings, MAILBOX, PASSWORD)
+
+    def move(command: bytes) -> bytes:
+        store.move(command)
+        return b"* OK [COPYUID 99 5 1] x\r\n* OK [COPYUID 99 6:7 x] x\r\n"
+
+    server.on(b"UID MOVE", move)
+    results = organiser.move(ids("INBOX", 5, 6, 7), "Archive")
+    assert outcome(results) == [True, None, None]
+    organiser.close()
 
 
 def test_refused_move(organiser: ImapSession, store: Store, server: Server) -> None:

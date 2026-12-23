@@ -322,7 +322,7 @@ def build(out: Outgoing, original: Original | None, now: datetime, settings: Set
 
     `original` is the message named by out.in_reply_to or out.forward. The recipients are
     not required here, so that a draft can do without; see envelope_recipients(). Call it
-    in a worker thread: it can take seconds, and a large message may have to wait.
+    in a worker thread: it can take seconds. See large.exclusive() for large messages.
     """
     if out.in_reply_to and out.forward:
         raise InvalidInput("A message can be a reply or a forward, not both.")

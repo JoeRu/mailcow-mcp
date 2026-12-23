@@ -490,7 +490,7 @@ dev = [
 requires-dist = [
     { name = "aiosmtplib", specifier = ">=5.1,<6" },
     { name = "cryptography" },
-    { name = "imapclient", specifier = ">=4.3,<5" },
+    { name = "imapclient", specifier = ">=4.3,<4.4" },
     { name = "mcp", specifier = ">=2.4,<3" },
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "selectolax", specifier = ">=1.0,<2" },
