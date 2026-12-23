@@ -1,0 +1,251 @@
+import sqlite3
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from oauth_server import (
+    CALLBACK,
+    CLIENT_URL,
+    MAILBOX,
+    PASSWORD,
+    SERVER_SECRET,
+    URL,
+    OAuthServer,
+    events,
+    query,
+)
+
+from mailcow_mcp.config import Permission
+from mailcow_mcp.oauth.errors import Rejected
+from mailcow_mcp.oauth.provider import InvalidToken, PendingView, SignInExpired
+from mailcow_mcp.vault import token_hash, unseal, unwrap_key
+
+
+@pytest.fixture
+def server(tmp_path: Path) -> Iterator[OAuthServer]:
+    server = OAuthServer(tmp_path)
+    with server.http:
+        yield server
+    server.store.close()
+
+
+def test_page_sees_who_asks(server: OAuthServer) -> None:
+    pending, _ = server.start()
+    assert server.call(server.provider.pending, pending) == PendingView(
+        client_name="Example",
+        client_id_host="app.example.com",
+        redirect_host="app.example.com",
+        expires_at=server.clock.now + 600,
+    )
+
+
+def test_registered_clients_have_no_client_id_host(server: OAuthServer) -> None:
+    uri = "http://[::1]:4000/cb"
+    client_id = server.register(redirect_uris=[uri], client_name=None).json()["client_id"]
+    pending, _ = server.start(client_id=client_id, redirect_uri=uri)
+    view = server.call(server.provider.pending, pending)
+    assert view is not None
+    assert (view.client_name, view.client_id_host, view.redirect_host) == (None, None, "[::1]")
+
+
+def test_pending_signin_ends_after_ten_minutes(server: OAuthServer) -> None:
+    pending, _ = server.start()
+    server.clock.now += 599
+    assert server.call(server.provider.pending, pending)
+    server.clock.now += 1
+    assert server.call(server.provider.pending, pending) is None
+    with pytest.raises(SignInExpired):
+        server.call(server.provider.finish_signin, pending, MAILBOX, PASSWORD, Permission.READ)
+    pending, _ = server.start()
+    server.clock.now += 600
+    with pytest.raises(SignInExpired):
+        server.call(server.provider.cancel_signin, pending)
+
+
+def test_signin_finishes_only_once(server: OAuthServer) -> None:
+    pending, _ = server.start()
+    arguments = (pending, MAILBOX, PASSWORD, Permission.READ)
+    url = server.call(server.provider.finish_signin, *arguments)
+    assert url.startswith(f"{CALLBACK}?")
+    assert query(url) == {"code": query(url)["code"], "state": "st&te=ü", "iss": URL}
+    for _ in range(2):
+        with pytest.raises(SignInExpired):
+            server.call(server.provider.finish_signin, *arguments)
+    assert server.call(server.provider.pending, pending) is None
+
+
+def test_cancelled_signin_reports_access_denied(server: OAuthServer) -> None:
+    pending, _ = server.start(state=None)
+    url = server.call(server.provider.cancel_signin, pending)
+    assert url.startswith(f"{CALLBACK}?")
+    assert query(url) == {
+        "error": "access_denied",
+        "error_description": "The user refused access",
+        "iss": URL,
+    }
+    assert server.call(server.provider.pending, pending) is None
+
+
+def test_permission_above_the_maximum_is_a_programming_error(tmp_path: Path) -> None:
+    server = OAuthServer(tmp_path, max_permission=Permission.ORGANISE)
+    with server.http:
+        pending, _ = server.start()
+        with pytest.raises(ValueError):
+            server.call(server.provider.finish_signin, pending, MAILBOX, PASSWORD, Permission.SEND)
+        assert server.call(server.provider.pending, pending)
+
+
+def test_verified_token_describes_the_grant(server: OAuthServer) -> None:
+    tokens = server.tokens(Permission.ORGANISE)
+    access = server.call(server.provider.verify_token, tokens["access_token"])
+    assert access is not None
+    assert access.token == tokens["access_token"]
+    assert access.client_id == CLIENT_URL
+    assert access.scopes == ["mail:read", "mail:organise"]
+    assert access.expires_at == server.clock.now + 3600
+    assert access.resource == URL
+    assert access.subject == MAILBOX
+
+
+def test_access_token_ends_after_one_hour(server: OAuthServer) -> None:
+    tokens = server.tokens()
+    server.clock.now += 3599
+    assert server.alive(tokens)
+    server.clock.now += 1
+    assert not server.alive(tokens)
+    with pytest.raises(InvalidToken):
+        server.provider.credentials(tokens["access_token"])
+
+
+@pytest.mark.parametrize("token", ["", "unknown", "\ud800", "\x00", "ü"])
+def test_unknown_tokens_are_invalid(token: str, server: OAuthServer) -> None:
+    assert server.call(server.provider.verify_token, token) is None
+    with pytest.raises(InvalidToken):
+        server.provider.credentials(token)
+
+
+def test_only_access_tokens_give_access(server: OAuthServer) -> None:
+    code, _ = server.sign_in()
+    for token in (code, server.tokens()["refresh_token"]):
+        assert server.call(server.provider.verify_token, token) is None
+        with pytest.raises(InvalidToken):
+            server.provider.credentials(token)
+
+
+def test_token_for_another_resource_is_refused(server: OAuthServer) -> None:
+    tokens = server.tokens()
+    moved = replace(server.settings, public_url="https://other.example.org/mcp")
+    provider = server.make_provider(moved)
+    assert server.call(provider.verify_token, tokens["access_token"]) is None
+    with pytest.raises(InvalidToken):
+        provider.credentials(tokens["access_token"])
+    with pytest.raises(Rejected, match="refresh_unknown"):
+        server.call(provider.refresh, CLIENT_URL, tokens["refresh_token"])
+    assert server.alive(tokens)
+
+
+def test_lower_maximum_applies_to_existing_tokens(server: OAuthServer) -> None:
+    tokens = server.tokens(Permission.SEND)
+    provider = server.make_provider(replace(server.settings, max_permission=Permission.READ))
+    access = server.call(provider.verify_token, tokens["access_token"])
+    assert access is not None and access.scopes == ["mail:read"]
+    refreshed = server.call(provider.refresh, CLIENT_URL, tokens["refresh_token"])
+    assert refreshed["scope"] == "mail:read"
+    # The grant itself is unchanged.
+    access = server.call(server.provider.verify_token, str(refreshed["access_token"]))
+    assert access is not None and access.scopes == list(Permission.SEND.scopes)
+
+
+def test_token_without_any_permission_is_invalid(server: OAuthServer) -> None:
+    tokens = server.tokens()
+    with sqlite3.connect(server.path) as db:
+        db.execute("UPDATE connections SET scopes = 'mail:send'")
+    db.close()
+    assert not server.alive(tokens)
+    answer = server.refresh(tokens["refresh_token"])
+    assert answer.json()["error"] == "invalid_grant"
+
+
+def test_credentials_open_only_with_a_live_token(server: OAuthServer) -> None:
+    tokens = server.tokens()
+    credentials = server.provider.credentials(tokens["access_token"])
+    assert (credentials.mailbox, credentials.password) == (MAILBOX, PASSWORD)
+    assert PASSWORD not in repr(credentials)
+
+    row = server.store.get_secret(token_hash(tokens["access_token"]), "access")
+    connection = server.store.get_connection(credentials.connection_id)
+    assert row and connection
+    key = unwrap_key(row.wrapped_key, tokens["access_token"], SERVER_SECRET, "access")
+    context = f"password|{credentials.connection_id}|{MAILBOX}"
+    assert unseal(key, connection.sealed_password, context) == PASSWORD.encode()
+
+
+def test_new_server_secret_ends_all_tokens(server: OAuthServer) -> None:
+    tokens = server.tokens()
+    code, verifier = server.sign_in()
+    provider = server.make_provider(server.settings, b"t" * 32)
+    assert server.call(provider.verify_token, tokens["access_token"]) is None
+    with pytest.raises(InvalidToken):
+        provider.credentials(tokens["access_token"])
+    with pytest.raises(Rejected, match="refresh_unknown"):
+        server.call(provider.refresh, CLIENT_URL, tokens["refresh_token"])
+    with pytest.raises(Rejected, match="code_unknown"):
+        server.call(provider.exchange_code, CLIENT_URL, code, verifier, CALLBACK)
+
+
+def test_dropped_connection_ends_its_tokens(
+    server: OAuthServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tokens, other = server.tokens(), server.tokens()
+    connection_id = server.provider.credentials(tokens["access_token"]).connection_id
+    capsys.readouterr()
+    server.provider.drop_connection(connection_id)
+    server.provider.drop_connection(connection_id)
+    assert events(capsys) == [
+        {
+            "event": "connection_ended",
+            "connection": connection_id,
+            "reason": "credentials_rejected",
+        }
+    ]
+    assert not server.alive(tokens)
+    assert server.refresh(tokens["refresh_token"]).status_code == 400
+    assert server.alive(other)
+
+
+def test_failed_storage_is_not_an_invalid_token(
+    server: OAuthServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokens = server.tokens()
+
+    def fail(*args: object) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(server.store, "get_secret", fail)
+    with pytest.raises(Rejected, match="storage_unavailable"):
+        server.call(server.provider.verify_token, tokens["access_token"])
+
+
+def test_nothing_secret_is_stored_or_logged(
+    server: OAuthServer, capfd: pytest.CaptureFixture[str]
+) -> None:
+    code, verifier = server.sign_in()
+    first = server.redeem(code, verifier).json()
+    second = server.refresh(first["refresh_token"]).json()
+    pending, _ = server.start()
+    server.refresh("wrong-token-value")
+    server.http.post("/mcp/revoke", data={"client_id": CLIENT_URL, "token": code})
+    files = b"".join(path.read_bytes() for path in server.path.parent.glob("mailcow-mcp.db*"))
+    logged = "".join(capfd.readouterr())
+    for secret in (
+        PASSWORD,
+        code,
+        verifier,
+        "wrong-token-value",
+        *(tokens[name] for tokens in (first, second) for name in ("access_token", "refresh_token")),
+    ):
+        assert secret.encode() not in files
+        assert secret not in logged
+    assert pending not in logged
+    assert MAILBOX not in logged

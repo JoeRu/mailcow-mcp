@@ -1,0 +1,494 @@
+import asyncio
+import json
+import socket
+import ssl
+import threading
+from asyncio import StreamReader, StreamWriter
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from conftest import HOSTNAME
+
+from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, tls_connector
+from mailcow_mcp.oauth.clients import Client
+from mailcow_mcp.oauth.errors import Rejected
+
+URL = f"https://{HOSTNAME}/oauth/client.json"
+PUBLIC = "93.184.216.34"
+PUBLIC_V6 = "2606:2800:220:1:248:1893:25c8:1946"
+
+Answer = Callable[[ssl.SSLSocket], None]
+
+
+def document(**changes: object) -> bytes:
+    values: dict[str, object] = {
+        "client_id": URL,
+        "client_name": "Example",
+        "redirect_uris": ["https://app.example.com/cb"],
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+    }
+    values.update(changes)
+    return json.dumps({k: v for k, v in values.items() if v is not ...}).encode()
+
+
+def response(
+    body: bytes, status: str = "200 OK", content_type: str = "application/json", headers: str = ""
+) -> bytes:
+    head = f"HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{headers}"
+    return f"{head}Content-Length: {len(body)}\r\n\r\n".encode() + body
+
+
+class WebServer:
+    """HTTPS server on 127.0.0.1 with a certificate for mail.example.org."""
+
+    def __init__(self, certificate: Path) -> None:
+        self.answer: bytes | Answer = response(document())
+        self.requests: list[bytes] = []
+        self.names: list[str | None] = []
+        self.closing = threading.Event()
+        self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._context.load_cert_chain(certificate)
+        self._context.sni_callback = lambda _socket, name, _context: self.names.append(name)
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port: int = self._listener.getsockname()[1]
+        self._threads = ThreadPoolExecutor()
+        self._threads.submit(self._accept)
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                raw, _ = self._listener.accept()
+            except OSError:
+                return
+            self._threads.submit(self._serve, raw)
+
+    def _serve(self, raw: socket.socket) -> None:
+        raw.settimeout(10)
+        try:
+            with self._context.wrap_socket(raw, server_side=True) as connection:
+                request = b""
+                while not request.endswith(b"\r\n\r\n"):
+                    request += connection.recv(4096)
+                self.requests.append(request)
+                if callable(self.answer):
+                    self.answer(connection)
+                else:
+                    connection.sendall(self.answer)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self.closing.set()
+        self._listener.shutdown(socket.SHUT_RDWR)
+        self._listener.close()
+        self._threads.shutdown()
+
+
+@pytest.fixture
+def web(certificate: Path) -> Iterator[WebServer]:
+    server = WebServer(certificate)
+    yield server
+    server.close()
+
+
+class Network:
+    """A resolver with fixed answers, and a connector that always reaches the test server."""
+
+    def __init__(self, web: WebServer, certificate: Path) -> None:
+        self.answers: list[list[str]] = [[PUBLIC]]
+        self.lookups: list[str] = []
+        self.connections: list[str] = []
+        self.unreachable: set[str] = set()
+        context = ssl.create_default_context(cafile=str(certificate))
+        self._connect = tls_connector(context, web.port)
+
+    def resolve(self, host: str) -> list[str]:
+        self.lookups.append(host)
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+    async def connect(self, address: str, host: str) -> tuple[StreamReader, StreamWriter]:
+        self.connections.append(address)
+        if address in self.unreachable:
+            raise ConnectionRefusedError
+        return await self._connect("127.0.0.1", host)
+
+    def fetch(self, url: str = URL, seconds: float = 5) -> tuple[Client, int]:
+        fetcher = MetadataFetcher(self.resolve, self.connect, seconds)
+        return asyncio.run(fetcher.fetch(url))
+
+    def refuse(self, url: str = URL, seconds: float = 5) -> str:
+        with pytest.raises(Rejected) as caught:
+            self.fetch(url, seconds)
+        assert caught.value.error == "invalid_client"
+        return caught.value.reason
+
+
+@pytest.fixture
+def network(web: WebServer, certificate: Path) -> Network:
+    return Network(web, certificate)
+
+
+def test_fetches_a_document(web: WebServer, network: Network) -> None:
+    client, lifetime = network.fetch()
+    assert client == Client(URL, "Example", ("https://app.example.com/cb",))
+    assert lifetime == 24 * 3600
+    assert network.lookups == [HOSTNAME]
+    assert network.connections == [PUBLIC]
+
+
+def test_sends_the_original_name_and_nothing_about_this_server(
+    web: WebServer, network: Network, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("http_proxy", "https_proxy", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    web.answer = response(document(client_id=URL + "?v=1"))
+    network.fetch(URL + "?v=1")
+    assert web.names == [HOSTNAME]
+    assert web.requests == [
+        b"GET /oauth/client.json?v=1 HTTP/1.1\r\n"
+        b"Host: mail.example.org\r\n"
+        b"Accept: application/json\r\n"
+        b"Accept-Encoding: identity\r\n"
+        b"User-Agent: oauth-client-metadata-fetcher\r\n"
+        b"Connection: close\r\n\r\n"
+    ]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://mail.example.org/client.json",
+        "HTTPS://mail.example.org/client.json",
+        "https://mail.example.org:8443/client.json",
+        "https://93.184.216.34/client.json",
+        "https://[2606:2800:220:1:248:1893:25c8:1946]/client.json",
+        "https://2130706433/client.json",
+        "https://0x7f.0.0.1/client.json",
+        "https://user:pass@mail.example.org/client.json",
+        "https://user@mail.example.org/client.json",
+        "https://mail.example.org/client.json#fragment",
+        "https://mail.example.org/client.json#",
+        "https://localhost/client.json",
+        "https://dovecot/client.json",
+        "https://mail.example.org./client.json",
+        "https://MAIL.example.org/client.json",
+        "https://exämple.org/client.json",
+        "https://mail.example.org",
+        "https://mail.example.org/",
+        "https://mail.example.org?client.json",
+        "https://mail.example.org/a/../client.json",
+        "https://mail.example.org/a/./client.json",
+        "https://mail.example.org/a/%2e%2E/client.json",
+        "https://mail.example.org/a b",
+        "https://mail.example.org/a\r\nHost: evil.example",
+        "https://mail.example.org/a\n",
+        "https://mail.example.org\\@evil.example/a",
+        "https://mail.example.org/" + "a" * 2048,
+    ],
+)
+def test_refuses_other_client_urls_without_a_lookup(url: str, network: Network) -> None:
+    assert network.refuse(url) == "client_url_refused"
+    assert network.lookups == []
+
+
+def test_port_443_may_be_written(web: WebServer, network: Network) -> None:
+    url = f"https://{HOSTNAME}:443/client.json"
+    web.answer = response(document(client_id=url))
+    assert network.fetch(url)[0].id == url
+    assert client_url_host(url) == HOSTNAME
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "0.0.0.0",
+        "10.0.0.1",
+        "172.22.1.250",
+        "192.168.1.1",
+        "100.64.0.1",
+        "169.254.169.254",
+        "192.0.0.9",
+        "192.0.2.1",
+        "192.88.99.1",
+        "198.18.0.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "fd00::1",
+        "fd4d:6169:6c63:6f77::1",
+        "fe80::1",
+        "fe80::1%eth0",
+        "fec0::1",
+        "ff0e::1",
+        "2001:db8::1",
+        "::ffff:10.0.0.1",
+        "::ffff:127.0.0.1",
+        "::10.0.0.1",
+        "2002:0a00:0001::1",
+        "2002:5db8:d822::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b::93.184.216.34",
+        "64:ff9b:1::10.0.0.1",
+        "not an address",
+    ],
+)
+def test_refuses_addresses_that_are_not_public(address: str, network: Network) -> None:
+    for answer in ([address], [PUBLIC, address], [address, PUBLIC], [PUBLIC_V6, address]):
+        network.answers = [answer]
+        assert network.refuse() == "client_address_refused"
+    assert network.connections == []
+
+
+def test_mapped_public_address_is_used_as_ipv4(network: Network) -> None:
+    network.answers = [[f"::ffff:{PUBLIC}"]]
+    network.fetch()
+    assert network.connections == [PUBLIC]
+
+
+def test_connects_to_the_checked_address_even_if_dns_changes(network: Network) -> None:
+    network.answers = [[PUBLIC], ["127.0.0.1"]]
+    network.fetch()
+    assert network.lookups == [HOSTNAME]
+    assert network.connections == [PUBLIC]
+
+
+def test_prefers_ipv4_and_tries_the_next_address(network: Network) -> None:
+    network.answers = [[PUBLIC_V6, PUBLIC, PUBLIC]]
+    network.unreachable = {PUBLIC}
+    network.fetch()
+    assert network.connections == [PUBLIC, PUBLIC_V6]
+    network.unreachable = {PUBLIC, PUBLIC_V6}
+    assert network.refuse() == "client_unreachable"
+
+
+def test_a_name_without_address_is_unreachable(network: Network) -> None:
+    network.answers = [[]]
+    assert network.refuse() == "client_unreachable"
+
+    def fail(host: str) -> list[str]:
+        raise socket.gaierror
+
+    network.resolve = fail  # type: ignore[method-assign]
+    assert network.refuse() == "client_unreachable"
+
+
+def test_refuses_a_certificate_for_another_name(web: WebServer, network: Network) -> None:
+    assert network.refuse("https://other.example.org/client.json") == "client_unreachable"
+    assert web.requests == []
+
+
+@pytest.mark.parametrize("status", ["301 Moved", "302 Found", "307 Temporary", "308 Permanent"])
+def test_does_not_follow_redirects(status: str, web: WebServer, network: Network) -> None:
+    web.answer = response(document(), status, headers=f"Location: {URL}\r\n")
+    assert network.refuse() == "client_response_refused"
+    assert len(web.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        response(document(), "404 Not Found"),
+        response(document(), "201 Created"),
+        response(document(), "500 Error"),
+        response(document(), content_type="text/html"),
+        response(document(), headers="Content-Encoding: gzip\r\n"),
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{",
+        b"not HTTP\r\n\r\n",
+        b"",
+        b"HTTP/1.1 200 OK\r\nX: " + b"a" * 100_000,
+        b"HTTP/1.1 103 Early Hints\r\n\r\n" * 5000,
+    ],
+)
+def test_refuses_other_responses(answer: bytes, web: WebServer, network: Network) -> None:
+    web.answer = answer
+    assert network.refuse() == "client_response_refused"
+
+
+@pytest.mark.parametrize("content_type", ["application/json; charset=utf-8", "Application/x+JSON"])
+def test_accepts_json_types(content_type: str, web: WebServer, network: Network) -> None:
+    web.answer = response(document(), content_type=content_type)
+    network.fetch()
+
+
+def padded(size: int) -> bytes:
+    body = document()
+    return body + b" " * (size - len(body))
+
+
+def chunked(body: bytes) -> bytes:
+    chunks = [body[i : i + 1000] for i in range(0, len(body), 1000)]
+    data = b"".join(b"%x\r\n%s\r\n" % (len(chunk), chunk) for chunk in chunks)
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    return head + b"Transfer-Encoding: chunked\r\n\r\n" + data + b"0\r\n\r\n"
+
+
+@pytest.mark.parametrize("encode", [response, chunked])
+def test_reads_at_most_10_kb(
+    encode: Callable[[bytes], bytes], web: WebServer, network: Network
+) -> None:
+    web.answer = encode(padded(10 * 1024))
+    network.fetch()
+    web.answer = encode(padded(10 * 1024 + 1))
+    assert network.refuse() == "client_response_refused"
+
+
+def test_time_limit_covers_a_slow_body(web: WebServer, network: Network) -> None:
+    def drip(connection: ssl.SSLSocket) -> None:
+        connection.sendall(response(padded(5000))[:-5000])
+        while not web.closing.wait(0.01):
+            connection.sendall(b" ")
+
+    web.answer = drip
+    assert network.refuse(seconds=0.3) == "client_unreachable"
+
+
+def test_time_limit_covers_lookup_and_connection(network: Network) -> None:
+    release = threading.Event()
+
+    def hang(host: str) -> list[str]:
+        release.wait(10)
+        return [PUBLIC]
+
+    async def never(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    async def lookup() -> None:
+        fetcher = MetadataFetcher(hang, network.connect, 0.05)
+        try:
+            with pytest.raises(Rejected, match="client_unreachable"):
+                await fetcher.fetch(URL)
+        finally:
+            release.set()
+
+    asyncio.run(lookup())
+    assert network.connections == []
+    with pytest.raises(Rejected, match="client_unreachable"):
+        asyncio.run(MetadataFetcher(network.resolve, never, 0.05).fetch(URL))
+
+
+def test_default_time_limit_is_5_seconds() -> None:
+    assert MetadataFetcher().seconds == 5
+
+
+def test_hanging_lookups_never_use_more_than_four_threads(network: Network) -> None:
+    release = threading.Event()
+    running = 0
+    lock = threading.Lock()
+
+    def hang(host: str) -> list[str]:
+        nonlocal running
+        with lock:
+            running += 1
+        release.wait(10)
+        return [PUBLIC]
+
+    async def run() -> None:
+        fetcher = MetadataFetcher(hang, network.connect, 0.05)
+        try:
+            for _ in range(3):
+                results = await asyncio.gather(
+                    *(fetcher.fetch(URL) for _ in range(8)), return_exceptions=True
+                )
+                assert all(isinstance(result, Rejected) for result in results)
+            assert running == 4
+        finally:
+            release.set()
+
+    asyncio.run(run())
+
+
+def test_at_most_four_fetches_run_at_a_time(network: Network) -> None:
+    active = most = 0
+
+    async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
+        nonlocal active, most
+        active += 1
+        most = max(most, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        raise ConnectionRefusedError
+
+    async def run() -> None:
+        fetcher = MetadataFetcher(network.resolve, connect, 5)
+        await asyncio.gather(*(fetcher.fetch(URL) for _ in range(12)), return_exceptions=True)
+
+    asyncio.run(run())
+    assert most == 4
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"[]",
+        b"{",
+        b"\xff\xfe{}",
+        b"[" * 10_000,
+        document(client_id=URL + "/"),
+        document(client_id="https://MAIL.example.org/oauth/client.json"),
+        document(client_id=...),
+        document(client_name=...),
+        document(client_name="\u200b"),
+        document(redirect_uris=...),
+        document(redirect_uris=[]),
+        document(redirect_uris="https://app.example.com/cb"),
+        document(redirect_uris=["cursor://callback", 5, "http://example.com/"]),
+        document(token_endpoint_auth_method="client_secret_post"),
+        document(token_endpoint_auth_method="private_key_jwt"),
+        document(grant_types=["client_credentials"]),
+        document(response_types=["token"]),
+    ],
+)
+def test_refuses_invalid_documents(body: bytes, web: WebServer, network: Network) -> None:
+    web.answer = response(body)
+    assert network.refuse() == "client_document_invalid"
+
+
+def test_ignores_everything_that_is_not_needed(web: WebServer, network: Network) -> None:
+    web.answer = response(
+        document(
+            client_name="Ex\u202eample" + "x" * 200,
+            redirect_uris=["cursor://callback", "http://localhost/cb"],
+            token_endpoint_auth_method=...,
+            grant_types=...,
+            response_types=...,
+            logo_uri="http://169.254.169.254/logo",
+            jwks_uri="https://10.0.0.1/jwks",
+        )
+    )
+    client, _ = network.fetch()
+    assert client.name == ("Example" + "x" * 200)[:100]
+    assert client.redirect_uris == ("http://localhost/cb",)
+    assert len(web.requests) == 1
+    assert "10.0.0.1" not in client.to_json()
+
+
+@pytest.mark.parametrize(
+    ("header", "lifetime"),
+    [
+        ("", 86400),
+        ("Cache-Control: public\r\n", 86400),
+        ("Cache-Control: max-age=3600\r\n", 3600),
+        ('Cache-Control: public, Max-Age="3600"\r\n', 3600),
+        ("Cache-Control: max-age=31536000\r\n", 86400),
+        ("Cache-Control: max-age=" + "9" * 5000 + "\r\n", 86400),
+        ("Cache-Control: max-age=0\r\n", 300),
+        ("Cache-Control: no-store\r\n", 300),
+        ("Cache-Control: no-cache, max-age=3600\r\n", 300),
+        ("Cache-Control: public\r\nCache-Control: max-age=600\r\n", 600),
+    ],
+)
+def test_lifetime_follows_cache_control_within_limits(
+    header: str, lifetime: int, web: WebServer, network: Network
+) -> None:
+    web.answer = response(document(), headers=header)
+    assert network.fetch()[1] == lifetime

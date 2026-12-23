@@ -77,7 +77,7 @@ def _permission(env: Mapping[str, str], name: str) -> Permission:
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 
 
-def _is_hostname(host: str) -> bool:
+def is_hostname(host: str) -> bool:
     """Whether host is a lower-case ASCII DNS name in canonical form."""
     labels = host.split(".")
     if len(host) > 253 or len(labels) < 2 or labels[-1].isdigit():  # all digits: IPv4
@@ -100,7 +100,7 @@ def _hostname(value: str) -> str:
             "MAILCOW_HOSTNAME must be ASCII; write an international name in punycode (xn--)"
         )
     host = value.lower()
-    if not _is_hostname(host):
+    if not is_hostname(host):
         raise ConfigError("MAILCOW_HOSTNAME must be a fully qualified DNS name")
     return host
 
@@ -120,7 +120,7 @@ def _public_url(url: str) -> str:
     if not match:
         raise error
     host, port = match[1].lower(), int(match[2] or 443)
-    if port > 65535 or not _is_hostname(host):
+    if port > 65535 or not is_hostname(host):
         raise error
     return f"https://{host}/mcp" if port == 443 else f"https://{host}:{port}/mcp"
 

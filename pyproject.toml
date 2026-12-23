@@ -16,6 +16,7 @@ dependencies = [
     "pydantic>=2,<3",
     "starlette",
     "uvicorn",
+    "h11",
 ]
 
 [dependency-groups]

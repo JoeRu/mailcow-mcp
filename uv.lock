@@ -471,6 +471,7 @@ source = { editable = "." }
 dependencies = [
     { name = "aiosmtplib" },
     { name = "cryptography" },
+    { name = "h11" },
     { name = "imapclient" },
     { name = "mcp" },
     { name = "pydantic" },
@@ -490,6 +491,7 @@ dev = [
 requires-dist = [
     { name = "aiosmtplib", specifier = ">=5.1,<6" },
     { name = "cryptography" },
+    { name = "h11" },
     { name = "imapclient", specifier = ">=4.3,<4.4" },
     { name = "mcp", specifier = ">=2.4,<3" },
     { name = "pydantic", specifier = ">=2,<3" },

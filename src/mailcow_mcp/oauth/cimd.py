@@ -1,0 +1,258 @@
+"""Client ID metadata documents (spec 4.4).
+
+Anyone can make the server fetch a document, so the fetch must not reach anything that is
+not public, and must end soon. The name is looked up once, all its addresses are checked,
+and the connection goes to a checked address.
+"""
+
+import asyncio
+import re
+import socket
+import ssl
+from asyncio import StreamReader, StreamWriter
+from collections.abc import Awaitable, Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
+
+import h11
+
+from mailcow_mcp.config import is_hostname
+from mailcow_mcp.oauth.clients import (
+    URI_CHARS,
+    Client,
+    clean_name,
+    is_redirect_uri,
+    parse_json_object,
+    uses_codes,
+)
+from mailcow_mcp.oauth.errors import Rejected
+
+Resolver = Callable[[str], list[str]]
+"""Returns all addresses of a name. Runs in a worker thread."""
+Connector = Callable[[str, str], Awaitable[tuple[StreamReader, StreamWriter]]]
+"""Connects to an address, with TLS for a host name."""
+
+_MAX_URL = 2048
+_MAX_BODY = 10 * 1024
+_MAX_HEAD = 16 * 1024
+_MAX_FETCHES = 4
+_MIN_LIFETIME = 5 * 60
+_MAX_LIFETIME = 24 * 3600
+
+_CLIENT_URL = re.compile(rf"https://(?P<host>[a-z0-9.-]+)(?::443)?(?P<target>/{URI_CHARS}+)")
+_DOT_SEGMENT = re.compile(r"/(?:\.|%2[eE]){1,2}(?:/|$)")
+
+_GLOBAL_UNICAST = IPv6Network("2000::/3")
+# Not public, or leading to an IPv4 address inside, although is_global can be true.
+_REFUSED: tuple[IPv4Network | IPv6Network, ...] = (
+    IPv4Network("192.0.0.0/24"),  # protocol assignments
+    IPv4Network("192.88.99.0/24"),  # 6to4 relays
+    IPv6Network("2002::/16"),  # 6to4
+    IPv6Network("2001::/32"),  # Teredo
+)
+
+
+def is_client_url(client_id: str) -> bool:
+    """Whether client_id is meant as the URL of a document."""
+    return client_id.startswith("https://")
+
+
+def _split(url: str) -> tuple[str, str]:
+    """Return host and request target of a valid client ID. Raises Rejected."""
+    match = _CLIENT_URL.fullmatch(url) if len(url) <= _MAX_URL else None
+    if not match or not is_hostname(match["host"]):
+        raise Rejected("client_url_refused")
+    if _DOT_SEGMENT.search(match["target"].partition("?")[0]):
+        raise Rejected("client_url_refused")
+    return match["host"], match["target"]
+
+
+def client_url_host(url: str) -> str:
+    """Return the host of a valid client ID. Raises Rejected."""
+    return _split(url)[0]
+
+
+def _public_address(text: str) -> IPv4Address | IPv6Address | None:
+    """Return the address to connect to, or None if it is not public."""
+    try:
+        address = ip_address(text)
+    except ValueError:
+        return None
+    # IPv4-mapped and -compatible addresses count as the IPv4 address inside.
+    if isinstance(address, IPv6Address) and int(address) >> 32 in (0, 0xFFFF):
+        address = IPv4Address(int(address) & 0xFFFFFFFF)
+    if not address.is_global or address.is_multicast:
+        return None
+    if isinstance(address, IPv6Address) and address not in _GLOBAL_UNICAST:  # NAT64 and others
+        return None
+    if any(address in network for network in _REFUSED):
+        return None
+    return address
+
+
+def _check_addresses(found: Iterable[str]) -> list[str]:
+    """Return the addresses, IPv4 first. Raises Rejected unless all are public."""
+    addresses = set()
+    for text in found:
+        address = _public_address(text)
+        if address is None:
+            raise Rejected("client_address_refused")
+        addresses.add(address)
+    return [str(address) for address in sorted(addresses, key=lambda a: (a.version, int(a)))]
+
+
+def _resolve(host: str) -> list[str]:
+    found = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    return [str(address[0]) for *_, address in found]
+
+
+def tls_connector(context: ssl.SSLContext, port: int = 443) -> Connector:
+    """Return a connector that verifies certificates with context."""
+
+    async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
+        return await asyncio.open_connection(address, port, ssl=context, server_hostname=host)
+
+    return connect
+
+
+def _lifetime(cache_control: str) -> int:
+    """Return for how many seconds a document may be cached."""
+    directives = [directive.strip().lower() for directive in cache_control.split(",")]
+    if "no-store" in directives or "no-cache" in directives:
+        return _MIN_LIFETIME
+    for directive in directives:
+        if match := re.fullmatch(r'max-age="?0*([0-9]+)"?', directive):
+            seconds = int(match[1]) if len(match[1]) < 10 else _MAX_LIFETIME
+            return min(max(seconds, _MIN_LIFETIME), _MAX_LIFETIME)
+    return _MAX_LIFETIME
+
+
+async def _request(
+    reader: StreamReader, writer: StreamWriter, host: str, target: str
+) -> tuple[bytes, int]:
+    """Send the request and return body and lifetime. Raises Rejected or RemoteProtocolError."""
+    connection = h11.Connection(h11.CLIENT, max_incomplete_event_size=_MAX_HEAD)
+    headers = [
+        ("Host", host),
+        ("Accept", "application/json"),
+        ("Accept-Encoding", "identity"),
+        ("User-Agent", "oauth-client-metadata-fetcher"),
+        ("Connection", "close"),
+    ]
+    request = h11.Request(method="GET", target=target, headers=headers)
+    writer.write((connection.send(request) or b"") + (connection.send(h11.EndOfMessage()) or b""))
+    await writer.drain()
+
+    body = bytearray()
+    lifetime = _MIN_LIFETIME
+    received = 0
+    while True:
+        event = connection.next_event()
+        if event is h11.NEED_DATA:
+            data = await reader.read(4096)
+            received += len(data)
+            # Also limits interim responses and the overhead of chunks.
+            if received > 4 * _MAX_HEAD:
+                raise Rejected("client_response_refused")
+            connection.receive_data(data)
+        elif isinstance(event, h11.Response):
+            lifetime = _check_response(event)
+        elif isinstance(event, h11.Data):
+            body += event.data
+            if len(body) > _MAX_BODY:
+                raise Rejected("client_response_refused")
+        elif isinstance(event, h11.EndOfMessage):
+            return bytes(body), lifetime
+        elif not isinstance(event, h11.InformationalResponse):
+            raise Rejected("client_response_refused")
+
+
+def _check_response(response: h11.Response) -> int:
+    """Return the lifetime of the document. Raises Rejected if this cannot be one."""
+
+    def header(name: bytes) -> str:
+        return ",".join(v.decode("latin-1") for n, v in response.headers if n == name)
+
+    content_type = header(b"content-type").partition(";")[0].strip().lower()
+    if (
+        response.status_code != 200
+        or not re.fullmatch(r"application/(?:\S+\+)?json", content_type)
+        or header(b"content-encoding").strip().lower() not in ("", "identity")
+    ):
+        raise Rejected("client_response_refused")
+    return _lifetime(header(b"cache-control"))
+
+
+def _parse_document(url: str, body: bytes) -> Client:
+    """Return the client described by a document fetched from url. Raises Rejected."""
+    document = parse_json_object(body)
+    if (
+        document is None
+        or document.get("client_id") != url
+        or document.get("token_endpoint_auth_method") not in (None, "none")
+        or not uses_codes(document)
+    ):
+        raise Rejected("client_document_invalid")
+    name = clean_name(document.get("client_name"))
+    uris = document.get("redirect_uris")
+    # A document serves many servers, so it may list URIs that only others accept.
+    usable = (
+        tuple(uri for uri in uris if isinstance(uri, str) and is_redirect_uri(uri))
+        if isinstance(uris, list)
+        else ()
+    )
+    if name is None or not usable:
+        raise Rejected("client_document_invalid")
+    return Client(url, name, usable)
+
+
+class MetadataFetcher:
+    """Fetches documents. Use one instance per process and event loop."""
+
+    def __init__(
+        self,
+        resolve: Resolver = _resolve,
+        connect: Connector | None = None,
+        seconds: float = 5,
+    ) -> None:
+        self.seconds = seconds
+        self._resolve = resolve
+        self._connect = connect or tls_connector(ssl.create_default_context())
+        self._places = asyncio.Semaphore(_MAX_FETCHES)
+        # A lookup cannot be interrupted. Its thread stays occupied beyond the time limit,
+        # so the lookups have their own few threads.
+        self._threads = ThreadPoolExecutor(_MAX_FETCHES, thread_name_prefix="client-lookup")
+
+    async def fetch(self, url: str) -> tuple[Client, int]:
+        """Return the client and for how many seconds it may be cached. Raises Rejected."""
+        host, target = _split(url)
+        try:
+            # The time limit includes waiting for a place.
+            async with asyncio.timeout(self.seconds) as limit, self._places:
+                loop = asyncio.get_running_loop()
+                found = await loop.run_in_executor(self._threads, self._resolve, host)
+                deadline = limit.when() or loop.time()
+                reader, writer = await self._open(_check_addresses(found), host, deadline)
+                try:
+                    body, lifetime = await _request(reader, writer, host, target)
+                finally:
+                    writer.transport.abort()
+        except h11.RemoteProtocolError:
+            raise Rejected("client_response_refused") from None
+        except (OSError, UnicodeError):  # includes TimeoutError and all TLS errors
+            raise Rejected("client_unreachable") from None
+        return _parse_document(url, body), lifetime
+
+    async def _open(
+        self, addresses: list[str], host: str, deadline: float
+    ) -> tuple[StreamReader, StreamWriter]:
+        """Connect to the first address that works. Each gets a share of the time."""
+        loop = asyncio.get_running_loop()
+        for index, address in enumerate(addresses):
+            share = (deadline - loop.time()) / (len(addresses) - index)
+            try:
+                async with asyncio.timeout(share):
+                    return await self._connect(address, host)
+            except OSError:
+                continue
+        raise ConnectionError

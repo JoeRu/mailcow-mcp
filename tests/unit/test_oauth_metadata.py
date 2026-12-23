@@ -1,0 +1,48 @@
+from dataclasses import replace
+
+import pytest
+
+from mailcow_mcp.config import Permission, Settings
+from mailcow_mcp.oauth.metadata import auth_settings, server_metadata
+
+URL = "https://mail.example.org/mcp"
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings.from_env({"MAILCOW_HOSTNAME": "mail.example.org"})
+
+
+def test_lists_exactly_what_the_server_does(settings: Settings) -> None:
+    assert server_metadata(settings) == {
+        "issuer": URL,
+        "authorization_endpoint": f"{URL}/authorize",
+        "token_endpoint": f"{URL}/token",
+        "registration_endpoint": f"{URL}/register",
+        "revocation_endpoint": f"{URL}/revoke",
+        "scopes_supported": ["mail:read", "mail:organise", "mail:send", "offline_access"],
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "revocation_endpoint_auth_methods_supported": ["none"],
+        "code_challenge_methods_supported": ["S256"],
+        "client_id_metadata_document_supported": True,
+        "authorization_response_iss_parameter_supported": True,
+    }
+
+
+def test_registration_is_listed_only_if_offered(settings: Settings) -> None:
+    assert "registration_endpoint" not in server_metadata(replace(settings, allow_dcr=False))
+
+
+def test_scopes_above_the_maximum_are_not_listed(settings: Settings) -> None:
+    limited = replace(settings, max_permission=Permission.READ)
+    assert server_metadata(limited)["scopes_supported"] == ["mail:read", "offline_access"]
+    assert auth_settings(limited).scopes_supported == ["mail:read"]
+
+
+def test_settings_for_the_sdk_bind_tokens_to_this_resource(settings: Settings) -> None:
+    auth = auth_settings(settings)
+    assert str(auth.issuer_url) == str(auth.resource_server_url) == URL
+    assert auth.validate_token_resource is True
