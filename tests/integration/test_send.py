@@ -21,6 +21,7 @@ from mailcow_mcp.mail.errors import (
     RateLimited,
     RecipientRefused,
     SenderRefused,
+    TooLarge,
 )
 from mailcow_mcp.mail.imap import ImapSession, MessageSummary, Original, SearchQuery
 from mailcow_mcp.mail.smtp import SendResult, check_login, send
@@ -76,14 +77,14 @@ def raw_header(session: ImapSession, message: MessageSummary) -> str:
     return data[b"BODY[HEADER]"].decode()
 
 
-type Submit = Callable[..., tuple[SendResult, EmailMessage]]
+type Submit = Callable[..., tuple[SendResult, bytes]]
 
 
 @pytest.fixture
 def submit(settings: Settings, credentials: dict[str, str]) -> Submit:
     def submit(
         out: Outgoing, original: Original | None = None, mailbox: str = ALICE, password: str = ""
-    ) -> tuple[SendResult, EmailMessage]:
+    ) -> tuple[SendResult, bytes]:
         name = "BOB_NARROW" if mailbox == BOB else "ALICE_NARROW"
         message = build(out, original, datetime.now(UTC), settings)
         recipients = envelope_recipients(out, settings)
@@ -145,7 +146,7 @@ def test_bcc_is_not_visible(
 ) -> None:
     out = Outgoing(sender=ALICE, to=(ALICE,), bcc=(BOB,), subject=subject)
     _, message = submit(out)
-    assert BOB not in message.as_string()
+    assert BOB.encode() not in message
     for box in (session, bob):
         found = wait_for(box, subject)
         assert [address.email for address in found.to] == [ALICE]
@@ -199,6 +200,32 @@ def test_forward_keeps_attachments(
     assert b"nested.bin" in files[2].data
 
 
+def test_large_attachment_is_forwarded(
+    submit: Submit, session: ImapSession, bob: ImapSession, folder: str, subject: str
+) -> None:
+    """12 MiB: more than the limit for reading an attachment, which is 1 MiB here."""
+    content = secrets.token_bytes(12 * 1024 * 1024)
+    source = EmailMessage()
+    source["From"] = "x@example.org"
+    source["Subject"] = subject
+    source.set_content("text")
+    source.add_attachment(content, "application", "octet-stream", filename="big.bin")
+    append(session, folder, source.as_bytes().replace(b"\n", b"\r\n"))
+
+    (found,) = find(session, subject, folder)
+    (info,) = session.message(found.id).attachments
+    with pytest.raises(TooLarge):
+        session.attachment(found.id, info.part)
+    original = session.original(found.id, attachments=True)
+    result, message = submit(Outgoing(sender=ALICE, to=(BOB,), forward=found.id), original)
+    assert result is SendResult.SENT
+    assert session.append("sent", message) is None
+    for box, name in ((bob, "INBOX"), (session, "Sent")):
+        received = wait_for(box, subject) if box is bob else find(box, subject, name)[0]
+        (file,) = box.original(received.id, attachments=True).attachments
+        assert file.data == content
+
+
 def test_full_mailbox_and_rate_limit(
     settings: Settings, submit: Submit, bob: ImapSession, subject: str
 ) -> None:
@@ -219,7 +246,7 @@ def test_full_mailbox_and_rate_limit(
         result, message = submit(out, None, mailbox, password)
         assert result is SendResult.SENT
         session = ImapSession.login(settings, mailbox, password)
-        warning = session.append("sent", message.as_bytes())
+        warning = session.append("sent", message)
         assert warning and "mailbox is full" in warning
         assert not session.broken
         session.close()
@@ -287,7 +314,7 @@ def test_move_and_trash(
 
 def test_drafts_and_sent_copies(session: ImapSession, settings: Settings, subject: str) -> None:
     out = Outgoing(sender=ALICE, subject=subject, text="Grüße")
-    data = build(out, None, datetime.now(UTC), settings).as_bytes()
+    data = build(out, None, datetime.now(UTC), settings)
     assert session.append("drafts", data) is None
     assert session.append("sent", data) is None
     for folder, flags in (("Drafts", {rb"\Draft", rb"\Seen"}), ("Sent", {rb"\Seen"})):

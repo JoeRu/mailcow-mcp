@@ -27,9 +27,10 @@ from imapclient import IMAPClient, imap_utf7
 from imapclient.exceptions import IMAPClientError
 from imapclient.imapclient import literal
 from imapclient.tls import IMAP4_TLS
+from imapclient.util import to_bytes
 
 from mailcow_mcp.config import ConfigError, Settings
-from mailcow_mcp.mail import parse, tls
+from mailcow_mcp.mail import large, parse, tls
 from mailcow_mcp.mail.errors import (
     CredentialsRejected,
     InvalidInput,
@@ -156,6 +157,8 @@ class Message:
     """`next_offset` is where the body continues, or None at its end.
 
     `partial`: the message exceeds a limit or is damaged, and the rest cannot be read.
+    `body_partial` and `attachments_partial` tell what is concerned: the text, or parts
+    that are missing from the list. If both are false, it is the headers.
     `body_format` tells what the text was made from; None if there is no text.
     """
 
@@ -170,6 +173,8 @@ class Message:
     next_offset: int | None
     attachments: tuple[AttachmentInfo, ...]
     partial: bool
+    body_partial: bool
+    attachments_partial: bool
 
     @property
     def sender_ambiguous(self) -> bool:
@@ -868,17 +873,25 @@ class ImapSession:
                 for part in structure.attachments
             ),
             partial=summary.partial or structure.partial or state.partial or more,
+            body_partial=state.partial,
+            attachments_partial=structure.partial,
         )
 
     @_guarded
     def attachment(self, mid: MessageId, part: str) -> Attachment:
         """Return one part, decoded. `part` is a number from Message.attachments."""
+        return self._attachment(mid, part, self._attachment_max_bytes)
+
+    @_guarded
+    def _attachment_to_forward(self, mid: MessageId, part: str) -> Attachment:
+        return self._attachment(mid, part, MAX_FORWARD_BYTES)
+
+    def _attachment(self, mid: MessageId, part: str, limit: int) -> Attachment:
         self._open(mid)
         row = self._fetch_one(mid.uid, "BODYSTRUCTURE")
         found = parse.read_structure(row[b"BODYSTRUCTURE"]).parts.get(part)
         if found is None:
             raise NotFound
-        limit = self._attachment_max_bytes
         # What encoding adds even with the shortest lines ("QUFB" or "=41=" on each). The
         # decoded size is checked while reading.
         factor = {"base64": 2, "quoted-printable": 6}.get(found.encoding, 1)
@@ -892,10 +905,16 @@ class ImapSession:
         return Attachment(part, found.filename, found.content_type, found.charset, data, damaged)
 
     def original(self, mid: MessageId, *, attachments: bool) -> Original:
-        """Return what compose.build() needs to quote or forward a message."""
+        """Return what compose.build() needs to quote or forward a message.
+
+        With attachments, it is all of them or an error. The limit for reading a single
+        one does not apply, only MAX_FORWARD_BYTES for all together.
+        """
         message = self.message(mid)
         if not attachments:
             return Original(message)
+        if message.attachments_partial:
+            raise TooLarge("The message has too many parts to be forwarded with attachments.")
         numbers = {info.part for info in message.attachments}
 
         def is_nested(part: str) -> bool:  # it is forwarded inside the attached message
@@ -903,9 +922,19 @@ class ImapSession:
             return any(".".join(pieces[:end]) in numbers for end in range(1, len(pieces)))
 
         wanted = [info for info in message.attachments if not is_nested(info.part)]
-        if sum(info.encoded_size for info in wanted) > MAX_FORWARD_BYTES:
+        size = sum(info.encoded_size for info in wanted)
+        if size > MAX_FORWARD_BYTES:
             raise TooLarge("The attachments are too large to be forwarded.")
-        return Original(message, tuple(self.attachment(mid, info.part) for info in wanted))
+        found = []
+        with large.exclusive_in_thread(size):
+            for info in wanted:
+                found.append(self._attachment_to_forward(mid, info.part))
+                if found[-1].damaged:
+                    raise MailError(
+                        "An attachment is damaged or has an unknown encoding, "
+                        "so the message cannot be forwarded with attachments."
+                    )
+        return Original(message, tuple(found))
 
     # Threads
 
@@ -980,6 +1009,18 @@ class ImapSession:
             if broken:
                 raise
             return failure
+        return None
+
+    def _look_again(self, uids: Sequence[int]) -> dict[int, _Row] | None:
+        """Return the flags of messages after a change, or None if that fails.
+
+        The change may have been made, so an error here must not look like its failure.
+        """
+        try:
+            return self._fetch(uids, "FLAGS") if uids else {}
+        except Exception as error:
+            broken = _translate(error)[1]
+        self.broken = self.broken or broken
         return None
 
     def _organise(
@@ -1069,14 +1110,21 @@ class ImapSession:
                 if flags:
                     store = functools.partial(command, uids, flags, silent=True)
                     refused = self._attempt(store) or refused
-            rows = self._fetch(uids, "FLAGS")
+            rows = self._look_again(uids)
+            if rows is None:
+                return
             for uid, key in keys.items():
                 if uid not in rows:
                     record(key, NotFound())
                     continue
                 flags = [flag.lower() for flag in rows[uid][b"FLAGS"] if isinstance(flag, bytes)]
-                done = all((flag.lower() in flags) == value for flag, value in wanted.items())
-                record(key, None if done else refused or MailError())
+                done = [(flag.lower() in flags) == value for flag, value in wanted.items()]
+                if all(done):
+                    record(key, None)
+                elif any(done):
+                    record(key, MailError("Only a part of the flags is as requested."))
+                else:
+                    record(key, refused or MailError())
 
         return self._organise(ids, change)
 
@@ -1091,14 +1139,18 @@ class ImapSession:
                 if uid in moved:
                     record(keys[uid], None, MessageId(target, *moved[uid]))
             rest = [uid for uid in uids if uid not in moved]
-            left = self._fetch(rest, "FLAGS") if rest else {}
+            left = self._look_again(rest)
+            if left is None:
+                return
+            names_new_ids = self._client.has_capability("UIDPLUS")
             for uid in rest:
                 if uid in left:
                     record(keys[uid], refused or MailError())
-                elif refused is None:
-                    # Gone. Without any COPYUID the server just did not tell the new IDs.
-                    record(keys[uid], NotFound() if moved else None)
-                # else: gone although refused, so it stays unknown
+                elif refused is None and moved:
+                    record(keys[uid], NotFound())  # the server moved only the others
+                elif refused is None and not names_new_ids:
+                    record(keys[uid], None)
+                # else: gone, but the server did not say that it was moved: unknown
 
         return change
 
@@ -1150,8 +1202,13 @@ class ImapSession:
             limit = self._client.folder_status(folder, "APPENDLIMIT").get(b"APPENDLIMIT")
         if limit is not None and len(message) > int(limit):
             raise TooLarge("The message is larger than the mail server stores.")
-        flags = ["\\Seen", "\\Draft"] if role == "drafts" else ["\\Seen"]
-        self._client.append(folder, message, flags)
+        flags = b"(\\Seen \\Draft)" if role == "drafts" else b"(\\Seen)"
+        if not message.count(b"\r\n") == message.count(b"\n") == message.count(b"\r"):
+            message = re.sub(rb"\r\n?|\n", b"\r\n", message)
+        # IMAPClient.append() does that with every message, which takes a lot of memory.
+        name = to_bytes(self._client._normalise_folder(folder))
+        typ, data = self._client._raw_command(b"APPEND", [name, flags, literal(message)], uid=False)
+        self._client._checkok("append", typ, data)
 
     def append(self, role: Literal["drafts", "sent"], message: bytes) -> str | None:
         """Store a message in Drafts or Sent.

@@ -226,10 +226,9 @@ def test_transfer_encodings() -> None:
         return decoded
 
     assert decode(b"SGVs\r\nbG8g\r\nd29ybGQ=\r\n", "base64") == b"Hello world"
-    assert decode(b"SGVsbG8gd29ybG", "base64") == b"Hello worl"
-    assert decode(b"S!G*Vs", "base64") == b"Hel"
+    assert decode(b"SGVsbG8gd29ybA", "base64") == b"Hello worl"
     assert decode(b"Gr=C3=B6=\r\n=C3=9Fe = \r\nx=", "quoted-printable").startswith("Größe".encode())
-    assert decode(b"raw \xff", "x-unknown") == b"raw \xff"
+    assert decode(b"raw \xff", "8bit") == b"raw \xff"
 
 
 @pytest.mark.parametrize("encoding", ["base64", "quoted-printable", "7bit"])
@@ -595,7 +594,6 @@ def test_one_complete_mailbox_is_a_clear_sender(value: str, sender: Address) -> 
         "a@x.example; b@x.example",
         "a@x.example,",
         "Team: a@x.example;",
-        "ceo@company.example <evil@x.example>",
         "<evil@x.example> ceo@company.example",
         "Boss <ceo@company.example",
         "Boss (<ceo@company.example>",
@@ -621,3 +619,117 @@ def test_number_of_sender_headers() -> None:
     assert parse_sender([]) == (None, False)
     sender = Address("", "a@example.org")
     assert parse_sender(["a@example.org", "b@example.org"]) == (sender, True)
+
+
+# --- addresses that look like another one
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ceo@company\x01.example",
+        "Boss <ceo@company\x00.example>",
+        "ceo@comp\u200bany.example",
+        "ceo@comp\u00adany.example",
+        "Boss <ceo@comp\u00adany.example>",
+        "c\u00adeo@company.example",
+        "ceo@company\u3164.example",  # a letter by category, but blank
+        "ceo@company\u3002example",
+        "ceo@company\u2024example",
+        'ceo@"company.example"',
+        '<ceo@company.example"      .evil.example">',
+        '"Boss"evil@x.example',
+        'evil"Boss"@x.example',
+        "ceo@company_x.example",
+        "ceo@-company.example",
+        "ceo@company..example",
+        "ceo@company.example.",
+        "ceo@[company.example]",
+        "ceo@straße.example",
+        "jörg@example.org",
+        ".a@example.org",
+        "=?utf-8?q?ceo@company.example?=@x.example",
+        "<=?utf-8?q?ceo@company.example?=@x.example>",
+        "=?utf-8?q?ceo?= , evil@x.example",
+        "ceo@company.example <evil@x.example>",
+        '"a"@x.example <"b"@x.example>',
+        "ceo@\u212aompany.example <ceo@kompany.example>",  # Kelvin sign, lower case is k
+    ],
+)
+def test_misleading_address_is_ambiguous(value: str) -> None:
+    assert parse_sender([value])[1]
+
+
+@pytest.mark.parametrize(
+    ("value", "sender"),
+    [
+        ("a@x.example <a@x.example>", Address("a@x.example", "a@x.example")),
+        ("A@X.example <a@x.example>", Address("A@X.example", "a@x.example")),
+        (
+            '"ceo@company.example" <evil@x.example>',
+            Address("ceo@company.example", "evil@x.example"),
+        ),
+        ("a@bücher.example", Address("", "a@bücher.example")),
+        ("Boss <root@localhost>", Address("Boss", "root@localhost")),
+        ("<a@[IPv6:2001:db8::1]>", Address("", "a@[IPv6:2001:db8::1]")),
+        ('"john doe"@x.example', Address("", "john doe@x.example")),
+        ("=?utf-8?q?Doe,_J:_a@b?= <a@x.example>", Address("Doe, J: a@b", "a@x.example")),
+        ("=?utf-8?q?Doe,?= =?utf-8?Q?_J?= <a@x.example>", Address("Doe, J", "a@x.example")),
+        ("B\u00adoss <a@x.example>", Address("B\u00adoss", "a@x.example")),
+    ],
+)
+def test_usual_senders_stay_clear(value: str, sender: Address) -> None:
+    assert parse_sender([value]) == (sender, False)
+
+
+# --- damaged transfer encodings
+
+
+@pytest.mark.parametrize("size", [1, 5, 1000])
+@pytest.mark.parametrize(
+    ("data", "result"),
+    [
+        (b"QUJDR", b"ABC"),  # cut off
+        (b"QUJDRk", b"ABCF"),  # the unused bits are not zero, so something is missing
+        (b"QUJD\r\nThis is a footer\r\n", b"ABC"),
+        (b"QUJDQUJD\r\nQUJD\r\nRegards\r\n", b"ABCABCABC"),
+        (b"QUJDQUJD\r\nQQ\r\nRegards\r\n", b"ABCABCA"),
+        (b"QUJDQUJD\r\nQQ\r\ntest\r\n", b"ABCABCA"),
+        (b"QUJD\r\n-- \r\nQUJD\r\n", b"ABC"),
+    ],
+)
+def test_unpadded_base64_that_is_damaged(data: bytes, result: bytes, size: int) -> None:
+    chunks = [data[i : i + size] for i in range(0, len(data), size)]
+    assert decode_transfer(chunks, "base64", 100) == (result, True)
+
+
+@pytest.mark.parametrize("size", [1, 5, 1000])
+@pytest.mark.parametrize(
+    ("data", "result"),
+    [
+        (b"QUJDRA", b"ABCD"),  # only the padding is missing
+        (b"QUJDQ\r\nUJDQU\r\nJD\r\n", b"ABCABCABC"),  # odd line length
+        (b"QUJDQUJD\r\nQUJD\r\nQUJDQUJD\r\n\r\n", b"ABC" * 5),
+        (b" QUJD \r\n\tQQ=\r\n=\r\n", b"ABCA"),
+    ],
+)
+def test_unusual_base64_that_is_complete(data: bytes, result: bytes, size: int) -> None:
+    chunks = [data[i : i + size] for i in range(0, len(data), size)]
+    assert decode_transfer(chunks, "base64", 100) == (result, False)
+
+
+@pytest.mark.parametrize(
+    "unit", [b"A\n", b"\n", b" \n", b"QUFB\r\n", b"QUFB\r\nQUFBQUFB\r\n", b"QUFB", b"A\nAA\n"]
+)
+def test_base64_lines_are_cheap(unit: bytes) -> None:
+    data = b"QUFBQUFB\r\nQUFB\r\n" * (unit == b"QUFB\r\n") + unit * (10 * 1024 * 1024 // len(unit))
+    chunks = [data[i : i + 1024 * 1024] for i in range(0, len(data), 1024 * 1024)]
+    start = time.process_time()
+    decode_transfer(chunks, "base64", len(data))
+    assert time.process_time() - start < 8
+
+
+def test_unknown_transfer_encoding_is_damage() -> None:
+    assert decode_transfer([b"begin 644 a"], "x-uuencode", 100) == (b"begin 644 a", True)
+    for encoding in ("", "7bit", "8bit", "binary"):
+        assert decode_transfer([b"a"], encoding, 100) == (b"a", False)

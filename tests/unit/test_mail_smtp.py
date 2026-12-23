@@ -11,13 +11,12 @@ import traceback
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
-from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
 
 from mailcow_mcp.config import Settings
-from mailcow_mcp.mail import smtp
+from mailcow_mcp.mail import large, smtp
 from mailcow_mcp.mail.compose import Outgoing, build
 from mailcow_mcp.mail.errors import (
     CredentialsRejected,
@@ -98,12 +97,12 @@ class Server:
             if not answer(key):
                 return
             if verb == "DATA" and self.answers["DATA"].startswith(b"354"):
-                data = b""
+                data = bytearray()
                 while (line := file.readline()) != b".\r\n":
                     if not line:
                         return
                     data += line
-                self.messages.append(data)
+                self.messages.append(bytes(data))
                 if not answer("message"):
                     return
 
@@ -126,15 +125,15 @@ def settings(certificate: Path) -> Settings:
     return replace(settings, tls_ca_file=certificate)
 
 
-def message(settings: Settings, text: str = "text", sender: str = MAILBOX) -> EmailMessage:
+def message(settings: Settings, text: str = "text", sender: str = MAILBOX) -> bytes:
     out = Outgoing(sender=sender, to=(A,), subject="Secret", text=text)
     return build(out, None, datetime.now(UTC), settings)
 
 
 def run(
-    settings: Settings, mail: EmailMessage | None = None, recipients: tuple[str, ...] = (A, B)
+    settings: Settings, mail: bytes | None = None, recipients: tuple[str, ...] = (A, B)
 ) -> SendResult:
-    mail = mail or message(settings)
+    mail = message(settings) if mail is None else mail
     return asyncio.run(send(settings, MAILBOX, PASSWORD, mail, recipients))
 
 
@@ -263,7 +262,7 @@ def test_password_with_nul_is_refused(server: Server, settings: Settings) -> Non
 def test_send(server: Server, settings: Settings) -> None:
     mail = message(settings, "a\n.\n..b\n.c")
     assert run(settings, mail) is SendResult.SENT
-    size = len(mail.as_bytes())
+    size = len(mail)
     assert server.commands[2:] == [
         f"MAIL FROM:<{MAILBOX}> SIZE={size}",
         f"RCPT TO:<{A}>",
@@ -272,7 +271,7 @@ def test_send(server: Server, settings: Settings) -> None:
         "QUIT",
     ]
     (data,) = server.messages
-    assert re.sub(rb"(?m)^\.", b"", data) == mail.as_bytes()
+    assert re.sub(rb"(?m)^\.", b"", data) == mail
     assert data.endswith(b"\r\n\r\na\r\n..\r\n...b\r\n..c\r\n")
     assert server.connections == 1
 
@@ -281,6 +280,11 @@ REFUSALS = [
     ("MAIL", b"451 4.3.0 later", TemporaryFailure),
     ("MAIL", b"552 5.3.4 too big", TooLarge),
     ("MAIL", b"", TemporaryFailure),
+    ("MAIL", b"554 5.7.1 no", MailError),
+    ("MAIL", b"501 5.5.4 what", MailError),
+    ("MAIL", b"553 5.7.1 no", SenderRefused),
+    ("MAIL", b"501 5.1.7 Bad sender address syntax", SenderRefused),
+    ("MAIL", b"550 5.1.8 unknown domain", SenderRefused),
     ("RCPT", b"553 5.7.1 <x>: Sender address rejected: not owned by user x", SenderRefused),
     ("RCPT", b"450 4.2.0 greylisted", TemporaryFailure),
     ("RCPT", b"", TemporaryFailure),
@@ -364,7 +368,7 @@ def test_cancelling_closes_the_connection(server: Server, settings: Settings) ->
 
 def test_size_is_checked_before_the_envelope(server: Server, settings: Settings) -> None:
     mail = message(settings)
-    size = len(mail.as_bytes())
+    size = len(mail)
     ehlo = b"250-x\r\n250-AUTH PLAIN\r\n250 SIZE"
     for limit, fits in (
         (b" %d" % size, True),
@@ -385,20 +389,21 @@ def test_size_is_checked_before_the_envelope(server: Server, settings: Settings)
 def test_impossible_messages_are_refused_before_connecting(
     server: Server, settings: Settings
 ) -> None:
-    def changed(name: str, value: str) -> EmailMessage:
-        mail = message(settings)
-        mail[name] = value
-        return mail
-
-    without = message(settings)
-    del without["From"]
-    two = message(settings)
-    del two["From"]
-    two["From"] = "a@example.org, b@example.org"
-    raw = EmailMessage()
-    raw["From"] = MAILBOX
-    raw.set_content("Größe", cte="8bit")
-    for bad in (changed("Bcc", B), without, two, raw):
+    mail = message(settings)
+    line = f"From: <{MAILBOX}>\r\n".encode()
+    assert line in mail
+    for bad in (
+        b"Bcc: b@example.net\r\n" + mail,
+        mail.replace(line, b""),
+        mail.replace(line, line * 2),
+        mail.replace(line, b"From: a@example.org, b@example.org\r\n"),
+        mail.replace(line, line + b" (\r\n"),
+        mail + "Größe\r\n".encode(),
+        mail + b"a\nb\r\n",
+        mail + b"a\rb\r\n",
+        mail + b"no line end",
+        b"",
+    ):
         with pytest.raises(InvalidInput):
             run(settings, bad)
     for recipients in ((), ("a@example.net\r\nDATA",), (f"<{A}>",), ("a@x@example.net",)):
@@ -424,3 +429,88 @@ def test_errors_and_logs_carry_no_details(
         text = "".join(traceback.format_exception_only(error)) + repr(error)
         for secret in ("server-text", PASSWORD, MAILBOX, A, B, "Secret"):
             assert secret not in text and secret not in caplog.text
+
+
+# --- while the server is asked to take the message
+
+
+def test_cancelling_before_the_message(server: Server, settings: Settings) -> None:
+    server.answers["DATA"] = b"silence"
+
+    async def cancelled() -> None:
+        task = asyncio.create_task(send(settings, MAILBOX, PASSWORD, message(settings), (A,)))
+        while "DATA" not in server.commands:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancelled())
+    assert server.hung_up.wait(2)
+    assert server.messages == [] and server.connections == 1
+
+
+def test_silence_after_data_means_not_sent(
+    server: Server, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(smtp, "ENVELOPE_TIMEOUT", 0.3)
+    server.answers["DATA"] = b"silence"
+    with pytest.raises(TemporaryFailure, match="not sent"):
+        run(settings)
+    assert server.messages == [] and server.connections == 1
+
+
+# --- large messages
+
+BIG = 11 * 1024 * 1024
+
+
+def test_large_message_arrives_unchanged(server: Server, settings: Settings) -> None:
+    server.answers["EHLO"] = b"250-x\r\n250 AUTH PLAIN"
+    mail = message(settings) + b".\r\n..a\r\nb.\r\n" * (BIG // 13)
+    assert run(settings, mail) is SendResult.SENT
+    (data,) = server.messages
+    assert data.replace(b"\r\n.", b"\r\n") == mail
+
+
+def test_preparing_does_not_block_the_event_loop(
+    server: Server, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare = smtp._prepare
+    threads = []
+
+    def recorded(mail: bytes) -> tuple[str, bytes]:
+        threads.append(threading.current_thread())
+        return prepare(mail)
+
+    monkeypatch.setattr(smtp, "_prepare", recorded)
+    assert run(settings) is SendResult.SENT
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()
+
+
+def test_large_messages_are_sent_one_at_a_time(
+    server: Server, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(large, "WAIT", 0.2)
+    server.answers["EHLO"] = b"250-x\r\n250 AUTH PLAIN"
+    mail = message(settings) + b"x" * 70 * 1024 + b"\r\n"
+    mail += (b"y" * 998 + b"\r\n") * (BIG // 1000)
+    with large.exclusive_in_thread(BIG):
+        # In a thread without the context of this one, as another request would be.
+        results: list[object] = []
+
+        def other(content: bytes) -> None:
+            try:
+                results.append(run(settings, content))
+            except MailError as error:
+                results.append(error)
+
+        for content in (mail, message(settings)):
+            thread = threading.Thread(target=other, args=(content,))
+            thread.start()
+            thread.join()
+        assert type(results[0]) is TemporaryFailure and "not sent" in str(results[0])
+        assert results[1] is SendResult.SENT
+        assert server.connections == 1
+    assert run(settings, mail) is SendResult.SENT
+    assert run(settings, mail) is SendResult.SENT  # the first one has given the place back

@@ -8,6 +8,7 @@ import socket
 import ssl
 import threading
 import traceback
+import tracemalloc
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -16,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from mailcow_mcp.config import ConfigError, Settings
-from mailcow_mcp.mail import imap, tls
+from mailcow_mcp.mail import imap, parse, tls
 from mailcow_mcp.mail.errors import (
     CredentialsRejected,
     InvalidInput,
@@ -1265,20 +1266,29 @@ def test_nothing_is_moved_without_the_move_command(
     session.close()
 
 
-def test_move_without_new_ids(organiser: ImapSession, store: Store, server: Server) -> None:
+@pytest.mark.parametrize("uidplus", [True, False])
+def test_move_without_new_ids(
+    server: Server, settings: Settings, store: Store, uidplus: bool
+) -> None:
+    store.announce(b"MOVE UIDPLUS" if uidplus else b"MOVE")
+    organiser = ImapSession.login(settings, MAILBOX, PASSWORD)
+
     def silent(command: bytes) -> bytes:
         store.move(command)
         return b"* 1 EXPUNGE\r\n"
 
     server.on(b"UID MOVE", silent)
-    (result,) = organiser.move([MID], "Archive")
-    assert result == imap.ItemResult(MID, True)
+    results = organiser.move(ids("INBOX", 5), "Archive")
+    # A server with UIDPLUS names the new IDs of all that it moved.
+    assert outcome(results) == [None if uidplus else True]
+    assert results[0].new_id is None
+    organiser.close()
 
 
 @pytest.mark.parametrize(
     "copyuid", [b"99 5", b"99 5 1:2", b"x 5 1", b"99 1:4000000000 1", b"99 * 1"]
 )
-def test_broken_new_ids_are_ignored(
+def test_broken_new_ids_prove_nothing(
     organiser: ImapSession, store: Store, server: Server, copyuid: bytes
 ) -> None:
     def move(command: bytes) -> bytes:
@@ -1286,7 +1296,8 @@ def test_broken_new_ids_are_ignored(
         return b"* OK [COPYUID %s] x\r\n" % copyuid
 
     server.on(b"UID MOVE", move)
-    assert organiser.move([MID], "Archive") == [imap.ItemResult(MID, True)]
+    (result,) = organiser.move([MID], "Archive")
+    assert result.success is None and result.new_id is None
 
 
 def test_refused_move(organiser: ImapSession, store: Store, server: Server) -> None:
@@ -1448,6 +1459,33 @@ def test_append_fails(
         assert "Do not send the message again" in warning
 
 
+def test_memory_for_storing_a_large_message(
+    organiser: ImapSession, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.folders["Sent"] = {}
+    message = MESSAGE + (b"x" * 76 + b"\r\n") * 150_000
+    folders = organiser._folders()
+    monkeypatch.setattr(organiser, "_folders", lambda: folders)
+    monkeypatch.setattr(organiser._imap, "send", lambda data: None)
+    monkeypatch.setattr(organiser._imap, "_command_complete", lambda name, tag: ("OK", [b""]))
+    tracemalloc.start()
+    try:
+        assert organiser.append("sent", message) is None
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 2.5 * len(message)
+
+
+def test_line_ends_are_corrected_when_storing(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    store.folders["Drafts"] = {}
+    server.on(b"APPEND", b"")
+    organiser.append("drafts", b"Subject: x\n\na\rb\r\n")
+    assert server.commands[-1].endswith(b"<Subject: x\r\n\r\na\r\nb\r\n>")
+
+
 def test_append_without_a_folder(organiser: ImapSession, server: Server) -> None:
     with pytest.raises(NotFound, match="no Drafts folder"):
         organiser.append("drafts", MESSAGE)
@@ -1493,4 +1531,115 @@ def test_original(server: Server, session: ImapSession, monkeypatch: pytest.Monk
     assert [(a.part, a.data) for a in original.attachments] == [("2", b"PDF"), ("3", b"x" * 50)]
     monkeypatch.setattr(imap, "MAX_FORWARD_BYTES", 52)
     with pytest.raises(TooLarge):
+        session.original(MID, attachments=True)
+
+
+@pytest.mark.parametrize(
+    "answer", [b"NO [UNAVAILABLE] x", b"NO x", b"BAD x", b"close", b"* 1 FETCH (\r\n"]
+)
+@pytest.mark.parametrize("command", ["STORE", "MOVE"])
+def test_failed_check_after_a_change_is_unknown(
+    organiser: ImapSession, store: Store, server: Server, command: str, answer: bytes
+) -> None:
+    def change(line: bytes) -> bytes:
+        server.on(b"UID FETCH", answer)
+        if command == "STORE":
+            return store.store(line)
+        store.move(line)
+        # Only the first is confirmed.
+        return b"* OK [COPYUID 99 5 2] Moved UIDs.\r\n"
+
+    server.on(f"UID {command}".encode(), change)
+    given = [*ids("INBOX", 5, 6, 999), *ids("INBOX", 7)]
+    if command == "STORE":
+        results = organiser.set_flags(given, read=True, flagged=None)
+        assert outcome(results) == [None, None, False, None]
+        assert store.folders["INBOX"][5] == {b"\\Seen"}
+    else:
+        results = organiser.move(given, "Archive")
+        assert outcome(results) == [True, None, False, None]
+        assert results[0].new_id == MessageId("Archive", 99, 2)
+    assert "Check before trying again" in str(results[1].error)
+
+
+def test_failed_check_after_a_refusal_is_unknown(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    def refuse(_: bytes) -> bytes:
+        server.on(b"UID FETCH", b"NO x")
+        return b"NO [OVERQUOTA] x"
+
+    server.on(b"UID MOVE", refuse)
+    assert outcome(organiser.move([MID], "Archive")) == [None]
+
+
+def test_partly_changed_flags_are_named(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    def refuse_flagged(line: bytes) -> bytes:
+        return b"NO x" if b"Flagged" in line else store.store(line)
+
+    store.folders["INBOX"][5] = {b"\\Flagged"}
+    server.on(b"UID STORE", refuse_flagged)
+    (result,) = organiser.set_flags([MID], read=True, flagged=False)
+    assert result.success is False and "Only a part" in str(result.error)
+
+
+# --- limits when forwarding
+
+
+def many_parts(count: int) -> bytes:
+    pdf = b'("application" "pdf" ("name" "a.pdf") NIL NIL "7bit" 3 NIL NIL NIL NIL)'
+    return b"(" + TEXT % 2 + pdf * count + b' "mixed" NIL NIL NIL)'
+
+
+def test_parts_beyond_the_limit_are_not_dropped_silently(
+    server: Server, session: ImapSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(parse, "MAX_PARTS", 3)
+    for count, incomplete in ((2, False), (3, True)):
+        serve_message(server, many_parts(count), {b"1": b"hi", b"2": b"PDF", b"3": b"PDF"})
+        message = session.message(MID)
+        assert (message.attachments_partial, message.partial) == (incomplete, incomplete)
+        assert not message.body_partial
+        assert session.original(MID, attachments=False).message == message
+        if incomplete:
+            with pytest.raises(TooLarge, match="too many parts"):
+                session.original(MID, attachments=True)
+        else:
+            assert len(session.original(MID, attachments=True).attachments) == 2
+
+
+def test_only_a_cut_text_is_marked_as_cut(server: Server, session: ImapSession) -> None:
+    header = b"To: " + b"a@example.org, " * 200
+    serve_message(server, TEXT % 2, {b"1": b"hi"}, header)
+    message = session.message(MID)
+    assert message.partial and not message.body_partial and not message.attachments_partial
+    data = b"QUJDR"
+    serve_message(server, TEXT.replace(b"8bit", b"base64") % len(data), {b"1": data})
+    message = session.message(MID)
+    assert message.partial and message.body_partial and not message.attachments_partial
+
+
+def test_forwarding_has_a_limit_of_its_own(
+    server: Server, session: ImapSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = bytes(range(250)) * 8  # 2000 bytes; the limit for reading is 1000
+    serve_attachment(server, "base64", base64.encodebytes(content))
+    with pytest.raises(TooLarge):
+        session.attachment(MID, "2")
+    (attachment,) = session.original(MID, attachments=True).attachments
+    assert attachment.data == content
+    monkeypatch.setattr(imap, "MAX_FORWARD_BYTES", 2000)  # encoded it is larger
+    with pytest.raises(TooLarge, match="forwarded"):
+        session.original(MID, attachments=True)
+
+
+@pytest.mark.parametrize(("encoding", "data"), [("base64", b"QUJDR"), ("x-uuencode", b"begin")])
+def test_damaged_attachment_stops_forwarding(
+    server: Server, session: ImapSession, encoding: str, data: bytes
+) -> None:
+    serve_attachment(server, encoding, data)
+    assert session.attachment(MID, "2").damaged
+    with pytest.raises(MailError, match="damaged"):
         session.original(MID, attachments=True)

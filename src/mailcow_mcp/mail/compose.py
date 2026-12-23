@@ -7,19 +7,20 @@ has a history of losing quotes and of encoding long message IDs.
 """
 
 import base64
-import email
+import binascii
 import re
 import secrets
-import unicodedata
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email import policy
 from email.message import EmailMessage
 from email.utils import format_datetime
+from io import BytesIO
+from typing import Any
 
 from mailcow_mcp.config import Settings
-from mailcow_mcp.mail import parse
+from mailcow_mcp.mail import large, parse
 from mailcow_mcp.mail.errors import InvalidInput
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import Attachment, Message, Original
@@ -32,8 +33,7 @@ _MAX_REFERENCES = 2000  # characters
 _MAX_LISTED = 20  # recipients in the header block of a forward
 _LINE = 76
 
-# Our headers are complete when they are added, so they must not be folded again.
-_POLICY = policy.SMTP.clone(refold_source="none", cte_type="7bit")
+_POLICY = policy.SMTP.clone(cte_type="7bit")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -64,22 +64,6 @@ _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _DOMAIN = re.compile(rf"(?:{_LABEL}\.)+(?![0-9]+$){_LABEL}")
 
 
-def _ascii_domain(domain: str) -> str:
-    if domain.isascii():
-        return domain.lower()
-    domain = unicodedata.normalize("NFC", domain)
-    try:
-        result = domain.encode("idna").decode()
-        # Python knows only the old rules, which turn "ß" into "ss": another domain.
-        if result.encode().decode("idna") == domain.lower():
-            return result.lower()
-    except UnicodeError:
-        pass
-    raise InvalidInput(
-        "A domain contains characters that cannot be converted. Write it in punycode (xn--)."
-    )
-
-
 def check_address(value: str) -> str:
     """Return a plain address with an ASCII domain in lower case, or raise InvalidInput."""
     local, _, domain = value.rpartition("@")
@@ -89,7 +73,13 @@ def check_address(value: str) -> str:
             "which the mail server does not support."
         )
     if len(value) <= 1000 and len(local) <= 64 and _LOCAL.fullmatch(local):
-        domain = _ascii_domain(domain)
+        converted = parse.ascii_domain(domain)
+        if converted is None:
+            raise InvalidInput(
+                "A domain contains characters that cannot be converted. "
+                "Write it in punycode (xn--)."
+            )
+        domain = converted.lower()
         if len(domain) <= 253 and _DOMAIN.fullmatch(domain):
             return f"{local}@{domain}"
     raise InvalidInput(
@@ -224,7 +214,7 @@ def _date(message: Message) -> str:
 
 def _original_text(message: Message) -> str:
     text = parse.clean_text(message.body).strip("\n")
-    if message.next_offset is not None or message.partial:
+    if message.next_offset is not None or message.body_partial:
         text += "\n[The original text was shortened.]"
     return text
 
@@ -261,7 +251,15 @@ def _forwarded(message: Message) -> str:
 # --- Message
 
 
-def _attach(message: EmailMessage, attachment: Attachment) -> None:
+def _part(content: str | bytes, **options: Any) -> bytes:
+    """Return a body part with its headers. Only headers if the content is empty bytes."""
+    part = EmailMessage(policy=_POLICY)
+    part.set_content(content, **options)
+    del part["MIME-Version"]
+    return part.as_bytes()
+
+
+def _attachment_header(attachment: Attachment) -> bytes:
     if attachment.damaged:
         raise InvalidInput("An attachment of the original is damaged and cannot be forwarded.")
     kind = attachment.content_type.lower()
@@ -277,22 +275,54 @@ def _attach(message: EmailMessage, attachment: Attachment) -> None:
     maintype, _, subtype = kind.partition("/")
     charset = attachment.charset or ""
     known = maintype == "text" and re.fullmatch(r"[A-Za-z0-9._:-]{1,40}", charset)
-    message.add_attachment(
-        attachment.data,
+    part = _part(
+        b"",
         maintype=maintype,
         subtype=subtype,
+        disposition="attachment",
         filename=name,
         params={"charset": charset} if known else None,
     )
+    return part.partition(b"\r\n\r\n")[0] + b"\r\n\r\n"
 
 
-def build(
-    out: Outgoing, original: Original | None, now: datetime, settings: Settings
-) -> EmailMessage:
-    """Return the message, ready for smtp.send() and, as bytes, for ImapSession.append().
+def _write_base64(output: BytesIO, data: bytes) -> None:
+    """Write data as lines of 76 characters, a piece at a time to save memory."""
+    line, piece = 57, 57 * 4096
+    view = memoryview(data)
+    for start in range(0, len(data), piece):
+        part = view[start : start + piece]
+        for at in range(0, len(part), line):
+            output.write(binascii.b2a_base64(part[at : at + line], newline=False))
+            output.write(b"\r\n")
+
+
+def _serialise(head: str, text: str, attachments: tuple[Attachment, ...]) -> bytes:
+    """Put a message together. EmailMessage would need ten times the size in memory."""
+    output = BytesIO()
+    output.write(head.encode("ascii"))
+    output.write(b"MIME-Version: 1.0\r\n")
+    if not attachments:
+        output.write(_part(text))
+        return output.getvalue()
+    # Nobody can guess it, so it cannot occur in what a stranger wrote.
+    boundary = f"=_{secrets.token_hex(16)}".encode()
+    output.write(b'Content-Type: multipart/mixed; boundary="%s"\r\n\r\n' % boundary)
+    output.write(b"--%s\r\n" % boundary + _part(text))
+    for attachment in attachments:
+        # The text and the base64 lines end with a line break already.
+        output.write(b"\r\n--%s\r\n" % boundary + _attachment_header(attachment))
+        _write_base64(output, attachment.data)
+    output.write(b"\r\n--%s--\r\n" % boundary)
+    return output.getvalue()
+
+
+def build(out: Outgoing, original: Original | None, now: datetime, settings: Settings) -> bytes:
+    """Return the message for smtp.send() and then ImapSession.append().
 
     `original` is the message named by out.in_reply_to or out.forward. The recipients are
-    not required here, so that a draft can do without; see envelope_recipients().
+    not required here, so that a draft can do without; see envelope_recipients(). Call it
+    in a worker thread: it can take seconds, and a large message may have to wait.
     """
     if out.in_reply_to and out.forward:
         raise InvalidInput("A message can be a reply or a forward, not both.")
@@ -328,9 +358,6 @@ def build(
             _header("References", references),
         ]
     )
-    result = email.message_from_string(head, _class=EmailMessage, policy=_POLICY)
-    result.set_content(text)
-    if out.forward and original:
-        for attachment in original.attachments:
-            _attach(result, attachment)
-    return result
+    attachments = original.attachments if out.forward and original else ()
+    with large.exclusive_in_thread(sum(len(attachment.data) for attachment in attachments)):
+        return _serialise(head, text, attachments)

@@ -1,17 +1,19 @@
 import email
 import random
 import re
+import threading
+import tracemalloc
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from email import policy
 from email.message import EmailMessage
 
 import pytest
 
 from mailcow_mcp.config import Settings
-from mailcow_mcp.mail import compose
+from mailcow_mcp.mail import large
 from mailcow_mcp.mail.compose import Outgoing, build, check_address, envelope_recipients
-from mailcow_mcp.mail.errors import InvalidInput
+from mailcow_mcp.mail.errors import InvalidInput, TemporaryFailure
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import Attachment, Message, MessageSummary, Original
 from mailcow_mcp.mail.parse import Address
@@ -34,6 +36,7 @@ def original(
     to: tuple[Address, ...] = (Address("", "user@example.org"),),
     attachments: tuple[Attachment, ...] = (),
     next_offset: int | None = None,
+    body_partial: bool = False,
 ) -> Original:
     summary = MessageSummary(
         id=MID,
@@ -60,7 +63,9 @@ def original(
         body_offset=0,
         next_offset=next_offset,
         attachments=(),
-        partial=False,
+        partial=True,  # for example too many recipients
+        body_partial=body_partial,
+        attachments_partial=False,
     )
     return Original(message, attachments)
 
@@ -77,7 +82,7 @@ def attachment(
 
 def sent(out: Outgoing, source: Original | None = None) -> EmailMessage:
     """Build a message and read it back as a recipient does."""
-    data = build(out, source, NOW, SETTINGS).as_bytes()
+    data = build(out, source, NOW, SETTINGS)
     assert data.isascii()
     assert b"\n" not in data.replace(b"\r\n", b"") and b"\r" not in data.replace(b"\r\n", b"")
     lines = data.split(b"\r\n")
@@ -104,7 +109,7 @@ def test_new_message() -> None:
     message = sent(out)
     assert message.keys() == [
         *("Date", "From", "To", "Cc", "Subject", "Message-ID"),
-        *("Content-Type", "Content-Transfer-Encoding", "MIME-Version"),
+        *("MIME-Version", "Content-Type", "Content-Transfer-Encoding"),
     ]
     assert message["From"] == "user@example.org"
     assert message["To"] == "a@example.net"
@@ -271,7 +276,7 @@ def test_too_long_headers_are_refused() -> None:
 def test_many_recipients_are_folded() -> None:
     settings = replace(SETTINGS, max_recipients=1000)
     to = tuple(f"{'x' * 60}{i}@example.net" for i in range(100))
-    data = build(replace(OUT, to=to), None, NOW, settings).as_bytes()
+    data = build(replace(OUT, to=to), None, NOW, settings)
     assert max(map(len, data.split(b"\r\n"))) < 100
     message = email.message_from_bytes(data, policy=policy.default)
     assert tuple(address.addr_spec for address in message["To"].addresses) == to
@@ -319,6 +324,14 @@ def test_reply() -> None:
         "> line 1\n>\n>> older\n> [The original text was shortened.]\n"
     )
     assert message["To"] == "a@example.net"  # recipients come only from the caller
+
+
+@pytest.mark.parametrize("out", [REPLY, FORWARD])
+def test_shortened_text_is_marked_only_if_it_is_short(out: Outgoing) -> None:
+    note = "[The original text was shortened.]"
+    assert note not in text(sent(out, original()))
+    assert note in text(sent(out, original(body_partial=True)))
+    assert note in text(sent(out, original(next_offset=50_000)))
 
 
 @pytest.mark.parametrize(
@@ -458,7 +471,7 @@ def test_hostile_attachment_names_add_nothing() -> None:
         message = sent(FORWARD, original(attachments=(attachment(name),)))
         (found,) = message.iter_attachments()
         assert set(found.keys()) == {
-            *("Content-Type", "Content-Transfer-Encoding", "Content-Disposition", "MIME-Version")
+            *("Content-Type", "Content-Transfer-Encoding", "Content-Disposition")
         }
         assert found.get_payload(decode=True) == b"data"
         shown = found.get_filename()
@@ -476,11 +489,6 @@ def test_damaged_attachment_is_not_forwarded() -> None:
         build(FORWARD, original(attachments=(attachment(damaged=True),)), NOW, SETTINGS)
 
 
-def test_bytes_do_not_change() -> None:
-    message = build(FORWARD, original(attachments=(attachment(),)), NOW, SETTINGS)
-    assert message.as_bytes() == message.as_bytes()  # sent, then stored in Sent
-
-
 # --- wrong use
 
 
@@ -495,5 +503,43 @@ def test_original_must_belong_to_the_request() -> None:
 
 def test_time_is_converted_to_utc() -> None:
     late = datetime(2026, 1, 1, 1, tzinfo=timezone(timedelta(hours=5)))
-    assert build(OUT, None, late, SETTINGS)["Date"] == "Wed, 31 Dec 2025 20:00:00 +0000"
-    assert compose.format_datetime(NOW.astimezone(UTC)).endswith("+0000")
+    assert b"Date: Wed, 31 Dec 2025 20:00:00 +0000\r\n" in build(OUT, None, late, SETTINGS)
+
+
+# --- large messages
+
+
+def test_memory_for_a_large_forward() -> None:
+    data = random.Random(1).randbytes(12 * 1024 * 1024)
+    source = original(attachments=(attachment(data=data),))
+    tracemalloc.start()
+    try:
+        message = build(FORWARD, source, NOW, SETTINGS)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 2 * len(message)  # the message itself included
+    (found,) = email.message_from_bytes(message, policy=policy.default).iter_attachments()
+    assert found.get_payload(decode=True) == data
+
+
+def test_large_messages_are_built_one_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(large, "WAIT", 0.1)
+    big = original(attachments=(attachment(data=bytes(11 * 1024 * 1024)),))
+    results: list[object] = []
+
+    def other(source: Original) -> None:
+        try:
+            results.append(build(FORWARD, source, NOW, SETTINGS))
+        except TemporaryFailure as error:
+            results.append(error)
+
+    with large.exclusive_in_thread(None):
+        for source in (big, original()):
+            thread = threading.Thread(target=other, args=(source,))
+            thread.start()
+            thread.join()
+        assert build(FORWARD, big, NOW, SETTINGS)  # the holder itself may
+    assert isinstance(results[0], TemporaryFailure) and isinstance(results[1], bytes)
+    other(big)
+    assert isinstance(results[2], bytes)
