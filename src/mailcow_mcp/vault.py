@@ -10,7 +10,6 @@ import hashlib
 import os
 import secrets
 import stat
-from contextlib import suppress
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -44,8 +43,16 @@ def _create_secret(path: Path) -> None:
             file.write(secrets.token_bytes(_KEY_BYTES))
             file.flush()
             os.fsync(file.fileno())
-        with suppress(FileExistsError):  # Another process was first; its secret counts.
+        try:
             os.link(temporary, path)
+        except FileExistsError:
+            pass  # Another process was first; its secret counts.
+        except OSError as error:
+            if error.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                raise VaultError(
+                    f"{path} cannot be created: the file system does not support hard links"
+                ) from None
+            raise
     finally:
         temporary.unlink()
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)

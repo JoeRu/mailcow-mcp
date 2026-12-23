@@ -23,7 +23,8 @@ _SCHEMA = (
         id TEXT PRIMARY KEY,
         source TEXT NOT NULL CHECK (source IN ('dcr', 'cimd')),
         data TEXT NOT NULL,
-        expires_at REAL
+        expires_at REAL,
+        last_used_at REAL NOT NULL
     ) STRICT""",
     """CREATE TABLE pending (
         id TEXT PRIMARY KEY,
@@ -50,16 +51,12 @@ _SCHEMA = (
         data TEXT NOT NULL
     ) STRICT""",
     "CREATE INDEX secrets_connection ON secrets (connection_id)",
-    # One row for each limit an attempt counts towards. Rows of one attempt share a group.
-    """CREATE TABLE attempts (
-        attempt_group TEXT NOT NULL,
-        scope TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        at REAL NOT NULL,
+    # One row for each sent message while it counts towards the send limit.
+    """CREATE TABLE sends (
+        mailbox TEXT NOT NULL,
         expires_at REAL NOT NULL
     ) STRICT""",
-    "CREATE INDEX attempts_subject ON attempts (scope, subject, at)",
-    "CREATE INDEX attempts_group ON attempts (attempt_group)",
+    "CREATE INDEX sends_mailbox ON sends (mailbox, expires_at)",
 )
 
 
@@ -88,21 +85,6 @@ class SecretRow:
     used_at: float | None
     data: str = field(repr=False)
     """JSON owned by the oauth module."""
-
-
-@dataclass(frozen=True, slots=True)
-class Window:
-    """At most limit attempts by subject within seconds.
-
-    With pause, reaching the limit blocks for the full time after the last attempt.
-    Without, attempts are allowed again as soon as old ones leave the window.
-    """
-
-    scope: str
-    subject: str
-    limit: int
-    seconds: int
-    pause: bool = False
 
 
 class Store:
@@ -193,8 +175,9 @@ class Store:
     ) -> None:
         with self._transaction() as db:
             db.execute(
-                "INSERT OR REPLACE INTO clients (id, source, data, expires_at) VALUES (?, ?, ?, ?)",
-                (client_id, source, data, expires_at),
+                "INSERT OR REPLACE INTO clients (id, source, data, expires_at, last_used_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (client_id, source, data, expires_at, self._clock()),
             )
 
     def get_client(self, client_id: str) -> str | None:
@@ -207,22 +190,17 @@ class Store:
         return row[0] if row else None
 
     def mark_client_used(self, client_id: str) -> None:
-        """Keep a DCR client for good. Client ID documents still expire."""
-        with self._transaction() as db:
-            db.execute(
-                "UPDATE clients SET expires_at = NULL "
-                "WHERE id = ? AND source = 'dcr' AND expires_at > ?",
-                (client_id, self._clock()),
-            )
+        """Record the use of a DCR client, which then stays until purge finds it abandoned.
 
-    def count_dcr_clients(self) -> int:
-        """Count the DCR clients that have not expired."""
-        count: int = self._row(
-            "SELECT count(*) FROM clients "
-            "WHERE source = 'dcr' AND (expires_at IS NULL OR expires_at > ?)",
-            self._clock(),
-        )[0]
-        return count
+        Client ID documents still expire.
+        """
+        with self._transaction() as db:
+            now = self._clock()
+            db.execute(
+                "UPDATE clients SET expires_at = NULL, last_used_at = ? "
+                "WHERE id = ? AND source = 'dcr' AND (expires_at IS NULL OR expires_at > ?)",
+                (now, client_id, now),
+            )
 
     # Sign-ins in progress
 
@@ -368,59 +346,45 @@ class Store:
         with self._transaction() as db:
             return db.execute("DELETE FROM secrets WHERE hash = ?", (secret_hash,)).rowcount > 0
 
-    def purge(self) -> None:
+    def purge(self, client_retention: float) -> None:
         """Delete what has expired, and connections that no code or refresh token can renew.
 
-        Used secrets stay until they expire, so that their reuse is noticed.
+        Used secrets stay until they expire, so that their reuse is noticed. Used clients
+        without a connection stay for client_retention seconds after their last use,
+        because they return with the same ID when the user signs in again.
         """
         with self._transaction() as db:
             now = self._clock()
-            for table in ("pending", "clients", "secrets", "attempts"):
+            for table in ("pending", "clients", "secrets", "sends"):
                 db.execute(f"DELETE FROM {table} WHERE expires_at <= ?", (now,))
             db.execute(
                 "DELETE FROM connections WHERE id NOT IN (SELECT connection_id FROM secrets "
                 "WHERE kind IN ('code', 'refresh') AND used_at IS NULL)"
             )
+            db.execute(
+                "DELETE FROM clients WHERE expires_at IS NULL AND last_used_at < ? "
+                "AND id NOT IN (SELECT client_id FROM connections)",
+                (now - client_retention,),
+            )
         self._truncate_wal()
 
-    # Attempts, for limits.py only
+    # Sent messages, for limits.py only
 
-    def count_attempt(self, group: str, windows: Sequence[Window], now: float) -> float | None:
-        """Count an attempt in every window and return None, in one transaction.
+    def count_send(self, mailbox: str, limit: int, seconds: int, now: float) -> float | None:
+        """Count a message for the given time and return None, in one transaction.
 
-        If a window is full, count nothing and return the seconds until all have room.
+        If limit messages are counted already, return the seconds until there is room.
         """
         with self._transaction() as db:
-            db.execute("DELETE FROM attempts WHERE expires_at <= ?", (now,))
-            waits = [wait for window in windows if (wait := self._wait(db, window, now)) > 0]
-            if waits:
-                return max(waits)
-            for window in windows:
-                # A pause depends on attempts up to one window before the last one.
-                keep = window.seconds * (2 if window.pause else 1)
-                db.execute(
-                    "INSERT INTO attempts (attempt_group, scope, subject, at, expires_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (group, window.scope, window.subject, now, now + keep),
-                )
-            return None
-
-    @staticmethod
-    def _wait(db: sqlite3.Connection, window: Window, now: float) -> float:
-        times = [
-            row[0]
-            for row in db.execute(
-                "SELECT at FROM attempts WHERE scope = ? AND subject = ? ORDER BY at DESC LIMIT ?",
-                (window.scope, window.subject, window.limit),
+            # The message that must expire before the count is below the limit.
+            row = db.execute(
+                "SELECT expires_at FROM sends WHERE mailbox = ? AND expires_at > ? "
+                "ORDER BY expires_at DESC LIMIT 1 OFFSET ?",
+                (mailbox, now, limit - 1),
+            ).fetchone()
+            if row:
+                return float(row[0] - now)
+            db.execute(
+                "INSERT INTO sends (mailbox, expires_at) VALUES (?, ?)", (mailbox, now + seconds)
             )
-        ]
-        if len(times) < window.limit:
-            return 0
-        newest, oldest = times[0], times[-1]
-        if not window.pause:
-            return float(oldest + window.seconds - now)
-        return float(newest + window.seconds - now) if newest - oldest < window.seconds else 0
-
-    def remove_attempt(self, group: str) -> None:
-        with self._transaction() as db:
-            db.execute("DELETE FROM attempts WHERE attempt_group = ?", (group,))
+            return None

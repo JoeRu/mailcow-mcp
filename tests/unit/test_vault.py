@@ -1,3 +1,4 @@
+import errno
 import os
 import stat
 from collections.abc import Callable
@@ -188,6 +189,20 @@ def test_secret_that_is_no_regular_file_stops_startup(tmp_path: Path) -> None:
     os.mkfifo(secret_file(tmp_path), 0o600)
     with pytest.raises(VaultError, match="regular file"):
         load_server_secret(tmp_path)
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS])
+def test_volume_without_hard_links_stops_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    def link(source: Path, target: Path) -> None:
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(os, "link", link)
+    with pytest.raises(VaultError, match="does not support hard links") as error:
+        load_server_secret(tmp_path)
+    assert str(tmp_path) in str(error.value)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_processes_creating_the_secret_at_once_agree(tmp_path: Path) -> None:

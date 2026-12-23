@@ -14,6 +14,7 @@ from mailcow_mcp.store import Connection, Kind, SecretRow, Store, StoreError
 from mailcow_mcp.vault import new_connection_key, seal, token_hash, unseal, unwrap_key, wrap_key
 
 NOW = 1_800_000_000.0
+RETENTION = 1000.0
 
 
 class Clock:
@@ -143,12 +144,10 @@ def test_clients(store: Store, clock: Clock) -> None:
     store.put_client("b", "dcr", "two", None)
     store.put_client("https://c.example/", "cimd", "three", NOW + 10)
     assert store.get_client("a") == "one"
-    assert store.count_dcr_clients() == 2
     store.put_client("https://c.example/", "cimd", "four", NOW + 20)
     assert store.get_client("https://c.example/") == "four"
     clock.now = NOW + 10
     assert store.get_client("a") is None
-    assert store.count_dcr_clients() == 1
     assert store.get_client("https://c.example/") == "four"
 
 
@@ -160,7 +159,7 @@ def test_only_a_used_dcr_client_stops_expiring(store: Store, clock: Clock) -> No
     store.mark_client_used("unknown")
     clock.now = NOW + 10
     store.mark_client_used("unused")  # too late
-    store.purge()
+    store.purge(RETENTION)
     clients = [store.get_client(name) for name in ("used", "unused", "document")]
     assert clients == ["used", None, None]
 
@@ -349,7 +348,7 @@ def test_purge(store: Store, clock: Clock) -> None:
     store.create_connection(connection("ended"), token_hash("e"), secret("code", "ended"))
     assert store.exchange(token_hash("e"), "code", [(token_hash("ea"), secret("access", "ended"))])
     clock.now = NOW + 10
-    store.purge()
+    store.purge(RETENTION)
 
     def names(table: str, column: str = "id") -> set[str]:
         return {row[0] for row in store._db.execute(f"SELECT {column} FROM {table}")}
@@ -358,6 +357,49 @@ def test_purge(store: Store, clock: Clock) -> None:
     assert names("clients") == {"new", "used"}
     assert names("connections") == {"live", "code"}
     assert names("secrets", "hash") == {token_hash(token) for token in ("r1", "r2", "c")}
+
+
+def used_client(store: Store) -> None:
+    store.put_client("client", "dcr", "data", NOW + 10)
+    store.mark_client_used("client")
+
+
+def test_purge_keeps_a_recently_used_client_without_connection(store: Store, clock: Clock) -> None:
+    used_client(store)
+    clock.now = NOW + RETENTION
+    store.purge(RETENTION)
+    assert store.get_client("client") == "data"
+
+
+def test_purge_deletes_an_old_client_without_connection(store: Store, clock: Clock) -> None:
+    used_client(store)
+    clock.now = NOW + RETENTION + 1
+    store.purge(RETENTION)
+    assert store.get_client("client") is None
+
+
+def test_purge_keeps_an_old_client_with_a_connection(store: Store, clock: Clock) -> None:
+    used_client(store)
+    row = secret("refresh", expires_at=NOW + 2 * RETENTION)
+    store.create_connection(connection(), token_hash("one"), row)
+    clock.now = NOW + RETENTION + 1
+    store.purge(RETENTION)
+    assert store.get_client("client") == "data"
+    store.delete_connection("c1")
+    store.purge(RETENTION)
+    assert store.get_client("client") is None
+
+
+def test_each_use_of_a_client_restarts_its_retention(store: Store, clock: Clock) -> None:
+    used_client(store)
+    clock.now = NOW + 500
+    store.mark_client_used("client")
+    clock.now = NOW + 500 + RETENTION
+    store.purge(RETENTION)
+    assert store.get_client("client") == "data"
+    clock.now += 1
+    store.purge(RETENTION)
+    assert store.get_client("client") is None
 
 
 # --- what the files reveal
@@ -398,7 +440,7 @@ def test_used_and_deleted_keys_leave_the_files(path: Path, store: Store) -> None
     old = replace(secret("refresh"), wrapped_key=b"wrapped-for-used-token")
     store.create_connection(connection(), token_hash("one"), old)
     assert store.exchange(token_hash("one"), "refresh", [(token_hash("two"), secret("refresh"))])
-    store.purge()
+    store.purge(RETENTION)
     assert old.wrapped_key not in raw(path)
     assert connection().sealed_password in raw(path)
     store.delete_connection("c1")
