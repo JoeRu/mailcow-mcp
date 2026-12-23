@@ -18,7 +18,7 @@ from oauth_server import (
 
 from mailcow_mcp.config import Permission
 from mailcow_mcp.oauth.errors import Rejected
-from mailcow_mcp.oauth.provider import InvalidToken, PendingView, SignInExpired
+from mailcow_mcp.oauth.provider import InvalidCredentials, InvalidToken, PendingView, SignInExpired
 from mailcow_mcp.vault import token_hash, unseal, unwrap_key
 
 
@@ -32,7 +32,7 @@ def server(tmp_path: Path) -> Iterator[OAuthServer]:
 
 def test_page_sees_who_asks(server: OAuthServer) -> None:
     pending, _ = server.start()
-    assert server.call(server.provider.pending, pending) == PendingView(
+    assert server.call(server.provider.pending, pending, server.secret(pending)) == PendingView(
         client_name="Example",
         client_id_host="app.example.com",
         redirect_host="app.example.com",
@@ -44,7 +44,7 @@ def test_registered_clients_have_no_client_id_host(server: OAuthServer) -> None:
     uri = "http://[::1]:4000/cb"
     client_id = server.register(redirect_uris=[uri], client_name=None).json()["client_id"]
     pending, _ = server.start(client_id=client_id, redirect_uri=uri)
-    view = server.call(server.provider.pending, pending)
+    view = server.call(server.provider.pending, pending, server.secret(pending))
     assert view is not None
     assert (view.client_name, view.client_id_host, view.redirect_host) == (None, None, "[::1]")
 
@@ -52,39 +52,38 @@ def test_registered_clients_have_no_client_id_host(server: OAuthServer) -> None:
 def test_pending_signin_ends_after_ten_minutes(server: OAuthServer) -> None:
     pending, _ = server.start()
     server.clock.now += 599
-    assert server.call(server.provider.pending, pending)
+    assert server.call(server.provider.pending, pending, server.secret(pending))
     server.clock.now += 1
-    assert server.call(server.provider.pending, pending) is None
+    assert server.call(server.provider.pending, pending, server.secret(pending)) is None
     with pytest.raises(SignInExpired):
-        server.call(server.provider.finish_signin, pending, MAILBOX, PASSWORD, Permission.READ)
+        server.finish(pending)
     pending, _ = server.start()
     server.clock.now += 600
     with pytest.raises(SignInExpired):
-        server.call(server.provider.cancel_signin, pending)
+        server.call(server.provider.cancel_signin, pending, server.secret(pending))
 
 
 def test_signin_finishes_only_once(server: OAuthServer) -> None:
     pending, _ = server.start()
-    arguments = (pending, MAILBOX, PASSWORD, Permission.READ)
-    url = server.call(server.provider.finish_signin, *arguments)
+    url = server.finish(pending)
     assert url.startswith(f"{CALLBACK}?")
     assert query(url) == {"code": query(url)["code"], "state": "st&te=ü", "iss": URL}
     for _ in range(2):
         with pytest.raises(SignInExpired):
-            server.call(server.provider.finish_signin, *arguments)
-    assert server.call(server.provider.pending, pending) is None
+            server.finish(pending)
+    assert server.call(server.provider.pending, pending, server.secret(pending)) is None
 
 
 def test_cancelled_signin_reports_access_denied(server: OAuthServer) -> None:
     pending, _ = server.start(state=None)
-    url = server.call(server.provider.cancel_signin, pending)
+    url = server.call(server.provider.cancel_signin, pending, server.secret(pending))
     assert url.startswith(f"{CALLBACK}?")
     assert query(url) == {
         "error": "access_denied",
         "error_description": "The user refused access",
         "iss": URL,
     }
-    assert server.call(server.provider.pending, pending) is None
+    assert server.call(server.provider.pending, pending, server.secret(pending)) is None
 
 
 def test_permission_above_the_maximum_is_a_programming_error(tmp_path: Path) -> None:
@@ -92,8 +91,31 @@ def test_permission_above_the_maximum_is_a_programming_error(tmp_path: Path) -> 
     with server.http:
         pending, _ = server.start()
         with pytest.raises(ValueError):
-            server.call(server.provider.finish_signin, pending, MAILBOX, PASSWORD, Permission.SEND)
-        assert server.call(server.provider.pending, pending)
+            server.finish(pending, Permission.SEND)
+        assert server.call(server.provider.pending, pending, server.secret(pending))
+
+
+@pytest.mark.parametrize(
+    ("mailbox", "password"), [(MAILBOX, PASSWORD + "\ud800"), ("\udfff@example.org", PASSWORD)]
+)
+def test_invalid_unicode_ends_nothing_and_shows_nothing(
+    mailbox: str, password: str, server: OAuthServer
+) -> None:
+    pending, _ = server.start()
+    with pytest.raises(InvalidCredentials) as caught:
+        server.call(
+            server.provider.finish_signin,
+            pending,
+            server.secret(pending),
+            mailbox,
+            password,
+            Permission.READ,
+        )
+    error: BaseException | None = caught.value
+    while error:  # also what "from None" only hides
+        assert PASSWORD not in repr(error) + str(error)
+        error = error.__context__
+    assert server.finish(pending)
 
 
 def test_verified_token_describes_the_grant(server: OAuthServer) -> None:
@@ -234,6 +256,8 @@ def test_nothing_secret_is_stored_or_logged(
     first = server.redeem(code, verifier).json()
     second = server.refresh(first["refresh_token"]).json()
     pending, _ = server.start()
+    cookie = server.secret(pending)
+    assert cookie
     server.refresh("wrong-token-value")
     server.http.post("/mcp/revoke", data={"client_id": CLIENT_URL, "token": code})
     files = b"".join(path.read_bytes() for path in server.path.parent.glob("mailcow-mcp.db*"))
@@ -243,6 +267,7 @@ def test_nothing_secret_is_stored_or_logged(
         code,
         verifier,
         "wrong-token-value",
+        cookie,
         *(tokens[name] for tokens in (first, second) for name in ("access_token", "refresh_token")),
     ):
         assert secret.encode() not in files

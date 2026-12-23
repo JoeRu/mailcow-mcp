@@ -639,3 +639,19 @@ def test_no_ended_key_is_left_after_many_operations(
     assert all(value in files for value in live & written)
     # The middle is enough: a partly overwritten copy counts as well.
     assert [value for value in ended if value[12:36] in files] == []
+
+
+def test_least_recently_used_documents_are_evicted(store: Store, clock: Clock) -> None:
+    store.put_client("registered", "dcr", "{}", None)
+    for number in range(1000):
+        clock.now += 1
+        store.put_client(f"https://{number}/", "cimd", "{}", NOW + 10_000)
+    clock.now += 1
+    assert store.mark_client_used("https://0/")
+    clock.now += 1
+    store.put_client("https://new/", "cimd", "{}", NOW + 10_000)
+    assert store.get_client("https://1/") is None
+    for kept in ("https://0/", "https://2/", "https://999/", "https://new/", "registered"):
+        assert store.get_client(kept)
+    store.put_client("https://new/", "cimd", "{}", NOW + 10_000)  # replaces itself
+    assert store.get_client("https://2/")

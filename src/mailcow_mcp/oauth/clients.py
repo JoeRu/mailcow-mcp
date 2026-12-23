@@ -52,6 +52,11 @@ def redirect_host(uri: str) -> str:
     return match["host"]
 
 
+def is_loopback(uri: str) -> bool:
+    """Whether a valid redirect URI leads to the user's own computer."""
+    return redirect_host(uri) in _LOOPBACK
+
+
 def _without_loopback_port(uri: str) -> str | None:
     """Return uri without its port if it is http on loopback, otherwise None."""
     match = _match_redirect_uri(uri)

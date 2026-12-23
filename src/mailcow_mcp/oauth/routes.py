@@ -2,7 +2,8 @@
 
 They replace the SDK's handlers, which for example treat a missing PKCE method as S256,
 ignore `resource` in token requests, refuse unknown scopes, send no `iss` and compare
-normalised redirect URIs.
+normalised redirect URIs. The SDK also redirects errors to any registered URI at once, which
+would make this server an open redirector (RFC 9700 section 4.11.2).
 """
 
 import re
@@ -18,7 +19,8 @@ from starlette.routing import Route, request_response
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.logging import log_event
-from mailcow_mcp.oauth.clients import parse_registration
+from mailcow_mcp.oauth.browser import set_signin_cookie
+from mailcow_mcp.oauth.clients import is_loopback, parse_registration, redirect_host
 from mailcow_mcp.oauth.errors import Rejected
 from mailcow_mcp.oauth.metadata import server_metadata
 from mailcow_mcp.oauth.provider import Provider
@@ -27,6 +29,7 @@ _MAX_REQUEST = 16 * 1024
 _MAX_PARAMETERS = 50
 
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+_REDIRECT_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _PAGE_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
@@ -39,8 +42,12 @@ _PAGE = """<!DOCTYPE html>
 <body><h1>Sign-in not possible</h1>
 <p>The application sent a request that this server cannot accept. Close this page and try
 to connect again from the application.</p>
-<p>{description}.</p></body>
+<p>{description}.</p>
+{link}</body>
 </html>
+"""
+_LINK = """<p>The application receives answers at <strong>{host}</strong>.
+<a href="{url}" rel="noreferrer">Return to the application</a></p>
 """
 _STATUS = {"invalid_client": 401, "server_error": 503}
 
@@ -147,15 +154,23 @@ def _json_error(request: Request, error: Rejected) -> Response:
     return JSONResponse(content, status, headers)
 
 
-def _page_error(error: Rejected) -> Response:
+def _page_error(error: Rejected, host: str = "", url: str = "") -> Response:
+    """Return the error page, with a link to url on host if there is one."""
+    link = _LINK.format(host=escape(host), url=escape(url)) if url else ""
     status = {"request_too_large": 413, "storage_unavailable": 503}.get(error.reason, 400)
-    return HTMLResponse(_PAGE.format(description=escape(error.description)), status, _PAGE_HEADERS)
+    return HTMLResponse(
+        _PAGE.format(description=escape(error.description), link=link), status, _PAGE_HEADERS
+    )
 
 
 def _cross_origin(handle: Callable[[Request], Awaitable[Response]], method: str) -> CORSMiddleware:
     """Let clients that run in a browser call an endpoint. It uses no cookies."""
 
+    allowed = f"{method}, OPTIONS"
+
     async def endpoint(request: Request) -> Response:
+        if request.method == "OPTIONS":  # CORSMiddleware answers only preflight requests
+            return Response(status_code=204, headers={"Allow": allowed})
         try:
             return await handle(request)
         except Rejected as error:
@@ -207,13 +222,17 @@ def oauth_routes(provider: Provider, settings: Settings) -> list[Route]:
             if method != "S256" or not _CODE_CHALLENGE.fullmatch(challenge):
                 raise Rejected("pkce_refused")
             params.check_resource(own)
-            url = await provider.authorize(client, redirect_uri, state, challenge)
+            started = await provider.authorize(client, redirect_uri, state, challenge)
         except Rejected as error:
             _log(request, error)
             url = provider.error_url(redirect_uri, state, error.error, error.description)
-        return RedirectResponse(
-            url, 302, {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
-        )
+            # The user has not agreed to anything yet, and anyone can register a client.
+            if not is_loopback(redirect_uri):
+                return _page_error(error, redirect_host(redirect_uri), url)
+            return RedirectResponse(url, 302, _REDIRECT_HEADERS)
+        response = RedirectResponse(started.url, 302, _REDIRECT_HEADERS)
+        set_signin_cookie(response, started.pending_id, started.secret)
+        return response
 
     async def token(request: Request) -> Response:
         form = await _form(request)
@@ -259,13 +278,16 @@ def oauth_routes(provider: Provider, settings: Settings) -> list[Route]:
         await provider.revoke(client_id, form.require("token"))
         return Response(headers=_NO_STORE)
 
+    authorization = Route("/mcp/authorize", authorize, methods=["GET", "POST"])
+    # Starlette adds HEAD to GET, but the request starts a sign-in.
+    authorization.methods = {"GET", "POST"}
     routes = [
         Route(
             "/.well-known/oauth-authorization-server/mcp",
             _cross_origin(metadata, "GET"),
             methods=["GET", "OPTIONS"],
         ),
-        Route("/mcp/authorize", authorize, methods=["GET", "POST"]),
+        authorization,
         Route("/mcp/token", _cross_origin(token, "POST"), methods=["POST", "OPTIONS"]),
         Route("/mcp/revoke", _cross_origin(revoke, "POST"), methods=["POST", "OPTIONS"]),
     ]

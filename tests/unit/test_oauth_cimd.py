@@ -3,6 +3,7 @@ import json
 import socket
 import ssl
 import threading
+import time
 from asyncio import StreamReader, StreamWriter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -121,8 +122,10 @@ class Network:
         return asyncio.run(fetcher.fetch(url))
 
     def refuse(self, url: str = URL, seconds: float = 5) -> str:
+        started = time.monotonic()
         with pytest.raises(Rejected) as caught:
             self.fetch(url, seconds)
+        assert time.monotonic() - started < seconds + 1
         assert caught.value.error == "invalid_client"
         return caught.value.reason
 
@@ -350,6 +353,42 @@ def test_time_limit_covers_a_slow_body(web: WebServer, network: Network) -> None
     assert network.refuse(seconds=0.3) == "client_unreachable"
 
 
+def test_time_limit_covers_slow_headers(web: WebServer, network: Network) -> None:
+    sent = 0
+
+    def drip(connection: ssl.SSLSocket) -> None:
+        nonlocal sent
+        connection.sendall(b"HTTP/1.1 200 OK\r\n")
+        while not web.closing.wait(0.01):
+            connection.sendall(b"X-A: b\r\n")
+            sent += 1
+
+    web.answer = drip
+    assert network.refuse(seconds=0.3) == "client_unreachable"
+    assert sent > 1
+
+
+def test_time_limit_covers_the_tls_handshake(certificate: Path) -> None:
+    """The server accepts the connection, reads the client's hello and never answers."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        connector = tls_connector(
+            ssl.create_default_context(cafile=str(certificate)), listener.getsockname()[1]
+        )
+
+        async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
+            return await connector("127.0.0.1", host)
+
+        started = time.monotonic()
+        with pytest.raises(Rejected, match="client_unreachable"):
+            asyncio.run(MetadataFetcher(lambda host: [PUBLIC], connect, 0.3).fetch(URL))
+        assert time.monotonic() - started < 1.3
+        listener.settimeout(5)
+        accepted, _ = listener.accept()
+        with accepted:
+            accepted.settimeout(5)
+            assert accepted.recv(1) == b"\x16"  # a TLS handshake had begun
+
+
 def test_time_limit_covers_lookup_and_connection(network: Network) -> None:
     release = threading.Event()
 
@@ -379,7 +418,11 @@ def test_default_time_limit_is_5_seconds() -> None:
     assert MetadataFetcher().seconds == 5
 
 
-def test_hanging_lookups_never_use_more_than_four_threads(network: Network) -> None:
+def urls(count: int, host: str = "h{}.example.org") -> list[str]:
+    return [f"https://{host.format(n)}/{n}.json" for n in range(count)]
+
+
+def test_hanging_lookups_never_use_more_than_sixteen_threads(network: Network) -> None:
     release = threading.Event()
     running = 0
     lock = threading.Lock()
@@ -396,22 +439,24 @@ def test_hanging_lookups_never_use_more_than_four_threads(network: Network) -> N
         try:
             for _ in range(3):
                 results = await asyncio.gather(
-                    *(fetcher.fetch(URL) for _ in range(8)), return_exceptions=True
+                    *(fetcher.fetch(url) for url in urls(30)), return_exceptions=True
                 )
                 assert all(isinstance(result, Rejected) for result in results)
-            assert running == 4
+            assert running == 16
         finally:
             release.set()
 
     asyncio.run(run())
 
 
-def test_at_most_four_fetches_run_at_a_time(network: Network) -> None:
-    active = most = 0
+@pytest.mark.parametrize(("host", "limit"), [("h{}.example.org", 16), ("same.example.org", 2)])
+def test_fetches_at_a_time_are_limited(host: str, limit: int, network: Network) -> None:
+    active = most = total = 0
 
     async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
-        nonlocal active, most
+        nonlocal active, most, total
         active += 1
+        total += 1
         most = max(most, active)
         await asyncio.sleep(0.01)
         active -= 1
@@ -419,10 +464,46 @@ def test_at_most_four_fetches_run_at_a_time(network: Network) -> None:
 
     async def run() -> None:
         fetcher = MetadataFetcher(network.resolve, connect, 5)
-        await asyncio.gather(*(fetcher.fetch(URL) for _ in range(12)), return_exceptions=True)
+        await asyncio.gather(
+            *(fetcher.fetch(url) for url in urls(40, host)), return_exceptions=True
+        )
 
     asyncio.run(run())
-    assert most == 4
+    assert (most, total) == (limit, 40)
+
+
+def test_a_slow_host_does_not_delay_others(network: Network) -> None:
+    async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
+        if host == "slow.example.org":
+            await asyncio.Event().wait()
+        raise ConnectionRefusedError
+
+    async def run() -> None:
+        fetcher = MetadataFetcher(network.resolve, connect, 0.5)
+        slow = [asyncio.create_task(fetcher.fetch(url)) for url in urls(40, "slow.example.org")]
+        await asyncio.sleep(0.05)
+        with pytest.raises(Rejected):
+            await fetcher.fetch(URL)
+        assert not any(task.done() for task in slow)
+        await asyncio.gather(*slow, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_requests_for_the_same_url_share_a_fetch(web: WebServer, network: Network) -> None:
+    async def run() -> None:
+        fetcher = MetadataFetcher(network.resolve, network.connect, 5)
+        tasks = [asyncio.create_task(fetcher.fetch(URL)) for _ in range(5)]
+        await asyncio.sleep(0)
+        tasks[0].cancel()  # a client that goes away does not stop the others
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert len(web.requests) == 1
+        assert all(isinstance(r, tuple) and r[0].id == URL for r in results[1:])
+        await fetcher.fetch(URL)
+        assert len(web.requests) == 2
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(
@@ -450,6 +531,45 @@ def test_at_most_four_fetches_run_at_a_time(network: Network) -> None:
 )
 def test_refuses_invalid_documents(body: bytes, web: WebServer, network: Network) -> None:
     web.answer = response(body)
+    assert network.refuse() == "client_document_invalid"
+
+
+@pytest.mark.parametrize(
+    ("methods", "method"),
+    [
+        (["none", "private_key_jwt"], "private_key_jwt"),  # as ChatGPT publishes it
+        (["none"], ...),
+        ("none", "none"),  # not a list, so the other field decides
+        ([5, "x"], ...),
+        ([], "none"),
+        (None, ...),
+    ],
+)
+def test_accepts_clients_that_can_do_without_authentication(
+    methods: object, method: object, web: WebServer, network: Network
+) -> None:
+    web.answer = response(
+        document(token_endpoint_auth_methods_supported=methods, token_endpoint_auth_method=method)
+    )
+    network.fetch()
+
+
+@pytest.mark.parametrize(
+    ("methods", "method"),
+    [
+        (["private_key_jwt"], ...),
+        (["private_key_jwt"], "none"),
+        (["None"], ...),
+        ("none", "private_key_jwt"),
+        (["none", 5], "private_key_jwt"),
+    ],
+)
+def test_refuses_clients_that_need_authentication(
+    methods: object, method: object, web: WebServer, network: Network
+) -> None:
+    web.answer = response(
+        document(token_endpoint_auth_methods_supported=methods, token_endpoint_auth_method=method)
+    )
     assert network.refuse() == "client_document_invalid"
 
 

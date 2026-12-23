@@ -26,6 +26,7 @@ from starlette.concurrency import run_in_threadpool
 
 from mailcow_mcp.config import Permission, Settings
 from mailcow_mcp.logging import log_event
+from mailcow_mcp.oauth.browser import PENDING_SECONDS
 from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, is_client_url
 from mailcow_mcp.oauth.clients import Client, redirect_host
 from mailcow_mcp.oauth.errors import Rejected
@@ -40,7 +41,6 @@ from mailcow_mcp.vault import (
     wrap_key,
 )
 
-_PENDING_SECONDS = 10 * 60
 _CODE_SECONDS = 60
 _ACCESS_SECONDS = 3600
 _UNUSED_CLIENT_SECONDS = 24 * 3600
@@ -49,11 +49,28 @@ _REPEAT_SECONDS = 30
 
 
 class SignInExpired(Exception):
-    """The sign-in is unknown, finished or older than 10 minutes. The user must start again."""
+    """The sign-in cannot go on, and the user must start again.
+
+    It is unknown, finished, older than 10 minutes or belongs to another browser. Callers
+    cannot tell which.
+    """
+
+
+class InvalidCredentials(Exception):
+    """Mailbox or password is not valid Unicode, so the mail server cannot have accepted them."""
 
 
 class InvalidToken(Exception):
     """The access token does not give access any more. The user must sign in again."""
+
+
+@dataclass(frozen=True, slots=True)
+class StartedSignIn:
+    url: str
+    """URL of the sign-in page."""
+    pending_id: str
+    secret: str = field(repr=False)
+    """For the browser's cookie. Only its hash is stored."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +95,14 @@ def _response_url(redirect_uri: str, **params: str | None) -> str:
     """Add response parameters to a redirect URI and keep the rest of it unchanged."""
     query = urlencode({name: value for name, value in params.items() if value is not None})
     return f"{redirect_uri}{'&' if '?' in redirect_uri else '?'}{query}"
+
+
+def _is_unicode(text: str) -> bool:
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _context(connection_id: str, mailbox: str) -> str:
@@ -142,12 +167,12 @@ class Provider:
 
     async def authorize(
         self, client: Client, redirect_uri: str, state: str | None, code_challenge: str
-    ) -> str:
-        """Start a sign-in and return the URL of the sign-in page. Raises Rejected.
+    ) -> StartedSignIn:
+        """Start a sign-in. Raises Rejected.
 
         redirect_uri must be a result of client.redirect_uri(), and code_challenge valid.
         """
-        pending_id = secrets.token_urlsafe(32)
+        pending_id, secret = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         data = json.dumps(
             {
                 "client_id": client.id,
@@ -155,17 +180,20 @@ class Provider:
                 "redirect_uri": redirect_uri,
                 "state": state,
                 "code_challenge": code_challenge,
-                "expires_at": self._clock() + _PENDING_SECONDS,
+                "expires_at": self._clock() + PENDING_SECONDS,
+                "browser": token_hash(secret),
             }
         )
 
         def start() -> None:
-            if not self._store.mark_client_used(client.id):
-                raise Rejected("client_unknown")
-            self._store.put_pending(pending_id, data, self._clock() + _PENDING_SECONDS)
+            # Keeps the document in the cache. A registration counts as used only when a
+            # user has signed in, because anyone can open this URL.
+            if is_client_url(client.id):
+                self._store.mark_client_used(client.id)
+            self._store.put_pending(pending_id, data, self._clock() + PENDING_SECONDS)
 
         await self._run(start)
-        return f"{self._url}/signin?id={pending_id}"
+        return StartedSignIn(f"{self._url}/signin?id={pending_id}", pending_id, secret)
 
     def error_url(self, redirect_uri: str, state: str | None, error: str, description: str) -> str:
         """Return the URL that reports an error to the client. redirect_uri must be valid."""
@@ -173,12 +201,36 @@ class Provider:
             redirect_uri, error=error, error_description=description, state=state, iss=self._url
         )
 
-    async def pending(self, pending_id: str) -> PendingView | None:
-        """Return what the page shows, or None if the sign-in has ended."""
-        data = await self._run(lambda: self._store.get_pending(pending_id))
+    def _load_pending(self, pending_id: str, secret: str | None) -> dict[str, Any] | None:
+        """Return a sign-in if secret is the one of the browser that started it."""
+        if secret is None or not _is_unicode(pending_id):
+            return None
+        data = self._store.get_pending(pending_id)
         if data is None:
             return None
-        values = json.loads(data)
+        values: dict[str, Any] = json.loads(data)
+        try:
+            matches = hmac.compare_digest(token_hash(secret), values["browser"])
+        except VaultError:
+            return None
+        return values if matches else None
+
+    def _take_pending(self, pending_id: str, secret: str | None) -> dict[str, Any]:
+        """Return a sign-in and end it. Raises SignInExpired and then changes nothing."""
+        values = self._load_pending(pending_id, secret)
+        # Only one of several parallel requests gets it.
+        if values is None or self._store.take_pending(pending_id) is None:
+            raise SignInExpired
+        return values
+
+    async def pending(self, pending_id: str, secret: str | None) -> PendingView | None:
+        """Return what the page shows, or None if the sign-in cannot go on.
+
+        secret is the result of browser.signin_secret(), here and below.
+        """
+        values = await self._run(lambda: self._load_pending(pending_id, secret))
+        if values is None:
+            return None
         client_id = values["client_id"]
         return PendingView(
             client_name=values["client_name"],
@@ -187,39 +239,47 @@ class Provider:
             expires_at=values["expires_at"],
         )
 
-    async def cancel_signin(self, pending_id: str) -> str:
+    async def cancel_signin(self, pending_id: str, secret: str | None) -> str:
         """End a sign-in and return the URL to redirect to. Raises SignInExpired."""
-        data = await self._run(lambda: self._store.take_pending(pending_id))
-        if data is None:
-            raise SignInExpired
-        values = json.loads(data)
+        values = await self._run(lambda: self._take_pending(pending_id, secret))
         return self.error_url(
             values["redirect_uri"], values["state"], "access_denied", "The user refused access"
         )
 
     async def finish_signin(
-        self, pending_id: str, mailbox: str, password: str, permission: Permission
+        self,
+        pending_id: str,
+        secret: str | None,
+        mailbox: str,
+        password: str,
+        permission: Permission,
     ) -> str:
-        """Create a connection and return the URL to redirect to. Raises SignInExpired.
+        """Create a connection and return the URL to redirect to.
 
-        The credentials must be verified, and mailbox in its canonical spelling.
+        The credentials must be verified, and mailbox in its canonical spelling. Raises
+        SignInExpired, Rejected if the client's registration ended meanwhile, and
+        InvalidCredentials, which leaves the sign-in open.
         """
         if permission > self._max_permission:
             raise ValueError("the permission exceeds the maximum")
+        # Checked first, because the exceptions of encode() contain the text.
+        if not _is_unicode(mailbox) or not _is_unicode(password):
+            raise InvalidCredentials
         code = secrets.token_urlsafe(32)
 
         def finish() -> dict[str, Any]:
-            data = self._store.take_pending(pending_id)
-            if data is None:
-                raise SignInExpired
-            values: dict[str, Any] = json.loads(data)
+            values = self._take_pending(pending_id, secret)
+            client_id = values["client_id"]
+            # A document may expire meanwhile, but a registration must still exist.
+            if not is_client_url(client_id) and not self._store.mark_client_used(client_id):
+                raise Rejected("client_unknown")
             now = self._clock()
             key = new_connection_key()
             connection_id = secrets.token_hex(16)
             connection = Connection(
                 id=connection_id,
                 mailbox=mailbox,
-                client_id=values["client_id"],
+                client_id=client_id,
                 scopes=permission.scopes,
                 sealed_password=seal(key, password.encode(), _context(connection_id, mailbox)),
                 created_at=now,

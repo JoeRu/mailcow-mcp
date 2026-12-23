@@ -3,23 +3,35 @@
 import base64
 import hashlib
 import json
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from html import unescape
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import pytest
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, RedirectResponse, Response
+from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from mailcow_mcp.config import Permission, Settings
+from mailcow_mcp.oauth.browser import (
+    cookie_name,
+    csrf_token,
+    csrf_valid,
+    delete_signin_cookie,
+    signin_secret,
+)
 from mailcow_mcp.oauth.cimd import MetadataFetcher
 from mailcow_mcp.oauth.clients import Client
 from mailcow_mcp.oauth.errors import Rejected
-from mailcow_mcp.oauth.provider import Provider
+from mailcow_mcp.oauth.provider import Provider, SignInExpired
 from mailcow_mcp.oauth.routes import oauth_routes
 from mailcow_mcp.store import Store
 
@@ -58,6 +70,35 @@ class Documents(MetadataFetcher):
         return self.clients[url], self.lifetime
 
 
+def signin_page(provider: Provider) -> Callable[[Request], Awaitable[Response]]:
+    """Return a sign-in page without credential checks. It uses the provider as Task 7 will."""
+
+    async def page(request: Request) -> Response:
+        pending_id = request.query_params.get("id", "")
+        secret = signin_secret(request, pending_id)
+        if secret is None or await provider.pending(pending_id, secret) is None:
+            return PlainTextResponse("expired", 404)
+        if request.method == "GET":
+            return PlainTextResponse(csrf_token(secret))
+        form = await request.form()
+        if not csrf_valid(secret, form.get("csrf")):
+            return PlainTextResponse("csrf", 403)
+        try:
+            if "cancel" in form:
+                url = await provider.cancel_signin(pending_id, secret)
+            else:
+                url = await provider.finish_signin(
+                    pending_id, secret, MAILBOX, PASSWORD, Permission.READ
+                )
+        except SignInExpired:
+            return PlainTextResponse("expired", 404)
+        response = RedirectResponse(url, 303)
+        delete_signin_cookie(response, pending_id)
+        return response
+
+    return page
+
+
 class OAuthServer:
     def __init__(self, directory: Path, **changes: Any) -> None:
         settings = Settings.from_env({"MAILCOW_HOSTNAME": "mail.example.org"})
@@ -67,7 +108,8 @@ class OAuthServer:
         self.store = Store(self.path, self.clock)
         self.documents = Documents()
         self.provider = self.make_provider(self.settings)
-        self.app = Starlette(routes=oauth_routes(self.provider, self.settings))
+        page = Route("/mcp/signin", signin_page(self.provider), methods=["GET", "POST"])
+        self.app = Starlette(routes=[*oauth_routes(self.provider, self.settings), page])
         self.http = TestClient(self.app, base_url=ORIGIN, follow_redirects=False)
         self.http.headers["X-Real-IP"] = "203.0.113.7"
 
@@ -112,8 +154,18 @@ class OAuthServer:
     ) -> tuple[str, str]:
         """Return an authorization code and the code verifier."""
         pending, verifier = self.start(**changes)
-        url = self.call(self.provider.finish_signin, pending, MAILBOX, PASSWORD, permission)
-        return query(url)["code"], verifier
+        return query(self.finish(pending, permission))["code"], verifier
+
+    def finish(self, pending: str, permission: Permission = Permission.READ) -> str:
+        """Finish a sign-in and return the URL to redirect to."""
+        secret = self.secret(pending)
+        return self.call(
+            self.provider.finish_signin, pending, secret, MAILBOX, PASSWORD, permission
+        )
+
+    def secret(self, pending: str) -> str | None:
+        """Return the browser's cookie for a sign-in."""
+        return self.http.cookies.get(cookie_name(pending))
 
     def token(self, **changes: str | None) -> Any:
         params: dict[str, str | None] = {"client_id": CLIENT_URL, "resource": URL} | changes
@@ -148,6 +200,14 @@ def query(url: str) -> dict[str, str]:
     """Return the query parameters of url, which must not repeat."""
     assert all(len(values) == 1 for values in parse_qs(urlsplit(url).query).values())
     return dict(parse_qsl(urlsplit(url).query, strict_parsing=True))
+
+
+def return_link(answer: Any) -> str:
+    """Return the only link of the error page."""
+    assert "location" not in answer.headers
+    links = re.findall(r'href="([^"]*)"', answer.text)
+    assert len(links) == 1, answer.text
+    return unescape(links[0])
 
 
 def events(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:

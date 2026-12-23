@@ -4,8 +4,9 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx2
 import pytest
@@ -30,12 +31,17 @@ from oauth_server import (
     events,
     query,
     rejected,
+    return_link,
+    signin_page,
 )
+from starlette.routing import Route
 
 from mailcow_mcp.config import Permission
+from mailcow_mcp.oauth.cimd import MetadataFetcher
 from mailcow_mcp.oauth.clients import Client
-from mailcow_mcp.oauth.errors import REASONS
+from mailcow_mcp.oauth.errors import REASONS, Rejected
 from mailcow_mcp.oauth.metadata import auth_settings, server_metadata
+from mailcow_mcp.oauth.provider import Provider
 from mailcow_mcp.oauth.routes import oauth_routes
 
 Capture = pytest.CaptureFixture[str]
@@ -115,6 +121,9 @@ def mounted(server: OAuthServer) -> Any:
         transport_security=TransportSecuritySettings(allowed_hosts=["mail.example.org"]),
     )
     app.router.routes.extend(oauth_routes(server.provider, server.settings))
+    app.router.routes.append(
+        Route("/mcp/signin", signin_page(server.provider), methods=["GET", "POST"])
+    )
     return app
 
 
@@ -146,10 +155,9 @@ def test_sdk_client_signs_in_and_calls_the_mcp_endpoint(
         async def browse(url: str) -> None:
             async with httpx2.AsyncClient(transport=transport) as browser:
                 page = (await browser.get(url)).headers["location"]
-            pending = page.removeprefix(f"{URL}/signin?id=")
-            redirects.append(
-                await server.provider.finish_signin(pending, MAILBOX, PASSWORD, Permission.READ)
-            )
+                token = (await browser.get(page)).text
+                answer = await browser.post(page, data={"csrf": token})
+                redirects.append(answer.headers["location"])
 
         async def callback() -> AuthorizationCodeResult:
             return AuthorizationCodeResult(**query(redirects[-1]))
@@ -239,7 +247,7 @@ def test_no_redirect_without_a_valid_client_and_uri(
         ({"resource": ORIGIN}, "invalid_target", "resource_unknown"),
     ],
 )
-def test_other_errors_are_redirected_with_issuer(
+def test_other_errors_are_shown_with_a_link_back(
     changes: dict[str, str | None],
     error: str,
     reason: str,
@@ -247,14 +255,52 @@ def test_other_errors_are_redirected_with_issuer(
     capsys: Capture,
 ) -> None:
     answer = server.authorize("v", **changes)
-    assert answer.status_code == 302
-    location = answer.headers["location"]
-    assert location.startswith(f"{CALLBACK}?")
-    values = query(location)
-    description = values.pop("error_description")
-    assert description == REASONS[reason][1]
+    assert answer.status_code == 400
+    assert answer.headers["cache-control"] == "no-store"
+    assert answer.headers["referrer-policy"] == "no-referrer"
+    assert "default-src 'none'" in answer.headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in answer.headers["content-security-policy"]
+    assert "<strong>app.example.com</strong>" in answer.text
+    assert "Return to the application" in answer.text
+    link = return_link(answer)
+    assert link.startswith(f"{CALLBACK}?")
+    values = query(link)
+    assert values.pop("error_description") == REASONS[reason][1]
     assert values == {"error": error, "state": "st&te=ü", "iss": URL}
     assert events(capsys) == rejected(reason)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_errors_are_redirected_to_loopback_only(host: str, server: OAuthServer) -> None:
+    client_id = server.register(redirect_uris=[f"http://{host}/cb"]).json()["client_id"]
+    uri = f"http://{host}:51234/cb"
+    answer = server.authorize("v", client_id=client_id, redirect_uri=uri, resource="x")
+    assert answer.status_code == 302
+    location = answer.headers["location"]
+    assert location.startswith(f"{uri}?")
+    values = query(location)
+    assert (values["error"], values["state"], values["iss"]) == ("invalid_target", "st&te=ü", URL)
+
+
+@pytest.mark.parametrize("uri", ["https://localhost.evil.example/cb", "https://evil.example/cb"])
+def test_a_registered_client_cannot_use_us_as_a_redirector(uri: str, server: OAuthServer) -> None:
+    client_id = server.register(redirect_uris=[uri]).json()["client_id"]
+    answer = server.authorize("v", client_id=client_id, redirect_uri=uri, response_type="x")
+    assert answer.status_code == 400
+    assert return_link(answer).startswith(uri)
+
+
+def test_error_page_escapes_everything(server: OAuthServer) -> None:
+    uri = "https://app.example.com/cb?a='x'&amp;=1"
+    client_id = server.register(redirect_uris=[uri]).json()["client_id"]
+    answer = server.authorize(
+        "v", client_id=client_id, redirect_uri=uri, resource="x", state="\"><script>'"
+    )
+    assert "<script" not in answer.text
+    assert "'x'" not in answer.text
+    link = return_link(answer)
+    assert link.startswith(f"{uri}&error=")
+    assert dict(parse_qsl(urlsplit(link).query))["state"] == "\"><script>'"
 
 
 @pytest.mark.parametrize("resource", [None, "", URL, "HTTPS://MAIL.Example.org/mcp"])
@@ -277,10 +323,10 @@ def test_repeated_parameters_are_refused(server: OAuthServer, capsys: Capture) -
         assert answer.status_code == 400
         assert events(capsys) == rejected("request_malformed")
     answer = server.http.get("/mcp/authorize", params=base.add("scope", "a").add("scope", "b"))
-    assert query(answer.headers["location"])["error"] == "invalid_request"
-    assert query(answer.headers["location"])["state"] == "s"
+    assert query(return_link(answer))["error"] == "invalid_request"
+    assert query(return_link(answer))["state"] == "s"
     answer = server.http.get("/mcp/authorize", params=base.add("state", "t"))
-    assert "state" not in query(answer.headers["location"])
+    assert "state" not in query(return_link(answer))
 
 
 def test_authorization_request_can_be_posted(server: OAuthServer) -> None:
@@ -305,14 +351,14 @@ def test_registered_query_is_kept(server: OAuthServer) -> None:
     uri = "https://app.example.com/cb?tenant=a%2Fb&empty="
     client_id = server.register(redirect_uris=[uri]).json()["client_id"]
     answer = server.authorize("v", client_id=client_id, redirect_uri=uri, resource="x")
-    assert answer.headers["location"].startswith(f"{uri}&error=invalid_target&")
+    assert return_link(answer).startswith(f"{uri}&error=invalid_target&")
 
 
 def test_loopback_port_may_vary(server: OAuthServer) -> None:
     client_id = server.register(redirect_uris=["http://127.0.0.1/cb"]).json()["client_id"]
     uri = "http://127.0.0.1:51234/cb"
     pending, verifier = server.start(client_id=client_id, redirect_uri=uri)
-    url = server.call(server.provider.finish_signin, pending, MAILBOX, PASSWORD, Permission.READ)
+    url = server.finish(pending)
     assert url.startswith(f"{uri}?code=")
     code = query(url)["code"]
     wrong = server.redeem(code, verifier, client_id=client_id, redirect_uri="http://127.0.0.1/cb")
@@ -337,7 +383,9 @@ def test_failed_storage_is_reported_to_the_client(
 
     with monkeypatch.context() as patch:
         patch.setattr(server.store, "put_pending", fail)
-        values = query(server.authorize("v").headers["location"])
+        answer = server.authorize("v")
+        assert answer.status_code == 503
+        values = query(return_link(answer))
         assert (values["error"], values["iss"]) == ("server_error", URL)
         assert events(capsys) == rejected("storage_unavailable")
         patch.setattr(server.store, "get_client", fail)
@@ -375,6 +423,36 @@ def test_tokens_live_on_after_the_document_expired(server: OAuthServer) -> None:
     answer = server.refresh(tokens["refresh_token"])
     assert answer.status_code == 200
     assert server.documents.fetched == [CLIENT_URL]
+
+
+def test_cached_clients_never_wait_for_slow_documents(tmp_path: Path) -> None:
+    server = OAuthServer(tmp_path)
+    waiting = 0
+    all_waiting = Event()
+
+    async def hang(address: str, host: str) -> Any:
+        nonlocal waiting
+        waiting += 1
+        if waiting == 16:
+            all_waiting.set()
+        await asyncio.Event().wait()
+
+    fetcher = MetadataFetcher(lambda host: ["93.184.216.34"], hang, 2)
+    provider = Provider(server.settings, server.store, b"s" * 32, fetcher, server.clock)
+    server.app.router.routes[:] = oauth_routes(provider, server.settings)
+    cached = Client(CLIENT_URL, "Example", (CALLBACK,))
+    server.store.put_client(CLIENT_URL, "cimd", cached.to_json(), server.clock.now + 3600)
+    with server.http, ThreadPoolExecutor(20) as pool:
+        slow = [
+            pool.submit(server.authorize, "v", client_id=f"https://h{n}.example.com/client.json")
+            for n in range(20)
+        ]
+        assert all_waiting.wait(10)
+        assert server.authorize("v").status_code == 302
+        assert waiting == 16
+        assert not any(future.done() for future in slow)
+        assert {future.result().status_code for future in slow} == {400}
+    server.store.close()
 
 
 # Registration
@@ -433,17 +511,45 @@ def test_registration_size_is_limited(server: OAuthServer, capsys: Capture) -> N
     assert server.http.post("/mcp/register", content=endless()).status_code == 413
 
 
-def test_unused_registrations_end_after_24_hours(server: OAuthServer) -> None:
-    unused, used = (server.register().json()["client_id"] for _ in range(2))
-    server.clock.now += 86399
-    server.start(client_id=used)
-    server.clock.now += 1
-    assert server.authorize("v", client_id=unused).status_code == 400
-    server.store.purge(RETENTION)
+def registered(server: OAuthServer) -> list[str]:
     with sqlite3.connect(server.path) as db:
-        assert db.execute("SELECT id FROM clients WHERE source = 'dcr'").fetchall() == [(used,)]
+        rows = db.execute("SELECT id FROM clients WHERE source = 'dcr'").fetchall()
     db.close()
+    return [row[0] for row in rows]
+
+
+def test_only_a_finished_signin_keeps_a_registration(server: OAuthServer) -> None:
+    unused, used, opened = (server.register().json()["client_id"] for _ in range(3))
+    server.clock.now += 86399
+    server.sign_in(client_id=used)
+    server.start(client_id=opened)
+    server.clock.now += 1
+    for client_id in (unused, opened):
+        assert server.authorize("v", client_id=client_id).status_code == 400
+    server.store.purge(RETENTION)
+    assert registered(server) == [used]
     server.start(client_id=used)
+
+
+def test_signin_is_refused_if_the_registration_ended_meanwhile(server: OAuthServer) -> None:
+    client_id = server.register().json()["client_id"]
+    server.clock.now += 86399
+    pending, _ = server.start(client_id=client_id)
+    server.clock.now += 1
+    with pytest.raises(Rejected, match="client_unknown"):
+        server.finish(pending)
+    with sqlite3.connect(server.path) as db:
+        assert db.execute("SELECT count(*) FROM connections").fetchone() == (0,)
+    db.close()
+
+
+def test_signin_may_outlast_the_cached_document(server: OAuthServer) -> None:
+    server.documents.lifetime = 300
+    pending, verifier = server.start()
+    server.clock.now += 301
+    server.store.purge(RETENTION)
+    code = query(server.finish(pending))["code"]
+    assert server.redeem(code, verifier).status_code == 200
 
 
 def test_failed_token_requests_do_not_keep_a_registration(server: OAuthServer) -> None:
@@ -527,7 +633,7 @@ def test_descriptions_do_not_tell_whether_a_token_exists() -> None:
 def test_longest_verifier_works(server: OAuthServer) -> None:
     verifier = "aZ09-._~" * 16
     pending = server.authorize(verifier).headers["location"].partition("=")[2]
-    url = server.call(server.provider.finish_signin, pending, MAILBOX, PASSWORD, Permission.READ)
+    url = server.finish(pending)
     assert server.redeem(query(url)["code"], verifier).status_code == 200
 
 
@@ -786,6 +892,34 @@ def test_browser_clients_may_call_everything_but_the_page(server: OAuthServer) -
     assert server.http.options("/mcp/authorize", headers=preflight).status_code == 405
     answer = server.http.get("/mcp/authorize", headers=origin)
     assert "access-control-allow-origin" not in answer.headers
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/mcp/token",
+        "/mcp/register",
+        "/mcp/revoke",
+        "/.well-known/oauth-authorization-server/mcp",
+    ],
+)
+def test_plain_options_runs_no_handler(path: str, server: OAuthServer, capsys: Capture) -> None:
+    for headers in ({}, {"Origin": "https://a.example"}):
+        answer = server.http.request("OPTIONS", path, headers=headers, content=b"x=1")
+        assert answer.status_code == 204
+        assert answer.content == b""
+        assert "OPTIONS" in answer.headers["allow"]
+    assert events(capsys) == []
+
+
+def test_head_does_not_start_a_signin(server: OAuthServer) -> None:
+    url = server.authorize("v").request.url
+    server.documents.fetched.clear()
+    server.clock.now += 3600
+    answer = server.http.head(str(url))
+    assert answer.status_code == 405
+    assert "set-cookie" not in answer.headers
+    assert server.documents.fetched == []
 
 
 @pytest.mark.parametrize(

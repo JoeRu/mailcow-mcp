@@ -13,6 +13,8 @@ from asyncio import StreamReader, StreamWriter
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
+from typing import Any
+from weakref import WeakValueDictionary
 
 import h11
 
@@ -35,7 +37,8 @@ Connector = Callable[[str, str], Awaitable[tuple[StreamReader, StreamWriter]]]
 _MAX_URL = 2048
 _MAX_BODY = 10 * 1024
 _MAX_HEAD = 16 * 1024
-_MAX_FETCHES = 4
+_MAX_FETCHES = 16
+_MAX_FETCHES_PER_HOST = 2
 _MIN_LIFETIME = 5 * 60
 _MAX_LIFETIME = 24 * 3600
 
@@ -183,13 +186,21 @@ def _check_response(response: h11.Response) -> int:
     return _lifetime(header(b"cache-control"))
 
 
+def _needs_no_authentication(document: dict[str, Any]) -> bool:
+    """Whether the client can be a public one, the only kind that this server supports."""
+    methods = document.get("token_endpoint_auth_methods_supported")
+    if isinstance(methods, list) and methods and all(isinstance(m, str) for m in methods):
+        return "none" in methods
+    return document.get("token_endpoint_auth_method") in (None, "none")
+
+
 def _parse_document(url: str, body: bytes) -> Client:
     """Return the client described by a document fetched from url. Raises Rejected."""
     document = parse_json_object(body)
     if (
         document is None
         or document.get("client_id") != url
-        or document.get("token_endpoint_auth_method") not in (None, "none")
+        or not _needs_no_authentication(document)
         or not uses_codes(document)
     ):
         raise Rejected("client_document_invalid")
@@ -219,16 +230,38 @@ class MetadataFetcher:
         self._resolve = resolve
         self._connect = connect or tls_connector(ssl.create_default_context())
         self._places = asyncio.Semaphore(_MAX_FETCHES)
+        self._host_places: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()
+        self._running: dict[str, asyncio.Task[tuple[Client, int]]] = {}
         # A lookup cannot be interrupted. Its thread stays occupied beyond the time limit,
         # so the lookups have their own few threads.
         self._threads = ThreadPoolExecutor(_MAX_FETCHES, thread_name_prefix="client-lookup")
 
     async def fetch(self, url: str) -> tuple[Client, int]:
-        """Return the client and for how many seconds it may be cached. Raises Rejected."""
+        """Return the client and for how many seconds it may be cached. Raises Rejected.
+
+        Simultaneous calls for the same URL share one request.
+        """
         host, target = _split(url)
+        task = self._running.get(url)
+        if task is None:
+            task = asyncio.create_task(self._fetch(url, host, target))
+            self._running[url] = task
+            task.add_done_callback(lambda done: self._finished(url, done))
+        # A caller that goes away must not stop the request for the others.
+        return await asyncio.shield(task)
+
+    def _finished(self, url: str, task: asyncio.Task[tuple[Client, int]]) -> None:
+        del self._running[url]
+        if not task.cancelled():
+            task.exception()  # otherwise asyncio reports it if no caller is left
+
+    async def _fetch(self, url: str, host: str, target: str) -> tuple[Client, int]:
+        # Kept in a variable, because the dictionary forgets semaphores that nobody uses.
+        host_places = self._host_places.setdefault(host, asyncio.Semaphore(_MAX_FETCHES_PER_HOST))
         try:
-            # The time limit includes waiting for a place.
-            async with asyncio.timeout(self.seconds) as limit, self._places:
+            # The time limit includes waiting for a place, first for one of the host, so
+            # that requests to a slow host do not take the places of others.
+            async with asyncio.timeout(self.seconds) as limit, host_places, self._places:
                 loop = asyncio.get_running_loop()
                 found = await loop.run_in_executor(self._threads, self._resolve, host)
                 deadline = limit.when() or loop.time()

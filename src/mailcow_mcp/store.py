@@ -26,6 +26,7 @@ Kind = Literal["code", "access", "refresh"]
 
 _SCHEMA_VERSION = 1
 _BUSY_SECONDS = 10
+_MAX_CACHED_DOCUMENTS = 1000
 # For cleanup, which can be repeated later, so that callers do not wait long.
 _CLEANUP_BUSY_SECONDS = 0.1
 
@@ -228,12 +229,20 @@ class Store:
     def put_client(
         self, client_id: str, source: Literal["dcr", "cimd"], data: str, expires_at: float | None
     ) -> None:
+        """Store a client. Too many cached documents push out the least recently used."""
         with self._transaction() as db:
             db.execute(
                 "INSERT OR REPLACE INTO clients (id, source, data, expires_at, last_used_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (client_id, source, data, expires_at, self._clock()),
             )
+            if source == "cimd":
+                db.execute(
+                    "DELETE FROM clients WHERE rowid IN (SELECT rowid FROM clients "
+                    "WHERE source = 'cimd' ORDER BY last_used_at DESC, rowid DESC "
+                    "LIMIT -1 OFFSET ?)",
+                    (_MAX_CACHED_DOCUMENTS,),
+                )
 
     def get_client(self, client_id: str) -> str | None:
         """Return the client's data, or None if unknown or expired."""
