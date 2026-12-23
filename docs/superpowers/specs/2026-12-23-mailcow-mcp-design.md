@@ -223,10 +223,13 @@ Certificates are verified against `MAILCOW_HOSTNAME`. IMAP connections are reuse
 
 | Limit | Value |
 |---|---|
-| Failed sign-ins per IP (IPv6: per /64) | 5 in 15 minutes |
+| Failed sign-ins per IP (IPv6: per /64), while forwarding (3.5) is accepted | 30 in 15 minutes |
+| Failed sign-ins per IP (IPv6: per /64), while it is not | 5 in 15 minutes |
 | Failed sign-ins per mailbox | 10 per hour |
 | Failed sign-ins in total, only while forwarding (3.5) is not accepted | 5 in 10 minutes, then new sign-ins pause for 10 minutes |
 | Sends per mailbox | `MCP_SEND_LIMIT_PER_HOUR` |
+
+With forwarding, mailcow's netfilter is the first line of defence and its settings in the mailcow UI apply (default: ban after 10 failures). Our own limit per IP must therefore be higher; at 5 it would stop attempts before mailcow counts enough of them to ban.
 
 The mailbox limit blocks new sign-ins only, so an attacker cannot interrupt existing connections. Limits are stored in SQLite and survive restarts.
 
