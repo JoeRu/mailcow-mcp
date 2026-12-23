@@ -26,6 +26,20 @@ Needs root, Docker with Compose 2.24.4 or later, `git`, `jq`, `openssl`, `curl` 
 Everything generated is in `${MCPTEST_DIR:-/var/tmp/mcptest}`, readable by root only:
 `credentials.env` (mailbox and app passwords), `ca.pem`, and `mailcow/` (the checkout with `mailcow.conf`).
 
+The script creates this directory itself and refuses one that already exists. The path must be absolute,
+without spaces or symbolic links. `down` deletes the directory, but only if the script created it.
+
+Many systems delete files in `/var/tmp` after 30 days. For a longer-lived stack, set `MCPTEST_DIR`, and
+use the same value for every command. If the directory or its marker file is gone while the stack still exists, `up` and
+`down` refuse. Then remove the stack by hand; this touches only containers, volumes and the network of `mcptest`:
+
+```sh
+L=label=com.docker.compose.project=mcptest
+docker ps -aq --filter $L | xargs -r docker rm -fv
+docker volume ls -q --filter $L | xargs -r docker volume rm
+docker network ls -q --filter $L | xargs -r docker network rm
+```
+
 Run test clients in a container on the network:
 
 ```sh

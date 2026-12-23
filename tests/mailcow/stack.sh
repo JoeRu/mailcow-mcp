@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts, seeds and destroys a throwaway mailcow for tests. See README.md.
 set -euo pipefail
+unset DOCKER_HOST DOCKER_CONTEXT
 
 PROJECT=mcptest
 MAILCOW_REPO=https://github.com/mailcow/mailcow-dockerized
@@ -12,7 +13,8 @@ BRIDGE=br-mcptest
 SERVICES="dockerapi-stub dovecot-mailcow mysql-mailcow netfilter-mailcow nginx-mailcow php-fpm-mailcow postfix-mailcow rspamd-mailcow redis-mailcow unbound-mailcow"
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-DIR=$(realpath -m "${MCPTEST_DIR:-/var/tmp/mcptest}")
+REQUESTED_DIR=${MCPTEST_DIR:-/var/tmp/mcptest}
+DIR=$(realpath -m -- "$REQUESTED_DIR")
 CHECKOUT=$DIR/mailcow
 MARKER=$DIR/.mcptest-stack
 CREDENTIALS=$DIR/credentials.env
@@ -27,6 +29,49 @@ compose() {
   env -i PATH="$PATH" HOME="$HOME" docker compose -p "$PROJECT" \
     --project-directory "$CHECKOUT" \
     -f "$CHECKOUT/docker-compose.yml" -f "$HERE/docker-compose.override.yml" "$@"
+}
+
+# Decides whether a directory may be used. It only reads, and explains a refusal.
+#   check_dir create DIR   DIR does not exist, so we can create it
+#   check_dir ours DIR     DIR was created by this script, under this very path
+check_dir() {
+  local mode=$1 dir=$2 marker=$2/.mcptest-stack
+  if [[ ! $dir =~ ^(/[A-Za-z0-9._-]+)+$ ]]; then
+    echo "'$dir' is not an absolute path made of letters, digits, '.', '_' and '-'"
+    return 1
+  fi
+  if [ "$(realpath -m -- "$dir")" != "$dir" ]; then
+    echo "$dir contains a symbolic link or '..', use the real path"
+    return 1
+  fi
+  if [ "$mode" = create ]; then
+    [ -e "$dir" ] || return 0
+    echo "$dir already exists and was not created by this script"
+    return 1
+  fi
+  if [ ! -d "$dir" ]; then
+    echo "$dir does not exist"
+    return 1
+  fi
+  if [ ! -O "$dir" ] || [ -L "$marker" ] || [ ! -f "$marker" ] || [ "$(cat -- "$marker")" != "$dir" ]; then
+    echo "$dir was not created by this script"
+    return 1
+  fi
+}
+
+# Existing containers must belong to this directory.
+check_stack_dir() {
+  local dirs other
+  dirs=$(docker ps -a --filter "$LABEL" --format '{{.Label "com.docker.compose.project.working_dir"}}') ||
+    die "cannot list containers"
+  other=$(sort -u <<<"$dirs" | grep -vxF -e "$CHECKOUT" -e '' || true)
+  [ -z "$other" ] || die "the running stack belongs to $(dirname "$other"), set MCPTEST_DIR to that"
+}
+
+project_resources() {
+  docker ps -aq --filter "$LABEL"
+  docker volume ls -q --filter "$LABEL"
+  docker network ls -q --filter "$LABEL"
 }
 
 random() { openssl rand -hex 16; }
@@ -55,7 +100,8 @@ PY
 check_config() {
   local config
   config=$(compose config --format json)
-  jq -e --arg services "$SERVICES" --arg net "$NET.0/24" --arg bridge "$BRIDGE" --arg project "$PROJECT" '
+  jq -e --arg services "$SERVICES" --arg net "$NET.0/24" --arg bridge "$BRIDGE" --arg project "$PROJECT" \
+    --arg checkout "$CHECKOUT/" '
     def must(cond; msg): if cond then . else error(msg) end;
     must(.name == $project; "wrong project name")
     | must((.services | keys | sort) == ($services | split(" ") | sort); "unexpected set of services")
@@ -63,7 +109,10 @@ check_config() {
     | must([.services[] | select(.network_mode or .pid or .ipc or .devices)] == []; "host namespace or device")
     | must([.services[].ports[]?] == []; "published port")
     | must([.services[].cap_add[]?] - ["NET_BIND_SERVICE"] == []; "extra capability")
-    | must([.services[].volumes[]?.source | select(test("docker\\.sock|^/lib|^/etc"))] == []; "host path mounted")
+    | must([.services[].volumes[]? | select(.type != "volume" and .type != "bind")] == []; "unknown mount type")
+    | must([.services[].volumes[]? | select(.type == "bind") | .source | select(startswith($checkout) | not)] == [];
+        "bind mount from outside the checkout")
+    | must([.volumes[]? | select(.driver_opts)] == []; "volume with driver options")
     | must([.services[].networks | keys[]] | unique == ["mailcow-network"]; "other network")
     | must(.services["netfilter-mailcow"].image | startswith("python:"); "real netfilter image")
     | must((.networks | keys) == ["mailcow-network"]; "extra network")
@@ -204,14 +253,20 @@ cmd_up() {
   for tool in docker git jq openssl curl python3; do
     command -v "$tool" >/dev/null || die "$tool is missing"
   done
-  if [ -e "$DIR" ] && [ ! -e "$MARKER" ] && [ -n "$(ls -A "$DIR")" ]; then
-    die "$DIR exists and was not created by this script"
+  local reason
+  check_stack_dir
+  if ! reason=$(check_dir ours "$REQUESTED_DIR"); then
+    if [ -e "$MARKER" ]; then die "$reason"; fi
+    reason=$(check_dir create "$REQUESTED_DIR") || die "$reason"
+    [ -z "$(project_resources)" ] ||
+      die "the directory of the existing stack is gone; remove the stack by hand, see README.md"
   fi
   check_resources
   check_network_free
-  mkdir -p "$DIR"
-  chmod 700 "$DIR"
-  touch "$MARKER"
+  if [ ! -e "$DIR" ]; then
+    mkdir -m 700 -- "$DIR" # fails if someone else was faster
+    printf '%s\n' "$DIR" >"$MARKER"
+  fi
   umask 022
   fetch_mailcow
   write_config
@@ -232,8 +287,9 @@ cmd_up() {
 }
 
 cmd_down() {
-  local ids images
-  if [ -e "$DIR" ] && [ ! -e "$MARKER" ]; then die "$DIR was not created by this script"; fi
+  local ids images reason
+  reason=$(check_dir ours "$REQUESTED_DIR") || die "$reason"
+  check_stack_dir
   # By label, so it also works when the checkout is incomplete.
   images=$(docker ps -a --filter "$LABEL" --format '{{.Image}}' | sort -u)
   mapfile -t ids < <(docker ps -aq --filter "$LABEL")
@@ -242,7 +298,7 @@ cmd_down() {
   [ ${#ids[@]} -eq 0 ] || docker volume rm "${ids[@]}" >/dev/null
   mapfile -t ids < <(docker network ls -q --filter "$LABEL")
   [ ${#ids[@]} -eq 0 ] || docker network rm "${ids[@]}" >/dev/null
-  rm -rf --one-file-system "$DIR"
+  rm -rf --one-file-system -- "$DIR"
   log "removed containers, volumes, network and $DIR"
   [ -z "$images" ] || { log "images left in place:"; printf '%s\n' "$images"; }
 }
@@ -284,7 +340,10 @@ add_app_password() { # local part, name, password, protocols as JSON
 }
 
 cmd_seed() {
-  if [ ! -e "$MARKER" ] || ! ready; then die "the stack is not ready, run: $0 up"; fi
+  local reason
+  reason=$(check_dir ours "$REQUESTED_DIR") || die "$reason"
+  check_stack_dir
+  if ! ready; then die "the stack is not ready, run: $0 up"; fi
   (
     umask 077
     sed -n 's/^API_KEY=/X-API-Key: /p' "$CHECKOUT/mailcow.conf" >"$DIR/api-header"
@@ -318,6 +377,9 @@ cmd_seed() {
   add_app_password bob narrow "$BOB_NARROW" '["imap_access","smtp_access"]'
   log "seeded, passwords are in $CREDENTIALS"
 }
+
+# Sourcing the file only defines the functions, for tests.
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
 case ${1:-} in
   up) cmd_up ;;

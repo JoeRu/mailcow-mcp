@@ -13,18 +13,24 @@ Date: 2026-12-23. mailcow release 2026-12a (commit `2dbcac6c`), started with `te
 | 7 | Revocation | CONFIRMED | New logins work until 300 s after the first login. Open sessions survive |
 | 8 | Outage signals | CONFIRMED | `NO [UNAVAILABLE]` and `454` against `NO [AUTHENTICATIONFAILED]` and `535`. An overload also gives 454 |
 | 9 | Folders and certificate | CONFIRMED | Five special-use folders; only `mail.mcptest.example` passes the name check |
+| 10 | Forwarding the client address | CONFIRMED | With `login_trusted_networks` set to the add-on's address, failures from one client no longer delay others |
 
 ## Consequences for the spec
 
 Ordered by importance.
 
-1. **One attacker can disturb all users (sections 4.3, 6).** Dovecot delays logins per client address after failures, and all our logins come from one address. After seven wrong passwords in a row, a *correct* SMTP login from the same address failed with 454 and a correct IMAP login took 15 s. Our limits per IP and mailbox do not stop a distributed attacker. The design needs a global limit on failed credential checks, or another remedy. Not tested: Dovecot's `login_trusted_networks` or a changed `auth-penalty` setting in `extra.conf`.
-2. **The ManageSieve check triggers the same delay (4.3).** Each successful sign-in includes one refused ManageSieve login; the next login from our address then took about 4 s. A success resets the delay. Keep ManageSieve last, after SMTP.
+1. **One attacker can disturb all users (sections 4.3, 6).** Dovecot delays logins per client address after failures, and all our logins come from one address. The third wrong password in a row already took 11 to 13 s, so one attacker within the planned limit of 5 failures per IP is probably enough. After seven, a *correct* SMTP login from the same address failed with 454 and a correct IMAP login took 15 s. Forwarding the client address solves this for IMAP and ManageSieve (question 10), with these conditions:
+   - The administrator must add `login_trusted_networks` to `data/conf/dovecot/extra.conf`. Without it, Dovecot silently ignores the address in IMAP and the problem remains, so we also need a global limit on failed checks. ManageSieve answers `NO` to `XCLIENT` in that case; the add-on can use this to detect the missing setting and must not treat it as a failed login.
+   - The add-on needs a fixed IP address, which section 3.2 rules out. Trusting the whole Docker network would let every container claim any address.
+   - A trusted address may log in without TLS. The add-on must enforce TLS itself.
+   - mailcow's ban rule 3 then sees the forwarded address, so netfilter can ban that client. This is useful for sign-ins. For tool calls it could ban an AI provider's address after a password is revoked, so forward the address only at sign-in.
+   - SMTP failures still count against the add-on's address. IMAP is checked first, so only passwords that IMAP accepts reach SMTP.
+2. **The ManageSieve check triggers the same delay (4.3).** Each successful sign-in includes one refused ManageSieve login. After the first refusal of a given password, the next login from our address took about 4 s; repeated refusals of the same password did not delay it. Each user has a different password, so expect the delay at every sign-in. A success resets it. `XCLIENT` avoids it for other clients (question 10). Keep ManageSieve last, after SMTP.
 3. **The ManageSieve check must recognise an outage (4.3).** `NO (TRYLATER)` means temporary failure and must not count as "refused". Otherwise a main password passes during an outage.
 4. **nginx needs an explicit 503 (3.3).** An absent container gives 502 and mailcow's "Preparing" page. The snippet needs `error_page 502 504 =503`. See question 5 for the tested version.
 5. **Check the `From:` header ourselves (5.3).** Postfix checks only the envelope sender. A message with bob's address in the header was accepted and delivered. `send_message` must use the same address for both.
 6. **`X-Real-IP` can be forged from private addresses (3.3, 6).** mailcow's nginx trusts `X-Forwarded-For` from private ranges. This matters for clients on the LAN or in other containers, and wherever Docker replaces the client address with its gateway address. Public clients connecting directly are not affected.
-7. **Revocation can take longer than 5 minutes (2, 4.6).** The limit is 300 s from the first login, and later logins do not extend it. But during a php-fpm outage, Dovecot also accepts expired cache entries: a deleted app password still worked 330 s after its last use. Open sessions are never ended, so our 60 s idle limit for IMAP connections matters. Connections in constant use need a maximum age.
+7. **Revocation can take longer than 5 minutes (2, 4.6).** The limit is 300 s from the first login, and later logins do not extend it. But during a php-fpm outage, Dovecot also accepts expired cache entries: a deleted app password still worked 330 s after its last use. A session opened before the deletion still worked 268 s after it, when new logins were already refused; we did not observe an end. So our 60 s idle limit for IMAP connections matters. Connections in constant use need a maximum age.
 8. **IMAP and SMTP are revoked separately (4.6).** Each service has its own cache entry. SMTP can refuse a password that IMAP still accepts. Deleting the connection on the first rejection, as planned, is right.
 9. **454 does not prove an outage (4.6, 5.3).** It also occurs under the delay in point 1. Treating it as temporary, as planned, is right. Say "try again", not "mailcow is down".
 10. **The known gap can be described more precisely (4.3).** It affects mailboxes with ManageSieve disabled. The refusal looks the same as for an app password.
@@ -43,9 +49,18 @@ Ordered by importance.
 The clients were short Python scripts using sockets, run with
 `docker run --rm -i --network mcptest_mailcow-network -v ... python:3.13-alpine python3 <script>`. In the transcripts, `C:` is the client, `S:` the server; `<redacted>` replaces the password or the base64 PLAIN response. Client address: `10.249.77.8` or `.9`.
 
+Commands on the host use these definitions. `api-header` contains the API key.
+
+```sh
+IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' mcptest-nginx-mailcow-1)
+web() { curl -sS --path-as-is --cacert /var/tmp/mcptest/ca.pem --resolve mail.mcptest.example:443:$IP "$@"; }
+api() { web -H @/var/tmp/mcptest/api-header -H 'Content-Type: application/json' "$@"; }
+U=https://mail.mcptest.example
+```
+
 ## 1. Main-password detection: CONFIRMED
 
-ManageSieve on `dovecot:4190`: `STARTTLS`, then `AUTHENTICATE "PLAIN" "<redacted>"`.
+Client steps for each row, on a new connection to `dovecot:4190`: read the greeting, `STARTTLS`, TLS handshake with server name `mail.mcptest.example`, then `AUTHENTICATE "PLAIN" "<redacted>"`.
 
 | Mailbox | Password | Expected | Response |
 |---|---|---|---|
@@ -125,7 +140,7 @@ Postfix logged `Connection lost to authentication server` for bob. Likely explan
 
 ## 3. SMTP AUTH: CONFIRMED
 
-`postfix:465`, implicit TLS:
+Client steps: TLS connection to `postfix:465`, `EHLO`, `AUTH PLAIN <redacted>`:
 
 ```
   S: 220 mail.mcptest.example ESMTP Postcow
@@ -150,7 +165,7 @@ Postfix logged `Connection lost to authentication server` for bob. Likely explan
 
 ## 4. Sender rules: CONFIRMED
 
-Authenticated as alice with `narrow`:
+Client steps: one session on `postfix:465`, `EHLO`, `AUTH PLAIN` as alice with `narrow`, then for each row `MAIL FROM`, `RCPT TO`, `DATA`:
 
 | Envelope sender | `From:` header | Result |
 |---|---|---|
@@ -204,7 +219,7 @@ location ~ ^/(mcp(/(authorize|signin|token|register|revoke))?|\.well-known/oauth
 location @mailcow_mcp_down { return 503; }
 ```
 
-Activated with `nginx -t` and `nginx -s reload`. Requests from the host with `curl --path-as-is`; the echo container returned what it received:
+Activated with `nginx -t` and `nginx -s reload`. Requests with `web "$U/mcp"`, and `-H` for the headers below; the echo container returned what it received:
 
 | Request | Received |
 |---|---|
@@ -227,7 +242,12 @@ The last row confirms that the application must check `Host` itself. `/` returne
 
 ## 6. Add-on absent: REFUTED in part
 
-After removing the echo container:
+```sh
+docker rm -f mcptest-mailcow-mcp                 # the echo container
+docker exec mcptest-nginx-mailcow-1 nginx -t
+docker restart mcptest-nginx-mailcow-1
+web -o /dev/null -w '%{http_code}\n' "$U/mcp"    # and the other paths
+```
 
 | Check | Result |
 |---|---|
@@ -238,6 +258,19 @@ After removing the echo container:
 | Our paths, snippet as in question 5 | 503 |
 | Container running, port closed | 503 |
 | Container started again, nginx not reloaded | 200 within about 2 s |
+
+The 502 case, repeated with the snippet from question 5 minus its `error_page` line, then `nginx -t` (successful) and `nginx -s reload`:
+
+```
+502  /mcp  <title>Preparing
+502  /mcp/token  <title>Preparing
+502  /.well-known/oauth-protected-resource/mcp  <title>Preparing
+502  /.well-known/oauth-authorization-server/mcp  <title>Preparing
+200  /  <title>mail.mcptest.example - mail UI
+[error] mailcow-mcp could not be resolved (3: Host not found), client: 10.249.77.1, ... "GET /mcp HTTP/2.0"
+```
+
+With the `error_page` line back and nginx restarted, the four paths returned 503 and `/` returned 200.
 
 With a fixed name in `proxy_pass` instead of the variable, nginx does not accept the configuration:
 
@@ -250,6 +283,14 @@ So the variable is required.
 ## 7. Revocation: CONFIRMED
 
 A temporary app password (IMAP and SMTP) was used once, deleted through the API 63 s later, then tried about every 15 s:
+
+```sh
+api "$U/api/v1/get/app-passwd/all/alice@mcptest.example" | jq '.[] | {id, name}'
+api -d '[5]' "$U/api/v1/delete/app-passwd"    # 5 is the id
+# {"type":"success","msg":["app_passwd_removed","5"]}
+```
+
+Client steps per attempt: a new TLS connection to `dovecot:993` and `a1 LOGIN alice@mcptest.example <redacted>`; a new one to `postfix:465`, `EHLO` and `AUTH PLAIN <redacted>`. One IMAP session (`SELECT INBOX`) and one authenticated SMTP session were opened before the deletion and kept open.
 
 ```
   IMAP new login:  63s after first login,   0s after deletion: a1 OK
@@ -268,7 +309,13 @@ Exact IMAP response for a rejected password: `NO [AUTHENTICATIONFAILED] Authenti
 
 ## 8. Outage signals: CONFIRMED
 
-After `docker stop mcptest-php-fpm-mailcow-1`:
+```sh
+docker stop mcptest-php-fpm-mailcow-1
+# one login per row, on a new connection, with the client steps of questions 1 and 7
+docker start mcptest-php-fpm-mailcow-1
+```
+
+"Cached" means the same password was used for the same service shortly before the stop.
 
 | Login | Time | Response |
 |---|---|---|
@@ -319,7 +366,17 @@ COMPRESS=DEFLATE QUOTA ACL RIGHTS=texk
 
 `MOVE`, `UIDPLUS`, `SORT`, `THREAD=REFERENCES` and `LIST-STATUS` are available. Before login on port 143: `STARTTLS LOGINDISABLED`.
 
-Certificate check with the test CA:
+Certificate check with the test CA, from the host:
+
+```sh
+openssl s_client -connect 10.249.77.250:993 -CAfile /var/tmp/mcptest/ca.pem \
+  -verify_hostname mail.mcptest.example </dev/null
+# Verify return code: 0 (ok)
+# with -verify_hostname dovecot: Verify return code: 62 (hostname mismatch)
+# ManageSieve: -connect 10.249.77.250:4190 -starttls sieve; SMTP: -connect 10.249.77.253:465
+```
+
+The same check from a Python client on the network, with `ssl.create_default_context(cafile="/ca.pem")` and `wrap_socket(..., server_hostname=<server name>)`:
 
 | Connection | Server name | Result |
 |---|---|---|
@@ -328,3 +385,59 @@ Certificate check with the test CA:
 | `postfix:465` | `postfix` | `Hostname mismatch, certificate is not valid for 'postfix'.` |
 
 ManageSieve after `STARTTLS` also passed with `mail.mcptest.example`.
+
+## 10. Forwarding the client address: CONFIRMED
+
+First found by the project controller, repeated here with a separate client. The add-on is played by a container with the fixed address `10.249.77.77` (`docker run --ip`).
+
+```sh
+echo "login_trusted_networks = 10.249.77.77" > /var/tmp/mcptest/mailcow/data/conf/dovecot/extra.conf
+docker exec mcptest-dovecot-mailcow-1 doveadm reload
+```
+
+IMAP, after the TLS handshake and before `LOGIN`:
+
+```
+  C: i ID ("x-originating-ip" "203.0.113.7" "x-originating-port" "40000")
+  S: * ID ("name" "Dovecot")
+  S: i OK ID completed.
+```
+
+Six different wrong passwords for alice with address `203.0.113.7`, then correct logins for bob with address `198.51.100.20`:
+
+| | Setting missing | Setting present |
+|---|---|---|
+| Wrong attempts 1 to 6 | 3, 7, 11, 18, 18, 19 s | 4, 8, 11, 18, 18, 18 s |
+| bob SMTP, correct | not measured here (question 2: 454 after seven) | 235 in 0.5 s |
+| bob IMAP, correct | **15.3 s** | **0.08 s** |
+
+mailcow logs the forwarded address, and netfilter's rule 3 matches the line:
+
+```
+MAILCOWAUTH: Login failed for user alice@mcptest.example with service imap from IP 203.0.113.7
+```
+
+Postfix logins still appear with `10.249.77.77`.
+
+**a) ManageSieve: works the same way**, with `XCLIENT` after `STARTTLS` and before `AUTHENTICATE`:
+
+```
+  C: XCLIENT ADDR=203.0.113.7 PORT=40000
+  S: OK "Updated"
+```
+
+After one refused `narrow` login and six wrong passwords from `203.0.113.7`, correct logins for the other address took 0.19 s (ManageSieve) and 0.12 s (IMAP), and SMTP took 0.19 s. mailcow logged `203.0.113.7`. The attempts from `203.0.113.7` took about 18 s from the first one, because that address was still penalised from the IMAP test. So the delay is shared between IMAP and ManageSieve, and its build-up through ManageSieve alone was not measured.
+
+**b) Untrusted container (`10.249.77.78`): the claimed address is not accepted.** IMAP still answers `ID` with `OK`, but mailcow logged `10.249.77.78` for all attempts, and bob's correct login took 16.3 s after six wrong ones. ManageSieve answers `NO "You are not from trusted IP"`.
+
+**c) Setting missing: logins work, the address is ignored.** IMAP gives no sign of this: `ID` returns `OK`, mailcow logs `10.249.77.77`. ManageSieve answers `NO "You are not from trusted IP"`, and `AUTHENTICATE` on the same connection still succeeds.
+
+**d) The setting allows logins without TLS** from the trusted address:
+
+| Client | IMAP on port 143 | ManageSieve without `STARTTLS` |
+|---|---|---|
+| Trusted `.77` | `AUTH=PLAIN AUTH=LOGIN` offered, login `OK` | `OK "Logged in."` |
+| Untrusted `.78` | `LOGINDISABLED`, `NO [PRIVACYREQUIRED]` | `NO "Plaintext authentication disabled."` |
+| `.77`, setting missing | same as untrusted | same as untrusted |
+
+Afterwards `extra.conf` was removed (it did not exist before) and Dovecot reloaded; `doveconf login_trusted_networks` is empty again. Only IPv4 and documentation addresses were tested.
