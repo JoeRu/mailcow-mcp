@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 from random import Random
 from threading import Barrier
+from typing import Any
 
 import pytest
 
@@ -540,6 +541,34 @@ def test_purge_reports_and_repeats_a_failed_rebuild(store: Store) -> None:
     assert store.purge(RETENTION) is False
     assert store.purge(RETENTION) is False
     store._db.set_authorizer(None)
+    assert store.purge(RETENTION) is True
+
+
+def test_purge_without_memory_is_reported_and_repeated(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VACUUM copies the database in memory, and Python reports that as MemoryError."""
+
+    class Full:
+        def __init__(self, db: sqlite3.Connection) -> None:
+            self.db = db
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.db, name)
+
+        def execute(self, statement: str, *values: Any) -> Any:
+            if statement == "VACUUM":
+                assert store._wal_pending  # even if the process ends here
+                raise MemoryError
+            return self.db.execute(statement, *values)
+
+    assert store.purge(RETENTION) is True
+    store.create_connection(connection(), token_hash("one"), secret("refresh"))
+    store.delete_connection("c1")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_db", Full(store._db))
+        assert store.purge(RETENTION) is False
+    assert store._db.execute("PRAGMA busy_timeout").fetchone()[0] >= 5000
     assert store.purge(RETENTION) is True
 
 

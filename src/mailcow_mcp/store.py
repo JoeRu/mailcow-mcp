@@ -3,8 +3,9 @@
 Using or deleting a secret, or deleting a connection, takes effect at once: no query
 returns the wrapped key or sealed password again. Copies of them can remain in the files:
 
-- in the WAL until it is truncated. That is tried right after the change, and again
-  after each later write and in purge while a reader of the file blocks it.
+- in the WAL until it is truncated. That is tried right after the change. While a reader
+  of the file blocks it, the Store that made the change tries again after each of its
+  later writes; any Store does so when it is opened and in purge.
 - in unused parts of the main file, where SQLite leaves copies when it rearranges
   pages, even with secure_delete.
 
@@ -198,7 +199,7 @@ class Store:
         self._db.execute(f"PRAGMA busy_timeout = {int(_CLEANUP_BUSY_SECONDS * 1000)}")
         try:
             return self._db.execute(statement).fetchone() or ()
-        except sqlite3.Error:
+        except (sqlite3.Error, MemoryError):  # the latter if SQLite has no memory left
             return None
         finally:
             self._db.execute(f"PRAGMA busy_timeout = {_BUSY_SECONDS * 1000}")
@@ -438,6 +439,7 @@ class Store:
                     "AND id NOT IN (SELECT client_id FROM connections)",
                     (now, now - client_retention),
                 )
+            self._wal_pending = True  # VACUUM writes the whole database to the WAL
             rebuilt = self._rebuild()
             self._truncate_wal()
             return rebuilt and not self._wal_pending

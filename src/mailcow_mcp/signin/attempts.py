@@ -47,6 +47,8 @@ class Outcome:
     url: str | None = field(default=None, repr=False)
     """Where the browser goes after a successful sign-in. Contains the code."""
     failure: FailureReason | None = None
+    used_up: bool = False
+    """Whether the sign-in may have ended although it failed."""
 
 
 @dataclass(slots=True)

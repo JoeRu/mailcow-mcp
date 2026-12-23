@@ -437,9 +437,16 @@ def ascii_domain(domain: str) -> str | None:
         return None
 
 
+# Accents and vowel signs, which \w does not contain. Domains in Indian scripts need them.
+_MARKS = "".join(
+    char
+    for char in map(chr, range(0x300, 0x20000))
+    if unicodedata.category(char) in ("Mn", "Mc") and not _IGNORABLE.match(char)
+)
+
 # One mailbox (RFC 5322, without routes) in a header simplified by _plain().
 _ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
-_ADDRESS = rf"""(?:{_ATOM}(?:\.{_ATOM})*|")@(?:[\w.-]+|\[(?:IPv6:)?[0-9A-Fa-f.:]+\])"""
+_ADDRESS = rf"""(?:{_ATOM}(?:\.{_ATOM})*|")@(?:[\w.{_MARKS}-]+|\[(?:IPv6:)?[0-9A-Fa-f.:]+\])"""
 _MAILBOX = re.compile(rf"(?P<name>[^<>]*)<\s*(?P<route>{_ADDRESS})\s*>|(?P<bare>{_ADDRESS})")
 _DOMAIN = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.(?!$)|$))+")
 
@@ -529,6 +536,9 @@ def _is_clear(value: str, sender: Address) -> bool:
         return True
     # Before the conversion, which takes quadratic time.
     if not _fits_dns(domain):
+        return False
+    # A mark that does not form a letter could turn a dot or "l" into something like "/".
+    if re.search(rf"(?:^|[\0-\x7f])[{_MARKS}]", unicodedata.normalize("NFC", domain)):
         return False
     ascii_form = ascii_domain(domain)
     return bool(ascii_form and _fits_dns(ascii_form) and _DOMAIN.fullmatch(ascii_form))

@@ -82,11 +82,13 @@ def _password_possible(password: str) -> bool:
     return 0 < len(password.encode()) <= _MAX_PASSWORD_BYTES and "\0" not in password
 
 
-def _failed(reason: FailureReason, ip: str | None, mailbox: str | None = None) -> Outcome:
+def _failed(
+    reason: FailureReason, ip: str | None, mailbox: str | None = None, *, used_up: bool = False
+) -> Outcome:
     """Log a failed attempt and return it as the result."""
     known = {"mailbox": mailbox} if mailbox is not None else {}
     log_event("signin_failed", ip=ip, **known, reason=reason)
-    return Outcome(failure=reason)
+    return Outcome(failure=reason, used_up=used_up)
 
 
 def signin_routes(
@@ -125,11 +127,13 @@ def signin_routes(
             return _failed("invalid_address", ip)
         if not _password_possible(password):
             return _failed("invalid_password", ip, mailbox)
+        used_up = False
         try:
             # It may have ended since the request was looked at.
             if await provider.pending(pending_id, secret) is None:
                 raise SignInExpired
             verified = await method.verify(SignInForm(mailbox, password, permission), ip)
+            used_up = True
             url = await provider.finish_signin(
                 pending_id, secret, verified.mailbox, verified.password, permission
             )
@@ -141,7 +145,8 @@ def signin_routes(
             return _failed("signin_expired", ip, mailbox)
         except Rejected as error:
             unknown = error.reason == "client_unknown"
-            return _failed("client_unknown" if unknown else "storage_unavailable", ip, mailbox)
+            reason: FailureReason = "client_unknown" if unknown else "storage_unavailable"
+            return _failed(reason, ip, mailbox, used_up=used_up)
         except Exception:  # a mistake in our code; its text might contain the password
             return _failed("internal_error", ip, mailbox)
         log_event("signin_ok", ip=ip, mailbox=verified.mailbox)
@@ -188,7 +193,8 @@ def signin_routes(
                 response = problem_page(
                     request, problem, 503 if unavailable else 400, detail=REASONS[reason][1]
                 )
-                delete_signin_cookie(response, pending_id)  # it may be used up
+                if outcome.used_up:
+                    delete_signin_cookie(response, pending_id)
                 return response
             case "internal_error" | "client_address_unknown" | None:
                 return problem_page(request, Problem.UNAVAILABLE, 500)

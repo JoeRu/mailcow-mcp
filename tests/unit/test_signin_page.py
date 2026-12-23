@@ -272,6 +272,28 @@ def test_store_that_fails(site: Site, monkeypatch: pytest.MonkeyPatch, capsys: C
     ]
 
 
+def test_store_that_fails_before_the_signin_is_used(
+    site: Site, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    """The user can submit the form again, so the browser must keep the cookie."""
+    path, token, _ = site.open()
+    load = site.store.get_pending
+    calls = []
+
+    def fail_second(pending_id: str) -> str | None:
+        calls.append(pending_id)
+        if len(calls) == 2:  # the first is the look at the request
+            raise sqlite3.OperationalError("secret")
+        return load(pending_id)
+
+    monkeypatch.setattr(site.store, "get_pending", fail_second)
+    answer = site.submit(path, token)
+    assert answer.status_code == 503 and "set-cookie" not in answer.headers
+    assert site.method.calls == []
+    assert [event["reason"] for event in events(capsys)] == ["storage_unavailable"]
+    returned(site.submit(path, token))
+
+
 # --- requests that are not accepted
 
 
