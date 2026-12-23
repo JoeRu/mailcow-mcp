@@ -6,7 +6,7 @@ All values are escaped here. The pages load nothing and work without JavaScript.
 import base64
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from html import escape
 from typing import Literal
@@ -66,7 +66,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "drafts. Cannot delete anything permanently.",
         "send": "Send",
         "send_help": "Send, answer and forward mail in your name. Includes “Organise”.",
+        "lasting": "The access lasts until it is ended. This server keeps the app password "
+        "stored encrypted. To end the access, delete the app password in mailcow.",
         "allow": "Allow access",
+        "checking": "Checking…",
         "cancel": "Cancel",
         "bad_credentials": "Sign-in failed",
         "bad_credentials_help": "Address or app password is wrong, or the app password is not "
@@ -77,9 +80,9 @@ TEXTS: dict[Language, dict[str, str]] = {
         "“Send”.",
         "smtp_not_allowed_link": "Enter another app password",
         "main_password": "This password allows too much",
-        "main_password_help": "It is your main password or an app password that is also allowed "
-        "to use Sieve. Nothing was stored. Create an app password with only IMAP, plus SMTP for "
-        "sending.",
+        "main_password_help": "It is your main password, or an app password that also allows "
+        "Sieve. Sieve is a protocol for mail filters, which this application does not need. "
+        "Nothing was stored. Create an app password with only IMAP, plus SMTP for sending.",
         "main_password_link": "Enter another app password",
         "temporary": "The mail server did not answer in time",
         "temporary_help": "Your password could not be checked, and nothing was stored. Wait a "
@@ -101,8 +104,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "receives": "The application receives answers at <strong>{host}</strong>.",
         "return": "Return to the application",
         "done_title": "Back to the application",
-        "done": "The application on this computer takes over now. If nothing happens, use this "
-        "link:",
+        "done": "You are being taken to {target}. If nothing happens, use the link.",
+        "continue": "Continue",
     },
     "de": {
         "title": "Zugriff auf Ihr Postfach erlauben",
@@ -135,7 +138,11 @@ TEXTS: dict[Language, dict[str, str]] = {
         "send": "Senden",
         "send_help": "E-Mails in Ihrem Namen senden, beantworten und weiterleiten. Schließt "
         "„Organisieren“ ein.",
+        "lasting": "Der Zugriff gilt, bis er beendet wird. Das App-Passwort wird auf diesem "
+        "Server verschlüsselt gespeichert. Um den Zugriff zu beenden, müssen Sie das "
+        "App-Passwort in mailcow löschen.",
         "allow": "Zugriff erlauben",
+        "checking": "Wird geprüft…",
         "cancel": "Abbrechen",
         "bad_credentials": "Anmeldung fehlgeschlagen",
         "bad_credentials_help": "Adresse oder App-Passwort ist falsch, oder das App-Passwort ist "
@@ -146,9 +153,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "entfernen Sie das Häkchen bei „Senden“.",
         "smtp_not_allowed_link": "Anderes App-Passwort eingeben",
         "main_password": "Dieses Passwort erlaubt zu viel",
-        "main_password_help": "Es ist Ihr Hauptpasswort oder ein App-Passwort, das auch für Sieve "
-        "zugelassen ist. Es wurde nichts gespeichert. Erstellen Sie ein App-Passwort nur mit "
-        "IMAP und zum Senden zusätzlich SMTP.",
+        "main_password_help": "Es ist Ihr Hauptpasswort oder ein App-Passwort, das auch Sieve "
+        "erlaubt. Sieve ist ein Protokoll für E-Mail-Filter, das diese Anwendung nicht braucht. "
+        "Es wurde nichts gespeichert. Erstellen Sie ein App-Passwort nur mit IMAP und zum Senden "
+        "zusätzlich SMTP.",
         "main_password_link": "Anderes App-Passwort eingeben",
         "temporary": "Der Mailserver hat nicht rechtzeitig geantwortet",
         "temporary_help": "Ihr Passwort konnte nicht geprüft werden, und es wurde nichts "
@@ -172,8 +180,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "receives": "Die Anwendung empfängt Antworten unter <strong>{host}</strong>.",
         "return": "Zurück zur Anwendung",
         "done_title": "Zurück zur Anwendung",
-        "done": "Die Anwendung auf diesem Computer übernimmt jetzt. Falls nichts geschieht, "
-        "verwenden Sie diesen Link:",
+        "done": "Weiterleitung an {target}. Falls nichts geschieht, verwenden Sie den Link.",
+        "continue": "Weiter",
     },
 }
 
@@ -213,13 +221,20 @@ button{width:100%;margin:.5rem 0 0;padding:.7rem;font:inherit;font-weight:600;cu
 color:var(--link);background:transparent;border:1px solid var(--line);border-radius:.3rem}
 button.main{color:var(--buttontext);background:var(--button);border-color:var(--button)}
 :focus-visible{outline:3px solid var(--link);outline-offset:2px}
+button:disabled{opacity:.7;cursor:progress}
 """
 
-# Only a convenience: the server treats "send" as including "organise" anyway.
+# Only a convenience: the server treats "send" as including "organise" and shares the check
+# between two clicks anyway. "pageshow" also comes when the user goes back to the page.
 _SCRIPT = """
 const o=document.getElementById("organise"),s=document.getElementById("send");
+if(s){
 s.addEventListener("change",()=>{if(s.checked)o.checked=true});
 o.addEventListener("change",()=>{if(!o.checked)s.checked=false});
+}
+const b=document.getElementById("allow"),t=b.textContent;
+b.form.addEventListener("submit",()=>{b.disabled=true;b.textContent=b.dataset.busy});
+addEventListener("pageshow",()=>{b.disabled=false;b.textContent=t});
 """
 
 
@@ -307,23 +322,25 @@ def problem_page(
     return _response(language, text["problem_title"], body, status)
 
 
-def _in_policy(origin: str) -> bool:
-    """Whether a CSP can name an origin. It cannot name IPv6 addresses."""
-    return "[" not in origin
+def _target(text: dict[str, str], host: str, loopback: bool) -> str:
+    """Return where the application receives answers, for display."""
+    if loopback:
+        return text["loopback"].format(host=escape(host))
+    return f"<strong>{escape(host)}</strong>"
 
 
-def return_page(request: Request, url: str, origin: str) -> Response | None:
-    """Return a page that goes on to url, or None if a redirect works.
+def return_page(request: Request, url: str, host: str, loopback: bool) -> Response:
+    """Return a page that goes on to url, on host, by itself.
 
-    Chromium blocks a redirect after a form if the policy does not name its target.
+    This is no redirect, because Chromium applies the form-action of the sign-in page to all
+    redirects that follow the form, also to those of the application itself.
     """
-    if _in_policy(origin):
-        return None
     language = choose_language(request)
     text = TEXTS[language]
     body = (
-        f"<h1>{text['done_title']}</h1>\n<p>{text['done']}\n"
-        f'<a href="{escape(url)}" rel="noreferrer">{text["return"]}</a></p>\n'
+        f"<h1>{text['done_title']}</h1>\n"
+        f"<p>{text['done'].format(target=_target(text, host, loopback))}</p>\n"
+        f'<p><a href="{escape(url)}" rel="noreferrer">{text["continue"]}</a></p>\n'
     )
     refresh = f'<meta http-equiv="refresh" content="0;url={escape(url)}">\n'
     return _response(language, text["done_title"], body, 200, refresh=refresh)
@@ -338,7 +355,6 @@ class SignInPage:
     client_name: str | None
     client_id_host: str | None
     redirect_host: str
-    redirect_origin: str
     loopback: bool
     mail_hostname: str
     max_permission: Permission
@@ -347,6 +363,8 @@ class SignInPage:
     reason: Reason | None = None
 
     def response(self, request: Request) -> Response:
+        if self.reason == "certificate":  # the user cannot do anything about it
+            return replace(self, reason="temporary").response(request)
         language = choose_language(request)
         text = TEXTS[language]
         title = text["title"]
@@ -359,7 +377,9 @@ class SignInPage:
                 f'<form method="post" action="{escape(self.action)}">\n{self._hidden()}',
                 self._fields(text),
                 self._permissions(text),
-                f'<button class="main">{text["allow"]}</button>\n</form>\n',
+                f'<p class="help">{text["lasting"]}</p>\n',
+                f'<button class="main" id="allow" data-busy="{text["checking"]}">'
+                f"{text['allow']}</button>\n</form>\n",
                 # A form of its own, so that cancelling does not send the password.
                 f'<form method="post" action="{escape(self.action)}">\n{self._hidden()}',
                 f'<button name="cancel" value="1">{text["cancel"]}</button>\n</form>\n',
@@ -373,11 +393,8 @@ class SignInPage:
             body,
             # Log readers such as CrowdSec may count 403, so only for wrong passwords.
             403 if self.reason == "bad_credentials" else 200,
-            # Chromium applies form-action to the redirect that follows the form, too.
-            form_action=f"'self' {self.redirect_origin}"
-            if _in_policy(self.redirect_origin)
-            else "'self'",
-            script=_SCRIPT if self.max_permission >= Permission.SEND else "",
+            form_action="'self'",
+            script=_SCRIPT,
         )
 
     def _hidden(self) -> str:
@@ -399,8 +416,7 @@ class SignInPage:
         name = text["no_name"]
         if self.client_name is not None:
             name = f"<bdi>{escape(self.client_name)}</bdi> ({text['name_note']})"
-        host = escape(self.redirect_host)
-        target = text["loopback"].format(host=host) if self.loopback else f"<strong>{host}</strong>"
+        target = _target(text, self.redirect_host, self.loopback)
         rows = [(text["name"], name)]
         if self.client_id_host is not None:
             rows.append((text["publisher"], escape(self.client_id_host)))

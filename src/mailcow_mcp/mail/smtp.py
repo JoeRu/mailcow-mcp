@@ -18,6 +18,7 @@ from mailcow_mcp.config import ConfigError, Settings
 from mailcow_mcp.mail import large, tls
 from mailcow_mcp.mail.compose import check_address
 from mailcow_mcp.mail.errors import (
+    CertificateInvalid,
     CredentialsRejected,
     InvalidInput,
     MailError,
@@ -69,7 +70,7 @@ def _refusal(response: SMTPResponse, permanent: MailError) -> MailError:
 
 def _translate(error: Exception) -> MailError:
     if isinstance(error.__cause__, ssl.SSLCertVerificationError):
-        return TemporaryFailure(tls.CERTIFICATE_TEXT)
+        return CertificateInvalid()
     return TemporaryFailure()  # lost connections, timeouts, answers that make no sense
 
 

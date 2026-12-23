@@ -6,82 +6,18 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
-from oauth_server import CALLBACK, ORIGIN, PASSWORD, URL, OAuthServer, events, query
+from oauth_server import CALLBACK, ORIGIN, PASSWORD, URL, events, query
+from signin_site import IP, MAILBOX, SAME, Site, check_headers, returned, ticked, token_in
 from starlette.testclient import TestClient
 
 from mailcow_mcp.config import Permission
 from mailcow_mcp.oauth.browser import cookie_name
-from mailcow_mcp.signin.method import (
-    Reason,
-    SignInFailed,
-    SignInForm,
-    SignInMethod,
-    VerifiedMailbox,
-)
-from mailcow_mcp.signin.page import signin_routes
+from mailcow_mcp.signin.method import FailureReason, Reason
 
 type Capture = pytest.CaptureFixture[str]
-
-IP = "203.0.113.7"
-MAILBOX = "user@example.org"
-SAME = {"Origin": ORIGIN}
-
-
-class Method(SignInMethod):
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str, Permission, str]] = []
-        self.reason: Reason | None = None
-        self.meanwhile: Any = lambda: None
-
-    async def verify(self, form: SignInForm, client_ip: str) -> VerifiedMailbox:
-        self.calls.append((form.mailbox, form.password, form.permission, client_ip))
-        self.meanwhile()
-        if self.reason:
-            raise SignInFailed(self.reason)
-        return VerifiedMailbox(form.mailbox, form.password)
-
-
-class Site(OAuthServer):
-    def __init__(self, directory: Path, **changes: Any) -> None:
-        super().__init__(directory, **changes)
-        self.method = Method()
-        self.serve(list(signin_routes(self.provider, self.method, self.settings)))
-
-    def open(self, **changes: str | None) -> tuple[str, str, str]:
-        """Start a sign-in. Return the path of the page, its CSRF token and the verifier."""
-        pending, verifier = self.start(**changes)
-        path = f"/mcp/signin?id={pending}"
-        answer = self.http.get(path)
-        assert answer.status_code == 200, answer.text
-        return path, token_in(answer.text), verifier
-
-    def submit(self, path: str, token: str | None, **fields: Any) -> Any:
-        data = {"csrf": token, "mailbox": MAILBOX, "password": PASSWORD} | fields
-        data = {name: value for name, value in data.items() if value is not None}
-        return self.http.post(path, data=data, headers=SAME)
-
-    def rows(self, table: str) -> int:
-        with sqlite3.connect(self.path) as db:
-            count: int = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-        db.close()
-        return count
-
-
-def token_in(page: str) -> str:
-    tokens = set(re.findall(r'name="csrf" value="([0-9a-f]{64})"', page))
-    assert len(tokens) == 1
-    token: str = tokens.pop()
-    return token
-
-
-def ticked(page: str) -> set[str]:
-    boxes = re.findall(r'<input type="checkbox"[^>]*name="permission"[^>]*>', page)
-    return {
-        found[1] for box in boxes if "checked" in box and (found := re.search('value="(.*?)"', box))
-    }
 
 
 @pytest.fixture
@@ -90,17 +26,6 @@ def site(tmp_path: Path) -> Iterator[Site]:
     with site.http:
         yield site
     site.store.close()
-
-
-def check_headers(answer: Any, *, page: bool = True) -> None:
-    assert answer.headers["cache-control"] == "no-store"
-    assert answer.headers["referrer-policy"] == "no-referrer"
-    assert answer.headers["x-content-type-options"] == "nosniff"
-    policy = answer.headers["content-security-policy"]
-    assert "default-src 'none'" in policy and "frame-ancestors 'none'" in policy
-    if page:
-        assert answer.headers["vary"] == "Accept-Language"
-        assert answer.headers["content-language"] in ("en", "de")
 
 
 # --- the whole flow
@@ -120,12 +45,11 @@ def test_from_authorization_to_a_working_token(
 ) -> None:
     path, token, verifier = site.open()
     answer = site.submit(path, token, mailbox="  User@Example.ORG ", permission=ticks)
-    assert answer.status_code == 303
-    location = answer.headers["location"]
+    location = returned(answer)
     assert location.startswith(f"{CALLBACK}?")
+    assert "<strong>app.example.com</strong>" in answer.text and ">Continue</a>" in answer.text
     values = query(location)
     assert (values["state"], values["iss"]) == ("st&te=ü", URL)
-    check_headers(answer, page=False)
     assert site.http.cookies.get(cookie_name(path.partition("=")[2])) is None
 
     tokens = site.redeem(values["code"], verifier).json()
@@ -142,11 +66,8 @@ def test_from_authorization_to_a_working_token(
 def test_cancel(site: Site) -> None:
     path, token, _ = site.open()
     answer = site.http.post(path, data={"csrf": token, "cancel": "1"}, headers=SAME)
-    assert answer.status_code == 303
-    values = query(answer.headers["location"])
+    values = query(returned(answer))
     assert (values["error"], values["state"], values["iss"]) == ("access_denied", "st&te=ü", URL)
-    assert "max-age=0" in answer.headers["set-cookie"].lower()
-    check_headers(answer, page=False)
     assert site.method.calls == []
     assert site.rows("pending") == site.rows("connections") == 0
 
@@ -161,9 +82,7 @@ def test_defaults_and_what_is_shown(site: Site) -> None:
     assert ticked(answer.text) == {"organise"}
     assert re.search(r'id="read" checked disabled', answer.text)
     assert "<strong>app.example.com</strong>" in answer.text
-    assert (
-        "form-action 'self' https://app.example.com;" in (answer.headers["content-security-policy"])
-    )
+    assert "form-action 'self';" in answer.headers["content-security-policy"]
     assert "just started this connection yourself" not in answer.text
 
 
@@ -188,10 +107,7 @@ def test_registered_client(site: Site) -> None:
         assert html.escape(name) in answer.text
         assert "an application on this computer" in answer.text
         assert "just started this connection yourself" in answer.text
-        assert (
-            "form-action 'self' http://127.0.0.1:51234;"
-            in (answer.headers["content-security-policy"])
-        )
+        assert "form-action 'self';" in answer.headers["content-security-policy"]
 
 
 def test_german(site: Site) -> None:
@@ -224,7 +140,7 @@ def test_permissions_above_the_maximum(
             ]
         assert site.method.calls == [] and site.rows("connections") == 0
         # The sign-in is still usable.
-        code = query(site.submit(path, token).headers["location"])["code"]
+        code = query(returned(site.submit(path, token)))["code"]
         assert site.redeem(code, verifier).json()["scope"] == "mail:read"
     site.store.close()
 
@@ -239,6 +155,7 @@ def test_permissions_above_the_maximum(
         ("smtp_not_allowed", 200, "cannot send mail"),
         ("main_password", 200, "allows too much"),
         ("temporary", 200, "did not answer in time"),
+        ("certificate", 200, "did not answer in time"),
     ],
 )
 def test_failed_attempt_can_be_repeated(
@@ -264,7 +181,7 @@ def test_failed_attempt_can_be_repeated(
 
     site.method.reason = None
     answer = site.submit(path, token_in(answer.text))
-    assert site.redeem(query(answer.headers["location"])["code"], verifier).status_code == 200
+    assert site.redeem(query(returned(answer))["code"], verifier).status_code == 200
     assert [event["event"] for event in events(capsys)] == ["signin_ok"]
 
 
@@ -395,22 +312,24 @@ def test_csrf_token(site: Site, capsys: Capture) -> None:
             check_headers(answer)
             assert events(capsys) == request_rejected("csrf_failed")
     assert site.method.calls == [] and site.rows("pending") == 2
-    assert site.submit(path, token).status_code == 303
+    assert returned(site.submit(path, token))
 
 
 @pytest.mark.parametrize(
     ("headers", "accepted"),
     [
         ({"Origin": ORIGIN}, True),
-        ({"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"}, True),
         # Browsers send null here, because the page has the policy no-referrer.
         ({"Origin": "null", "Sec-Fetch-Site": "same-origin"}, True),
         ({"Sec-Fetch-Site": "same-origin"}, True),
-        ({}, False),
-        ({"Origin": "null"}, False),
+        # Older browsers send less; then the CSRF token decides.
+        ({}, True),
+        ({"Origin": "null"}, True),
+        ({"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"}, False),
         ({"Origin": "null", "Sec-Fetch-Site": "same-site"}, False),
         ({"Origin": "null", "Sec-Fetch-Site": "cross-site"}, False),
         ({"Sec-Fetch-Site": "none"}, False),
+        ({"Sec-Fetch-Site": ""}, False),
         ({"Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"}, False),
         ({"Origin": "http://mail.example.org"}, False),
         ({"Origin": f"{ORIGIN}:8443"}, False),
@@ -423,12 +342,15 @@ def test_origin(headers: dict[str, str], accepted: bool, site: Site, capsys: Cap
     for data in ({"mailbox": MAILBOX, "password": PASSWORD}, {"cancel": "1"}):
         answer = site.http.post(path, data={"csrf": token} | data, headers=headers)
         if accepted:
-            assert answer.status_code == 303
+            assert returned(answer)
             break
         assert answer.status_code == 403
         check_headers(answer)
         assert events(capsys) == request_rejected("origin_refused")
     assert bool(site.method.calls) == accepted
+    if accepted:  # the token is still needed
+        path, _, _ = site.open()
+        assert site.http.post(path, data={"cancel": "1"}, headers=headers).status_code == 403
 
 
 def test_requests_of_the_wrong_form(site: Site, capsys: Capture) -> None:
@@ -466,9 +388,9 @@ def test_without_a_client_address_nothing_is_checked(site: Site, capsys: Capture
     assert "does not report your network address" in answer.text
     assert site.method.calls == []
     assert events(capsys) == [
-        {"event": "request_rejected", "ip": None, "reason": "client_address_unknown"}
+        {"event": "signin_failed", "ip": None, "reason": "client_address_unknown"}
     ]
-    assert site.http.post(path, data={"csrf": token, "cancel": "1"}, headers=SAME).is_redirect
+    assert returned(site.http.post(path, data={"csrf": token, "cancel": "1"}, headers=SAME))
 
 
 def test_nothing_secret_is_logged_or_shown(site: Site, capsys: Capture) -> None:
@@ -476,6 +398,7 @@ def test_nothing_secret_is_logged_or_shown(site: Site, capsys: Capture) -> None:
     secret = site.secret(path.partition("=")[2]) or ""
     for reason in ("bad_credentials", "main_password", None):
         site.method.reason = reason  # type: ignore[assignment]
+        site.clock.now += 31  # results are shared for 30 s
         answer = site.submit(path, token)
         assert PASSWORD not in answer.text and secret not in answer.text
     output = capsys.readouterr()
@@ -495,25 +418,61 @@ def test_page_does_not_answer_other_browsers_after_a_failed_attempt(site: Site) 
 
 
 @pytest.mark.parametrize("language", ["en", "de"])
-def test_ipv6_loopback_is_reached_without_a_redirect(language: str, site: Site) -> None:
-    """A CSP cannot name an IPv6 address, so Chromium would block the redirect."""
+@pytest.mark.parametrize(
+    ("uri", "named"),
+    [
+        ("https://app.example.com/cb?a='&b", "app.example.com"),
+        ("http://127.0.0.1:7801/cb", "127.0.0.1"),
+        ("http://[::1]:7801/cb", "[::1]"),
+    ],
+)
+def test_the_way_back(uri: str, named: str, language: str, site: Site) -> None:
+    """Chromium applies form-action to every redirect, also to those of the application."""
     site.http.headers["Accept-Language"] = language
-    uri = "http://[::1]:7801/cb?a='&b"
     client_id = site.register(redirect_uris=[uri]).json()["client_id"]
     for fields in ({}, {"cancel": "1"}):
         path, token, verifier = site.open(client_id=client_id, redirect_uri=uri)
         policy = site.http.get(path).headers["content-security-policy"]
-        assert "form-action 'self';" in policy and "[" not in policy
+        assert "form-action 'self';" in policy
         answer = site.submit(path, token, **fields)
-        assert answer.status_code == 200
-        check_headers(answer)
-        assert "max-age=0" in answer.headers["set-cookie"].lower()
-        [link] = re.findall(r'<a href="([^"]*)"', answer.text)
-        assert f'<meta http-equiv="refresh" content="0;url={link}">' in answer.text
-        url = html.unescape(link)
-        assert url.startswith(f"{uri}&")
+        url = returned(answer)
+        assert named in answer.text.split("</h1>")[1].split("<a ")[0]
+        assert url.startswith(f"{uri}{'&' if '?' in uri else '?'}")
         code = re.search("[?&]code=([^&]*)", url)
         assert bool(code) == (not fields)
         if code:
             tokens = site.redeem(code[1], verifier, client_id=client_id, redirect_uri=uri)
             assert tokens.status_code == 200
+
+
+def test_unexpected_errors(site: Site, capsys: Capture) -> None:
+    path, token, _ = site.open()
+
+    def fail() -> None:
+        raise RuntimeError(f"secret {PASSWORD}")
+
+    site.method.meanwhile = fail
+    answer = site.submit(path, token)
+    assert answer.status_code == 500
+    check_headers(answer)
+    assert "cannot complete the sign-in at the moment" in answer.text
+    output = capsys.readouterr()
+    assert "secret" not in answer.text + output.out + output.err
+    event = json.loads(output.out)
+    del event["time"]
+    assert event == {
+        "event": "signin_failed",
+        "ip": IP,
+        "mailbox": MAILBOX,
+        "reason": "internal_error",
+    }
+    assert site.rows("connections") == 0
+
+
+def test_reasons_are_those_of_the_spec() -> None:
+    """They are a public interface: log parsers rely on them."""
+    path = Path(__file__).parents[2] / "docs/superpowers/specs/2026-12-23-mailcow-mcp-design.md"
+    [sentence] = re.findall(r"Reasons of `signin_failed`: (.*?)\.", path.read_text())
+    listed = re.findall(r"`(\w+)`", sentence)
+    assert len(listed) == len(set(listed))
+    assert set(listed) == set(get_args(FailureReason))

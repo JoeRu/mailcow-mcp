@@ -26,7 +26,6 @@ def page(**changes: Any) -> SignInPage:
         "client_name": "Example",
         "client_id_host": "app.example.com",
         "redirect_host": "callback.example.com",
-        "redirect_origin": "https://callback.example.com:8443",
         "loopback": False,
         "mail_hostname": "mail.example.org",
         "max_permission": Permission.SEND,
@@ -175,7 +174,6 @@ def test_permissions() -> None:
     for maximum, shown in ((Permission.READ, set()), (Permission.ORGANISE, {"organise"})):
         html, _ = render(max_permission=maximum)
         assert {box["value"] for box in Outline(html).find("input", name="permission")} == shown
-        assert "<script" not in html
 
 
 @pytest.mark.parametrize(
@@ -228,7 +226,7 @@ def test_content_security_policy() -> None:
         "default-src": "'none'",
         "style-src": f"'sha256-{style}'",
         "script-src": f"'sha256-{script}'",
-        "form-action": "'self' https://callback.example.com:8443",
+        "form-action": "'self'",
         "frame-ancestors": "'none'",
         "base-uri": "'none'",
     }
@@ -280,3 +278,31 @@ def test_contrast_in_light_and_dark_mode() -> None:
         for pair, minimum in pairs.items():
             a, b = sorted((luminance(colours[name]) for name in pair.split("/")), reverse=True)
             assert (a + 0.05) / (b + 0.05) >= minimum, pair
+
+
+@pytest.mark.parametrize("maximum", list(Permission))
+def test_page_shows_that_it_is_working(maximum: Permission) -> None:
+    for language, busy in (("en", "Checking…"), ("de", "Wird geprüft…")):
+        html, response = render(language, max_permission=maximum)
+        [button] = Outline(html).find("button", id="allow")
+        assert button["data-busy"] == busy
+        [script] = hashes(html, "script")
+        assert f"script-src 'sha256-{script}'" in response.headers["content-security-policy"]
+
+
+def test_what_happens_to_the_password() -> None:
+    html, _ = render()
+    assert "until it is ended" in html and "stored encrypted" in html
+    assert "delete the app password in mailcow" in html
+    html, _ = render("de")
+    assert "bis er beendet wird" in html and "verschlüsselt gespeichert" in html
+    assert "App-Passwort in mailcow löschen" in html
+
+
+def test_sieve_is_explained() -> None:
+    assert "protocol for mail filters" in render(reason="main_password")[0]
+    assert "Protokoll für E-Mail-Filter" in render("de", reason="main_password")[0]
+
+
+def test_certificate_errors_look_temporary() -> None:
+    assert render(reason="certificate")[0] == render(reason="temporary")[0]

@@ -20,7 +20,7 @@ def canonical_mailbox(text: str) -> str | None:
 
     Only the result may be used for logins, encryption, limits and the log.
     """
-    text = text.strip()
+    text = text.strip(" ")
     if len(text) > _MAX_MAILBOX:
         return None
     local, _, domain = text.rpartition("@")

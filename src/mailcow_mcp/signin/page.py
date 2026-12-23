@@ -5,11 +5,13 @@ the browser that started the sign-in.
 """
 
 import re
+import time
+from collections.abc import Callable
 from dataclasses import replace
 from urllib.parse import quote
 
 from starlette.requests import Request
-from starlette.responses import RedirectResponse, Response
+from starlette.responses import Response
 from starlette.routing import Route
 
 from mailcow_mcp.config import Permission, Settings
@@ -20,11 +22,12 @@ from mailcow_mcp.oauth.browser import (
     delete_signin_cookie,
     signin_secret,
 )
-from mailcow_mcp.oauth.errors import Rejected
+from mailcow_mcp.oauth.errors import REASONS, Rejected
 from mailcow_mcp.oauth.forms import Parameters, read_form
 from mailcow_mcp.oauth.provider import InvalidCredentials, PendingView, Provider, SignInExpired
 from mailcow_mcp.signin.address import canonical_mailbox, client_ip
-from mailcow_mcp.signin.method import SignInFailed, SignInForm, SignInMethod
+from mailcow_mcp.signin.attempts import Attempts, Outcome
+from mailcow_mcp.signin.method import FailureReason, SignInFailed, SignInForm, SignInMethod
 from mailcow_mcp.signin.templates import Problem, SignInPage, problem_page, return_page
 
 _PATH = "/mcp/signin"
@@ -32,12 +35,6 @@ _METHODS = ("GET", "HEAD", "POST")
 # Encoded together with the address, more would not fit into one ManageSieve string.
 _MAX_PASSWORD_BYTES = 500
 _TICKS = {level.name.lower(): level for level in Permission}
-_REDIRECT_HEADERS = {
-    "Cache-Control": "no-store",
-    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
-    "Referrer-Policy": "no-referrer",
-    "X-Content-Type-Options": "nosniff",
-}
 
 
 class _Refused(Exception):
@@ -49,14 +46,14 @@ class _Refused(Exception):
 
 
 def _check_origin(request: Request, own: str) -> None:
-    """Refuse forms from other sites. Raises _Refused."""
-    origin = request.headers.get("origin")
-    # Browsers send "null" from our page, because of its policy no-referrer.
-    if origin is None or origin == "null":
-        accepted = request.headers.get("sec-fetch-site") == "same-origin"
-    else:
-        accepted = origin == own
-    if not accepted:
+    """Refuse forms that come from other sites. Raises _Refused.
+
+    Browsers send the origin "null" from our page, because of its policy no-referrer, and
+    older ones do not send Sec-Fetch-Site. Then the CSRF token decides.
+    """
+    if request.headers.get("origin", "null") not in ("null", own) or (
+        request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
+    ):
         raise _Refused("origin_refused", Problem.FOREIGN, 403)
 
 
@@ -86,14 +83,25 @@ def _password_possible(password: str) -> bool:
     return 0 < len(password.encode()) <= _MAX_PASSWORD_BYTES and "\0" not in password
 
 
-def signin_routes(provider: Provider, method: SignInMethod, settings: Settings) -> list[Route]:
+def _failed(reason: FailureReason, ip: str | None, mailbox: str | None = None) -> Outcome:
+    """Log a failed attempt and return it as the result."""
+    known = {"mailbox": mailbox} if mailbox is not None else {}
+    log_event("signin_failed", ip=ip, **known, reason=reason)
+    return Outcome(failure=reason)
+
+
+def signin_routes(
+    provider: Provider,
+    method: SignInMethod,
+    settings: Settings,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[Route]:
     """Return the route of the sign-in page."""
     own_origin = re.sub(r"/mcp$", "", settings.public_url)
+    attempts = Attempts(clock)
 
     def go_back(request: Request, url: str, pending_id: str, view: PendingView) -> Response:
-        response = return_page(request, url, view.redirect_origin)
-        if response is None:
-            response = RedirectResponse(url, 303, _REDIRECT_HEADERS)
+        response = return_page(request, url, view.redirect_host, view.loopback)
         delete_signin_cookie(response, pending_id)
         return response
 
@@ -104,59 +112,80 @@ def signin_routes(provider: Provider, method: SignInMethod, settings: Settings) 
             client_name=view.client_name,
             client_id_host=view.client_id_host,
             redirect_host=view.redirect_host,
-            redirect_origin=view.redirect_origin,
             loopback=view.loopback,
             mail_hostname=settings.mail_hostname,
             max_permission=settings.max_permission,
         )
 
-    async def sign_in(
-        request: Request, pending_id: str, secret: str, form: Parameters, view: PendingView
-    ) -> Response:
-        """Check the credentials and log exactly one event."""
-        permission = _permission(form, settings.max_permission)
-        ip = client_ip(request)
-        if ip is None:
-            # mailcow would count a wrong password against us, and nobody could ban the
-            # one who sent it.
-            raise _Refused("client_address_unknown", Problem.SETUP, 400)
-        entered, password = form.get("mailbox") or "", form.get("password") or ""
-        shown = replace(page(pending_id, secret, view), permission=permission, mailbox=entered)
+    async def check(
+        pending_id: str, secret: str, entered: str, password: str, permission: Permission, ip: str
+    ) -> Outcome:
+        """Check the credentials, finish the sign-in and log exactly one event."""
         mailbox = canonical_mailbox(entered)
         if mailbox is None:
-            log_event("signin_failed", ip=ip, reason="invalid_address")
-            return replace(shown, reason="bad_credentials").response(request)
-
-        def failed(reason: str) -> None:
-            log_event("signin_failed", ip=ip, mailbox=mailbox, reason=reason)
-
+            return _failed("invalid_address", ip)
+        if not _password_possible(password):
+            return _failed("invalid_password", ip, mailbox)
         try:
-            if not _password_possible(password):
-                raise InvalidCredentials
             verified = await method.verify(SignInForm(mailbox, password, permission), ip)
             url = await provider.finish_signin(
                 pending_id, secret, verified.mailbox, verified.password, permission
             )
         except SignInFailed as error:
-            failed(error.reason)
-            return replace(shown, reason=error.reason).response(request)
+            return _failed(error.reason, ip, mailbox)
         except InvalidCredentials:
-            failed("invalid_password")
-            return replace(shown, reason="bad_credentials").response(request)
+            return _failed("invalid_password", ip, mailbox)
         except SignInExpired:
-            failed("signin_expired")
-            return problem_page(request, Problem.EXPIRED, 404)
+            return _failed("signin_expired", ip, mailbox)
         except Rejected as error:
-            failed(error.reason)
-            unavailable = error.reason == "storage_unavailable"
-            problem = Problem.UNAVAILABLE if unavailable else Problem.REFUSED
-            response = problem_page(
-                request, problem, 503 if unavailable else 400, detail=error.description
-            )
-            delete_signin_cookie(response, pending_id)  # it may be used up
-            return response
+            unknown = error.reason == "client_unknown"
+            return _failed("client_unknown" if unknown else "storage_unavailable", ip, mailbox)
+        except Exception:  # a mistake in our code; its text might contain the password
+            return _failed("internal_error", ip, mailbox)
         log_event("signin_ok", ip=ip, mailbox=verified.mailbox)
-        return go_back(request, url, pending_id, view)
+        return Outcome(url=url)
+
+    async def sign_in(
+        request: Request, pending_id: str, secret: str, form: Parameters, view: PendingView
+    ) -> Response:
+        permission = _permission(form, settings.max_permission)
+        ip = client_ip(request)
+        if ip is None:
+            # mailcow would count a wrong password against us, and nobody could ban the
+            # one who sent it.
+            _failed("client_address_unknown", None)
+            return problem_page(request, Problem.SETUP, 400)
+        entered, password = form.get("mailbox") or "", form.get("password") or ""
+        outcome = await attempts.run(
+            pending_id,
+            secret,
+            view,
+            (entered, password, permission.name),
+            lambda: check(pending_id, secret, entered, password, permission, ip),
+        )
+        if outcome is None:  # too many checks at once
+            outcome = _failed("temporary", ip, canonical_mailbox(entered))
+        if outcome.url is not None:
+            return go_back(request, outcome.url, pending_id, view)
+        reason = outcome.failure
+        if reason in ("invalid_address", "invalid_password"):
+            reason = "bad_credentials"
+        match reason:
+            case "signin_expired":
+                return problem_page(request, Problem.EXPIRED, 404)
+            case "client_unknown" | "storage_unavailable":
+                unavailable = reason == "storage_unavailable"
+                problem = Problem.UNAVAILABLE if unavailable else Problem.REFUSED
+                response = problem_page(
+                    request, problem, 503 if unavailable else 400, detail=REASONS[reason][1]
+                )
+                delete_signin_cookie(response, pending_id)  # it may be used up
+                return response
+            case "internal_error" | "client_address_unknown" | None:
+                return problem_page(request, Problem.UNAVAILABLE, 500)
+        shown = page(pending_id, secret, view)
+        shown = replace(shown, permission=permission, mailbox=entered, reason=reason)
+        return shown.response(request)
 
     async def handle(request: Request) -> Response:
         form = None
@@ -168,6 +197,8 @@ def signin_routes(provider: Provider, method: SignInMethod, settings: Settings) 
         pending_id = request.query_params.get("id", "")
         secret = signin_secret(request, pending_id)
         view = await provider.pending(pending_id, secret)
+        if view is None and form is not None:
+            view = attempts.view(pending_id, secret)
         if secret is None or view is None:
             if form is None:
                 return problem_page(request, Problem.EXPIRED, 404)

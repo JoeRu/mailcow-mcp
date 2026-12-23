@@ -5,6 +5,7 @@ import base64
 import socket
 import ssl
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import replace
@@ -14,7 +15,7 @@ import pytest
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail import sieve
-from mailcow_mcp.mail.errors import InvalidInput, TemporaryFailure
+from mailcow_mcp.mail.errors import CertificateInvalid, InvalidInput, TemporaryFailure
 from mailcow_mcp.mail.sieve import login_refused, probe_forwarding
 
 MAILBOX = "user@example.org"
@@ -220,7 +221,7 @@ def test_certificate_is_checked_before_anything_is_sent(server: Server, settings
     ):
         for call in (refused, probe):
             server.hung_up.clear()
-            with pytest.raises(TemporaryFailure, match="certificate"):
+            with pytest.raises(CertificateInvalid, match="certificate"):
                 call(wrong)
             assert server.hung_up.wait(2)
     assert server.commands == []
@@ -295,3 +296,35 @@ def test_errors_carry_no_server_text_or_credentials(server: Server, settings: Se
         refused(settings)
     assert caught.value.__context__ is None and caught.value.__cause__ is None
     assert "secret" not in str(caught.value)
+
+
+@pytest.mark.parametrize("piece", [b"{0}\r\n", b"{1+}\r\nx", b"{16000}\r\n" + b"x" * 16_000])
+def test_a_line_of_many_literals_is_cut_off(
+    server: Server, settings: Settings, piece: bytes
+) -> None:
+    server.answers["AUTHENTICATE"] = b"NO " + piece * (3_000_000 // len(piece))
+    started = time.monotonic()
+    with pytest.raises(TemporaryFailure):
+        refused(settings, timeout=20)
+    assert time.monotonic() - started < 2
+
+
+def test_searching_a_line_does_not_start_over(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Otherwise a server that sends single bytes makes us search them again and again."""
+    connection = object.__new__(sieve._Connection)
+    data = iter([b"x"] * 16_000 + [b"\r", b"\n"])
+    searched = 0
+
+    class Buffer(bytes):
+        def find(self, needle: bytes, start: int = 0) -> int:  # type: ignore[override]
+            nonlocal searched
+            searched += len(self) - start
+            return bytes(self).find(needle, start)
+
+    def receive() -> None:
+        connection._buffer = Buffer(connection._buffer + next(data))
+
+    monkeypatch.setattr(connection, "_receive", receive)
+    connection._buffer = Buffer()
+    assert len(connection._read_line()) == 16_002
+    assert searched < 100_000

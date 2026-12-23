@@ -32,6 +32,7 @@ from imapclient.util import to_bytes
 from mailcow_mcp.config import ConfigError, Settings
 from mailcow_mcp.mail import large, parse, tls
 from mailcow_mcp.mail.errors import (
+    CertificateInvalid,
     CredentialsRejected,
     InvalidInput,
     MailError,
@@ -362,7 +363,7 @@ def _translate(error: Exception) -> tuple[MailError, bool]:
     if isinstance(error, TimeoutError):
         return TemporaryFailure(_TIMEOUT_TEXT), True
     if isinstance(error, ssl.SSLCertVerificationError):
-        return TemporaryFailure(tls.CERTIFICATE_TEXT), True
+        return CertificateInvalid(), True
     if isinstance(error, _ResponseTooLarge):
         return TooLarge(_TOO_LARGE_TEXT), True
     if type(error) is IMAPClientError:

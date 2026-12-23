@@ -14,7 +14,7 @@ from typing import Self
 
 from mailcow_mcp.config import ConfigError, Settings
 from mailcow_mcp.mail import tls
-from mailcow_mcp.mail.errors import MailError, TemporaryFailure
+from mailcow_mcp.mail.errors import CertificateInvalid, MailError, TemporaryFailure
 from mailcow_mcp.mail.imap import check_credentials, client_address
 
 SIEVE_PORT = 4190
@@ -87,15 +87,23 @@ class _Connection:
 
     def _read_line(self) -> bytes:
         """Return a line, together with the literals in it."""
-        line = b""
+        parts: list[bytes] = []
+        room = _MAX_RESPONSE
         while True:
-            while (end := self._buffer.find(b"\r\n")) < 0:
+            searched = 0
+            while (end := self._buffer.find(b"\r\n", searched)) < 0:
+                searched = max(0, len(self._buffer) - 1)  # "\r" may have come already
                 self._receive()
-            line += self._take(end + 2)
-            literal = _LITERAL.search(line)
+            part = self._take(end + 2)
+            literal = _LITERAL.search(part, max(0, len(part) - 10))
+            size = int(literal[1]) if literal else 0
+            room -= len(part) + size
+            if room < 0:
+                raise TemporaryFailure
+            parts.append(part)
             if not literal:
-                return line
-            line += self._take(int(literal[1]))
+                return b"".join(parts)
+            parts.append(self._take(size))
 
     @staticmethod
     def _accepted(line: bytes) -> bool:
@@ -156,7 +164,7 @@ async def _run(settings: Settings, timeout: float, action: Callable[[_Connection
     except (MailError, ConfigError):
         raise
     except ssl.SSLCertVerificationError:
-        failure = TemporaryFailure(tls.CERTIFICATE_TEXT)
+        failure = CertificateInvalid()
     except (OSError, ValueError):  # including TimeoutError and SSLError
         pass
     raise failure  # outside the handler, so that __context__ stays empty

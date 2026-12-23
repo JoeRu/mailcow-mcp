@@ -10,6 +10,7 @@ from starlette.requests import Request
 
 from mailcow_mcp.config import ConfigError, Permission, Settings
 from mailcow_mcp.mail.errors import (
+    CertificateInvalid,
     CredentialsRejected,
     InvalidInput,
     MailError,
@@ -31,7 +32,7 @@ IP = "203.0.113.7"
     ("given", "canonical"),
     [
         ("user@example.org", MAILBOX),
-        ("  User@Example.ORG \t", MAILBOX),
+        ("  User@Example.ORG  ", MAILBOX),
         ("a.b-c_d+e@example.org", "a.b-c_d+e@example.org"),
         ("user@Bücher.example", "user@xn--bcher-kva.example"),
         ("user@XN--BCHER-KVA.example", "user@xn--bcher-kva.example"),
@@ -46,6 +47,9 @@ def test_canonical_mailbox(given: str, canonical: str) -> None:
 @pytest.mark.parametrize(
     "given",
     [
+        *("\tuser@example.org", "user@example.org\t", "user@example.org\n"),
+        *("\r\nuser@example.org", "user@example.org\x00", "\u00a0user@example.org"),
+        *("user@example.org\u2003", "user@example.org\x1f"),
         *("", " ", "user", "@example.org", "user@", "user@@example.org", "a@b@example.org"),
         *("user*master@example.org", "user@example.org*master", "*@example.org"),
         *('"user"@example.org', '"a b"@example.org', "us er@example.org", "user @example.org"),
@@ -201,13 +205,14 @@ def test_main_passwords_may_be_allowed(mailcow: Mailcow, settings: Settings) -> 
         ("imap", InvalidInput(), "bad_credentials", 1),
         ("imap", TemporaryFailure(), "temporary", 1),
         ("imap", MailError(), "temporary", 1),
-        ("imap", ConfigError("ca"), "temporary", 1),
+        ("imap", ConfigError("ca"), "certificate", 1),
+        ("imap", CertificateInvalid(), "certificate", 1),
         ("smtp", CredentialsRejected(), "smtp_not_allowed", 2),
         ("smtp", TemporaryFailure(), "temporary", 2),
-        ("smtp", ConfigError("ca"), "temporary", 2),
+        ("smtp", CertificateInvalid(), "certificate", 2),
         ("sieve", False, "main_password", 3),
         ("sieve", TemporaryFailure(), "temporary", 3),
-        ("sieve", ConfigError("ca"), "temporary", 3),
+        ("sieve", CertificateInvalid(), "certificate", 3),
     ],
 )
 def test_first_failure_ends_the_attempt(

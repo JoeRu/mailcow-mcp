@@ -19,6 +19,7 @@ import pytest
 from mailcow_mcp.config import ConfigError, Settings
 from mailcow_mcp.mail import imap, parse, tls
 from mailcow_mcp.mail.errors import (
+    CertificateInvalid,
     CredentialsRejected,
     InvalidInput,
     MailError,
@@ -315,13 +316,13 @@ def test_password_with_nul_is_refused_before_connecting(server: Server, settings
 
 
 def test_certificate_for_another_name_is_refused(server: Server, settings: Settings) -> None:
-    with pytest.raises(TemporaryFailure, match="certificate"):
+    with pytest.raises(CertificateInvalid, match="certificate"):
         ImapSession.login(replace(settings, mail_hostname="other.example.org"), MAILBOX, PASSWORD)
     assert server.commands == []
 
 
 def test_unknown_ca_is_refused(server: Server, settings: Settings) -> None:
-    with pytest.raises(TemporaryFailure, match="certificate"):
+    with pytest.raises(CertificateInvalid, match="certificate"):
         ImapSession.login(replace(settings, tls_ca_file=None), MAILBOX, PASSWORD)
     assert server.commands == []
 

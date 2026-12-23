@@ -33,6 +33,14 @@ class TemporaryFailure(MailError):
     default = "The mail server is not available at the moment. Try again later."
 
 
+class CertificateInvalid(TemporaryFailure):
+    """The server could not prove that it is our mail server. Nothing was sent to it."""
+
+    default = (
+        "The mail server's certificate could not be verified. The administrator needs to fix this."
+    )
+
+
 class StaleId(MailError):
     default = "This ID is no longer valid because the folder was rebuilt. Search again."
 

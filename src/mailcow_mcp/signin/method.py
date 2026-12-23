@@ -6,7 +6,12 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from mailcow_mcp.config import ConfigError, Permission, Settings
-from mailcow_mcp.mail.errors import CredentialsRejected, InvalidInput, MailError
+from mailcow_mcp.mail.errors import (
+    CertificateInvalid,
+    CredentialsRejected,
+    InvalidInput,
+    MailError,
+)
 from mailcow_mcp.mail.imap import ImapSession
 from mailcow_mcp.mail.sieve import login_refused
 from mailcow_mcp.mail.smtp import QUIT_TIMEOUT, check_login
@@ -17,7 +22,18 @@ IMAP_SECONDS = 30.0
 LATER_SECONDS = 10.0  # at least this for SMTP and for ManageSieve
 _IMAP_THREADS = 64
 
-Reason = Literal["bad_credentials", "smtp_not_allowed", "main_password", "temporary"]
+Reason = Literal["bad_credentials", "smtp_not_allowed", "main_password", "temporary", "certificate"]
+# Everything that the log can give as the reason of signin_failed (spec 6).
+FailureReason = Literal[
+    Reason,
+    "invalid_address",
+    "invalid_password",
+    "client_address_unknown",
+    "signin_expired",
+    "client_unknown",
+    "storage_unavailable",
+    "internal_error",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +100,9 @@ class AppPasswordMethod:
             )
         except (CredentialsRejected, InvalidInput):
             raise SignInFailed(rejected) from None
-        except (MailError, ConfigError, TimeoutError):
+        except (CertificateInvalid, ConfigError):  # ConfigError: the additional CA file
+            raise SignInFailed("certificate") from None
+        except (MailError, TimeoutError):
             raise SignInFailed("temporary") from None
         if not is_app_password:
             raise SignInFailed("main_password")

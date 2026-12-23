@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from mailcow_mcp.config import ConfigError, Settings
-from mailcow_mcp.mail.errors import TemporaryFailure
+from mailcow_mcp.mail.errors import CertificateInvalid, TemporaryFailure
 from mailcow_mcp.signin import forwarding
 from mailcow_mcp.signin.forwarding import Forwarding
 
@@ -36,12 +36,14 @@ def test_every_failed_check_is_logged(
     assert state.accepted is False
     not_trusted = {"event": "forwarding_inactive", "reason": "not_trusted"}
     unknown = {"event": "forwarding_inactive", "reason": "check_failed"}
+    certificate = {"event": "forwarding_inactive", "reason": "certificate"}
     steps: list[tuple[bool | Exception, bool, list[dict[str, str]]]] = [
         (False, False, [not_trusted]),
         (False, False, [not_trusted]),
         (True, True, []),
         (TemporaryFailure(), False, [unknown]),
-        (ConfigError("secret"), False, [unknown]),
+        (CertificateInvalid(), False, [certificate]),
+        (ConfigError("secret"), False, [certificate]),
         (RuntimeError("secret"), False, [unknown]),
         (True, True, []),
         (False, False, [not_trusted]),

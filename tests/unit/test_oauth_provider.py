@@ -36,7 +36,6 @@ def test_page_sees_who_asks(server: OAuthServer) -> None:
         client_name="Example",
         client_id_host="app.example.com",
         redirect_host="app.example.com",
-        redirect_origin="https://app.example.com",
         loopback=False,
         expires_at=server.clock.now + 600,
     )
@@ -49,7 +48,7 @@ def test_registered_clients_have_no_client_id_host(server: OAuthServer) -> None:
     view = server.call(server.provider.pending, pending, server.secret(pending))
     assert view is not None
     assert (view.client_name, view.client_id_host, view.redirect_host) == (None, None, "[::1]")
-    assert view.loopback and view.redirect_origin == "http://[::1]:4000"
+    assert view.loopback
 
 
 def test_pending_signin_ends_after_ten_minutes(server: OAuthServer) -> None:

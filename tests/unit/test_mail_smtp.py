@@ -19,6 +19,7 @@ from mailcow_mcp.config import Settings
 from mailcow_mcp.mail import large, smtp
 from mailcow_mcp.mail.compose import Outgoing, build
 from mailcow_mcp.mail.errors import (
+    CertificateInvalid,
     CredentialsRejected,
     InvalidInput,
     MailError,
@@ -206,7 +207,7 @@ def test_certificate_is_checked_before_the_password_is_sent(
         replace(settings, mail_hostname="other.example.org"),
     ):
         server.hung_up.clear()
-        with pytest.raises(TemporaryFailure, match="certificate"):
+        with pytest.raises(CertificateInvalid, match="certificate"):
             asyncio.run(check_login(wrong, MAILBOX, PASSWORD))
         assert server.hung_up.wait(2)
     assert server.commands == []
