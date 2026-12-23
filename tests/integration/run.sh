@@ -10,7 +10,7 @@ image=${MCPTEST_IMAGE:-python:3.13-alpine}
 stack=${MCPTEST_DIR:-/var/tmp/mcptest}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 
-for file in ca.pem credentials.env; do
+for file in ca.pem credentials.env api-header; do
     [ -r "$stack/$file" ] || { echo "$stack/$file is missing: run stack.sh up and seed" >&2; exit 1; }
 done
 case $image in
@@ -39,6 +39,7 @@ docker run --rm --network mcptest_mailcow-network \
     -v "$repo/pyproject.toml:/repo/pyproject.toml:ro" \
     -v "$stack/ca.pem:/run/mcptest/ca.pem:ro" \
     -v "$stack/credentials.env:/run/mcptest/credentials.env:ro" \
+    -v "$stack/api-header:/run/mcptest/api-header:ro" \
     -e PYTHONPATH=/site -e PYTHONDONTWRITEBYTECODE=1 \
     -w /repo "$image" \
     python3 -m pytest -p no:cacheprovider -m mailcow --tb=short tests/integration "$@"

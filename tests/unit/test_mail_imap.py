@@ -14,9 +14,6 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 
 from mailcow_mcp.config import ConfigError, Settings
 from mailcow_mcp.mail import imap, tls
@@ -120,44 +117,6 @@ class Server:
                 sock.sendall(tag + b" " + data + b"\r\n")
             else:
                 sock.sendall(data + tag + b" OK done\r\n")
-
-
-@pytest.fixture(scope="session")
-def certificate(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test")])
-    now = datetime.now(UTC)
-    usage = dict.fromkeys(
-        [
-            *("content_commitment", "key_encipherment", "data_encipherment", "key_agreement"),
-            *("crl_sign", "encipher_only", "decipher_only"),
-        ],
-        False,
-    )
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(1)
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=1))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName(HOSTNAME)]), False)
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
-        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
-        .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, **usage), True)
-        .sign(key, hashes.SHA256())
-    )
-    path = tmp_path_factory.mktemp("tls") / "cert.pem"
-    path.write_bytes(
-        cert.public_bytes(serialization.Encoding.PEM)
-        + key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-    )
-    return path
 
 
 @pytest.fixture
@@ -1085,3 +1044,453 @@ def test_thread_search_without_a_result_is_an_error(server: Server, settings: Se
     with pytest.raises(TemporaryFailure):
         session.thread(MID)
     session.close()
+
+
+# --- organising
+
+
+class Store:
+    """Folders with flags for each UID. Moves messages as Dovecot does."""
+
+    def __init__(self, server: Server) -> None:
+        self.server = server
+        self.folders: dict[str, dict[int, set[bytes]]] = {
+            "INBOX": {uid: set() for uid in range(1, 61)},
+            "Archive": {1: {b"\\Seen"}},
+            "Trash": {7: set()},
+        }
+        self.roles = {"Trash": b"\\Trash", "Archive": b"\\Archive"}
+        self.open = ""
+        self.announce(b"MOVE UIDPLUS")
+        server.on(b"LIST", self.listing)
+        server.on(b"SELECT", self.select)
+        server.on(b"UID FETCH", self.fetch)
+        server.on(b"UID STORE", self.store)
+        server.on(b"UID MOVE", self.move)
+
+    def announce(self, capabilities: bytes) -> None:
+        self.server.login = b"OK [CAPABILITY %s %s] Logged in" % (CAPABILITIES, capabilities)
+
+    def listing(self, _: bytes) -> bytes:
+        return b"".join(
+            b'* LIST (%s) "/" "%s"\r\n' % (self.roles.get(name, b""), name.encode())
+            for name in self.folders
+        )
+
+    def select(self, command: bytes) -> bytes:
+        name = command.split(b" ", 1)[1].strip(b'"').decode()
+        if name not in self.folders:
+            return b"NO Mailbox doesn't exist: " + name.encode()
+        self.open = name
+        return b"* 3 EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n* OK [READ-WRITE] x\r\n"
+
+    def uids(self, command: bytes) -> list[int]:
+        given = [int(uid) for uid in command.split(b" ")[2].split(b",")]
+        return [uid for uid in given if uid in self.folders[self.open]]
+
+    def fetch(self, command: bytes) -> bytes:
+        messages = self.folders[self.open]
+        return b"".join(
+            row(uid, b"FLAGS (%s)" % b" ".join(sorted(messages[uid]))) for uid in self.uids(command)
+        )
+
+    def store(self, command: bytes) -> bytes:
+        action, flags = command.split(b" ", 4)[3:]
+        assert action.endswith(b".SILENT")
+        for uid in self.uids(command):
+            current = self.folders[self.open][uid]
+            names = set(flags.strip(b"()").split())
+            self.folders[self.open][uid] = (
+                current | names if action[:1] == b"+" else current - names
+            )
+        return b""
+
+    def move(self, command: bytes) -> bytes:
+        target = self.folders[command.split(b" ", 3)[3].strip(b'"').decode()]
+        uids = self.uids(command)
+        first = max(target, default=0) + 1
+        for uid in uids:
+            target[max(target, default=0) + 1] = self.folders[self.open].pop(uid)
+        if not uids:
+            return b""
+        old = b",".join(b"%d" % uid for uid in uids)
+        new = b"%d:%d" % (first, first + len(uids) - 1)
+        return b"* OK [COPYUID 99 %s %s] Moved UIDs.\r\n* 1 EXPUNGE\r\n" % (old, new)
+
+
+@pytest.fixture
+def store(server: Server) -> Store:
+    return Store(server)
+
+
+@pytest.fixture
+def organiser(server: Server, settings: Settings, store: Store) -> Iterator[ImapSession]:
+    session = ImapSession.login(settings, MAILBOX, PASSWORD)
+    server.commands.clear()
+    yield session
+    session.close()
+    assert not any(
+        re.match(rb"(UID )?(EXPUNGE|COPY|CLOSE|DELETE|CREATE|RENAME)", command)
+        or b"\\deleted" in command.lower()
+        for command in server.commands
+    )
+
+
+def ids(folder: str, *uids: int) -> list[MessageId]:
+    return [MessageId(folder, 77, uid) for uid in uids]
+
+
+def outcome(results: list[imap.ItemResult]) -> list[bool | None]:
+    for result in results:
+        assert (result.error is None) == (result.success is True)
+    return [result.success for result in results]
+
+
+@pytest.mark.parametrize(
+    ("before", "read", "flagged", "after"),
+    [
+        (set(), True, None, {b"\\Seen"}),
+        ({b"\\Seen", b"\\Flagged", b"$x"}, False, None, {b"\\Flagged", b"$x"}),
+        ({b"\\Seen"}, False, True, {b"\\Flagged"}),
+        ({b"\\Answered"}, True, True, {b"\\Seen", b"\\Flagged", b"\\Answered"}),
+        ({b"\\Seen", b"\\Flagged"}, False, False, set()),
+    ],
+)
+def test_set_flags(
+    organiser: ImapSession,
+    store: Store,
+    before: set[bytes],
+    read: bool | None,
+    flagged: bool | None,
+    after: set[bytes],
+) -> None:
+    store.folders["INBOX"][5] = before
+    (result,) = organiser.set_flags([MID], read=read, flagged=flagged)
+    assert result == imap.ItemResult(MID, True)
+    assert store.folders["INBOX"][5] == after
+    assert store.folders["INBOX"][6] == set()
+
+
+def test_flags_that_were_not_changed_are_an_error(server: Server, organiser: ImapSession) -> None:
+    server.on(b"UID STORE", b"")
+    assert outcome(organiser.set_flags([MID], read=True, flagged=None)) == [False]
+    server.on(b"UID STORE", b"NO [OVERQUOTA] server-text")
+    (result,) = organiser.set_flags([MID], read=True, flagged=None)
+    assert result.success is False and "full" in str(result.error)
+    assert not organiser.broken
+
+
+def test_organising_several_folders(organiser: ImapSession, store: Store, server: Server) -> None:
+    stale = MessageId("INBOX", 76, 1)
+    given = [
+        *ids("INBOX", 5),
+        *ids("missing", 1),
+        *ids("Archive", 1),
+        stale,
+        *ids("INBOX", 999, 5),
+        *ids("inbox", 5, 6),
+    ]
+    results = organiser.set_flags(given, read=True, flagged=None)
+    assert [result.id for result in results] == [*given[:5], given[7]]
+    assert outcome(results) == [True, False, True, False, False, True]
+    assert results[3].error == StaleId().user_message
+    assert results[1].error == results[4].error == NotFound().user_message
+    assert sum(command.startswith(b"SELECT") for command in server.commands) == 3
+    assert not store.folders["INBOX"][1]
+
+
+def test_number_of_messages_is_limited(organiser: ImapSession, server: Server) -> None:
+    for call in (
+        lambda given: organiser.set_flags(given, read=True, flagged=None),
+        lambda given: organiser.move(given, "Archive"),
+        organiser.trash,
+    ):
+        server.commands.clear()
+        for bad in ([], ids("INBOX", *range(1, 52))):
+            with pytest.raises(InvalidInput):
+                call(bad)
+        assert not any(b"SELECT" in command for command in server.commands)
+    with pytest.raises(InvalidInput):
+        organiser.set_flags([MID], read=None, flagged=None)
+    given = ids("INBOX", *range(1, 51))
+    assert outcome(organiser.move(given * 2, "Archive")) == [True] * 50
+
+
+def test_move(organiser: ImapSession, store: Store) -> None:
+    results = organiser.move(ids("INBOX", 5, 3, 999), "Archive")
+    assert outcome(results) == [True, True, False]
+    assert [result.new_id for result in results] == [
+        MessageId("Archive", 99, 3),
+        MessageId("Archive", 99, 2),
+        None,
+    ]
+    assert store.folders["Archive"].keys() == {1, 2, 3}
+
+
+def test_move_from_a_folder_that_is_the_target(organiser: ImapSession, store: Store) -> None:
+    results = organiser.move([*ids("Archive", 1), *ids("INBOX", 5)], "Archive")
+    assert outcome(results) == [False, True]
+    assert outcome(organiser.move(ids("INBOX", 6), "inbox")) == [False]
+    assert 6 in store.folders["INBOX"]
+
+
+@pytest.mark.parametrize("target", ["missing", "Trash", "Papierkorb", "", "a\r\nb"])
+def test_impossible_move_targets(
+    organiser: ImapSession, store: Store, server: Server, target: str
+) -> None:
+    store.folders["Papierkorb"] = {}
+    store.roles["Papierkorb"] = b"\\Trash"
+    with pytest.raises(NotFound if target == "missing" else InvalidInput):
+        organiser.move([MID], target)
+    assert all(command.startswith(b"LIST") for command in server.commands)
+
+
+def test_move_out_of_trash_and_into_junk(organiser: ImapSession, store: Store) -> None:
+    store.folders["Junk"] = {}
+    store.roles["Junk"] = b"\\Junk"
+    assert outcome(organiser.move(ids("Trash", 7), "INBOX")) == [True]
+    assert outcome(organiser.move(ids("INBOX", 5), "Junk")) == [True]
+
+
+def test_nothing_is_moved_without_the_move_command(
+    server: Server, settings: Settings, store: Store
+) -> None:
+    store.announce(b"UIDPLUS")
+    session = ImapSession.login(settings, MAILBOX, PASSWORD)
+    server.commands.clear()
+    for call in (lambda: session.move([MID], "Archive"), lambda: session.trash([MID])):
+        with pytest.raises(MailError, match="cannot move"):
+            call()
+    assert server.commands == []
+    session.close()
+
+
+def test_move_without_new_ids(organiser: ImapSession, store: Store, server: Server) -> None:
+    def silent(command: bytes) -> bytes:
+        store.move(command)
+        return b"* 1 EXPUNGE\r\n"
+
+    server.on(b"UID MOVE", silent)
+    (result,) = organiser.move([MID], "Archive")
+    assert result == imap.ItemResult(MID, True)
+
+
+@pytest.mark.parametrize(
+    "copyuid", [b"99 5", b"99 5 1:2", b"x 5 1", b"99 1:4000000000 1", b"99 * 1"]
+)
+def test_broken_new_ids_are_ignored(
+    organiser: ImapSession, store: Store, server: Server, copyuid: bytes
+) -> None:
+    def move(command: bytes) -> bytes:
+        store.move(command)
+        return b"* OK [COPYUID %s] x\r\n" % copyuid
+
+    server.on(b"UID MOVE", move)
+    assert organiser.move([MID], "Archive") == [imap.ItemResult(MID, True)]
+
+
+def test_refused_move(organiser: ImapSession, store: Store, server: Server) -> None:
+    def partly(command: bytes) -> bytes:
+        # 1 was moved, 3 disappeared at the same time.
+        store.folders["INBOX"].pop(1, None)
+        store.folders["INBOX"].pop(3, None)
+        server.on(b"UID MOVE", b"NO [OVERQUOTA] server-text")
+        return b"* OK [COPYUID 99 1 1] x\r\n"
+
+    server.on(b"UID MOVE", b"NO [OVERQUOTA] server-text")
+    results = organiser.move([*ids("INBOX", 5), *ids("Trash", 7)], "Archive")
+    assert outcome(results) == [False, False]
+    assert "full" in str(results[0].error)
+
+    server.on(b"UID MOVE", partly)
+    results = organiser.move(ids("INBOX", 1, 2, 3), "Archive")
+    assert outcome(results) == [True, False, False]
+    assert results[2].error == NotFound().user_message
+
+    def vanish(command: bytes) -> bytes:
+        store.folders["INBOX"].pop(10)
+        return b"NO server-text"
+
+    server.on(b"UID MOVE", vanish)
+    assert outcome(organiser.move(ids("INBOX", 10, 11), "Archive")) == [None, False]
+
+
+@pytest.mark.parametrize("answer", [b"close", b"BAD x", b"* BYE x\r\n"])
+def test_connection_lost_while_organising(
+    organiser: ImapSession, store: Store, server: Server, answer: bytes
+) -> None:
+    def move(command: bytes) -> bytes:
+        return answer if store.open == "Trash" else store.move(command)
+
+    server.on(b"UID MOVE", move)
+    given = [
+        *ids("INBOX", 5, 999),
+        *ids("Trash", 7, 999),
+        *ids("Drafts", 1),
+        *ids("Archive", 1),
+    ]
+    results = organiser.move(given, "Archive")
+    assert outcome(results) == [True, False, None, False, None, False]
+    assert organiser.broken
+    with pytest.raises(TemporaryFailure):
+        organiser.move(given, "Archive")
+
+
+def test_timeout_while_organising(
+    server: Server, settings: Settings, store: Store, clock: Clock
+) -> None:
+    session = ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock)
+
+    def slow(command: bytes) -> bytes:
+        clock.now += 31
+        return store.store(command)
+
+    server.on(b"UID STORE", slow)
+    results = session.set_flags([MID, *ids("Archive", 1)], read=True, flagged=None)
+    assert outcome(results) == [None, None]
+    assert session.broken
+    session.close()
+
+
+def test_read_only_folder(organiser: ImapSession, server: Server) -> None:
+    server.on(
+        b'SELECT "?Archive', b"* 3 EXISTS\r\n* OK [UIDVALIDITY 77] v\r\n* OK [READ-ONLY] x\r\n"
+    )
+    given = [*ids("Archive", 1), MID]
+    results = organiser.set_flags(given, read=True, flagged=None)
+    assert outcome(results) == [False, True]
+    assert "read-only" in str(results[0].error)
+
+
+def test_trash(organiser: ImapSession, store: Store, server: Server) -> None:
+    store.folders["Papierkorb"] = {4: set()}
+    store.folders = dict(reversed(store.folders.items()))  # Papierkorb is listed first
+    store.roles["Papierkorb"] = b"\\Trash"
+    results = organiser.trash([MID, *ids("Trash", 7), *ids("Papierkorb", 4)])
+    assert outcome(results) == [True, False, False]
+    assert results[0].new_id == MessageId("Trash", 99, 8)
+    assert "already in Trash" in str(results[1].error)
+    assert store.folders["Papierkorb"].keys() == {4}
+
+
+@pytest.mark.parametrize(
+    ("folders", "target"),
+    [
+        ({"Papierkorb": b"\\Trash", "Trash": b""}, "Papierkorb"),  # the flag counts
+        ({"Trash": b""}, "Trash"),
+        ({"Trash": b"\\Noselect"}, None),
+        ({}, None),
+    ],
+)
+def test_choice_of_the_trash_folder(
+    organiser: ImapSession,
+    store: Store,
+    server: Server,
+    folders: dict[str, bytes],
+    target: str | None,
+) -> None:
+    del store.folders["Trash"]
+    store.folders |= {name: {} for name in folders}
+    store.roles = folders
+    if target is None:
+        with pytest.raises(NotFound, match="no Trash folder"):
+            organiser.trash([MID])
+        assert all(command.startswith(b"LIST") for command in server.commands)
+        return
+    (result,) = organiser.trash([MID])
+    assert result.new_id and result.new_id.folder == target
+
+
+# --- storing drafts and sent messages
+
+MESSAGE = "Subject: Größe\r\n\r\ntext\r\n".encode()
+
+
+@pytest.mark.parametrize(
+    ("role", "folder", "flags"),
+    [("drafts", "Drafts", rb"\\Seen \\Draft"), ("sent", "Sent", rb"\\Seen")],
+)
+def test_append(
+    organiser: ImapSession, store: Store, server: Server, role: str, folder: str, flags: bytes
+) -> None:
+    store.folders |= {"Entwurf": {}, "Gesendet": {}, folder: {}}
+    store.roles |= {"Entwurf": b"\\Drafts", "Gesendet": b"\\Sent"}
+    store.roles[folder] = b"\\Drafts" if role == "drafts" else b"\\Sent"
+    server.on(b"APPEND", b"")
+    assert organiser.append(role, MESSAGE) is None  # type: ignore[arg-type]
+    pattern = rb'APPEND "?%s"? \(%s\)\s+<%s>' % (folder.encode(), flags, re.escape(MESSAGE))
+    assert re.fullmatch(pattern, server.commands[-1])
+
+
+@pytest.mark.parametrize(
+    ("answer", "text"),
+    [
+        (b"NO [OVERQUOTA] server-text", "full"),
+        (b"NO [TRYCREATE] server-text", "does not exist"),
+        (b"NO server-text", "refused"),
+        (b"close", "not known"),
+    ],
+)
+@pytest.mark.parametrize("role", ["drafts", "sent"])
+def test_append_fails(
+    organiser: ImapSession, store: Store, server: Server, answer: bytes, text: str, role: str
+) -> None:
+    store.folders |= {"Drafts": {}, "Sent": {}}
+    server.on(b"APPEND", answer)
+    if role == "drafts":
+        with pytest.raises(MailError, match=text) as caught:
+            organiser.append("drafts", MESSAGE)
+        assert "server-text" not in str(caught.value)
+        assert caught.value.__context__ is None
+    else:
+        warning = organiser.append("sent", MESSAGE)
+        assert warning and text in warning and "server-text" not in warning
+        assert "Do not send the message again" in warning
+
+
+def test_append_without_a_folder(organiser: ImapSession, server: Server) -> None:
+    with pytest.raises(NotFound, match="no Drafts folder"):
+        organiser.append("drafts", MESSAGE)
+    assert "no Sent folder" in str(organiser.append("sent", MESSAGE))
+    assert all(command.startswith(b"LIST") for command in server.commands)
+
+
+@pytest.mark.parametrize("announced", [b"APPENDLIMIT=%d", b"APPENDLIMIT"])
+def test_append_limit(server: Server, settings: Settings, store: Store, announced: bytes) -> None:
+    size = len(MESSAGE)
+    store.folders["Drafts"] = {}
+    server.on(b"APPEND", b"")
+    for limit in (size, size - 1):
+        store.announce(announced % limit if b"%" in announced else announced)
+        server.on(b"STATUS", b"* STATUS Drafts (APPENDLIMIT %d)\r\n" % limit)
+        session = ImapSession.login(settings, MAILBOX, PASSWORD)
+        server.commands.clear()
+        if limit == size:
+            session.append("drafts", MESSAGE)
+        else:
+            with pytest.raises(TooLarge):
+                session.append("drafts", MESSAGE)
+            assert not any(command.startswith(b"APPEND ") for command in server.commands)
+        session.close()
+
+
+# --- originals for replies and forwards
+
+
+def test_original(server: Server, session: ImapSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = b'("application" "pdf" ("name" "a.pdf") NIL NIL "7bit" 3 NIL NIL NIL NIL)'
+    nested = (
+        b'("message" "rfc822" NIL NIL NIL "7bit" 50 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) '
+        b"(" + TEXT % 2 + pdf + b' "mixed" NIL NIL NIL) 5 NIL NIL NIL NIL)'
+    )
+    structure = b"(" + TEXT % 2 + pdf + nested + b' "mixed" NIL NIL NIL)'
+    serve_message(server, structure, {b"1": b"hi", b"2": b"PDF", b"3": b"x" * 50})
+    message = session.message(MID)
+    assert [info.part for info in message.attachments] == ["2", "3", "3.1", "3.2"]
+    assert session.original(MID, attachments=False) == imap.Original(message, ())
+    original = session.original(MID, attachments=True)
+    assert original.message == message
+    assert [(a.part, a.data) for a in original.attachments] == [("2", b"PDF"), ("3", b"x" * 50)]
+    monkeypatch.setattr(imap, "MAX_FORWARD_BYTES", 52)
+    with pytest.raises(TooLarge):
+        session.original(MID, attachments=True)

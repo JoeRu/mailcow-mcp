@@ -8,6 +8,10 @@ from pathlib import Path
 from mailcow_mcp.config import ConfigError
 from mailcow_mcp.mail.errors import TemporaryFailure
 
+CERTIFICATE_TEXT = (
+    "The mail server's certificate could not be verified. The administrator needs to fix this."
+)
+
 
 def make_context(ca_file: Path | None) -> ssl.SSLContext:
     """Return a verifying client context. ca_file is added to the system's CAs."""

@@ -43,3 +43,25 @@ class NotFound(MailError):
 
 class TooLarge(MailError):
     default = "The attachment is larger than this server allows."
+
+
+class OverQuota(MailError):
+    default = "The mailbox is full."
+
+
+class SenderRefused(MailError):
+    default = (
+        "The mail server does not allow this mailbox to send with that sender address. "
+        "The message was not sent."
+    )
+
+
+class RecipientRefused(MailError):
+    default = "The mail server refused at least one recipient. The message was not sent to anyone."
+
+
+class RateLimited(TemporaryFailure):
+    default = (
+        "mailcow's own sending limit for this mailbox or domain is reached. "
+        "The message was not sent. Try again later."
+    )

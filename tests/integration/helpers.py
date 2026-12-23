@@ -1,0 +1,69 @@
+import http.client
+import json
+import socket
+import ssl
+from collections.abc import Callable
+from datetime import UTC, datetime
+from email.message import EmailMessage
+from pathlib import Path
+
+from mailcow_mcp.config import Settings
+from mailcow_mcp.mail import tls
+from mailcow_mcp.mail.imap import ImapSession
+
+DOMAIN = "mcptest.example"
+ALICE = f"alice@{DOMAIN}"
+RUN = Path("/run/mcptest")
+
+type MakeFolder = Callable[[str], str]
+
+
+class Password(str):
+    """Does not show in pytest's output."""
+
+    def __repr__(self) -> str:
+        return "<password>"
+
+
+def append(
+    session: ImapSession, folder: str, *messages: bytes, when: datetime | None = None
+) -> None:
+    session._imap.start(120)
+    when = when or datetime.now(UTC)
+    session._client.multiappend(folder, [{"msg": m, "date": when} for m in messages])
+
+
+def simple(subject: str, body: str = "text", **headers: str) -> bytes:
+    message = EmailMessage()
+    message["From"] = "Jörg Müller <joerg@example.org>"
+    message["To"] = ALICE
+    message["Subject"] = subject
+    for name, value in headers.items():
+        message[name.replace("_", "-")] = value
+    message.set_content(body)
+    return message.as_bytes().replace(b"\n", b"\r\n")
+
+
+class _Web(http.client.HTTPSConnection):
+    """Connects to the nginx container under the public name of the server."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._tls: ssl.SSLContext = tls.make_context(settings.tls_ca_file)
+        super().__init__(settings.mail_hostname, timeout=60)
+
+    def connect(self) -> None:
+        sock = socket.create_connection(("nginx", 443), 60)
+        self.sock = self._tls.wrap_socket(sock, server_hostname=self.host)
+
+
+def api(settings: Settings, path: str, data: object) -> None:
+    """Change something through the API of the test mailcow."""
+    name, _, key = (RUN / "api-header").read_text().strip().partition(": ")
+    web = _Web(settings)
+    headers = {name: key, "Content-Type": "application/json"}
+    web.request("POST", f"/api/v1/{path}", json.dumps(data), headers)
+    answers = json.loads(web.getresponse().read())
+    web.close()
+    # Deleting a mailbox gives an additional warning, because the test stack has no dockerapi.
+    kinds = [answer["type"] for answer in answers]
+    assert "success" in kinds and not {"danger", "error"} & set(kinds), f"API {path}: {kinds}"

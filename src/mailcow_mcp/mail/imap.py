@@ -1,4 +1,4 @@
-"""Reading mail over IMAP.
+"""Reading and organising mail over IMAP. Nothing here can delete a message.
 
 Everything blocks; the server calls it through anyio.to_thread. One session is used by
 one thread at a time, which ImapPool ensures.
@@ -17,7 +17,7 @@ import struct
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import astuple, dataclass, field
+from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from imaplib import IMAP4
 from threading import Condition
@@ -35,6 +35,7 @@ from mailcow_mcp.mail.errors import (
     InvalidInput,
     MailError,
     NotFound,
+    OverQuota,
     StaleId,
     TemporaryFailure,
     TooLarge,
@@ -51,6 +52,7 @@ BODY_SEARCH_TIMEOUT = 60.0
 
 MAX_PAGE = 50
 MAX_THREAD = 50
+MAX_ITEMS = 50  # messages to organise in one call
 MAX_BODY_SEARCH_DAYS = 366
 MAX_ADDRESSES = 100
 BODY_PAGE = 50_000  # characters
@@ -59,6 +61,8 @@ MAX_BODY_BYTES = 2 * 1024 * 1024  # encoded, all text parts of a message togethe
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_UID_LIST_BYTES = 8 * 1024 * 1024  # SORT and THREAD: about a million messages
 MAX_FOLDER_LIST_BYTES = 4 * 1024 * 1024
+# Attachments of one forwarded message, encoded: mailcow's default limit for a message.
+MAX_FORWARD_BYTES = 100 * 1024 * 1024
 _MAX_TERM = 1000
 _CHUNK = 1024 * 1024
 _SUMMARY_HEADER_BYTES = 16 * 1024
@@ -187,6 +191,28 @@ class Attachment:
         return parse.clean_text(parse.decode_text(self.data, self.charset))
 
 
+@dataclass(frozen=True, slots=True)
+class Original:
+    """The message that a reply or forward refers to. `attachments` are to be forwarded."""
+
+    message: Message
+    attachments: tuple[Attachment, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ItemResult:
+    """What became of one message. `success` is None if that is not known.
+
+    `error` is fixed text, None on success. `new_id` is the ID after a move, if the server
+    told it; the old one is no longer valid then.
+    """
+
+    id: MessageId
+    success: bool | None
+    error: str | None = None
+    new_id: MessageId | None = None
+
+
 # --- Connection
 
 
@@ -307,13 +333,17 @@ _TIMEOUT_TEXT = (
     "for example with a shorter date range."
 )
 _TOO_LARGE_TEXT = "The message or the list of results is too large to be processed."
-_CERTIFICATE_TEXT = (
-    "The mail server's certificate could not be verified. The administrator needs to fix this."
+_UNKNOWN_TEXT = (
+    "It is not known whether this message was changed, because the mail server did not "
+    "confirm it. Check before trying again."
 )
 _CODES: dict[str, type[MailError]] = {
     "NONEXISTENT": NotFound,
     "NOPERM": NotFound,
     "CANNOT": NotFound,  # an impossible folder name
+    "TRYCREATE": NotFound,
+    "OVERQUOTA": OverQuota,
+    "TOOBIG": TooLarge,
     "UNAVAILABLE": TemporaryFailure,
     "SERVERBUG": TemporaryFailure,
     "INUSE": TemporaryFailure,
@@ -327,7 +357,7 @@ def _translate(error: Exception) -> tuple[MailError, bool]:
     if isinstance(error, TimeoutError):
         return TemporaryFailure(_TIMEOUT_TEXT), True
     if isinstance(error, ssl.SSLCertVerificationError):
-        return TemporaryFailure(_CERTIFICATE_TEXT), True
+        return TemporaryFailure(tls.CERTIFICATE_TEXT), True
     if isinstance(error, _ResponseTooLarge):
         return TooLarge(_TOO_LARGE_TEXT), True
     if type(error) is IMAPClientError:
@@ -435,6 +465,12 @@ def _connect(
     return client
 
 
+def check_credentials(mailbox: str, password: str) -> None:
+    """Refuse what would end a field of the SASL PLAIN message or cannot be encoded."""
+    if re.search("[\0\ud800-\udfff]", mailbox + password):
+        raise InvalidInput("The mailbox or password contains characters that are not allowed.")
+
+
 def _is_rejection(error: Exception) -> bool:
     """Whether the server said clearly that the password is wrong.
 
@@ -494,7 +530,7 @@ class _BodyState:
 
 
 class ImapSession:
-    """One authenticated connection. Folders are only opened read-only.
+    """One authenticated connection. Only the methods that organise open folders for writing.
 
     `broken` is set after a network, protocol or timeout error. The connection may then
     still deliver the answer to an old command, so every further call fails.
@@ -517,8 +553,7 @@ class ImapSession:
         clock: Callable[[], float] = time.monotonic,
     ) -> Self:
         """Sign in. Pass client_ip only when the user signs in, never for tool calls (3.5)."""
-        if "\0" in mailbox + password or re.search("[\ud800-\udfff]", mailbox + password):
-            raise InvalidInput("The mailbox or password contains characters that are not allowed.")
+        check_credentials(mailbox, password)
         address = None if client_ip is None else _client_address(client_ip)
         failure: MailError
         try:
@@ -612,13 +647,14 @@ class ImapSession:
 
     @_guarded
     def folders(self) -> list[Folder]:
+        return self._folders("SPECIAL-USE STATUS (MESSAGES UNSEEN)")
+
+    def _folders(self, options: str = "SPECIAL-USE") -> list[Folder]:
         self._imap.allow(MAX_FOLDER_LIST_BYTES)
         untagged = self._imap.untagged_responses
         for name in ("LIST", "STATUS"):
             untagged.pop(name, None)
-        typ, data = self._imap._simple_command(
-            "LIST", '""', '"*"', "RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))"
-        )
+        typ, data = self._imap._simple_command("LIST", '""', '"*"', f"RETURN ({options})")
         self._client._checkok("LIST", typ, data)
         listed = parse.parse_response(untagged.pop("LIST"))
         status = parse.parse_response(untagged.pop("STATUS", []))
@@ -652,6 +688,11 @@ class ImapSession:
             else f
             for f in folders
         ]
+
+    def _role_folder(self, folders: list[Folder], role: Role) -> str | None:
+        """Return the folder to use for a role: mailcow's own if several have it."""
+        names = [folder.name for folder in folders if folder.role == role and folder.selectable]
+        return min(names, key=lambda name: name != role.capitalize(), default=None)
 
     # Search
 
@@ -850,6 +891,22 @@ class ImapSession:
         data, damaged = parse.decode_transfer(chunks, found.encoding, limit)
         return Attachment(part, found.filename, found.content_type, found.charset, data, damaged)
 
+    def original(self, mid: MessageId, *, attachments: bool) -> Original:
+        """Return what compose.build() needs to quote or forward a message."""
+        message = self.message(mid)
+        if not attachments:
+            return Original(message)
+        numbers = {info.part for info in message.attachments}
+
+        def is_nested(part: str) -> bool:  # it is forwarded inside the attached message
+            pieces = part.split(".")
+            return any(".".join(pieces[:end]) in numbers for end in range(1, len(pieces)))
+
+        wanted = [info for info in message.attachments if not is_nested(info.part)]
+        if sum(info.encoded_size for info in wanted) > MAX_FORWARD_BYTES:
+            raise TooLarge("The attachments are too large to be forwarded.")
+        return Original(message, tuple(self.attachment(mid, info.part) for info in wanted))
+
     # Threads
 
     def _thread_uids(self, mid: MessageId, row: _Row) -> list[int]:
@@ -902,6 +959,256 @@ class ImapSession:
         messages = self._summaries(mid.folder, mid.uidvalidity, uids)
         messages.sort(key=lambda message: (message.received, message.id.uid))
         return Thread(tuple(messages), truncated)
+
+    # Organising
+
+    def _select(self, folder: str) -> int:
+        """Open a folder for writing and return its UIDVALIDITY."""
+        folder_bytes(folder)
+        with suppress(IMAP4.readonly):
+            return int(self._client.select_folder(folder)[b"UIDVALIDITY"])
+        # imaplib raises this again with every command as long as the answer is there.
+        self._imap.untagged_responses.pop("READ-ONLY", None)
+        raise MailError("This folder is read-only.")
+
+    def _attempt(self, command: Callable[[], object]) -> MailError | None:
+        """Run a command. Return the error if the server refused it."""
+        try:
+            command()
+        except IMAPClientError as error:
+            failure, broken = _translate(error)
+            if broken:
+                raise
+            return failure
+        return None
+
+    def _organise(
+        self, ids: Sequence[MessageId], change: "_Change", refuse: dict[str, str] | None = None
+    ) -> list[ItemResult]:
+        """Apply change to the messages, folder by folder, and return one result for each.
+
+        `refuse` maps folders to the error for messages in them.
+        """
+        # INBOX is the one name that may be written in any case.
+        given: dict[MessageId, MessageId] = {}
+        for mid in ids:
+            given.setdefault(replace(mid, folder=_canonical(mid.folder)), mid)
+        if not given:
+            raise InvalidInput("No messages were given.")
+        if len(given) > MAX_ITEMS:
+            raise InvalidInput(f"At most {MAX_ITEMS} messages can be changed in one call.")
+        groups: dict[str, list[MessageId]] = {}
+        for key in given:
+            groups.setdefault(key.folder, []).append(key)
+
+        results: dict[MessageId, ItemResult] = {}
+
+        def record(
+            key: MessageId, error: MailError | None, new_id: MessageId | None = None
+        ) -> None:
+            text = None if error is None else error.user_message
+            results[key] = ItemResult(given[key], error is None, text, new_id)
+
+        for folder, keys in groups.items():
+            failure: MailError | None = None
+            if refuse and folder in refuse:
+                failure = InvalidInput(refuse[folder])
+            elif not self.broken:
+                try:
+                    self._organise_folder(folder, keys, change, record)
+                except MailError as error:
+                    failure = error
+                except Exception as error:
+                    failure, broken = _translate(error)
+                    self.broken = self.broken or broken
+            for key in keys:
+                if key in results:
+                    continue
+                if failure is not None and (not self.broken or isinstance(failure, InvalidInput)):
+                    record(key, failure)
+                else:
+                    results[key] = ItemResult(given[key], None, _UNKNOWN_TEXT)
+        return [results[key] for key in given]
+
+    def _organise_folder(
+        self, folder: str, keys: list[MessageId], change: "_Change", record: "_Record"
+    ) -> None:
+        uidvalidity = self._select(folder)
+        current = {key.uid: key for key in keys if key.uidvalidity == uidvalidity}
+        for key in keys:
+            if key.uidvalidity != uidvalidity:
+                record(key, StaleId())
+        # The server ignores UIDs that do not exist.
+        present = self._fetch(list(current), "FLAGS") if current else {}
+        for uid in current.keys() - present.keys():
+            record(current[uid], NotFound())
+        if present:
+            change({uid: current[uid] for uid in sorted(present)}, record)
+
+    @_guarded
+    def set_flags(
+        self, ids: Sequence[MessageId], *, read: bool | None, flagged: bool | None
+    ) -> list[ItemResult]:
+        """Mark messages as read or unread, flagged or not flagged. None: leave as it is."""
+        wanted = {
+            flag: value
+            for flag, value in ((b"\\Seen", read), (b"\\Flagged", flagged))
+            if value is not None
+        }
+        if not wanted:
+            raise InvalidInput("Nothing to change: neither read nor flagged was given.")
+
+        def change(keys: dict[int, MessageId], record: _Record) -> None:
+            uids = list(keys)
+            refused = None
+            for value, command in (
+                (True, self._client.add_flags),
+                (False, self._client.remove_flags),
+            ):
+                flags = [flag for flag in wanted if wanted[flag] == value]
+                if flags:
+                    store = functools.partial(command, uids, flags, silent=True)
+                    refused = self._attempt(store) or refused
+            rows = self._fetch(uids, "FLAGS")
+            for uid, key in keys.items():
+                if uid not in rows:
+                    record(key, NotFound())
+                    continue
+                flags = [flag.lower() for flag in rows[uid][b"FLAGS"] if isinstance(flag, bytes)]
+                done = all((flag.lower() in flags) == value for flag, value in wanted.items())
+                record(key, None if done else refused or MailError())
+
+        return self._organise(ids, change)
+
+    def _move_to(self, target: str) -> "_Change":
+        def change(keys: dict[int, MessageId], record: _Record) -> None:
+            uids = list(keys)
+            answers = self._imap.untagged_responses
+            answers.pop("COPYUID", None)
+            refused = self._attempt(lambda: self._client.move(uids, target))
+            moved = _copied_uids(answers.pop("COPYUID", []))
+            for uid in uids:
+                if uid in moved:
+                    record(keys[uid], None, MessageId(target, *moved[uid]))
+            rest = [uid for uid in uids if uid not in moved]
+            left = self._fetch(rest, "FLAGS") if rest else {}
+            for uid in rest:
+                if uid in left:
+                    record(keys[uid], refused or MailError())
+                elif refused is None:
+                    # Gone. Without any COPYUID the server just did not tell the new IDs.
+                    record(keys[uid], NotFound() if moved else None)
+                # else: gone although refused, so it stays unknown
+
+        return change
+
+    def _check_move(self) -> None:
+        if not self._client.has_capability("MOVE"):
+            # Copying and deleting instead could lose mail.
+            raise MailError("The mail server cannot move messages.")
+
+    @_guarded
+    def move(self, ids: Sequence[MessageId], target_folder: str) -> list[ItemResult]:
+        """Move messages to an existing folder other than Trash."""
+        folder_bytes(target_folder)
+        self._check_move()
+        target = _canonical(target_folder)
+        found = next((f for f in self._folders() if _canonical(f.name) == target), None)
+        if found is None or not found.selectable:
+            raise NotFound("The target folder does not exist.")
+        if found.role == "trash":
+            raise InvalidInput("The target is a Trash folder. Use the tool for trashing instead.")
+        refuse = {target: "The message is already in the target folder."}
+        return self._organise(ids, self._move_to(target), refuse)
+
+    @_guarded
+    def trash(self, ids: Sequence[MessageId]) -> list[ItemResult]:
+        """Move messages to Trash. Those in any Trash folder are refused."""
+        self._check_move()
+        folders = self._folders()
+        target = self._role_folder(folders, "trash")
+        if target is None:
+            raise NotFound("This mailbox has no Trash folder. Nothing was changed.")
+        text = "The message is already in Trash."
+        refuse = {folder.name: text for folder in folders if folder.role == "trash"}
+        return self._organise(ids, self._move_to(target), refuse)
+
+    @_guarded
+    def _append(self, role: Literal["drafts", "sent"], message: bytes) -> None:
+        folder = self._role_folder(self._folders(), role)
+        if folder is None:
+            raise NotFound(f"This mailbox has no {role.capitalize()} folder.")
+        limit = next(
+            (
+                capability.partition(b"=")[2]
+                for capability in self._client.capabilities()
+                if capability.upper().startswith(b"APPENDLIMIT")
+            ),
+            None,
+        )
+        if limit == b"":  # differs between folders
+            limit = self._client.folder_status(folder, "APPENDLIMIT").get(b"APPENDLIMIT")
+        if limit is not None and len(message) > int(limit):
+            raise TooLarge("The message is larger than the mail server stores.")
+        flags = ["\\Seen", "\\Draft"] if role == "drafts" else ["\\Seen"]
+        self._client.append(folder, message, flags)
+
+    def append(self, role: Literal["drafts", "sent"], message: bytes) -> str | None:
+        """Store a message in Drafts or Sent.
+
+        A draft that could not be stored is an error. A copy for Sent is stored after the
+        message was sent, so a failure must not look as if it had not been: it is returned
+        as a warning.
+        """
+        try:
+            self._append(role, message)
+            return None
+        except MailError as error:
+            failure = error
+        name = role.capitalize()
+        if role == "sent":
+            text = f"No copy was saved to the {name} folder. {failure.user_message}"
+            if self.broken:
+                text = f"It is not known whether a copy was saved to the {name} folder."
+            return f"{text} Do not send the message again because of this."
+        if self.broken and not isinstance(failure, TooLarge):
+            failure = TemporaryFailure(
+                f"It is not known whether the draft was saved. Check the {name} folder."
+            )
+        raise failure
+
+
+# Changes messages of the open folder, given by UID, and records the results. Messages
+# without a result count as unknown.
+type _Record = Callable[..., None]
+type _Change = Callable[[dict[int, MessageId], _Record], None]
+
+
+def _canonical(folder: str) -> str:
+    return "INBOX" if folder.upper() == "INBOX" else folder
+
+
+def _uid_set(text: bytes) -> list[int]:
+    """Expand a set such as 1:3,7. Raise ValueError if it is malformed or implausible."""
+    uids: list[int] = []
+    for item in text.split(b","):
+        first, _, last = item.partition(b":")
+        span = range(int(first), int(last or first) + 1)
+        if not 0 < len(span) <= MAX_ITEMS:
+            raise ValueError
+        uids += span
+    return uids
+
+
+def _copied_uids(answers: list[bytes]) -> dict[int, tuple[int, int]]:
+    """Read COPYUID answers: old UID -> new UIDVALIDITY and UID. Leave out broken ones."""
+    result: dict[int, tuple[int, int]] = {}
+    for answer in answers:
+        with suppress(ValueError):
+            uidvalidity, old, new = answer.split()
+            targets = [(int(uidvalidity), uid) for uid in _uid_set(new)]
+            result |= dict(zip(_uid_set(old), targets, strict=True))
+    return result
 
 
 def _arrival(row: _Row) -> datetime:

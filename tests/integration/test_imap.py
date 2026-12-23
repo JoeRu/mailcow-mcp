@@ -3,13 +3,12 @@
 import re
 import secrets
 import time
-from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from email.message import EmailMessage
-from pathlib import Path
 
 import pytest
+from helpers import ALICE, MakeFolder, Password, append, simple
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail import imap
@@ -17,89 +16,6 @@ from mailcow_mcp.mail.errors import CredentialsRejected, NotFound, StaleId, Temp
 from mailcow_mcp.mail.imap import ImapPool, ImapSession, SearchQuery
 
 pytestmark = pytest.mark.mailcow
-
-ALICE = "alice@mcptest.example"
-RUN = Path("/run/mcptest")
-
-
-class Password(str):
-    """Does not show in pytest's output."""
-
-    def __repr__(self) -> str:
-        return "<password>"
-
-
-@pytest.fixture(scope="session")
-def password() -> str:
-    for line in (RUN / "credentials.env").read_text().splitlines():
-        name, _, value = line.partition("=")
-        if name == "ALICE_NARROW":
-            return Password(value.strip("'\""))
-    pytest.fail("ALICE_NARROW is not in credentials.env")
-
-
-@pytest.fixture(scope="session")
-def settings() -> Settings:
-    return Settings.from_env(
-        {
-            "MAILCOW_HOSTNAME": "mail.mcptest.example",
-            "MCP_TLS_CA_FILE": str(RUN / "ca.pem"),
-            "MCP_ATTACHMENT_MAX_MB": "1",
-        }
-    )
-
-
-@pytest.fixture
-def session(settings: Settings, password: str) -> Iterator[ImapSession]:
-    session = ImapSession.login(settings, ALICE, password)
-    yield session
-    session.close()
-
-
-type MakeFolder = Callable[[str], str]
-
-
-@pytest.fixture
-def make_folder(settings: Settings, password: str) -> Iterator[MakeFolder]:
-    """Create folders and delete them afterwards."""
-    session = ImapSession.login(settings, ALICE, password)
-    session._imap.start(600)
-    created = []
-
-    def make(name: str) -> str:
-        session._client.create_folder(name)
-        created.append(name)
-        return name
-
-    yield make
-    session._imap.start(600)
-    for name in reversed(created):
-        session._client.delete_folder(name)
-    session.close()
-
-
-@pytest.fixture
-def folder(make_folder: MakeFolder) -> str:
-    return make_folder(f"mcptest-{secrets.token_hex(4)}")
-
-
-def append(
-    session: ImapSession, folder: str, *messages: bytes, when: datetime | None = None
-) -> None:
-    session._imap.start(120)
-    when = when or datetime.now(UTC)
-    session._client.multiappend(folder, [{"msg": m, "date": when} for m in messages])
-
-
-def simple(subject: str, body: str = "text", **headers: str) -> bytes:
-    message = EmailMessage()
-    message["From"] = "Jörg Müller <joerg@example.org>"
-    message["To"] = ALICE
-    message["Subject"] = subject
-    for name, value in headers.items():
-        message[name.replace("_", "-")] = value
-    message.set_content(body)
-    return message.as_bytes().replace(b"\n", b"\r\n")
 
 
 def only(session: ImapSession, folder: str) -> imap.MessageSummary:
