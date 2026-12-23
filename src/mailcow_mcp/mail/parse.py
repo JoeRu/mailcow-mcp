@@ -1,0 +1,749 @@
+"""Turn IMAP responses and mail content into plain data.
+
+Everything here works on input written by strangers. Each step is linear in the size
+of its input, has a fixed limit, and reports `partial` when it left something out.
+The standard library's address and header parsers are not used for that reason.
+"""
+
+import binascii
+import codecs
+import re
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from typing import Any
+from urllib.parse import unquote_to_bytes
+
+from selectolax.lexbor import LexborHTMLParser
+
+from mailcow_mcp.mail.errors import TooLarge
+
+MAX_PARTS = 500
+MAX_DEPTH = 50
+MAX_HEADER_BYTES = 64 * 1024
+MAX_HTML_DEPTH = 500
+_MAX_FILENAME = 200
+_MAX_URL = 4096
+
+# --- IMAP responses
+
+# IMAPClient's own parser is recursive and reads byte by byte.
+_TOKEN = re.compile(
+    rb'\s*(?:([()])|"([^"\\]*(?:\\.[^"\\]*)*)"|\{(\d+)\}$'
+    rb'|(BODY\[[^\]]*\](?:<\d+>)?|[^\s()"]+)|$)',
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def parse_response(records: Iterable[bytes | tuple[bytes, bytes]]) -> list[Any]:
+    """Parse imaplib's records into nested lists of bytes, int and None."""
+    result: list[Any] = []
+    stack = [result]
+    for record in records:
+        line, literal = record if isinstance(record, tuple) else (record, None)
+        position = 0
+        while position < len(line):
+            match = _TOKEN.match(line, position)
+            if match is None:
+                raise ValueError("unexpected data in an IMAP response")
+            position = match.end()
+            bracket, quoted, size, atom = match.groups()
+            if bracket == b"(":
+                stack.append([])
+            elif bracket:
+                if len(stack) == 1:
+                    raise ValueError("unbalanced IMAP response")
+                done = stack.pop()
+                stack[-1].append(done)
+            elif quoted is not None:
+                stack[-1].append(re.sub(rb"\\(.)", rb"\1", quoted, flags=re.DOTALL))
+            elif size is not None:
+                if literal is None or len(literal) != int(size):
+                    raise ValueError("IMAP literal is missing")
+                stack[-1].append(literal)
+            elif atom is not None:
+                # A folder may be called 007.
+                if atom.isdigit() and len(atom) < 20 and str(int(atom)).encode() == atom:
+                    stack[-1].append(int(atom))
+                else:
+                    stack[-1].append(None if atom.upper() == b"NIL" else atom)
+    if len(stack) != 1:
+        raise ValueError("unbalanced IMAP response")
+    return result
+
+
+# --- Text
+
+
+# Invisible or misleading: controls, zero width space, line and direction controls,
+# byte order mark, surrogates and tag characters (used to hide text from readers).
+_UNWANTED = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff"
+    "\U000e0000-\U000e007f]"
+)
+
+
+def clean_text(text: str) -> str:
+    """Normalise line ends and remove characters that a reader would not see."""
+    return _UNWANTED.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _clean_line(text: str) -> str:
+    return " ".join(_UNWANTED.sub("", re.sub(r"[\r\n\t]", " ", text)).split())
+
+
+# Python also has codecs that are no charsets or take quadratic time, such as punycode.
+_CHARSETS = re.compile(
+    r"utf-(7|8|8-sig|(16|32)(-[bl]e)?)|ascii|iso8859-\d+|cp\d+|koi8-[rtu]|mac-\w+|tis-620"
+    r"|gb2312|gbk|gb18030|hz|big5|big5hkscs|euc_\w+|shift_jis\w*|iso2022_\w+|johab"
+)
+
+
+def _codec(charset: str | None) -> str | None:
+    if not charset or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,39}", charset):
+        return None
+    try:
+        name = codecs.lookup(charset).name
+    except (LookupError, ValueError):
+        return None
+    return name if _CHARSETS.fullmatch(name) else None
+
+
+def decode_text(data: bytes, charset: str | None) -> str:
+    """Decode text whose charset may be missing, unknown or wrong."""
+    codec = _codec(charset)
+    # Often declared by mistake. UTF-8 is tried first: other text rarely looks like it.
+    western = codec in ("iso8859-1", "cp1252")
+    if western or codec == "ascii":
+        codec = None
+    for name in (codec, "utf-8"):
+        if name:
+            try:
+                # Not final: a character cut off at the end is dropped, not an error.
+                return codecs.getincrementaldecoder(name)().decode(data)
+            except UnicodeError:
+                pass
+    if western or (codec and codec != "utf-8"):
+        return data.decode(codec or "cp1252", "replace")
+    text = data.decode("utf-8", "replace")
+    if re.search("[^\x00-\x7f\ufffd]", text):  # UTF-8 with a few broken bytes
+        return text
+    return data.decode("cp1252", "replace")
+
+
+_NOT_BASE64 = bytes(
+    b for b in range(256) if not re.match(rb"[A-Za-z0-9+/=]", bytes([b]), re.DOTALL)
+)
+
+
+def _base64(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    rest = b""
+    for chunk in chunks:
+        data, end, _ = (rest + chunk.translate(None, _NOT_BASE64)).partition(b"=")
+        usable = len(data) // 4 * 4
+        yield binascii.a2b_base64(data[:usable])
+        rest = data[usable:]
+        if end:
+            break
+    if len(rest) > 1:
+        yield binascii.a2b_base64(rest + b"==")
+
+
+def _quoted_printable(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    rest = b""
+    for chunk in chunks:
+        # Cut after a line, so that no escape sequence is split.
+        lines, newline, rest = (rest + chunk).rpartition(b"\n")
+        yield binascii.a2b_qp(lines + newline)
+    yield binascii.a2b_qp(rest)
+
+
+def decode_transfer(chunks: Iterable[bytes], encoding: str, limit: int) -> bytes:
+    """Undo the transfer encoding. Raise TooLarge as soon as the result exceeds limit."""
+    decoder: dict[str, Callable[[Iterable[bytes]], Iterator[bytes]]] = {
+        "base64": _base64,
+        "quoted-printable": _quoted_printable,
+    }
+    result = bytearray()
+    for piece in decoder.get(encoding, iter)(chunks):
+        result += piece
+        if len(result) > limit:
+            raise TooLarge
+    return bytes(result)
+
+
+# --- Headers
+
+
+def parse_headers(raw: bytes) -> dict[str, list[str]]:
+    """Return unfolded, undecoded header values by lower-case name."""
+    fields: list[tuple[str, list[bytes]]] = []
+    for line in raw.splitlines():
+        if line[:1] in (b" ", b"\t"):
+            if fields:
+                fields[-1][1].append(line.strip())
+            continue
+        name, colon, value = line.partition(b":")
+        # A line that is no header ends the one before it.
+        key = name.strip().lower().decode("ascii", "replace") if colon else ""
+        fields.append((key, [value.strip()]))
+    headers: dict[str, list[str]] = {}
+    for key, lines in fields:
+        if key:
+            headers.setdefault(key, []).append(decode_text(b" ".join(lines), None))
+    return headers
+
+
+_ENCODED_WORD = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=")
+
+
+def _decode_words(text: str) -> str:
+    """Decode RFC 2047 words, also inside quotes and file names as many mailers write them."""
+    result: list[str] = []
+    pending: list[bytes] = []  # neighbours may share a multi-byte character
+    charset = ""
+    position = 0
+
+    def flush() -> None:
+        if pending:
+            result.append(decode_text(b"".join(pending), charset))
+            pending.clear()
+
+    for match in _ENCODED_WORD.finditer(text):
+        between = text[position : match.start()]
+        word_charset = match[1].partition("*")[0].lower()
+        if not pending or between.strip() or word_charset != charset:
+            flush()
+            if between.strip() or position == 0:
+                result.append(between)
+        charset = word_charset
+        data = match[3].encode("utf-8", "replace")
+        if match[2] in "bB":
+            pending.append(b"".join(_base64([data])))
+        else:
+            pending.append(binascii.a2b_qp(data, header=True))
+        position = match.end()
+    flush()
+    result.append(text[position:])
+    return "".join(result)
+
+
+def header_text(value: str) -> str:
+    """Return a header value as one clean, decoded line."""
+    return _clean_line(_decode_words(value))
+
+
+def message_ids(value: str) -> tuple[str, ...]:
+    """Return the message IDs in a Message-ID, In-Reply-To or References header."""
+    return tuple(re.findall(r"<[!-;=?-~]{1,900}>", value))
+
+
+def parse_date(value: str) -> datetime | None:
+    try:
+        return parsedate_to_datetime(value[:100])
+    except (ValueError, TypeError, OverflowError, IndexError):
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class Address:
+    """`email` is empty if the header contained only a name."""
+
+    name: str = field(repr=False)
+    email: str = field(repr=False)
+
+
+def _split_addresses(value: str) -> Iterator[Address]:
+    text: list[str] = []
+    comment: list[str] = []
+    route: list[str] | None = None  # the part in angle brackets
+    quoted = angle = escaped = False
+    depth = 0
+    for char in value + ",":
+        target = comment if depth else route if angle and route is not None else text
+        if escaped:
+            escaped = False
+            target.append(char)
+        elif char == "\\" and (quoted or depth):
+            escaped = True
+        elif char == '"' and not depth:
+            quoted = not quoted
+        elif quoted:
+            target.append(char)
+        elif char == "(":
+            if depth:
+                comment.append(char)
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+            if depth:
+                comment.append(char)
+        elif depth:
+            comment.append(char)
+        elif char == "<":
+            route, angle = [], True
+        elif char == ">":
+            angle = False
+        elif char == ":" and not angle:
+            text.clear()  # the name of a group
+        elif char in ",;" and not angle:
+            name, note = "".join(text), "".join(comment)
+            if route is not None:
+                yield Address(header_text(name or note), _clean_line("".join(route)))
+            elif "@" in name:
+                yield Address(header_text(note), _clean_line(name))
+            elif name.strip():
+                yield Address(header_text(name), "")
+            text, comment, route = [], [], None
+        else:
+            target.append(char)
+    if quoted or angle or depth:  # broken: show what is there, but as a name
+        rest = header_text("".join([*text, *(route or ()), *comment]).rstrip(","))
+        if rest:
+            yield Address(rest, "")
+
+
+def parse_addresses(values: Iterable[str], limit: int) -> tuple[tuple[Address, ...], bool]:
+    """Return up to limit addresses, and whether there were more."""
+    result: list[Address] = []
+    for value in values:
+        for address in _split_addresses(value):
+            if len(result) == limit:
+                return tuple(result), True
+            result.append(address)
+    return tuple(result), False
+
+
+# --- MIME structure
+
+
+@dataclass(frozen=True, slots=True)
+class Part:
+    """One part that is not a multipart container. `size` counts encoded bytes."""
+
+    number: str
+    content_type: str
+    charset: str | None
+    encoding: str
+    size: int
+    filename: str | None = field(repr=False)
+
+
+# What makes up the body, in order: parts, and choices between equivalent plans.
+type Plan = tuple[Part | tuple[Plan, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Structure:
+    parts: dict[str, Part]
+    body: Plan
+    attachments: tuple[Part, ...]
+    partial: bool
+
+
+def clean_filename(name: str) -> str | None:
+    """Make a sender's file name safe to show and to use as a single path component."""
+    name = _clean_line(re.sub(r"[/\\]", "_", name)).lstrip(". ")
+    if len(name) > _MAX_FILENAME:
+        stem, dot, extension = name.rpartition(".")
+        end = dot + extension if stem and len(extension) <= 10 else ""
+        name = name[: _MAX_FILENAME - len(end)] + end
+    return name or None
+
+
+def _string(value: Any) -> str:
+    return decode_text(value, None) if isinstance(value, bytes) else ""
+
+
+def _parameters(value: Any) -> dict[str, bytes]:
+    if not isinstance(value, list):
+        return {}
+    pairs = zip(value[::2], value[1::2], strict=False)
+    return {
+        _string(key).lower(): item if isinstance(item, bytes) else str(item).encode()
+        for key, item in pairs
+        if item is not None
+    }
+
+
+def _parameter(parameters: dict[str, bytes], name: str) -> str | None:
+    """Return a parameter in any of its forms (RFC 2231, RFC 2047, plain)."""
+    extended = parameters.get(name + "*")
+    if extended is None:
+        pieces = []
+        encoded = False
+        for i in range(MAX_PARTS):
+            piece = parameters.get(f"{name}*{i}*")
+            if piece is not None:
+                # Only the first piece carries the charset, but plain pieces may be mixed in.
+                encoded = encoded or i == 0
+                pieces.append(piece)
+                continue
+            piece = parameters.get(f"{name}*{i}")
+            if piece is None:
+                break
+            pieces.append(piece.replace(b"%", b"%25") if encoded else piece)
+        if not pieces:
+            plain = parameters.get(name)
+            return None if plain is None else _decode_words(decode_text(plain, None))
+        joined = b"".join(pieces)
+        if not encoded:
+            return decode_text(joined, None)
+        extended = joined
+    charset, quote, rest = extended.partition(b"'")
+    _, second, text = rest.partition(b"'")
+    if not (quote and second):
+        charset, text = b"", extended
+    return decode_text(unquote_to_bytes(text), charset.decode("ascii", "replace"))
+
+
+class _Walker:
+    def __init__(self) -> None:
+        self.parts: dict[str, Part] = {}
+        self.attachments: list[Part] = []
+        self.partial = False
+
+    def multipart(self, node: list[Any], prefix: str, depth: int, nested: bool) -> Plan:
+        children = []
+        for child in node:
+            if not isinstance(child, list):
+                break
+            children.append(child)
+        subtype = _string(node[len(children)]).lower() if len(node) > len(children) else ""
+        plans = []
+        for i, child in enumerate(children, 1):
+            if len(self.parts) >= MAX_PARTS or depth >= MAX_DEPTH:
+                self.partial = True
+                break
+            plans.append(self.node(child, f"{prefix}{i}", depth + 1, nested))
+        plans = [plan for plan in plans if plan]
+        if subtype != "alternative" or len(plans) < 2:
+            return tuple(item for plan in plans for item in plan)
+
+        def is_html(plan: Plan) -> bool:
+            first = plan[0]
+            return not (isinstance(first, Part) and first.content_type == "text/plain")
+
+        return (tuple(sorted(plans, key=is_html)),)
+
+    def node(self, node: list[Any], number: str, depth: int, nested: bool) -> Plan:
+        if node and isinstance(node[0], list):
+            return self.multipart(node, number + ".", depth, nested)
+        return self.leaf(node, number, depth, nested)
+
+    def leaf(self, node: list[Any], number: str, depth: int, nested: bool) -> Plan:
+        node = node + [None] * (12 - len(node))
+        content_type = f"{_string(node[0])}/{_string(node[1])}".lower()
+        if not re.fullmatch(r"[a-z0-9!#$&^_.+-]{1,100}/[a-z0-9!#$&^_.+-]{1,100}", content_type):
+            content_type = "application/octet-stream"
+        parameters = _parameters(node[2])
+        is_message = content_type == "message/rfc822" and isinstance(node[8], list)
+        extensions = 10 if is_message else 8 if content_type.startswith("text/") else 7
+        disposition = node[extensions + 1] if len(node) > extensions + 1 else None
+        kind, details = "", {}
+        if isinstance(disposition, list) and disposition:
+            kind = _string(disposition[0]).lower()
+            details = _parameters(disposition[1] if len(disposition) > 1 else None)
+        filename = _parameter(details, "filename") or _parameter(parameters, "name")
+        part = Part(
+            number=number,
+            content_type=content_type,
+            charset=_parameter(parameters, "charset"),
+            encoding=_string(node[5]).strip().lower(),
+            size=node[6] if isinstance(node[6], int) else 0,
+            filename=clean_filename(filename) if filename else None,
+        )
+        self.parts[number] = part
+        if (
+            content_type in ("text/plain", "text/html")
+            and kind != "attachment"
+            and not part.filename
+            and not nested
+        ):
+            return (part,)
+        self.attachments.append(part)
+        if is_message:
+            inner = node[8]
+            if len(self.parts) >= MAX_PARTS or depth >= MAX_DEPTH:
+                self.partial = True
+            elif inner and isinstance(inner[0], list):
+                self.multipart(inner, number + ".", depth + 1, True)
+            else:
+                self.leaf(inner, number + ".1", depth + 1, True)
+        return ()
+
+
+def read_structure(body: Any) -> Structure:
+    """Read a parsed BODYSTRUCTURE.
+
+    An attached message is one attachment, followed by its parts. Its text is never
+    part of the body, where it could be taken for the sender's own words.
+    """
+    if not isinstance(body, list):
+        raise ValueError("BODYSTRUCTURE is not a list")
+    walker = _Walker()
+    if body and isinstance(body[0], list):
+        plan = walker.multipart(body, "", 0, False)
+    else:
+        plan = walker.leaf(body, "1", 0, False)
+    return Structure(walker.parts, plan, tuple(walker.attachments), walker.partial)
+
+
+# --- HTML
+
+_ATTRIBUTE = re.compile(
+    r"""[\s/]*([^\s/>][^\s/>=]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?"""
+)
+_TAG = re.compile(r"<(/?)([a-zA-Z][^\s/>]*)")
+_RAW = {
+    name: re.compile(rf"</{name}(?=[\s/>])", re.IGNORECASE)
+    for name in ("script", "style", "title", "iframe", "noembed", "noframes")
+}
+_PARAGRAPHS = frozenset(
+    {
+        "p",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "ul",
+        "ol",
+        "dl",
+        "table",
+        "blockquote",
+        "pre",
+        "hr",
+        "article",
+        "section",
+    }
+)
+_LINES = frozenset(
+    {"div", "li", "tr", "dt", "dd", "header", "footer", "main", "nav", "center", "address", "form"}
+)
+_VOID = frozenset(
+    {"area", "base", "col", "embed", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+_KNOWN = _PARAGRAPHS | _LINES | {"a", "td", "th", "br", "img", "template"}
+_CELL = frozenset({"td", "th", "p"})
+# Start tag -> open elements it ends, because their end tags are optional.
+_ENDS = dict.fromkeys(_PARAGRAPHS | _LINES, frozenset({"p"})) | {
+    "li": frozenset({"li", "p"}),
+    "dt": frozenset({"dt", "dd", "p"}),
+    "dd": frozenset({"dt", "dd", "p"}),
+    "td": _CELL,
+    "th": _CELL,
+    "tr": _CELL | {"tr"},
+}
+
+
+def _simplify(html: str) -> tuple[str, bool]:
+    """Reduce HTML to well-nested neutral elements with a limited depth.
+
+    An HTML5 parser needs quadratic time for deep or badly nested input (selectolax:
+    16 s for 256 KB of "<div>"). Elements called x-... have no parsing rules, so the
+    result is parsed in linear time.
+    """
+    out: list[str] = []
+    stack: list[str] = []
+    open_count: dict[str, int] = {}
+
+    def close() -> None:
+        name = stack.pop()
+        open_count[name] -= 1
+        out.append(f"</x-{name if name in _KNOWN else 'other'}>")
+
+    position = 0
+    while True:
+        start = html.find("<", position)
+        if start < 0:
+            out.append(html[position:])
+            return "".join(out), False
+        out.append(html[position:start])
+        tag = _TAG.match(html, start)
+        if tag is None:
+            if html[start + 1 : start + 2] not in ("!", "?", "/"):
+                out.append("&lt;")
+                position = start + 1
+                continue
+            comment = html.startswith("<!--", start)
+            end = html.find("-->", start + 2) if comment else html.find(">", start)
+            if end < 0:
+                return "".join(out), False
+            position = end + (3 if comment else 1)
+            continue
+
+        attributes: dict[str, str] = {}
+        position = tag.end()
+        while attribute := _ATTRIBUTE.match(html, position):
+            position = attribute.end()
+            key = attribute[1].lower()
+            if key in ("href", "style", "hidden", "alt") and key not in attributes:
+                attributes[key] = attribute[2] or attribute[3] or attribute[4] or ""
+        position = html.find(">", position) + 1
+        if not position:
+            return "".join(out), False
+
+        name = tag[2].lower()
+        if tag[1]:
+            if open_count.get(name):
+                while stack[-1] != name:
+                    close()
+                close()
+            continue
+        if name in _RAW:
+            raw_end = _RAW[name].search(html, position)
+            if raw_end is None:
+                return "".join(out), False
+            position = raw_end.start()
+            continue
+        if name in _VOID:
+            continue
+        ends = _ENDS.get(name, frozenset())
+        while stack and stack[-1] in ends:
+            close()
+        if name == "a" and open_count.get("a"):  # links do not nest
+            while stack[-1] != "a":
+                close()
+            close()
+        if len(stack) >= MAX_HTML_DEPTH:
+            return "".join(out), True
+        out.append(f"<x-{name if name in _KNOWN else 'other'}")
+        for key, value in attributes.items():
+            if len(value) <= _MAX_URL:
+                out.append(f' {key}="{value.replace('"', "&quot;")}"')
+        out.append(">")
+        stack.append(name)
+        open_count[name] = open_count.get(name, 0) + 1
+        if name in ("br", "hr", "img"):
+            close()
+
+
+class _TextWriter:
+    """Collects text; `gap` is the number of line breaks owed before the next text."""
+
+    def __init__(self) -> None:
+        self.out: list[str] = []
+        self.gap = 0
+
+    def need(self, lines: int) -> None:
+        self.gap = max(self.gap, lines)
+
+    def write(self, text: str, verbatim: bool = False) -> None:
+        if not verbatim:
+            text = re.sub(r"[\s\xa0]+", " ", text)
+            if self.gap or not self.out or self.out[-1].endswith((" ", "\n")):
+                text = text.removeprefix(" ")
+        if text:
+            if self.gap and self.out:
+                self.out.append("\n" * self.gap)
+            self.gap = 0
+            self.out.append(text)
+
+
+_ZERO = re.compile(r"(0+(\.0*)?|\.0+)(px|pt|em|rem|%)?")
+
+
+@dataclass(frozen=True, slots=True)
+class _Style:
+    """`removed` holds for the whole subtree; the others can be set back inside it."""
+
+    removed: bool = False
+    invisible: bool = False
+    tiny: bool = False
+    pre: bool = False
+
+    @property
+    def shown(self) -> bool:
+        return not (self.removed or self.invisible or self.tiny)
+
+    def inside(self, name: str, attributes: dict[str, str | None]) -> "_Style":
+        css: dict[str, str] = {}
+        for declaration in (attributes.get("style") or "").split(";"):
+            key, _, value = declaration.partition(":")
+            css[key.strip().lower()] = value.partition("!")[0].strip().lower()
+        size = css.get("font-size")
+        visibility = css.get("visibility")
+        return _Style(
+            removed=self.removed
+            or name == "template"
+            or "hidden" in attributes
+            or css.get("display") == "none"
+            or css.get("mso-hide") == "all"
+            or bool(_ZERO.fullmatch(css.get("opacity", "")))
+            or bool(_ZERO.fullmatch(css.get("max-height", ""))),
+            invisible=visibility in ("hidden", "collapse") if visibility else self.invisible,
+            tiny=bool(_ZERO.fullmatch(size)) if size else self.tiny,
+            pre=self.pre or name == "pre",
+        )
+
+
+def _link(href: str | None) -> str:
+    """Return a link target that is worth showing, or an empty string."""
+    href = _UNWANTED.sub("", re.sub(r"\s+", "", href or ""))
+    if not re.match(r"(https?|mailto|tel):", href, re.IGNORECASE):
+        return ""
+    return href.replace("<", "%3C").replace(">", "%3E")
+
+
+def html_to_text(html: str) -> tuple[str, bool]:
+    """Return the visible text with link targets, and whether some was left out."""
+    simple, partial = _simplify(html)
+    body = LexborHTMLParser(clean_text(simple)).body
+    writer = _TextWriter()
+    # One entry per open element: name, style, link target, position in the output.
+    stack: list[tuple[str, _Style, str, int]] = [("", _Style(), "", 0)]
+    node = body.child if body is not None else None
+    while node is not None:
+        style = stack[-1][1]
+        if node.is_text_node:
+            if style.shown:
+                writer.write(node.text_content or "", verbatim=style.pre)
+            following = None
+        else:
+            name = (node.tag or "").removeprefix("x-")
+            attributes = node.attributes
+            style = style.inside(name, attributes)
+            if not style.removed:
+                if name in _PARAGRAPHS:
+                    writer.need(2)
+                elif name in _LINES:
+                    writer.need(1)
+                elif name == "br":
+                    writer.gap = min(writer.gap + 1, 2)
+                elif name in ("td", "th"):
+                    writer.write(" ")
+                if name == "li" and style.shown:
+                    writer.write("- ")
+                elif name == "img" and style.shown and (attributes.get("alt") or "").strip():
+                    writer.write(f"[{(attributes['alt'] or '').strip()}]")
+            target = _link(attributes.get("href")) if name == "a" else ""
+            stack.append((name, style, target, len(writer.out)))
+            # Nothing inside a removed element can become visible again.
+            following = None if style.removed else node.child
+            if following is None:
+                _leave(writer, *stack.pop())
+        while following is None:
+            following = node.next
+            if following is None:
+                node = node.parent
+                if node is None or len(stack) == 1:
+                    break
+                _leave(writer, *stack.pop())
+        node = following
+    return "".join(writer.out).replace(" \n", "\n").strip(), partial
+
+
+def _leave(writer: _TextWriter, name: str, style: _Style, target: str, start: int) -> None:
+    if style.removed:
+        return
+    if target and style.shown:
+        text = "".join(writer.out[start:]).strip()
+        if text.rstrip("/") != target.removeprefix("mailto:").rstrip("/"):
+            writer.write(f" <{target}>")
+    if name in _PARAGRAPHS:
+        writer.need(2)
+    elif name in _LINES:
+        writer.need(1)

@@ -40,7 +40,7 @@ docker volume ls -q --filter $L | xargs -r docker volume rm
 docker network ls -q --filter $L | xargs -r docker network rm
 ```
 
-Run test clients in a container on the network:
+`tests/integration/run.sh` runs the integration tests. Run other test clients in a container on the network:
 
 ```sh
 docker run --rm --network mcptest_mailcow-network --label com.docker.compose.project=mcptest \

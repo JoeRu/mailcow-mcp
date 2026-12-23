@@ -1,0 +1,44 @@
+#!/bin/sh
+# Runs the tests marked "mailcow" in a container on the network of the test mailcow
+# (tests/mailcow/stack.sh up and seed). Arguments are passed to pytest.
+#
+# That network has no internet access, so the Python packages are installed here first,
+# for the C library of the image, and mounted read-only.
+set -eu
+
+image=${MCPTEST_IMAGE:-python:3.13-alpine}
+stack=${MCPTEST_DIR:-/var/tmp/mcptest}
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+
+for file in ca.pem credentials.env; do
+    [ -r "$stack/$file" ] || { echo "$stack/$file is missing: run stack.sh up and seed" >&2; exit 1; }
+done
+case $image in
+    *alpine*) libc=musl ;;
+    *) libc=gnu ;;
+esac
+
+site=$(mktemp -d)
+trap 'rm -rf "$site"' EXIT
+trap 'exit 1' HUP INT TERM
+
+cd "$repo"
+uv export --quiet --locked --no-dev --no-emit-project --no-hashes -o "$site/requirements.txt"
+uv export --quiet --locked --only-group dev --no-hashes -o "$site/dev.txt"
+uv pip install --quiet --target "$site/packages" --python-version 3.13 \
+    --python-platform "$(uname -m)-unknown-linux-$libc" --only-binary :all: \
+    -r "$site/requirements.txt" -c "$site/dev.txt" pytest
+uv pip install --quiet --target "$site/packages" --python-version 3.13 --no-deps "$repo"
+
+# --tb=short: longer tracebacks print function arguments, which include passwords.
+docker run --rm --network mcptest_mailcow-network \
+    --label com.docker.compose.project=mcptest \
+    --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+    -v "$site/packages:/site:ro" \
+    -v "$repo/tests:/repo/tests:ro" \
+    -v "$repo/pyproject.toml:/repo/pyproject.toml:ro" \
+    -v "$stack/ca.pem:/run/mcptest/ca.pem:ro" \
+    -v "$stack/credentials.env:/run/mcptest/credentials.env:ro" \
+    -e PYTHONPATH=/site -e PYTHONDONTWRITEBYTECODE=1 \
+    -w /repo "$image" \
+    python3 -m pytest -p no:cacheprovider -m mailcow --tb=short tests/integration "$@"

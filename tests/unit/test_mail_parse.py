@@ -1,0 +1,438 @@
+import time
+from datetime import UTC, datetime
+
+import pytest
+
+from mailcow_mcp.mail import parse
+from mailcow_mcp.mail.errors import TooLarge
+from mailcow_mcp.mail.parse import (
+    Address,
+    clean_filename,
+    decode_text,
+    decode_transfer,
+    html_to_text,
+    parse_addresses,
+    parse_date,
+    parse_headers,
+    parse_response,
+    read_structure,
+)
+
+
+def structure(text: str) -> parse.Structure:
+    (value,) = parse_response([text.encode()])
+    return read_structure(value)
+
+
+def leaf(kind: str = "plain", extra: str = "NIL NIL NIL NIL", params: str = "NIL") -> str:
+    return f'("text" "{kind}" {params} NIL NIL "7bit" 10 1 {extra})'
+
+
+PNG = '("image" "png" ("name" "a.png") NIL NIL "base64" 400 NIL NIL NIL NIL)'
+
+
+def body_numbers(plan: parse.Plan) -> list[object]:
+    return [
+        [body_numbers(option) for option in item] if isinstance(item, tuple) else item.number
+        for item in plan
+    ]
+
+
+# --- IMAP responses
+
+
+def test_response_values() -> None:
+    records = [
+        (b'1 (UID 5 X "a \\"q\\" \\\\" BODY[HEADER.FIELDS (TO CC)]<0> {5}', b"a)\r\n("),
+        b' FLAGS (\\Seen $x) N NIL Q "NIL" D "12")',
+        b"2 (UID 6)",
+    ]
+    assert parse_response(records) == [
+        1,
+        [
+            *(b"UID", 5, b"X", b'a "q" \\', b"BODY[HEADER.FIELDS (TO CC)]<0>", b"a)\r\n("),
+            *(b"FLAGS", [b"\\Seen", b"$x"], b"N", None, b"Q", b"NIL", b"D", b"12"),
+        ],
+        2,
+        [b"UID", 6],
+    ]
+
+
+@pytest.mark.parametrize("raw", [b"(", b")", b'"open', b"(a", b"a {3}"])
+def test_broken_response_is_an_error(raw: bytes) -> None:
+    with pytest.raises(ValueError):
+        parse_response([raw])
+
+
+# --- structure
+
+
+def test_single_part() -> None:
+    result = structure(leaf(params='("charset" "utf-8")'))
+    assert body_numbers(result.body) == ["1"]
+    assert result.parts["1"].charset == "utf-8"
+    assert result.attachments == ()
+    assert not result.partial
+
+
+def test_alternative_prefers_plain_text() -> None:
+    result = structure(f'({leaf("html")}{leaf()} "alternative" NIL NIL NIL)')
+    assert body_numbers(result.body) == [[["2"], ["1"]]]
+
+
+def test_mixed_with_related_and_attachment() -> None:
+    related = f'({leaf("html")}{PNG} "related" NIL NIL NIL)'
+    alternative = f'({leaf()}{related} "alternative" NIL NIL NIL)'
+    result = structure(f'({alternative}{PNG}{leaf()} "mixed" NIL NIL NIL)')
+    assert body_numbers(result.body) == [[["1.1"], ["1.2.1"]], "3"]
+    assert [a.number for a in result.attachments] == ["1.2.2", "2"]
+    assert result.attachments[1].filename == "a.png"
+
+
+def test_text_marked_as_attachment_is_not_body() -> None:
+    attached = leaf(extra='NIL ("attachment" ("filename" "notes.txt")) NIL NIL')
+    result = structure(f'({leaf()}{attached} "mixed" NIL NIL NIL)')
+    assert body_numbers(result.body) == ["1"]
+    assert [a.filename for a in result.attachments] == ["notes.txt"]
+
+
+def test_no_text_part() -> None:
+    result = structure(PNG)
+    assert result.body == ()
+    assert [a.number for a in result.attachments] == ["1"]
+
+
+def test_nested_message_is_an_attachment_with_numbered_parts() -> None:
+    envelope = "(" + "NIL " * 9 + "NIL)"
+    inner = f'({leaf()}{PNG} "mixed" NIL NIL NIL)'
+
+    def message(content: str) -> str:
+        return f'("message" "rfc822" NIL NIL NIL "7bit" 900 {envelope} {content} 20 NIL NIL NIL)'
+
+    result = structure(f'({leaf()}{message(inner)}{message(leaf())} "mixed" NIL NIL NIL)')
+    assert body_numbers(result.body) == ["1"]
+    assert [a.number for a in result.attachments] == ["2", "2.1", "2.2", "3", "3.1"]
+    assert result.attachments[0].content_type == "message/rfc822"
+
+
+@pytest.mark.parametrize("kind", ["multipart", "message"])
+def test_10000_nested_parts_do_not_exhaust_recursion(kind: str) -> None:
+    n = 10_000
+    if kind == "multipart":
+        text = "(" * n + leaf() + ' "mixed" NIL NIL NIL)' * n
+    else:
+        text = '("message" "rfc822" NIL NIL NIL "7bit" 9 NIL ' * n + leaf() + " 1)" * n
+    assert structure(text).partial
+
+
+def test_10000_sibling_parts_are_capped() -> None:
+    result = structure("(" + PNG * 10_000 + ' "mixed" NIL NIL NIL)')
+    assert result.partial
+    assert len(result.parts) == parse.MAX_PARTS
+
+
+@pytest.mark.parametrize("text", ["()", "(NIL)", '("text")', '(() "mixed")', "(1 2 3 4 5 6 7 8 9)"])
+def test_odd_structures_do_not_crash(text: str) -> None:
+    structure(text)
+
+
+def test_content_type_is_validated() -> None:
+    result = structure('("a b" "c\\"d" NIL NIL NIL "7bit" 1 NIL NIL NIL NIL)')
+    assert result.attachments[0].content_type == "application/octet-stream"
+
+
+# --- file names
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ('"filename" "=?utf-8?B?R3LDtsOfZS5wZGY=?="', "Größe.pdf"),
+        ('"filename" "=?iso-8859-1?Q?Gr=F6=DFe_1?= =?iso-8859-1?Q?.pdf?="', "Größe 1.pdf"),
+        ('"filename*" "utf-8\'de\'Gr%C3%B6%C3%9Fe.pdf"', "Größe.pdf"),
+        (
+            '"filename*1*" "%B6%C3%9Fe" "filename*0*" "UTF-8\'\'Gr%C3" "filename*2" ".pdf"',
+            "Größe.pdf",
+        ),
+        ('"filename*0" "long " "filename*1" "name.txt"', "long name.txt"),
+        ('"filename*" "nonsense\'\'a%FFb"', "aÿb"),
+        ('"filename*x" "y"', None),
+        ('"filename" "../../etc/passwd"', "_.._etc_passwd"),
+    ],
+)
+def test_attachment_names(params: str, expected: str | None) -> None:
+    text = f'("image" "png" NIL NIL NIL "base64" 4 NIL ("attachment" ({params})) NIL NIL)'
+    assert structure(text).attachments[0].filename == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("..", None),
+        ("", None),
+        ("C:\\temp\\x.exe", "C:_temp_x.exe"),
+        ("a\0\r\n\tb.txt", "a b.txt"),
+        ("invoice\u202efdp.exe", "invoicefdp.exe"),
+    ],
+)
+def test_clean_filename(name: str, expected: str | None) -> None:
+    assert clean_filename(name) == expected
+
+
+def test_long_filename_keeps_its_extension() -> None:
+    name = clean_filename("x" * 5000 + ".pdf")
+    assert name is not None and len(name) <= 200 and name.endswith(".pdf")
+
+
+# --- text decoding
+
+
+@pytest.mark.parametrize(
+    ("data", "charset"),
+    [
+        ("Größe".encode(), "utf-8"),
+        ("Größe".encode(), None),
+        ("Größe".encode(), "no-such-charset"),
+        ("Größe".encode(), "us-ascii"),
+        ("Größe".encode(), "iso-8859-1"),
+        ("Größe".encode("latin-1"), "utf-8"),
+        ("Größe".encode("latin-1"), None),
+        ("Größe".encode("latin-1"), "us-ascii"),
+        ("Größe".encode("latin-1"), "ISO-8859-1"),
+        ("Größe".encode("utf-16"), "utf-16"),
+        ("Größe".encode(), "zlib_codec"),
+        ("Größe".encode(), "punycode"),
+        ("Größe".encode(), "../../x\0"),
+    ],
+)
+def test_text_is_readable_with_any_charset(data: bytes, charset: str | None) -> None:
+    assert decode_text(data, charset) == "Größe"
+
+
+def test_one_broken_byte_does_not_spoil_utf8() -> None:
+    assert decode_text("Größe".encode() + b"\xff!", "utf-8") == "Größe\ufffd!"
+
+
+def test_character_cut_at_the_end_is_dropped() -> None:
+    assert decode_text("aö".encode()[:-1], "utf-8") == "a"
+
+
+def test_transfer_encodings() -> None:
+    def decode(data: bytes, encoding: str, limit: int = 1000) -> bytes:
+        return decode_transfer([data[i : i + 3] for i in range(0, len(data), 3)], encoding, limit)
+
+    assert decode(b"SGVs\r\nbG8g\r\nd29ybGQ=\r\n", "base64") == b"Hello world"
+    assert decode(b"SGVsbG8gd29ybG", "base64") == b"Hello worl"
+    assert decode(b"S!G*Vs", "base64") == b"Hel"
+    assert decode(b"Gr=C3=B6=\r\n=C3=9Fe = \r\nx=", "quoted-printable").startswith("Größe".encode())
+    assert decode(b"raw \xff", "x-unknown") == b"raw \xff"
+
+
+@pytest.mark.parametrize("encoding", ["base64", "quoted-printable", "7bit"])
+def test_decoded_size_is_limited(encoding: str) -> None:
+    seen = []
+
+    def chunks():  # type: ignore[no-untyped-def]
+        for i in range(100):
+            seen.append(i)
+            yield b"QUFB" * 99 + b"\r\n"
+
+    with pytest.raises(TooLarge):
+        decode_transfer(chunks(), encoding, 1000)
+    assert len(seen) < 10
+
+
+# --- headers
+
+
+def test_headers_are_unfolded_and_decoded() -> None:
+    raw = (
+        b"Subject: =?utf-8?q?Gr=C3?=\r\n =?utf-8?q?=B6=C3=9Fe?= and\r\n\tmore\r\n"
+        b"broken line\r\nX-Raw: Gr\xc3\xb6\xc3\x9fe\r\nsubject: second\r\n\r\n"
+    )
+    headers = parse_headers(raw)
+    assert headers["subject"] == ["=?utf-8?q?Gr=C3?= =?utf-8?q?=B6=C3=9Fe?= and more", "second"]
+    assert parse.header_text(headers["subject"][0]) == "Größe and more"
+    assert headers["x-raw"] == ["Größe"]
+
+
+@pytest.mark.parametrize(
+    "value", ["=?utf-8?b?!!!?=", "=?x?q?a?=", "=?utf-8?q?", "=?=?=?", "=??q??=", "=?utf-8?b?A?="]
+)
+def test_broken_encoded_words_do_not_crash(value: str) -> None:
+    parse.header_text(value)
+
+
+def test_header_text_has_no_control_characters() -> None:
+    assert parse.header_text("=?utf-8?q?a=0D=0AFrom:_x=00=E2=80=AEb?=") == "a From: xb"
+
+
+def test_addresses() -> None:
+    value = (
+        '"Doe, \\"J\\" (x)" <john@example.org>, plain@example.org, '
+        "=?utf-8?q?J=C3=B6rg=2C_=3Cfake=40example=2Ecom=3E?= <joerg@example.org>, "
+        "old@example.org (Old (nested) Style), Team: a@example.org, b@example.org;, "
+        "undisclosed-recipients:;"
+    )
+    addresses, more = parse_addresses([value], 100)
+    assert addresses == (
+        Address('Doe, "J" (x)', "john@example.org"),
+        Address("", "plain@example.org"),
+        Address("Jörg, <fake@example.com>", "joerg@example.org"),
+        Address("Old (nested) Style", "old@example.org"),
+        Address("", "a@example.org"),
+        Address("", "b@example.org"),
+    )
+    assert not more
+
+
+def test_address_count_is_capped() -> None:
+    addresses, more = parse_addresses(["a@example.org," * 1000], 100)
+    assert len(addresses) == 100
+    assert more
+
+
+def test_dates() -> None:
+    assert parse_date("Wed, 23 Dec 2026 10:00:00 +0000") == datetime(2026, 12, 23, 10, tzinfo=UTC)
+    for bad in (
+        "",
+        "x",
+        "Wed, 99 Dec 99999 99:99:99 +9999",
+        "1 Jan 2026 10:00 +999999",
+        "0" * 9999,
+    ):
+        assert parse_date(bad) is None
+
+
+# --- HTML
+
+
+def test_html_to_text() -> None:
+    html = """<html><head><title>T</title><style>p{x}</style></head><body>
+    <h1>Hello &amp; welcome</h1><p>One<br>two   three</p>
+    <script>evil("</p>")</script><!-- comment <p>no</p> -->
+    <ul><li>first<li>second</ul>
+    <table><tr><td>a<td>b</tr><tr><td>c</td></tr></table>
+    <a href="https://example.org/?a=1&amp;b=2">click <b>here</b></a>
+    <a href='https://example.org/'>https://example.org/</a>
+    <a href="javascript:alert(1)">js</a> <img src="https://t.example/p.gif" alt="logo">
+    </body></html>"""
+    text, partial = html_to_text(html)
+    assert text == (
+        "Hello & welcome\n\nOne\ntwo three\n\n- first\n- second\n\na b\nc\n\n"
+        "click here <https://example.org/?a=1&b=2> https://example.org/ js [logo]"
+    )
+    assert not partial
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "<div hidden>",
+        '<div style="color:red; DISPLAY : none !important">',
+        "<div style='visibility:hidden'>",
+        "<div style=display:none>",
+        '<div style="font-size:0px">',
+        '<div style="opacity:0">',
+        '<div style="mso-hide:all">',
+        '<div style="display&#58;none">',
+        "<template>",
+        "<head><title>",
+        "<style>",
+        "<script>",
+    ],
+)
+def test_hidden_content_is_dropped(tag: str) -> None:
+    name = tag.strip("<>").split()[0]
+    if name == "head><title":
+        name = "title"
+    text, _ = html_to_text(f"a {tag}secret<p>secret <i>x</i></p></{name}> b")
+    assert "secret" not in text
+    assert text.split() == ["a", "b"]
+
+
+def test_visible_styles_are_kept() -> None:
+    html = '<p style="font-size:0.9em;opacity:0.5;display:block">a</p>'
+    assert html_to_text(html)[0] == "a"
+
+
+@pytest.mark.parametrize(
+    "html",
+    ["1 < 2 & 3", "<", "</", "<a href=", '<a href="x', "<!--", "<!", "<p", "</>", "<script>"],
+)
+def test_broken_html_does_not_crash(html: str) -> None:
+    html_to_text(html)
+
+
+def test_text_after_stray_less_than_is_kept() -> None:
+    assert html_to_text("1 < 2 and 3 <4")[0] == "1 < 2 and 3 <4"
+
+
+SIZE = 1 << 20
+HOSTILE = {
+    "nested": "<div>",
+    "nested-p": "<div><p>",
+    "unmatched": "<x></q>",
+    "formatting": "<font size=1><b><p>x",
+    "tables": "<table>x<tr>x",
+    "links": '<a href="',
+    "quotes": "<a '\"",
+    "comments": "<!--",
+    "less-than": "<",
+    "entities": "&amp;",
+    "spaces": "<p>  </p>   ",
+    "closed": "<b></b>",
+    "attributes": "<p a a=b ",
+    "style": "<p style='display :  : ",
+}
+
+
+@pytest.mark.parametrize("name", [*HOSTILE, "many-attributes", "one-text", "newlines"])
+def test_html_conversion_is_linear(name: str) -> None:
+    if name == "many-attributes":
+        html = "<p " + " ".join(f"a{i}=1" for i in range(SIZE // 8)) + ">x"
+    elif name == "one-text":
+        html = "<p>" + " x" * (SIZE // 2)
+    elif name == "newlines":
+        html = "<pre>" + "\n" * SIZE
+    else:
+        html = HOSTILE[name] * (SIZE // len(HOSTILE[name]))
+    start = time.process_time()
+    html_to_text(html)
+    # Quadratic versions of these need minutes.
+    assert time.process_time() - start < 8
+
+
+@pytest.mark.parametrize(
+    "unit", ["(", '"', '\\"', "<", "=?", "=?a?q?", "a,", ":", ";", "=?a?q?b?= ", " ", "<a", '"\\']
+)
+def test_header_parsing_is_linear(unit: str) -> None:
+    value = unit * (parse.MAX_HEADER_BYTES // len(unit))
+    start = time.process_time()
+    parse_headers(b"To: " + value.encode())
+    parse_addresses([value], 100)
+    parse.header_text(value)
+    parse.message_ids(value)
+    assert time.process_time() - start < 2
+
+
+def test_repr_shows_no_content() -> None:
+    assert "x@example.org" not in repr(Address("Name", "x@example.org"))
+
+
+def test_size_and_visibility_can_be_set_back_inside() -> None:
+    # Common in newsletters: the cell has no font size, its content does.
+    html = '<td style="font-size:0">x<div style="font-size:13px">text</div></td>'
+    assert html_to_text(html)[0] == "text"
+    html = '<p style="visibility:hidden">x<b style="visibility:visible">text</b></p>'
+    assert html_to_text(html)[0] == "text"
+
+
+def test_badly_nested_end_tag_does_not_reveal_hidden_text() -> None:
+    assert html_to_text('a <span style="display:none">x</font>secret</span> b')[0] == "a b"
+
+
+def test_too_deep_html_is_marked_as_partial() -> None:
+    text, partial = html_to_text("start" + "<div>" * 1000 + "end")
+    assert text == "start"
+    assert partial

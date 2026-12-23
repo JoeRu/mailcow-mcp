@@ -1,0 +1,859 @@
+"""ImapSession against a scripted TLS server on localhost."""
+
+import base64
+import re
+import select
+import socket
+import ssl
+import threading
+import traceback
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from mailcow_mcp.config import ConfigError, Settings
+from mailcow_mcp.mail import imap, tls
+from mailcow_mcp.mail.errors import (
+    CredentialsRejected,
+    InvalidInput,
+    MailError,
+    NotFound,
+    StaleId,
+    TemporaryFailure,
+    TooLarge,
+)
+from mailcow_mcp.mail.ids import MessageId
+from mailcow_mcp.mail.imap import ImapSession, SearchQuery
+
+HOSTNAME = "mail.example.org"
+MAILBOX = "user@example.org"
+PASSWORD = 'pässword "\\{5}'
+CAPABILITIES = b"IMAP4rev1 LITERAL+ ID SORT THREAD=REFERENCES LIST-EXTENDED LIST-STATUS SPECIAL-USE"
+MID = MessageId("INBOX", 77, 5)
+
+Handler = Callable[[bytes], bytes]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Server:
+    """Answers each command with the handler whose pattern matches it."""
+
+    def __init__(self, context: ssl.SSLContext) -> None:
+        self.context = context
+        self.greeting = b"* OK [CAPABILITY " + CAPABILITIES + b"] ready\r\n"
+        self.login = b"OK [CAPABILITY " + CAPABILITIES + b"] Logged in"
+        self.commands: list[bytes] = []
+        self.handlers: list[tuple[bytes, Handler | bytes]] = [
+            (rb"CAPABILITY", b"* CAPABILITY " + CAPABILITIES + b"\r\n"),
+            (rb"ID ", b"* ID NIL\r\n"),
+            (rb"EXAMINE ", b"* 3 EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n"),
+        ]
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+
+    def on(self, pattern: bytes, answer: Handler | bytes) -> None:
+        """Untagged answer; one that starts with NO, BAD or BYE replaces the final OK."""
+        self.handlers.insert(0, (pattern, answer))
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                raw, _ = self.listener.accept()
+            except OSError:
+                return
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                with self.context.wrap_socket(raw, server_side=True) as sock:
+                    self._serve(sock)
+            except OSError:
+                pass
+
+    def _serve(self, sock: ssl.SSLSocket) -> None:
+        file = sock.makefile("rb")
+        sock.sendall(self.greeting)
+        while line := file.readline():
+            while literal := re.search(rb"\{(\d+)\+?\}\r\n$", line):
+                line = line[: literal.start()] + b"<" + file.read(int(literal[1])) + b">"
+                line += file.readline()
+            tag, _, command = line.rstrip(b"\r\n").partition(b" ")
+            self.commands.append(command)
+            if command.startswith(b"AUTHENTICATE"):
+                sock.sendall(b"+ \r\n")
+                self.commands.append(base64.b64decode(file.readline()))
+                sock.sendall(self.login if self.login[:1] == b"*" else tag + b" " + self.login)
+                sock.sendall(b"\r\n")
+                if self.login[:1] == b"*":
+                    return
+                continue
+            if command == b"LOGOUT":
+                return
+            answer: Handler | bytes = b"BAD unexpected"
+            for pattern, candidate in self.handlers:
+                if re.match(pattern, command, re.DOTALL):
+                    answer = candidate
+                    break
+            data = answer if isinstance(answer, bytes) else answer(command)
+            if data == b"close":
+                return
+            if data.startswith(b"* OK Searched"):  # progress, but no result yet
+                sock.sendall(data)
+                continue
+            if data.startswith((b"NO", b"BAD")):
+                sock.sendall(tag + b" " + data + b"\r\n")
+            else:
+                sock.sendall(data + tag + b" OK done\r\n")
+
+
+@pytest.fixture(scope="session")
+def certificate(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test")])
+    now = datetime.now(UTC)
+    usage = dict.fromkeys(
+        [
+            *("content_commitment", "key_encipherment", "data_encipherment", "key_agreement"),
+            *("crl_sign", "encipher_only", "decipher_only"),
+        ],
+        False,
+    )
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(HOSTNAME)]), False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+        .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, **usage), True)
+        .sign(key, hashes.SHA256())
+    )
+    path = tmp_path_factory.mktemp("tls") / "cert.pem"
+    path.write_bytes(
+        cert.public_bytes(serialization.Encoding.PEM)
+        + key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return path
+
+
+@pytest.fixture
+def server(certificate: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate)
+    server = Server(context)
+    monkeypatch.setattr(imap, "IMAP_PORT", server.port)
+    yield server
+    server.listener.close()
+
+
+@pytest.fixture
+def settings(certificate: Path) -> Settings:
+    settings = Settings.from_env({"MAILCOW_HOSTNAME": HOSTNAME, "MCP_IMAP_HOST": "127.0.0.1"})
+    return replace(settings, tls_ca_file=certificate, attachment_max_bytes=1000)
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def session(server: Server, settings: Settings, clock: Clock) -> Iterator[ImapSession]:
+    session = ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock)
+    server.commands.clear()
+    yield session
+    session.close()
+
+
+def literal(data: bytes) -> bytes:
+    return b"{%d}\r\n%s" % (len(data), data)
+
+
+def row(uid: int, *items: bytes) -> bytes:
+    return b"* %d FETCH (UID %d %s)\r\n" % (uid, uid, b" ".join(items))
+
+
+def summary_row(uid: int, seconds: int = 0, header: bytes = b"Subject: s\r\n\r\n") -> bytes:
+    return row(
+        uid,
+        b"FLAGS (\\Seen)",
+        b'INTERNALDATE "23-Dec-2026 10:00:%02d +0100"' % seconds,
+        b"RFC822.SIZE 100",
+        b"BODY[HEADER.FIELDS (FROM)]<0> " + literal(header),
+    )
+
+
+# --- sign-in
+
+
+def test_login_sends_password_and_no_address(server: Server, settings: Settings) -> None:
+    ImapSession.login(settings, MAILBOX, PASSWORD).close()
+    assert f"\0{MAILBOX}\0{PASSWORD}".encode() in server.commands
+    assert not any(command.startswith(b"ID") for command in server.commands)
+
+
+@pytest.mark.parametrize(
+    ("given", "sent"),
+    [
+        ("203.0.113.7", "203.0.113.7"),
+        ("2001:DB8::1", "2001:db8::1"),
+        ("::ffff:203.0.113.7", "203.0.113.7"),
+    ],
+)
+def test_client_address_is_sent_before_login(
+    server: Server, settings: Settings, given: str, sent: str
+) -> None:
+    ImapSession.login(settings, MAILBOX, PASSWORD, client_ip=given).close()
+    expected = f'ID ("x-originating-ip" "{sent}" "x-originating-port" "0")'.encode()
+    names = [command.split(b" ")[0] for command in server.commands]
+    assert expected in server.commands
+    assert names.index(b"ID") < names.index(b"AUTHENTICATE")
+
+
+@pytest.mark.parametrize("ip", ["", "x", "1.2.3.4\r\nA", 'fe80::1%a" "b', "1.2.3.4/8"])
+def test_bad_client_address_is_refused(server: Server, settings: Settings, ip: str) -> None:
+    with pytest.raises(InvalidInput):
+        ImapSession.login(settings, MAILBOX, PASSWORD, client_ip=ip)
+    assert server.commands == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "error"),
+    [
+        (b"NO [AUTHENTICATIONFAILED] Authentication failed.", CredentialsRejected),
+        (b"NO [UNAVAILABLE] Temporary authentication failure. [x:2026]", TemporaryFailure),
+        (b"NO Authentication failed.", TemporaryFailure),
+        (b"NO [ALERT] [AUTHENTICATIONFAILED] x", TemporaryFailure),
+        (b"BAD [AUTHENTICATIONFAILED] x", TemporaryFailure),
+        (b"* BYE [AUTHENTICATIONFAILED] x", TemporaryFailure),
+        (b"* BYE Disconnected", TemporaryFailure),
+    ],
+)
+def test_login_failures(
+    server: Server, settings: Settings, answer: bytes, error: type[MailError]
+) -> None:
+    server.login = answer
+    with pytest.raises(MailError) as caught:
+        ImapSession.login(settings, MAILBOX, PASSWORD)
+    assert type(caught.value) is error
+
+
+def test_errors_carry_no_secrets(server: Server, settings: Settings) -> None:
+    server.login = b"NO [AUTHENTICATIONFAILED] server-text"
+    with pytest.raises(CredentialsRejected) as caught:
+        ImapSession.login(settings, MAILBOX, PASSWORD)
+    error = caught.value
+    assert error.__context__ is None and error.__cause__ is None
+    text = "".join(traceback.format_exception(error)) + repr(error)
+    assert "server-text" not in text and PASSWORD not in text and MAILBOX not in text
+
+
+def test_password_with_nul_is_refused_before_connecting(server: Server, settings: Settings) -> None:
+    with pytest.raises(InvalidInput):
+        ImapSession.login(settings, MAILBOX, "a\0b")
+    assert server.commands == []
+
+
+def test_certificate_for_another_name_is_refused(server: Server, settings: Settings) -> None:
+    with pytest.raises(TemporaryFailure, match="certificate"):
+        ImapSession.login(replace(settings, mail_hostname="other.example.org"), MAILBOX, PASSWORD)
+    assert server.commands == []
+
+
+def test_unknown_ca_is_refused(server: Server, settings: Settings) -> None:
+    with pytest.raises(TemporaryFailure, match="certificate"):
+        ImapSession.login(replace(settings, tls_ca_file=None), MAILBOX, PASSWORD)
+    assert server.commands == []
+
+
+def test_refused_connection_is_temporary(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as unused:
+        monkeypatch.setattr(imap, "IMAP_PORT", unused.getsockname()[1])
+    with pytest.raises(TemporaryFailure):
+        ImapSession.login(settings, MAILBOX, PASSWORD)
+
+
+def test_slow_login_is_temporary(server: Server, settings: Settings, clock: Clock) -> None:
+    def slow(_: bytes) -> bytes:
+        clock.now += 11
+        return b"* CAPABILITY " + CAPABILITIES + b"\r\n"
+
+    server.on(b"CAPABILITY", slow)
+    with pytest.raises(TemporaryFailure):
+        ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock)
+
+
+def test_context_requires_verification_and_modern_tls() -> None:
+    context = tls.make_context(None)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_2
+
+
+def test_extra_ca_is_added(certificate: Path) -> None:
+    before = len(tls.make_context(None).get_ca_certs())
+    assert len(tls.make_context(certificate).get_ca_certs()) == before + 1
+
+
+@pytest.mark.parametrize("content", [None, b"", b"not a certificate"])
+def test_bad_ca_file_names_the_variable(tmp_path: Path, content: bytes | None) -> None:
+    path = tmp_path / "ca.pem"
+    if content is not None:
+        path.write_bytes(content)
+    with pytest.raises(ConfigError, match="MCP_TLS_CA_FILE"):
+        tls.make_context(path)
+
+
+def test_connects_over_ipv4_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    families = []
+
+    def getaddrinfo(host: str, port: int, family: int = 0, *_: object) -> list[object]:
+        families.append(family)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    with pytest.raises(TemporaryFailure):
+        tls.connect("dovecot", 993, 1)
+    assert families == [socket.AF_INET]
+
+
+# --- failures of commands
+
+
+def test_timeout_is_an_error_even_if_the_server_keeps_talking(
+    server: Server, session: ImapSession, clock: Clock
+) -> None:
+    def slow(_: bytes) -> bytes:
+        clock.now += 31
+        return b"* OK Searched 5% of the mailbox\r\n"
+
+    server.on(b"UID SORT", slow)
+    with pytest.raises(TemporaryFailure):
+        session.search(SearchQuery(), None, 10)
+    assert session.broken
+    with pytest.raises(TemporaryFailure):
+        session.folders()
+
+
+def test_interrupt_ends_a_running_call(server: Server, session: ImapSession) -> None:
+    def interrupt(_: bytes) -> bytes:
+        session.interrupt()
+        return b"* OK Searched 5%\r\n"
+
+    server.on(b"UID SORT", interrupt)
+    with pytest.raises(TemporaryFailure):
+        session.search(SearchQuery(), None, 10)
+    assert session.broken
+
+
+def test_session_notices_that_the_server_hung_up(server: Server, session: ImapSession) -> None:
+    session._examine("INBOX")
+    assert session.is_alive()
+    server.on(b"NOOP", b"close")
+    session._imap.start(5)
+    session._imap.send(b"x NOOP\r\n")
+    select.select([session._imap.sock], [], [], 5)
+    assert not session.is_alive()
+
+
+def test_body_search_has_more_time(server: Server, session: ImapSession, clock: Clock) -> None:
+    def slow(_: bytes) -> bytes:
+        clock.now += 59
+        return b"* SORT\r\n"
+
+    server.on(b"UID SORT", slow)
+    today = datetime.now(UTC).date()
+    assert session.search(SearchQuery(body="x", since=today), None, 10).messages == ()
+
+
+@pytest.mark.parametrize(
+    ("answer", "error", "broken"),
+    [
+        (b"close", TemporaryFailure, True),
+        (b"", TemporaryFailure, True),  # OK without a result is not "nothing found"
+        (b"BAD x", TemporaryFailure, True),
+        (b"NO [SERVERBUG] Internal error", TemporaryFailure, False),
+        (b"NO no reason", MailError, False),
+        (b"* BYE x\r\n", TemporaryFailure, True),
+        (b"* SORT 1 x\r\n", TemporaryFailure, True),
+        (b"garbage\r\n", TemporaryFailure, True),
+    ],
+)
+def test_failed_search_is_never_an_empty_result(
+    server: Server, session: ImapSession, answer: bytes, error: type[MailError], broken: bool
+) -> None:
+    server.on(b"UID SORT", answer)
+    with pytest.raises(MailError) as caught:
+        session.search(SearchQuery(subject="private"), None, 10)
+    assert type(caught.value) is error
+    assert caught.value.__context__ is None
+    assert session.broken is broken
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"NO Mailbox doesn't exist: private (0.002 secs).",  # Dovecot
+        b"NO [NONEXISTENT] private",
+        b"NO [CANNOT] Invalid mailbox name: private",
+    ],
+)
+def test_missing_folder(server: Server, session: ImapSession, answer: bytes) -> None:
+    server.on(b"EXAMINE", answer)
+    with pytest.raises(NotFound) as caught:
+        session.search(SearchQuery(folder="private"), None, 10)
+    assert "private" not in str(caught.value)
+    assert not session.broken
+
+
+def test_oversized_line_is_an_error(
+    server: Server, session: ImapSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(imap, "MAX_RESPONSE_BYTES", 1000)
+    server.on(b"UID SORT", b"* SORT" + b" 1" * 2000 + b"\r\n")
+    with pytest.raises(TemporaryFailure):
+        session.search(SearchQuery(), None, 10)
+
+
+# --- folders
+
+
+def test_folders(server: Server, session: ImapSession) -> None:
+    server.on(
+        b"LIST",
+        b'* LIST (\\Subscribed \\Trash) "/" Trash\r\n'
+        b"* STATUS Trash (MESSAGES 4 UNSEEN 1)\r\n"
+        b'* LIST (\\Trash) "/" Papierkorb\r\n'
+        b"* STATUS Papierkorb (MESSAGES 0 UNSEEN 0)\r\n"
+        b'* LIST () "/" Sent\r\n'
+        b'* LIST (\\Noselect) "/" "a b"\r\n'
+        b'* LIST () "/" "Entw&APw-rfe/Gr&APYA3w-e &- mehr"\r\n'
+        b'* LIST () "/" 123\r\n'
+        b'* LIST () "/" bad&name\r\n'
+        b'* LIST () "/" {3}\r\nx"y\r\n'
+        b'* LIST () "/" inbox\r\n',
+    )
+    folders = {folder.name: folder for folder in session.folders()}
+    assert folders["Trash"] == imap.Folder("Trash", "trash", 4, 1)
+    assert folders["Papierkorb"] == imap.Folder("Papierkorb", "trash", 0, 0)
+    assert folders["Sent"].role == "sent"  # by name, because no folder has the flag
+    assert folders["a b"] == imap.Folder("a b", None, None, None, selectable=False)
+    assert folders["inbox"].role == "inbox"
+    assert {"Entwürfe/Größe & mehr", "123", 'x"y'} <= folders.keys()
+
+
+def test_folder_name_is_quoted(server: Server, session: ImapSession) -> None:
+    server.on(b"UID SORT", b"* SORT\r\n")
+    session.search(SearchQuery(folder='Größe & "x\\'), None, 10)
+    assert server.commands[0] == b'EXAMINE "Gr&APYA3w-e &- \\"x\\\\"'
+
+
+@pytest.mark.parametrize("name", ["", "a\r\nb", "a\0b", "\ud800"])
+def test_bad_folder_name_is_refused(server: Server, session: ImapSession, name: str) -> None:
+    with pytest.raises(InvalidInput):
+        session.search(SearchQuery(folder=name), None, 10)
+    assert server.commands == []
+
+
+# --- search
+
+
+def test_search_criteria(server: Server, session: ImapSession) -> None:
+    server.on(b"UID SORT", b"* SORT\r\n")
+    query = SearchQuery(
+        sender='a" OR ALL',
+        recipient="bob",
+        subject="Größe",
+        since=date(2026, 1, 2),
+        before=date(2026, 2, 3),
+        unread=True,
+        flagged=False,
+        body="ALL",
+    )
+    page = session.search(query, None, 10)
+    assert page == imap.SearchPage((), None, 0)
+    assert server.commands[1].decode() == (
+        "UID SORT (REVERSE ARRIVAL) UTF-8 SINCE 02-Jan-2026 BEFORE 03-Feb-2026 UNSEEN UNFLAGGED"
+        ' FROM <a" OR ALL> OR TO <bob> OR CC <bob> BCC <bob> SUBJECT <Größe> BODY <ALL>'
+    )
+
+
+@pytest.mark.parametrize("bad", ["a\rb", "a\nb", "a\0b", "\ud800", "x" * 1001])
+@pytest.mark.parametrize("name", ["sender", "recipient", "subject", "body"])
+def test_bad_search_terms_are_refused(
+    server: Server, session: ImapSession, name: str, bad: str
+) -> None:
+    query = SearchQuery(**{name: bad, "since": date(2026, 12, 1), "before": date(2026, 12, 2)})  # type: ignore[arg-type]
+    with pytest.raises(InvalidInput):
+        session.search(query, None, 10)
+    assert server.commands == []
+
+
+def test_body_search_needs_a_date_range(server: Server, session: ImapSession) -> None:
+    server.on(b"UID SORT", b"* SORT\r\n")
+    start = date(2025, 1, 1)
+    today = datetime.now(UTC).date()
+    for since, before in [
+        (None, None),
+        (None, start),
+        (start, start + timedelta(days=367)),
+        (today - timedelta(days=366), None),
+    ]:
+        with pytest.raises(InvalidInput):
+            session.search(SearchQuery(body="x", since=since, before=before), None, 10)
+    assert server.commands == []
+    session.search(SearchQuery(body="x", since=start, before=start + timedelta(days=366)), None, 10)
+    session.search(SearchQuery(body="x", since=today - timedelta(days=365)), None, 10)
+
+
+def test_impossible_requests_are_refused(server: Server, session: ImapSession) -> None:
+    for limit in (0, -1, 51):
+        with pytest.raises(InvalidInput):
+            session.search(SearchQuery(), None, limit)
+    with pytest.raises(InvalidInput):
+        session.search(SearchQuery(since=date(2026, 1, 2), before=date(2026, 1, 2)), None, 10)
+    for cursor in ("", "x", "A" * 40, "A" * 10_000_000):
+        with pytest.raises(InvalidInput):
+            session.search(SearchQuery(), cursor, 10)
+    assert server.commands == []
+
+
+class Mailbox:
+    """Answers SORT and FETCH for messages given as uid -> seconds of arrival."""
+
+    def __init__(self, server: Server, messages: dict[int, int]) -> None:
+        self.messages = messages
+        self.fetches = 0
+        server.on(b"UID SORT", self.sort)
+        server.on(b"UID FETCH", self.fetch)
+
+    def sort(self, _: bytes) -> bytes:
+        order = sorted(self.messages, key=lambda uid: (-self.messages[uid], uid))
+        return b"* SORT" + b"".join(b" %d" % uid for uid in order) + b"\r\n"
+
+    def fetch(self, command: bytes) -> bytes:
+        self.fetches += 1
+        uids = [int(uid) for uid in command.split(b" ")[2].split(b",")]
+        return b"".join(
+            summary_row(uid, self.messages[uid]) for uid in uids if uid in self.messages
+        )
+
+
+def walk(session: ImapSession, limit: int, between: Callable[[], None] = lambda: None) -> list[int]:
+    seen, cursor = [], None
+    while True:
+        page = session.search(SearchQuery(), cursor, limit)
+        seen += [message.id.uid for message in page.messages]
+        cursor = page.next_cursor
+        if cursor is None:
+            return seen
+        between()
+
+
+def test_pages_have_no_gaps_or_duplicates(server: Server, session: ImapSession) -> None:
+    mailbox = Mailbox(server, {uid: uid // 7 for uid in range(1, 101)})
+    seen = walk(session, 9)
+    assert seen == sorted(mailbox.messages, key=lambda uid: (-(uid // 7), uid))
+
+
+def test_pages_stay_correct_while_the_mailbox_changes(server: Server, session: ImapSession) -> None:
+    mailbox = Mailbox(server, {uid: uid // 7 for uid in range(1, 101)})
+    original = set(mailbox.messages)
+    removed: set[int] = set()
+
+    def change() -> None:
+        # New mail arrives; the last message shown and its neighbours disappear.
+        mailbox.messages[200 + len(mailbox.messages)] = 59
+        last = shown[-1]
+        for uid in (last - 1, last, last + 1):
+            if mailbox.messages.pop(uid, None) is not None and uid not in shown:
+                removed.add(uid)
+
+    shown: list[int] = []
+    cursor = None
+    while True:
+        page = session.search(SearchQuery(), cursor, 9)
+        shown += [message.id.uid for message in page.messages]
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+        change()
+    assert len(shown) == len(set(shown))
+    assert set(shown) == original - removed
+
+
+def test_messages_deleted_during_the_search_are_skipped(
+    server: Server, session: ImapSession
+) -> None:
+    mailbox = Mailbox(server, {uid: uid for uid in range(1, 31)})
+    sort = mailbox.sort(b"")
+    server.on(b"UID SORT", sort)
+    for uid in range(11, 31):
+        del mailbox.messages[uid]
+    assert walk(session, 5) == list(range(10, 0, -1))
+
+
+def test_cursor_belongs_to_folder_state_and_query(server: Server, session: ImapSession) -> None:
+    Mailbox(server, {uid: uid for uid in range(1, 10)})
+    cursor = session.search(SearchQuery(), None, 3).next_cursor
+    with pytest.raises(InvalidInput):
+        session.search(SearchQuery(unread=True), cursor, 3)
+    server.on(b"EXAMINE", b"* 3 EXISTS\r\n* OK [UIDVALIDITY 78] valid\r\n")
+    with pytest.raises(StaleId):
+        session.search(SearchQuery(), cursor, 3)
+
+
+def test_summary(server: Server, session: ImapSession) -> None:
+    header = (
+        b"From: =?utf-8?q?J=C3=B6rg?= <j@example.org>\r\nTo: a@example.org, b@example.org\r\n"
+        b"Cc: c@example.org\r\nSubject: Hi\r\n there\r\n"
+        b"Date: Wed, 23 Dec 2026 09:00:00 +0000\r\n\r\n"
+    )
+    server.on(b"UID SORT", b"* SORT 5\r\n")
+    server.on(b"UID FETCH", summary_row(5, 7, header))
+    page = session.search(SearchQuery(), None, 10)
+    (message,) = page.messages
+    assert page.total == 1 and page.next_cursor is None
+    assert message.id == MID
+    assert message.sender == imap.Address("Jörg", "j@example.org")
+    assert [a.email for a in message.to + message.cc] == [f"{c}@example.org" for c in "abc"]
+    assert message.subject == "Hi there"
+    assert message.date == datetime(2026, 12, 23, 9, tzinfo=UTC)
+    assert message.received == datetime(2026, 12, 23, 9, 0, 7, tzinfo=UTC)
+    assert (message.unread, message.flagged, message.size) == (False, False, 100)
+    assert not message.partial
+    for text in ("Hi", "example", "J"):
+        assert text not in repr(message).replace("ImapSession", "")
+    assert b"BODY.PEEK[" in server.commands[-1]
+
+
+# --- messages
+
+TEXT = b'("text" "plain" ("charset" "utf-8") NIL NIL "8bit" %d 1 NIL NIL NIL NIL)'
+
+
+def serve_message(
+    server: Server, structure: bytes, bodies: dict[bytes, bytes], header: bytes = b"\r\n"
+) -> None:
+    def fetch(command: bytes) -> bytes:
+        match = re.search(rb"BODY\.PEEK\[([0-9.]+)\]<(\d+)\.(\d+)>", command)
+        if match is None:
+            return summary_row(5, 0, header).replace(
+                b" FLAGS", b" BODYSTRUCTURE %s FLAGS" % structure
+            )
+        start, count = int(match[2]), int(match[3])
+        data = bodies[match[1]][start : start + count]
+        return row(5, b"BODY[%s]<%d> " % (match[1], start) + literal(data))
+
+    server.on(b"UID FETCH 5 ", fetch)
+
+
+def test_body_continues_exactly_at_the_offset(server: Server, session: ImapSession) -> None:
+    text = "".join(f"{i:06}ä" for i in range(18_000))
+    serve_message(server, TEXT % len(text.encode()), {b"1": text.encode()})
+    offset: int | None = 0
+    pieces = []
+    while offset is not None:
+        message = session.message(MID, offset)
+        assert message.body_offset == offset
+        pieces.append(message.body)
+        offset = message.next_offset
+    assert [len(piece) for piece in pieces] == [50_000, 50_000, 26_000]
+    assert "".join(pieces) == text
+    assert not message.partial
+    for bad in (-1, len(text) + 1):
+        with pytest.raises(InvalidInput):
+            session.message(MID, bad)
+
+
+def test_message_only_reads(server: Server, session: ImapSession) -> None:
+    serve_message(server, TEXT % 2, {b"1": b"hi"})
+    session.message(MID)
+    session.attachment(MID, "1")
+    for command in server.commands:
+        assert command.startswith((b"EXAMINE", b"UID FETCH"))
+        assert not re.search(rb"BODY\[|RFC822(?!\.SIZE)", command)
+
+
+def test_message_headers(server: Server, session: ImapSession) -> None:
+    header = (
+        b"From: a@example.org\r\nReply-To: r@example.org\r\nMessage-ID: <m@x>\r\n"
+        b"In-Reply-To: <p@x>\r\nReferences: <o@x> <p@x>\r\n\r\n"
+    )
+    serve_message(server, TEXT % 2, {b"1": b"hi"}, header)
+    message = session.message(MID)
+    assert message.body == "hi"
+    assert message.reply_to == (imap.Address("", "r@example.org"),)
+    assert message.message_id == "<m@x>"
+    assert message.in_reply_to == "<p@x>"
+    assert message.references == ("<o@x>", "<p@x>")
+    assert "hi" not in repr(message)
+
+
+def test_blank_plain_text_falls_back_to_html(server: Server, session: ImapSession) -> None:
+    html = b'("text" "html" NIL NIL NIL "7bit" 9 1 NIL NIL NIL NIL)'
+    structure = b"(" + TEXT % 3 + html + b' "alternative" NIL NIL NIL)'
+    serve_message(server, structure, {b"1": b" \r\n", b"2": b"<p>text</p>"})
+    message = session.message(MID)
+    assert (message.body, message.body_format) == ("text", "html")
+    serve_message(server, structure, {b"1": b"abc", b"2": b"<p>text</p>"})
+    message = session.message(MID)
+    assert (message.body, message.body_format) == ("abc", "plain")
+
+
+def test_no_text_part(server: Server, session: ImapSession) -> None:
+    serve_message(
+        server, b'("image" "png" ("name" "a.png") NIL NIL "base64" 400 NIL NIL NIL NIL)', {}
+    )
+    message = session.message(MID)
+    assert (message.body, message.body_format, message.next_offset) == ("", None, None)
+    (attachment,) = message.attachments
+    assert (attachment.part, attachment.filename, attachment.content_type) == (
+        *("1", "a.png", "image/png"),
+    )
+    assert not message.partial
+
+
+def test_huge_body_is_partial(
+    server: Server, session: ImapSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(imap, "MAX_BODY_BYTES", 1000)
+    structure = b"(" + TEXT % 800 + TEXT % 800 + TEXT % 800 + b' "mixed" NIL NIL NIL)'
+    serve_message(server, structure, {b"%d" % i: b"x" * 800 for i in (1, 2, 3)})
+    message = session.message(MID)
+    assert message.partial
+    assert message.body.count("x") == 1000
+
+
+def test_huge_header_is_partial(server: Server, session: ImapSession) -> None:
+    header = b"Subject: s\r\nTo: " + b"a@example.org, " * 5000
+    serve_message(server, TEXT % 2, {b"1": b"hi"}, header[: 64 * 1024])
+    message = session.message(MID)
+    assert message.partial and message.summary.partial
+    assert len(message.summary.to) == 100
+    assert message.body == "hi"
+
+
+def test_message_that_is_gone_or_stale(server: Server, session: ImapSession) -> None:
+    server.on(b"UID FETCH", b"")
+    for call in (session.message, session.thread):
+        with pytest.raises(NotFound):
+            call(MID)
+        with pytest.raises(StaleId):
+            call(MessageId("INBOX", 76, 5))
+    with pytest.raises(StaleId):
+        session.attachment(MessageId("INBOX", 76, 5), "1")
+
+
+# --- attachments
+
+
+def serve_attachment(server: Server, encoding: str, data: bytes, size: int | None = None) -> None:
+    structure = (
+        b"(" + TEXT % 2 + b'("application" "x" ("name" "a/b.bin") NIL NIL "%s" %d NIL NIL NIL NIL)'
+        b' "mixed" NIL NIL NIL)'
+    ) % (encoding.encode(), len(data) if size is None else size)
+    serve_message(server, structure, {b"1": b"hi", b"2": data})
+
+
+def test_attachment(server: Server, session: ImapSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(imap, "_CHUNK", 100)
+    content = bytes(range(250)) * 4
+    serve_attachment(server, "base64", base64.encodebytes(content))
+    attachment = session.attachment(MID, "2")
+    assert attachment.data == content
+    assert attachment.filename == "a_b.bin"
+    assert attachment.content_type == "application/x"
+    assert len(repr(attachment)) < 200
+    assert session.attachment(MID, "1").text() == "hi"
+
+
+@pytest.mark.parametrize("part", ["", "0", "3", "2.1", "1]", "HEADER", "1 ", "²", "2\r\n"])
+def test_unknown_part_is_not_requested(server: Server, session: ImapSession, part: str) -> None:
+    serve_attachment(server, "base64", b"QUFB")
+    with pytest.raises(NotFound):
+        session.attachment(MID, part)
+    assert len(server.commands) == 2
+
+
+def test_encoded_size_is_checked_before_fetching(server: Server, session: ImapSession) -> None:
+    serve_attachment(server, "base64", b"QUFB", size=2000)
+    with pytest.raises(TooLarge):
+        session.attachment(MID, "2")
+    assert len(server.commands) == 2
+    assert not session.broken
+
+
+def test_decoded_size_is_checked(server: Server, session: ImapSession) -> None:
+    serve_attachment(server, "base64", base64.b64encode(b"x" * 1001))
+    with pytest.raises(TooLarge):
+        session.attachment(MID, "2")
+    serve_attachment(server, "base64", base64.b64encode(b"x" * 1000))
+    assert len(session.attachment(MID, "2").data) == 1000
+
+
+# --- threads
+
+
+def test_thread(server: Server, session: ImapSession) -> None:
+    server.on(b"UID THREAD", b"* THREAD (1)(2 (5 9)(3))(4)\r\n")
+    Mailbox(server, {uid: uid for uid in range(1, 10)})
+    thread = session.thread(MID)
+    assert [message.id.uid for message in thread.messages] == [2, 3, 5, 9]
+    assert not thread.truncated
+
+
+def test_long_thread_is_cut_but_contains_the_message(server: Server, session: ImapSession) -> None:
+    server.on(b"UID THREAD", b"* THREAD (" + b" ".join(b"%d" % i for i in range(1, 60)) + b")\r\n")
+    Mailbox(server, dict.fromkeys(range(1, 60), 1))
+    thread = session.thread(MID)
+    assert [message.id.uid for message in thread.messages] == [5, *range(11, 60)]
+    assert thread.truncated
+
+
+def test_deeply_nested_thread(server: Server, session: ImapSession) -> None:
+    nested = b"".join(b"(%d " % i for i in range(1, 20_000)) + b")" * 19_999
+    server.on(b"UID THREAD", b"* THREAD " + nested + b"\r\n")
+    Mailbox(server, dict.fromkeys(range(1, 20_000), 1))
+    assert len(session.thread(MID).messages) == 50
+
+
+def test_thread_without_server_support(server: Server, settings: Settings) -> None:
+    server.login = b"OK [CAPABILITY IMAP4rev1 LITERAL+ SORT] Logged in"
+    session = ImapSession.login(settings, MAILBOX, PASSWORD)
+    header = b"Message-ID: <m@x>\r\nReferences: <o@x>\r\n\r\n"
+    server.on(
+        b"UID FETCH",
+        lambda c: b"".join(
+            summary_row(int(uid), 0, header) for uid in c.split(b" ")[2].split(b",")
+        ),
+    )
+    server.on(b"UID SEARCH", b"* SEARCH 5 8\r\n")
+    thread = session.thread(MID)
+    assert [message.id.uid for message in thread.messages] == [5, 8]
+    search = next(command for command in server.commands if b"SEARCH" in command)
+    assert search.count(b"<<o@x>>") == 2 and search.count(b"<<m@x>>") == 2
+    session.close()
