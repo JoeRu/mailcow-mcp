@@ -255,7 +255,9 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 {"event":"signin_failed","ip":"203.0.113.7","mailbox":"user@example.org","reason":"bad_credentials"}
 ```
 
-The CrowdSec scenario counts only `signin_failed` with reason `bad_credentials`. Outages, main-password refusals and app passwords without SMTP access have other reasons. Events that may carry an AI provider's address must not lead to bans by default; the README says so.
+The CrowdSec scenario counts only `signin_failed` with reason `bad_credentials`. Outages, main-password refusals and app passwords without SMTP access have other reasons. Reasons of `signin_failed`: `bad_credentials`, `smtp_not_allowed`, `main_password`, `temporary`, `certificate`, `invalid_address`, `invalid_password`, `client_address_unknown`, `signin_expired`, `client_unknown`, `storage_unavailable`, `internal_error`.
+
+Events that may carry an AI provider's address must not lead to bans by default; the README says so.
 
 Tool calls record connection ID, mailbox, tool, result count, outcome and duration. Passwords, tokens, subjects, recipients, search terms and message content are never logged.
 
