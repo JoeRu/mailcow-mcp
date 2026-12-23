@@ -1,7 +1,9 @@
 import dataclasses
+import itertools
 from pathlib import Path
 
 import pytest
+from pydantic import AnyHttpUrl
 
 from mailcow_mcp.config import ConfigError, Permission, Settings
 
@@ -245,3 +247,131 @@ def test_only_complete_levels_count(scopes: list[str], expected: Permission | No
 
 def test_levels_are_ordered() -> None:
     assert Permission.READ < Permission.ORGANISE < Permission.SEND
+
+
+@pytest.mark.parametrize(
+    ("url", "normalised"),
+    [
+        ("HTTPS://Mail.Example.ORG/mcp", "https://mail.example.org/mcp"),
+        ("https://mail.example.org:443/mcp", "https://mail.example.org/mcp"),
+        ("Https://MAIL.example.org:8443/mcp", "https://mail.example.org:8443/mcp"),
+        ("https://mail.example.org:1/mcp", "https://mail.example.org:1/mcp"),
+        ("https://mail.example.org:80/mcp", "https://mail.example.org:80/mcp"),
+        ("https://mail.example.org:65535/mcp", "https://mail.example.org:65535/mcp"),
+        ("https://XN--BCHER-KVA.de/mcp", "https://xn--bcher-kva.de/mcp"),
+        ("https://a-1.123.example/mcp", "https://a-1.123.example/mcp"),
+    ],
+)
+def test_public_url_is_normalised(url: str, normalised: str) -> None:
+    public_url = load(MCP_PUBLIC_URL=url).public_url
+    assert public_url == normalised
+    assert str(AnyHttpUrl(public_url)) == public_url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://mail.example.org:/mcp",
+        "https://mail.example.org:0443/mcp",
+        "https://mail.example.org:0/mcp",
+        "https://mail.example.org:65536/mcp",
+        "https://evil.com\\.example.org/mcp",
+        "https://a\\b/mcp",
+        "https://<x>/mcp",
+        'https://"x"/mcp',
+        "https://{host}/mcp",
+        "https://a|b/mcp",
+        "https://%41/mcp",
+        "https://mail%2eexample.org/mcp",
+        "https://mail.example.org/%6dcp",
+        "https://./mcp",
+        "https://mail.example.org./mcp",
+        "https://localhost/mcp",
+        "https://192.0.2.1/mcp",
+        "https://1.2.3/mcp",
+        "https://example.0x1f/mcp",
+        "https://[2001:db8::1]/mcp",
+        "https://-x.example.org/mcp",
+        "https://x-.example.org/mcp",
+        "https://a..b/mcp",
+        "https://a_b.example.org/mcp",
+        "https://xn--a.example.org/mcp",
+        "https://mail.example.org\t/mcp",
+        "https://mail.example.org\x00/mcp",
+        " https://mail.example.org/mcp",
+        "https://mail.example.org/MCP",
+    ],
+)
+def test_non_canonical_public_url_is_rejected(url: str) -> None:
+    with pytest.raises(ConfigError, match="MCP_PUBLIC_URL") as error:
+        load(MCP_PUBLIC_URL=url)
+    assert url not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "env", [{"MCP_PUBLIC_URL": "https://bücher.de/mcp"}, {"MAILCOW_HOSTNAME": "bücher.de"}]
+)
+def test_non_ascii_host_is_told_to_use_punycode(env: dict[str, str]) -> None:
+    (name, value) = next(iter(env.items()))
+    with pytest.raises(ConfigError, match=f"{name}.*punycode") as error:
+        load(**env)
+    assert value not in str(error.value)
+
+
+def test_hostname_is_lower_cased() -> None:
+    settings = Settings.from_env({"MAILCOW_HOSTNAME": "Mail.Example.ORG"})
+    assert settings.mail_hostname == HOST
+    assert settings.public_url == f"https://{HOST}/mcp"
+
+
+LONGEST = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61])  # 253 characters
+
+
+@pytest.mark.parametrize("hostname", [LONGEST, "a.b", "xn--bcher-kva.de", "mx-1.example.org"])
+def test_valid_hostname_is_accepted(hostname: str) -> None:
+    settings = Settings.from_env({"MAILCOW_HOSTNAME": hostname})
+    assert str(AnyHttpUrl(settings.public_url)) == settings.public_url
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    [
+        ".",
+        "..",
+        "-x",
+        "a..b",
+        "localhost",
+        "mail.example.org.",
+        ".example.org",
+        "-x.example.org",
+        "x-.example.org",
+        "a" * 64 + ".org",
+        LONGEST + "d",
+        "192.0.2.1",
+        "1.2.3",
+        "2001:db8::1",
+        "a_b.example.org",
+        "xn--a.example.org",
+        "\u212a.example.org",  # KELVIN SIGN lower-cases to ASCII "k"
+    ],
+)
+def test_invalid_hostname_is_rejected(hostname: str) -> None:
+    with pytest.raises(ConfigError, match="MAILCOW_HOSTNAME") as error:
+        Settings.from_env({"MAILCOW_HOSTNAME": hostname})
+    if len(hostname) > 2:
+        assert hostname not in str(error.value)
+
+
+def test_every_accepted_url_is_what_pydantic_makes_of_it() -> None:
+    schemes = ["https", "HTTPS"]
+    labels = ["a", "A1", "1", "0x1", "xn--a", "xn--bcher-kva", "a-b", "ab--cd", "-a", "%41", ""]
+    ports = ["", ":443", ":8443", ":0443", ":"]
+    accepted = 0
+    for scheme, first, last, port in itertools.product(schemes, labels, labels, ports):
+        try:
+            url = load(MCP_PUBLIC_URL=f"{scheme}://{first}.{last}{port}/mcp").public_url
+        except ConfigError:
+            continue
+        assert str(AnyHttpUrl(url)) == url
+        accepted += 1
+    assert accepted > 0

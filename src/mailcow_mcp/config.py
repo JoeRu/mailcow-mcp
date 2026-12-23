@@ -6,7 +6,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
-from urllib.parse import urlsplit
+
+from pydantic import AnyHttpUrl
 
 
 class ConfigError(Exception):
@@ -73,23 +74,55 @@ def _permission(env: Mapping[str, str], name: str) -> Permission:
     raise ConfigError(f"{name} must be read, organise or send")
 
 
-def _public_url(url: str) -> str:
-    # The value is not repeated in the message: it may contain credentials.
-    error = ConfigError(
-        "MCP_PUBLIC_URL must be an https URL with the path /mcp "
-        "and without credentials, query or fragment"
-    )
-    # urlsplit silently drops some control characters and empty "?" and "#".
-    if not url.isprintable() or any(c in url for c in " ?#"):
-        raise error
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+
+
+def _is_hostname(host: str) -> bool:
+    """Whether host is a lower-case ASCII DNS name in canonical form."""
+    labels = host.split(".")
+    if len(host) > 253 or len(labels) < 2 or labels[-1].isdigit():  # all digits: IPv4
+        return False
+    if not all(re.fullmatch(_LABEL, label) for label in labels):
+        return False
+    # The MCP SDK reads the URL with AnyHttpUrl, which rejects bad punycode and
+    # rewrites hexadecimal IPv4 forms.
+    url = f"https://{host}/"
     try:
-        parts = urlsplit(url)
-        _ = parts.port  # raises on a port that is not a number or out of range
+        return str(AnyHttpUrl(url)) == url
     except ValueError:
-        raise error from None
-    if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or parts.path != "/mcp":
+        return False
+
+
+def _hostname(value: str) -> str:
+    # Checked before lower(), which turns some non-ASCII letters into ASCII ones.
+    if not value.isascii():
+        raise ConfigError(
+            "MAILCOW_HOSTNAME must be ASCII; write an international name in punycode (xn--)"
+        )
+    host = value.lower()
+    if not _is_hostname(host):
+        raise ConfigError("MAILCOW_HOSTNAME must be a fully qualified DNS name")
+    return host
+
+
+def _public_url(url: str) -> str:
+    """Return url in canonical form. It is compared exactly as issuer and resource."""
+    # The value is not repeated in the messages: it may contain credentials.
+    if not url.isascii():
+        raise ConfigError(
+            "MCP_PUBLIC_URL must be ASCII; write an international host name in punycode (xn--)"
+        )
+    error = ConfigError(
+        "MCP_PUBLIC_URL must be https://<DNS name>[:port]/mcp "
+        "without credentials, query or fragment"
+    )
+    match = re.fullmatch(r"(?i:https)://([A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/mcp", url)
+    if not match:
         raise error
-    return url
+    host, port = match[1].lower(), int(match[2] or 443)
+    if port > 65535 or not _is_hostname(host):
+        raise error
+    return f"https://{host}/mcp" if port == 443 else f"https://{host}:{port}/mcp"
 
 
 def _ca_file(env: Mapping[str, str], name: str) -> Path | None:
@@ -127,8 +160,7 @@ class Settings:
         hostname = env.get("MAILCOW_HOSTNAME")
         if not hostname:
             raise ConfigError("MAILCOW_HOSTNAME is not set")
-        if not re.fullmatch(r"[A-Za-z0-9.-]+", hostname):
-            raise ConfigError("MAILCOW_HOSTNAME must be a plain host name")
+        hostname = _hostname(hostname)
         return cls(
             mail_hostname=hostname,
             public_url=_public_url(env.get("MCP_PUBLIC_URL") or f"https://{hostname}/mcp"),

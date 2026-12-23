@@ -26,6 +26,8 @@ def log_event(event: str, /, **fields: str | int | float | bool | None) -> None:
     """Write one event. Keys are `event`, the fields as given, then `time` (UTC).
 
     The order and compact form are public: the CrowdSec parser reads them.
+    Values must be fixed strings, identifiers or numbers, never exception text or
+    mail server responses.
     """
     unknown = fields.keys() - _FIELDS
     if unknown:
