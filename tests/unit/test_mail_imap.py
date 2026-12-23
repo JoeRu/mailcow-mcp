@@ -1,6 +1,7 @@
 """ImapSession against a scripted TLS server on localhost."""
 
 import base64
+import gc
 import re
 import select
 import socket
@@ -56,6 +57,7 @@ class Server:
         self.greeting = b"* OK [CAPABILITY " + CAPABILITIES + b"] ready\r\n"
         self.login = b"OK [CAPABILITY " + CAPABILITIES + b"] Logged in"
         self.commands: list[bytes] = []
+        self.hung_up = threading.Event()  # the client closed the connection
         self.handlers: list[tuple[bytes, Handler | bytes]] = [
             (rb"CAPABILITY", b"* CAPABILITY " + CAPABILITIES + b"\r\n"),
             (rb"ID ", b"* ID NIL\r\n"),
@@ -82,6 +84,7 @@ class Server:
                     self._serve(sock)
             except OSError:
                 pass
+            self.hung_up.set()
 
     def _serve(self, sock: ssl.SSLSocket) -> None:
         file = sock.makefile("rb")
@@ -269,6 +272,82 @@ def test_errors_carry_no_secrets(server: Server, settings: Settings) -> None:
     assert "server-text" not in text and PASSWORD not in text and MAILBOX not in text
 
 
+@pytest.mark.parametrize("stage", ["greeting", "tls", "id", "login"])
+def test_failed_login_closes_the_connection_at_once(
+    server: Server, settings: Settings, stage: str
+) -> None:
+    if stage == "greeting":
+        server.greeting = b"* NO go away\r\n"
+    elif stage == "tls":
+        settings = replace(settings, tls_ca_file=None)
+    elif stage == "id":
+        server.on(b"ID ", b"NO no")
+    else:
+        server.login = b"NO [AUTHENTICATIONFAILED] x"
+    gc.collect()
+    gc.disable()  # a reference cycle must not keep the descriptor
+    try:
+        with pytest.raises(MailError):
+            ImapSession.login(settings, MAILBOX, PASSWORD, client_ip="203.0.113.7")
+        assert server.hung_up.wait(2)
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize(
+    ("client_ip", "seconds", "error"),
+    [
+        ("203.0.113.7", 29, CredentialsRejected),
+        ("203.0.113.7", 31, TemporaryFailure),
+        (None, 9, CredentialsRejected),
+        (None, 11, TemporaryFailure),
+    ],
+)
+def test_sign_in_waits_longer_than_a_tool_call(
+    server: Server,
+    settings: Settings,
+    clock: Clock,
+    client_ip: str | None,
+    seconds: int,
+    error: type[MailError],
+) -> None:
+    # Dovecot answers repeated wrong passwords after 11 to 19 s.
+    def slow(_: bytes) -> bytes:
+        clock.now += seconds
+        return b"* CAPABILITY " + CAPABILITIES + b"\r\n"
+
+    server.on(b"CAPABILITY", slow)
+    server.login = b"NO [AUTHENTICATIONFAILED] x"
+    with pytest.raises(MailError) as caught:
+        ImapSession.login(settings, MAILBOX, PASSWORD, client_ip, clock=clock)
+    assert type(caught.value) is error
+
+
+def test_handshake_gets_only_the_time_that_is_left(
+    server: Server, settings: Settings, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect, make_context = tls.connect, tls.make_context
+    timeouts = []
+
+    def slow_connect(host: str, port: int, timeout: float) -> socket.socket:
+        sock = connect(host, port, timeout)
+        clock.now += 9
+        return sock
+
+    class Context:
+        def __init__(self, ca_file: Path | None) -> None:
+            self.context = make_context(ca_file)
+
+        def wrap_socket(self, sock: socket.socket, **kwargs: str) -> ssl.SSLSocket:
+            timeouts.append(sock.gettimeout())
+            return self.context.wrap_socket(sock, server_hostname=kwargs["server_hostname"])
+
+    monkeypatch.setattr(tls, "connect", slow_connect)
+    monkeypatch.setattr(tls, "make_context", Context)
+    ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock).close()
+    assert timeouts == [1.0]
+
+
 def test_password_with_nul_is_refused_before_connecting(server: Server, settings: Settings) -> None:
     with pytest.raises(InvalidInput):
         ImapSession.login(settings, MAILBOX, "a\0b")
@@ -429,13 +508,65 @@ def test_missing_folder(server: Server, session: ImapSession, answer: bytes) -> 
     assert not session.broken
 
 
-def test_oversized_line_is_an_error(
-    server: Server, session: ImapSession, monkeypatch: pytest.MonkeyPatch
+PART = b'("a" "b" NIL NIL NIL "7bit" 1 NIL NIL NIL NIL)'
+
+
+@pytest.mark.parametrize(
+    "structure",
+    [
+        b"(" + PART * 30_000 + b' "mixed")',
+        b"(" + PART[:-1].replace(b'"a"', b"{100000}\r\n" + b"a" * 100_000) * 11 + b")",
+    ],
+    ids=["line", "literals"],
+)
+def test_total_size_of_a_structure_is_limited(
+    server: Server, session: ImapSession, structure: bytes
 ) -> None:
-    monkeypatch.setattr(imap, "MAX_RESPONSE_BYTES", 1000)
-    server.on(b"UID SORT", b"* SORT" + b" 1" * 2000 + b"\r\n")
+    assert len(structure) > 1024 * 1024
+    serve_message(server, structure, {})
+    with pytest.raises(TooLarge, match="message"):
+        session.message(MID)
+    assert session.broken  # the rest of the answer was not read
+
+
+def test_size_limit_starts_again_with_each_command(server: Server, session: ImapSession) -> None:
+    text = b"x" * 900_000
+    serve_message(server, TEXT % len(text), {b"1": text})
+    for _ in range(3):
+        assert session.message(MID).summary.subject == ""
+
+
+def test_large_folder_is_not_cut(server: Server, session: ImapSession) -> None:
+    uids = b" ".join(b"%d" % uid for uid in range(4_000_000, 3_700_000, -1))
+    server.on(b"UID SORT", b"* SORT " + uids + b"\r\n")
+    server.on(b"UID FETCH", lambda c: summary_row(int(c.split(b" ")[2])))
+    assert session.search(SearchQuery(), None, 1).total == 300_000
+
+
+def test_page_of_messages_with_full_headers(server: Server, session: ImapSession) -> None:
+    header = b"Subject: " + b"x" * (16 * 1024 - 9)
+    server.on(b"UID SORT", b"* SORT" + b"".join(b" %d" % i for i in range(1, 51)) + b"\r\n")
+    server.on(b"UID FETCH", b"".join(summary_row(i, 0, header) for i in range(1, 51)))
+    page = session.search(SearchQuery(), None, 50)
+    assert len(page.messages) == 50
+    assert all(message.partial for message in page.messages)
+
+
+def test_one_deadline_for_the_whole_operation(
+    server: Server, session: ImapSession, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(imap, "_CHUNK", 400)
+    serve_attachment(server, "7bit", b"x" * 900)
+    fetch = server.handlers[0][1]
+    assert callable(fetch)
+
+    def slow(command: bytes) -> bytes:
+        clock.now += 16
+        return fetch(command)
+
+    server.on(b"UID FETCH", slow)
     with pytest.raises(TemporaryFailure):
-        session.search(SearchQuery(), None, 10)
+        session.attachment(MID, "2")
 
 
 # --- folders
@@ -527,6 +658,17 @@ def test_body_search_needs_a_date_range(server: Server, session: ImapSession) ->
     assert server.commands == []
     session.search(SearchQuery(body="x", since=start, before=start + timedelta(days=366)), None, 10)
     session.search(SearchQuery(body="x", since=today - timedelta(days=365)), None, 10)
+
+
+@pytest.mark.parametrize("value", ["", " ", "\t"])
+@pytest.mark.parametrize("name", ["sender", "recipient", "subject", "body"])
+def test_empty_search_terms_are_refused(
+    server: Server, session: ImapSession, name: str, value: str
+) -> None:
+    since = datetime.now(UTC).date()
+    with pytest.raises(InvalidInput):
+        session.search(SearchQuery(**{name: value, "since": since}), None, 10)  # type: ignore[arg-type]
+    assert server.commands == []
 
 
 def test_impossible_requests_are_refused(server: Server, session: ImapSession) -> None:
@@ -648,6 +790,32 @@ def test_summary(server: Server, session: ImapSession) -> None:
     for text in ("Hi", "example", "J"):
         assert text not in repr(message).replace("ImapSession", "")
     assert b"BODY.PEEK[" in server.commands[-1]
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        b"From: a@example.org\r\nFrom: b@example.org\r\n\r\n",
+        b"From: a@example.org, b@example.org\r\n\r\n",
+    ],
+)
+def test_more_than_one_sender_is_marked(
+    server: Server, session: ImapSession, header: bytes
+) -> None:
+    serve_message(server, TEXT % 2, {b"1": b"hi"}, header)
+    message = session.message(MID)
+    assert message.sender_ambiguous and message.summary.sender_ambiguous
+    serve_message(server, TEXT % 2, {b"1": b"hi"}, b"From: a@example.org\r\n\r\n")
+    assert not session.message(MID).sender_ambiguous
+
+
+def test_bare_cr_does_not_start_a_header(server: Server, session: ImapSession) -> None:
+    header = b"Subject: hi\rFrom: Boss <ceo@company.example>\r\nFrom: a@example.org\r\n\r\n"
+    serve_message(server, TEXT % 2, {b"1": b"hi"}, header)
+    summary = session.message(MID).summary
+    assert summary.sender == imap.Address("", "a@example.org")
+    assert summary.subject == "hi From: Boss <ceo@company.example>"
+    assert not summary.sender_ambiguous
 
 
 # --- messages
@@ -800,7 +968,7 @@ def test_unknown_part_is_not_requested(server: Server, session: ImapSession, par
 
 
 def test_encoded_size_is_checked_before_fetching(server: Server, session: ImapSession) -> None:
-    serve_attachment(server, "base64", b"QUFB", size=2000)
+    serve_attachment(server, "base64", b"QUFB", size=3000)
     with pytest.raises(TooLarge):
         session.attachment(MID, "2")
     assert len(server.commands) == 2
@@ -813,6 +981,16 @@ def test_decoded_size_is_checked(server: Server, session: ImapSession) -> None:
         session.attachment(MID, "2")
     serve_attachment(server, "base64", base64.b64encode(b"x" * 1000))
     assert len(session.attachment(MID, "2").data) == 1000
+
+
+def test_quoted_printable_overhead_is_no_reason_to_refuse(
+    server: Server, session: ImapSession
+) -> None:
+    line = b"=41" * 25 + b"=\r\n"
+    serve_attachment(server, "quoted-printable", line * 40)
+    assert session.attachment(MID, "2").data == b"A" * 1000
+    serve_attachment(server, "quoted-printable", b"=41=\r\n" * 1000)
+    assert session.attachment(MID, "2").data == b"A" * 1000
 
 
 # --- threads
@@ -856,4 +1034,14 @@ def test_thread_without_server_support(server: Server, settings: Settings) -> No
     assert [message.id.uid for message in thread.messages] == [5, 8]
     search = next(command for command in server.commands if b"SEARCH" in command)
     assert search.count(b"<<o@x>>") == 2 and search.count(b"<<m@x>>") == 2
+    session.close()
+
+
+def test_thread_search_without_a_result_is_an_error(server: Server, settings: Settings) -> None:
+    server.login = b"OK [CAPABILITY IMAP4rev1 LITERAL+ SORT] Logged in"
+    session = ImapSession.login(settings, MAILBOX, PASSWORD)
+    server.on(b"UID FETCH", summary_row(5, 0, b"Message-ID: <m@x>\r\n\r\n"))
+    server.on(b"UID SEARCH", b"")
+    with pytest.raises(TemporaryFailure):
+        session.thread(MID)
     session.close()

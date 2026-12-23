@@ -7,11 +7,15 @@ The standard library's address and header parsers are not used for that reason.
 
 import binascii
 import codecs
+import encodings
+import pkgutil
 import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+from encodings.aliases import aliases
+from itertools import islice
 from typing import Any
 from urllib.parse import unquote_to_bytes
 
@@ -24,6 +28,8 @@ MAX_DEPTH = 50
 MAX_HEADER_BYTES = 64 * 1024
 MAX_HTML_DEPTH = 500
 _MAX_FILENAME = 200
+_MAX_PARAMETER = 4096  # bytes, before decoding
+_MAX_ENCODED_WORDS = 200
 _MAX_URL = 4096
 
 # --- IMAP responses
@@ -90,41 +96,47 @@ def clean_text(text: str) -> str:
 
 
 def _clean_line(text: str) -> str:
-    return " ".join(_UNWANTED.sub("", re.sub(r"[\r\n\t]", " ", text)).split())
+    # Everything that some program takes for a line break becomes a space.
+    text = re.sub("[\t-\r\x1c-\x1e\x85\u2028\u2029]", " ", text)
+    return " ".join(_UNWANTED.sub("", text).split())
 
 
 # Python also has codecs that are no charsets or take quadratic time, such as punycode.
+# And it tries to import a module for every unknown name, so names are checked here first.
 _CHARSETS = re.compile(
-    r"utf-(7|8|8-sig|(16|32)(-[bl]e)?)|ascii|iso8859-\d+|cp\d+|koi8-[rtu]|mac-\w+|tis-620"
-    r"|gb2312|gbk|gb18030|hz|big5|big5hkscs|euc_\w+|shift_jis\w*|iso2022_\w+|johab"
+    r"utf_(7|8|8_sig|(16|32)(_[bl]e)?)|ascii|latin_1|iso8859_\d+|cp\d+|koi8_[rtu]|mac_\w+"
+    r"|tis_620|gb2312|gbk|gb18030|hz|big5|big5hkscs|euc_\w+|shift_jis\w*|iso2022_\w+|johab"
 )
+_CODECS = {
+    module.name: module.name
+    for module in pkgutil.iter_modules(encodings.__path__)
+    if _CHARSETS.fullmatch(module.name)
+}
+_CODECS |= {alias: name for alias, name in aliases.items() if name in _CODECS}
 
 
 def _codec(charset: str | None) -> str | None:
-    if not charset or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,39}", charset):
+    """Return Python's name for a charset, or None if it is unknown."""
+    if not charset or len(charset) > 40:
         return None
-    try:
-        name = codecs.lookup(charset).name
-    except (LookupError, ValueError):
-        return None
-    return name if _CHARSETS.fullmatch(name) else None
+    return _CODECS.get(re.sub(r"[^a-z0-9]+", "_", charset.lower()))
 
 
 def decode_text(data: bytes, charset: str | None) -> str:
     """Decode text whose charset may be missing, unknown or wrong."""
     codec = _codec(charset)
     # Often declared by mistake. UTF-8 is tried first: other text rarely looks like it.
-    western = codec in ("iso8859-1", "cp1252")
+    western = codec in ("latin_1", "iso8859_1", "cp1252")
     if western or codec == "ascii":
         codec = None
-    for name in (codec, "utf-8"):
+    for name in (codec, "utf_8"):
         if name:
             try:
                 # Not final: a character cut off at the end is dropped, not an error.
                 return codecs.getincrementaldecoder(name)().decode(data)
             except UnicodeError:
                 pass
-    if western or (codec and codec != "utf-8"):
+    if western or (codec and codec != "utf_8"):
         return data.decode(codec or "cp1252", "replace")
     text = data.decode("utf-8", "replace")
     if re.search("[^\x00-\x7f\ufffd]", text):  # UTF-8 with a few broken bytes
@@ -138,16 +150,20 @@ _NOT_BASE64 = bytes(
 
 
 def _base64(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """Decode base64, also several padded blocks in a row."""
+
+    def block(data: bytes) -> bytes:
+        if len(data) % 4 == 1:  # not even one byte; the input was cut off
+            data = data[:-1]
+        return binascii.a2b_base64(data + b"=" * (-len(data) % 4))
+
     rest = b""
     for chunk in chunks:
-        data, end, _ = (rest + chunk.translate(None, _NOT_BASE64)).partition(b"=")
-        usable = len(data) // 4 * 4
-        yield binascii.a2b_base64(data[:usable])
-        rest = data[usable:]
-        if end:
-            break
-    if len(rest) > 1:
-        yield binascii.a2b_base64(rest + b"==")
+        *ended, rest = re.split(b"=+", rest + chunk.translate(None, _NOT_BASE64))
+        usable = len(rest) // 4 * 4
+        yield b"".join(map(block, [*ended, rest[:usable]]))
+        rest = rest[usable:]
+    yield block(rest)
 
 
 def _quoted_printable(chunks: Iterable[bytes]) -> Iterator[bytes]:
@@ -179,14 +195,16 @@ def decode_transfer(chunks: Iterable[bytes], encoding: str, limit: int) -> bytes
 def parse_headers(raw: bytes) -> dict[str, list[str]]:
     """Return unfolded, undecoded header values by lower-case name."""
     fields: list[tuple[str, list[bytes]]] = []
-    for line in raw.splitlines():
+    # Not splitlines(): a bare CR would then start a header that the server did not see.
+    for line in raw.split(b"\n"):
+        line = line.removesuffix(b"\r").replace(b"\r", b" ")
         if line[:1] in (b" ", b"\t"):
             if fields:
                 fields[-1][1].append(line.strip())
             continue
         name, colon, value = line.partition(b":")
         # A line that is no header ends the one before it.
-        key = name.strip().lower().decode("ascii", "replace") if colon else ""
+        key = name.strip(b" \t").lower().decode("ascii", "replace") if colon else ""
         fields.append((key, [value.strip()]))
     headers: dict[str, list[str]] = {}
     for key, lines in fields:
@@ -210,7 +228,7 @@ def _decode_words(text: str) -> str:
             result.append(decode_text(b"".join(pending), charset))
             pending.clear()
 
-    for match in _ENCODED_WORD.finditer(text):
+    for match in islice(_ENCODED_WORD.finditer(text), _MAX_ENCODED_WORDS):
         between = text[position : match.start()]
         word_charset = match[1].partition("*")[0].lower()
         if not pending or between.strip() or word_charset != charset:
@@ -371,26 +389,31 @@ def _parameter(parameters: dict[str, bytes], name: str) -> str | None:
     """Return a parameter in any of its forms (RFC 2231, RFC 2047, plain)."""
     extended = parameters.get(name + "*")
     if extended is None:
-        pieces = []
+        joined = b""
         encoded = False
         for i in range(MAX_PARTS):
             piece = parameters.get(f"{name}*{i}*")
             if piece is not None:
                 # Only the first piece carries the charset, but plain pieces may be mixed in.
                 encoded = encoded or i == 0
-                pieces.append(piece)
-                continue
-            piece = parameters.get(f"{name}*{i}")
-            if piece is None:
+            else:
+                piece = parameters.get(f"{name}*{i}")
+                if piece is None:
+                    break
+                piece = piece[:_MAX_PARAMETER]
+                piece = piece.replace(b"%", b"%25") if encoded else piece
+            joined += piece[:_MAX_PARAMETER]
+            if len(joined) >= _MAX_PARAMETER:
                 break
-            pieces.append(piece.replace(b"%", b"%25") if encoded else piece)
-        if not pieces:
+        if not joined:
             plain = parameters.get(name)
-            return None if plain is None else _decode_words(decode_text(plain, None))
-        joined = b"".join(pieces)
+            if plain is None:
+                return None
+            return _decode_words(decode_text(plain[:_MAX_PARAMETER], None))
         if not encoded:
-            return decode_text(joined, None)
+            return decode_text(joined[:_MAX_PARAMETER], None)
         extended = joined
+    extended = extended[:_MAX_PARAMETER]
     charset, quote, rest = extended.partition(b"'")
     _, second, text = rest.partition(b"'")
     if not (quote and second):

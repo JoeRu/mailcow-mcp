@@ -24,7 +24,9 @@ def make_context(ca_file: Path | None) -> ssl.SSLContext:
 def connect(host: str, port: int, timeout: float) -> socket.socket:
     """Connect over IPv4: Dovecot trusts only our IPv4 address (spec 3.5).
 
-    The timeout covers all addresses together and stays set on the socket.
+    The timeout covers all addresses together and stays set on the socket. It does not
+    limit the name lookup, for which Python has no timeout: the resolver's own applies
+    (by default 5 s and two attempts per name server).
     """
     deadline = time.monotonic() + timeout
     try:

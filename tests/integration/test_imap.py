@@ -275,6 +275,14 @@ def test_hostile_mime(session: ImapSession, folder: str) -> None:
     assert read[3].body == "Größe"
 
 
+def test_bare_cr_does_not_forge_a_sender(session: ImapSession, folder: str) -> None:
+    raw = b"Subject: hi\rFrom: Boss <ceo@company.example>\r\nFrom: a@example.org\r\n\r\nx"
+    append(session, folder, raw)
+    found = only(session, folder)
+    assert found.sender == imap.Address("", "a@example.org")
+    assert "Boss" in found.subject
+
+
 def test_nested_message(session: ImapSession, folder: str) -> None:
     inner = EmailMessage()
     inner["Subject"] = "inner"

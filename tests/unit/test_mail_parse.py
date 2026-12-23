@@ -436,3 +436,73 @@ def test_too_deep_html_is_marked_as_partial() -> None:
     text, partial = html_to_text("start" + "<div>" * 1000 + "end")
     assert text == "start"
     assert partial
+
+
+# --- limits against hostile mail
+
+
+def test_unknown_charsets_are_never_looked_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Python tries to import a module for each unknown name.
+    def lookup(name: str) -> None:
+        raise AssertionError(name)
+
+    monkeypatch.setattr(parse.codecs, "lookup", lookup)
+    monkeypatch.setattr(parse.codecs, "getincrementaldecoder", lookup)
+    for name in ("x1", "cp99999", "iso8859-99", "mac-x", "punycode", "aliases", "utf-9"):
+        assert parse._codec(name) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        *(("UTF-8", "ö"), ("utf8", "ö"), ("ISO-8859-15", "€"), ("iso8859-15", "€")),
+        *(("windows-1251", "Ж"), ("KOI8-R", "Ж"), ("Shift_JIS", "日"), ("ISO-2022-JP", "日")),
+        *(("GB2312", "中"), ("gb18030", "中"), ("Big5", "中"), ("EUC-KR", "한")),
+        *(("ks_c_5601-1987", "한"), ("macintosh", "ö"), ("cp874", "ก"), ("latin2", "ő")),
+    ],
+)
+def test_common_charsets_are_known(name: str, text: str) -> None:
+    codec = parse._codec(name)
+    assert codec is not None
+    assert text.encode(codec).decode(codec) == text
+    assert decode_text(text.encode(codec), name) == text
+
+
+def test_hostile_charset_names_are_cheap() -> None:
+    subject = "".join(f"=?c{i:x}?q?a?=" for i in range(1300))
+    start = time.process_time()
+    for _ in range(50):
+        parse.header_text(subject)
+    name = "".join(f"=?d{i:x}?q?a?=" for i in range(150_000))
+    structure(f'("image" "png" NIL NIL NIL "base64" 4 NIL ("attachment" ("filename" "{name}")))')
+    assert time.process_time() - start < 2
+
+
+def test_encoded_words_per_header_are_capped() -> None:
+    text = parse.header_text("=?utf-8?q?a?= " * 1000)
+    assert text.startswith("a" * 200)
+    assert text.count("=?utf-8?q?a?=") == 800
+
+
+def test_long_parameters_are_cut_before_decoding() -> None:
+    parameters = {"name": b"x" * 100_000, "a*": b"utf-8''" + b"y" * 100_000}
+    parameters |= {f"b*{i}": b"z" * 1000 for i in range(400)}
+    for name in ("name", "a", "b"):
+        value = parse._parameter(parameters, name)
+        assert value is not None and len(value) <= 4096
+
+
+def test_header_lines_end_only_at_lf() -> None:
+    for char in ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+        raw = f"Subject: hi{char}From: x@example.org\r\nTo: a@example.org\n\r\n".encode()
+        headers = parse_headers(raw)
+        assert headers.keys() == {"subject", "to"}
+        assert parse.header_text(headers["subject"][0]).split() == ["hi", "From:", "x@example.org"]
+    assert parse_headers(b"From\x0b: x@example.org\r\n").keys() == {"from\x0b"}
+
+
+def test_joined_base64_blocks_are_decoded() -> None:
+    data = b"QQ==\r\nQkM=\r\nREVG\r\nRw=="
+    for size in (1, 2, 3, 5, 100):
+        chunks = [data[i : i + size] for i in range(0, len(data), size)]
+        assert decode_transfer(chunks, "base64", 100) == b"ABCDEFG"

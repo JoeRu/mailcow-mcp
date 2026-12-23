@@ -43,7 +43,9 @@ from mailcow_mcp.mail.ids import MessageId, folder_bytes, from_text, to_text
 from mailcow_mcp.mail.parse import Address, Part, Plan
 
 IMAP_PORT = 993
+# Each covers a whole operation, however many commands it takes.
 LOGIN_TIMEOUT = 10.0  # connecting, TLS and login together
+SIGN_IN_TIMEOUT = 30.0  # the same with client_ip; Dovecot delays repeated wrong passwords
 COMMAND_TIMEOUT = 30.0
 BODY_SEARCH_TIMEOUT = 60.0
 
@@ -53,7 +55,10 @@ MAX_BODY_SEARCH_DAYS = 366
 MAX_ADDRESSES = 100
 BODY_PAGE = 50_000  # characters
 MAX_BODY_BYTES = 2 * 1024 * 1024  # encoded, all text parts of a message together
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # one line or literal; imaplib's 1 MB is too little for SORT
+# Limits for everything the server sends in answer to one command.
+MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_UID_LIST_BYTES = 8 * 1024 * 1024  # SORT and THREAD: about a million messages
+MAX_FOLDER_LIST_BYTES = 4 * 1024 * 1024
 _MAX_TERM = 1000
 _CHUNK = 1024 * 1024
 _SUMMARY_HEADER_BYTES = 16 * 1024
@@ -99,6 +104,7 @@ class MessageSummary:
     """`date` is the sender's claim, `received` the server's. `size` is in bytes.
 
     `partial`: some headers or addresses were left out because there were too many.
+    `sender_ambiguous`: the message names several senders; `sender` is only the first.
     """
 
     id: MessageId
@@ -112,6 +118,7 @@ class MessageSummary:
     flagged: bool
     size: int
     partial: bool
+    sender_ambiguous: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +166,10 @@ class Message:
     attachments: tuple[AttachmentInfo, ...]
     partial: bool
 
+    @property
+    def sender_ambiguous(self) -> bool:
+        return self.summary.sender_ambiguous
+
 
 @dataclass(frozen=True, slots=True)
 class Attachment:
@@ -194,13 +205,21 @@ class _DeadlineReader(io.RawIOBase):
         return self._sock.recv_into(buffer)
 
 
-class _Connection(IMAP4_TLS):  # type: ignore[misc]
-    """Connects to one name and verifies the certificate for another."""
+class _ResponseTooLarge(Exception):
+    """Not an IMAP4.abort, which imaplib would replace with one of its own."""
 
-    def __init__(self, settings: Settings, clock: Callable[[], float]) -> None:
+
+class _Connection(IMAP4_TLS):  # type: ignore[misc]
+    """Connects to one name and verifies the certificate for another.
+
+    Limits the time for an operation and the size of the answer to each command.
+    """
+
+    def __init__(self, settings: Settings, timeout: float, clock: Callable[[], float]) -> None:
         self._server_name = settings.mail_hostname
         self._clock = clock
-        self.start(LOGIN_TIMEOUT)
+        self.start(timeout)
+        self._budget = self._next_budget = MAX_RESPONSE_BYTES
         super().__init__(settings.imap_host, IMAP_PORT, tls.make_context(settings.tls_ca_file))
 
     def start(self, timeout: float) -> None:
@@ -212,9 +231,29 @@ class _Connection(IMAP4_TLS):  # type: ignore[misc]
             raise TimeoutError
         return remaining
 
+    def allow(self, size: int) -> None:
+        """Set the size limit for the next command only."""
+        self._next_budget = size
+
+    def _new_tag(self) -> bytes:  # imaplib and IMAPClient call this once per command
+        self._budget, self._next_budget = self._next_budget, MAX_RESPONSE_BYTES
+        tag: bytes = super()._new_tag()
+        return tag
+
+    def _spend(self, size: int) -> None:
+        self._budget -= size
+        if self._budget < 0:
+            raise _ResponseTooLarge
+
+    def hang_up(self) -> None:
+        # Both hold the descriptor.
+        self.file.close()
+        self.sock.close()
+
     def _create_socket(self, timeout: float | None = None) -> socket.socket:
         sock = tls.connect(self.host, self.port, self.remaining())
         try:
+            sock.settimeout(self.remaining())
             wrapped: socket.socket = self.ssl_context.wrap_socket(
                 sock, server_hostname=self._server_name
             )
@@ -228,14 +267,12 @@ class _Connection(IMAP4_TLS):  # type: ignore[misc]
         self._reader = io.BufferedReader(_DeadlineReader(self.sock, self.remaining), 64 * 1024)
 
     def readline(self) -> bytes:
-        line = self._reader.readline(MAX_RESPONSE_BYTES + 1)
-        if len(line) > MAX_RESPONSE_BYTES:
-            raise self.abort("line too long")
+        line = self._reader.readline(self._budget + 1)
+        self._spend(len(line))
         return line
 
     def read(self, size: int) -> bytes:
-        if size > MAX_RESPONSE_BYTES:
-            raise self.abort("literal too long")
+        self._spend(size)  # before reading
         return self._reader.read(size)
 
     def send(self, data: bytes) -> None:
@@ -244,13 +281,19 @@ class _Connection(IMAP4_TLS):  # type: ignore[misc]
 
 
 class _Client(IMAPClient):  # type: ignore[misc]
-    def __init__(self, settings: Settings, clock: Callable[[], float]) -> None:
-        self._connection_args = (settings, clock)
+    def __init__(self, settings: Settings, timeout: float, clock: Callable[[], float]) -> None:
+        self._connection_args = (settings, timeout, clock)
         super().__init__(settings.imap_host, IMAP_PORT)
         self._imap.debug = 0  # IMAPClient sets 5, which formats all traffic for its log
 
     def _create_IMAP4(self) -> _Connection:
         return _Connection(*self._connection_args)
+
+    def _raw_command_untagged(self, *args: Any, **kwargs: Any) -> Any:
+        data = super()._raw_command_untagged(*args, **kwargs)
+        if data is None or data == [None]:  # OK, but without a result
+            raise self.AbortError("no result")
+        return data
 
 
 # --- Errors
@@ -259,6 +302,7 @@ _TIMEOUT_TEXT = (
     "The mail server took too long to answer. Try again, or ask for less, "
     "for example with a shorter date range."
 )
+_TOO_LARGE_TEXT = "The message or the list of results is too large to be processed."
 _CERTIFICATE_TEXT = (
     "The mail server's certificate could not be verified. The administrator needs to fix this."
 )
@@ -280,6 +324,8 @@ def _translate(error: Exception) -> tuple[MailError, bool]:
         return TemporaryFailure(_TIMEOUT_TEXT), True
     if isinstance(error, ssl.SSLCertVerificationError):
         return TemporaryFailure(_CERTIFICATE_TEXT), True
+    if isinstance(error, _ResponseTooLarge):
+        return TooLarge(_TOO_LARGE_TEXT), True
     if type(error) is IMAPClientError:
         # A clean NO, as worded by IMAPClient._check_resp.
         refused = re.match(r"(\w+) failed: (?:\[([A-Z-]+))?", str(error))
@@ -295,13 +341,17 @@ def _translate(error: Exception) -> tuple[MailError, bool]:
 def _guarded[**P, T](
     method: Callable[Concatenate["ImapSession", P], T],
 ) -> Callable[Concatenate["ImapSession", P], T]:
-    """Let only MailError out of a method, without the original as its context."""
+    """Give a method one deadline, and let only MailError out of it.
+
+    The original error is not kept as the context: it may contain mail or credentials.
+    """
 
     @functools.wraps(method)
     def wrapper(self: "ImapSession", /, *args: P.args, **kwargs: P.kwargs) -> T:
         if self.broken:
             raise TemporaryFailure
         try:
+            self._imap.start(COMMAND_TIMEOUT)
             return method(self, *args, **kwargs)
         except MailError:
             raise
@@ -365,7 +415,8 @@ def _connect(
     client_ip: str | None,
     clock: Callable[[], float],
 ) -> _Client:
-    client = _Client(settings, clock)
+    timeout = LOGIN_TIMEOUT if client_ip is None else SIGN_IN_TIMEOUT
+    client = _Client(settings, timeout, clock)
     try:
         if client_ip is not None:
             client.id_({"x-originating-ip": client_ip, "x-originating-port": "0"})
@@ -375,7 +426,7 @@ def _connect(
         client._cached_capabilities = None  # they differ after login
         client.capabilities()
     except BaseException:
-        client._imap.sock.close()
+        client._imap.hang_up()
         raise
     return client
 
@@ -394,7 +445,7 @@ def _criteria(query: SearchQuery) -> list[Any]:
     since, before = query.since, query.before
     if since and before and since >= before:
         raise InvalidInput("The start date must be before the end date.")
-    if query.body:
+    if query.body is not None:
         end = before or datetime.now(UTC).date() + timedelta(days=1)
         if since is None or end - since > timedelta(days=MAX_BODY_SEARCH_DAYS):
             raise InvalidInput(
@@ -403,6 +454,8 @@ def _criteria(query: SearchQuery) -> list[Any]:
             )
 
     def term(value: str) -> Any:
+        if not value.strip():  # would match every message
+            raise InvalidInput("A search term is empty. Leave it out instead.")
         if len(value) > _MAX_TERM or re.search(r"[\r\n\0\ud800-\udfff]", value):
             raise InvalidInput("A search term is too long or contains control characters.")
         return literal(value.encode())
@@ -417,14 +470,14 @@ def _criteria(query: SearchQuery) -> list[Any]:
         criteria.append("UNSEEN" if query.unread else "SEEN")
     if query.flagged is not None:
         criteria.append("FLAGGED" if query.flagged else "UNFLAGGED")
-    if query.sender:
+    if query.sender is not None:
         criteria += ["FROM", term(query.sender)]
-    if query.recipient:
+    if query.recipient is not None:
         who = term(query.recipient)
         criteria += ["OR", "TO", who, "OR", "CC", who, "BCC", who]
-    if query.subject:
+    if query.subject is not None:
         criteria += ["SUBJECT", term(query.subject)]
-    if query.body:
+    if query.body is not None:
         criteria += ["BODY", term(query.body)]
     return criteria or ["ALL"]
 
@@ -470,7 +523,7 @@ class ImapSession:
             raise
         except Exception as error:
             failure = CredentialsRejected() if _is_rejection(error) else _translate(error)[0]
-            if type(failure) is MailError:
+            if not isinstance(failure, CredentialsRejected | TemporaryFailure):
                 failure = TemporaryFailure()
         raise failure
 
@@ -500,24 +553,24 @@ class ImapSession:
             with suppress(OSError):
                 self._imap.start(1)
                 self._imap.send(b"x LOGOUT\r\n")
-        self._imap.file.close()
-        self._imap.sock.close()
+        self._imap.hang_up()
 
     # Commands
 
     def _examine(self, folder: str) -> int:
         """Open a folder read-only and return its UIDVALIDITY."""
         folder_bytes(folder)
-        self._imap.start(COMMAND_TIMEOUT)
         return int(self._client.select_folder(folder, readonly=True)[b"UIDVALIDITY"])
 
     def _open(self, mid: MessageId) -> None:
         if self._examine(mid.folder) != mid.uidvalidity:
             raise StaleId
 
-    def _fetch(self, uids: Sequence[int], items: str) -> dict[int, _Row]:
+    def _fetch(
+        self, uids: Sequence[int], items: str, limit: int = MAX_RESPONSE_BYTES
+    ) -> dict[int, _Row]:
         """Fetch items. Messages that no longer exist are missing from the result."""
-        self._imap.start(COMMAND_TIMEOUT)
+        self._imap.allow(limit)
         self._imap.untagged_responses.pop("FETCH", None)
         typ, data = self._imap._simple_command(
             "UID", "FETCH", ",".join(map(str, uids)), f"(UID {items})"
@@ -535,14 +588,14 @@ class ImapSession:
                 rows.setdefault(row[b"UID"], {}).update(row)
         return rows
 
-    def _fetch_one(self, uid: int, items: str) -> _Row:
-        row = self._fetch([uid], items).get(uid)
+    def _fetch_one(self, uid: int, items: str, limit: int = MAX_RESPONSE_BYTES) -> _Row:
+        row = self._fetch([uid], items, limit).get(uid)
         if row is None:
             raise NotFound
         return row
 
     def _section(self, uid: int, part: Part, start: int, count: int) -> bytes:
-        row = self._fetch_one(uid, f"BODY.PEEK[{part.number}]<{start}.{count}>")
+        row = self._fetch_one(uid, f"BODY.PEEK[{part.number}]<{start}.{count}>", count + 64 * 1024)
         data = row[_SECTION]
         if data is None:
             return b""
@@ -553,7 +606,7 @@ class ImapSession:
 
     @_guarded
     def folders(self) -> list[Folder]:
-        self._imap.start(COMMAND_TIMEOUT)
+        self._imap.allow(MAX_FOLDER_LIST_BYTES)
         untagged = self._imap.untagged_responses
         for name in ("LIST", "STATUS"):
             untagged.pop(name, None)
@@ -599,7 +652,7 @@ class ImapSession:
     def _summary(self, mid: MessageId, row: _Row, limit: int) -> MessageSummary:
         raw = row[_SECTION] or b""
         headers = parse.parse_headers(raw)
-        senders, _ = parse.parse_addresses(headers.get("from", []), 1)
+        senders, more_senders = parse.parse_addresses(headers.get("from", []), 1)
         to, more_to = parse.parse_addresses(headers.get("to", []), MAX_ADDRESSES)
         cc, more_cc = parse.parse_addresses(headers.get("cc", []), MAX_ADDRESSES)
         flags = {flag.lower() for flag in row[b"FLAGS"] if isinstance(flag, bytes)}
@@ -615,12 +668,18 @@ class ImapSession:
             flagged=b"\\flagged" in flags,
             size=row[b"RFC822.SIZE"],
             partial=more_to or more_cc or len(raw) >= limit,
+            sender_ambiguous=more_senders or len(headers.get("from", [])) > 1,
         )
 
     def _summaries(
         self, folder: str, uidvalidity: int, uids: Sequence[int]
     ) -> list[MessageSummary]:
-        rows = self._fetch(uids, _summary_items(_SUMMARY_FIELDS, _SUMMARY_HEADER_BYTES))
+        # Headers are cut by the server, so one message cannot use up the limit for all.
+        rows = self._fetch(
+            uids,
+            _summary_items(_SUMMARY_FIELDS, _SUMMARY_HEADER_BYTES),
+            len(uids) * _SUMMARY_HEADER_BYTES + MAX_RESPONSE_BYTES,
+        )
         return [
             self._summary(MessageId(folder, uidvalidity, uid), rows[uid], _SUMMARY_HEADER_BYTES)
             for uid in uids
@@ -670,10 +729,12 @@ class ImapSession:
             if position[3] != digest:
                 raise InvalidInput("The cursor belongs to a different search.")
 
+        if query.body is not None:
+            self._imap.start(BODY_SEARCH_TIMEOUT)
         uidvalidity = self._examine(query.folder)
         if position and position[0] != uidvalidity:
             raise StaleId
-        self._imap.start(BODY_SEARCH_TIMEOUT if query.body else COMMAND_TIMEOUT)
+        self._imap.allow(MAX_UID_LIST_BYTES)
         uids = self._client.sort("REVERSE ARRIVAL", criteria, "UTF-8")
         total = len(uids)
         start = self._position_after(uids, position[1], position[2]) if position else 0
@@ -770,8 +831,9 @@ class ImapSession:
         if found is None:
             raise NotFound
         limit = self._attachment_max_bytes
-        # The most that encoding and line breaks can add to content of the allowed size.
-        factor = {"base64": 1.5, "quoted-printable": 3}.get(found.encoding, 1)
+        # What encoding adds even with the shortest lines ("QUFB" or "=41=" on each). The
+        # decoded size is checked while reading.
+        factor = {"base64": 2, "quoted-printable": 6}.get(found.encoding, 1)
         if found.size > limit * factor + 100:
             raise TooLarge
         chunks = (
@@ -784,7 +846,7 @@ class ImapSession:
     # Threads
 
     def _thread_uids(self, mid: MessageId, row: _Row) -> list[int]:
-        self._imap.start(COMMAND_TIMEOUT)
+        self._imap.allow(MAX_UID_LIST_BYTES)
         if self._client.has_capability("THREAD=REFERENCES"):
             typ, data = self._imap.uid("THREAD", "REFERENCES", "UTF-8", "ALL")
             self._client._checkok("THREAD", typ, data)
