@@ -1,0 +1,253 @@
+# mailcow-mcp: design
+
+- **Date:** 2026-12-23
+- **Status:** design approved in conversation; this document awaits review
+- **Licence:** MIT
+
+## 1. Purpose
+
+A community add-on for [mailcow: dockerized](https://github.com/mailcow/mailcow-dockerized) that lets mailbox owners connect their own AI client to their mailbox over the Model Context Protocol (MCP). It attaches the way [Mailcow-Crowdsec](https://github.com/JoeRu/Mailcow-Crowdsec) does: extra files only, no changes to files mailcow tracks.
+
+**Success criteria**
+
+1. An admin installs it by copying files and running `docker compose up -d`. No DNS record, certificate, mailcow API key or OAuth client is needed.
+2. A user adds `https://<MAILCOW_HOSTNAME>/mcp` to an MCP client, signs in with mailbox address and app password, and can read and organise mail.
+3. Sending is impossible unless the user ticked it.
+4. Deleting the app password in mailcow ends access.
+5. Stopping or removing the add-on does not affect mailcow.
+
+**Not in v1:** mailcow login, calendar, contacts, scheduled sending, Sieve rules, several mailboxes per connection, admin functions, permanent delete, attaching new files to outgoing mail.
+
+## 2. Facts the design rests on
+
+Read from mailcow source (December 2026) and the MCP specification 2026-07-28. Items marked **(verify)** must be confirmed on a running mailcow before release.
+
+| Fact | Consequence |
+|---|---|
+| mailcow's OAuth server has only a `profile` scope; Dovecot offers only PLAIN and LOGIN | An app password is required for mail access |
+| App passwords have separate IMAP, SMTP, DAV, EAS, POP3 and Sieve switches | We can require narrow app passwords |
+| Main passwords work over IMAP for accounts without 2FA and are denied for accounts with 2FA | We need our own check to enforce app passwords |
+| A correct app password lacking a protocol is "denied", not "failed" | The ManageSieve check (4.3) does not count as an attack **(verify)** |
+| Dovecot caches successful logins for 300 s | Revocation can take about 5 minutes |
+| mailcow's netfilter never bans private addresses | It cannot protect our sign-in page |
+| Postfix trusts its Docker subnet (`mynetworks_style = subnet`) | Unauthenticated submission would bypass sender checks, so it must be impossible in our code |
+| nginx includes `conf.d/site.*.custom` in its HTTPS sites; the pattern is git-ignored | Supported hook for our routes **(verify)** |
+| `.env` is a symlink to `mailcow.conf` | `MAILCOW_HOSTNAME` is available to the compose override |
+| Copying mail into or out of Junk trains Rspamd | `move_messages` must say so in its description |
+| MCP 2026-07-28 is stateless, prefers Client ID Metadata Documents (CIMD) and deprecates Dynamic Client Registration (DCR) | CIMD first, DCR as fallback, no server sessions |
+| Python MCP SDK 2.x still ships OAuth server handlers; TypeScript v2 has frozen its own | Python |
+| The Python SDK (checked: 2.4.1) has no CIMD support and serves authorization-server metadata only at the domain root | We implement CIMD and the `/mcp` metadata routes |
+
+## 3. Deployment
+
+### 3.1 Shipped files
+
+| Path in the mailcow root | Purpose |
+|---|---|
+| `docker-compose.override.yml` | Service definition, to copy or merge |
+| `data/conf/nginx/site.mailcow-mcp.custom` | nginx routes |
+| `post_update_hook.sh` | Optional: pulls and restarts the service after `update.sh`; to copy or merge |
+| `crowdsec/...` | Optional parser, scenario and acquisition snippet |
+
+### 3.2 Container
+
+- Image `ghcr.io/joeru/mailcow-mcp`, for amd64 and arm64, tagged by version and `latest`.
+- Joins `mailcow-network` with alias `mailcow-mcp`; no static IP and no published ports.
+- Runs as non-root with a read-only root filesystem, `cap_drop: ALL`, `no-new-privileges` and a tmpfs `/tmp`.
+- Two volumes: `mailcow-mcp-data` (SQLite) and `mailcow-mcp-secret` (server secret, generated on first start with mode 0600). They are separate so a database backup does not contain the secret.
+- Gets no Docker socket, mailcow database, Redis or API credentials.
+- `GET /healthz` serves the container health check and is not routed by nginx.
+
+### 3.3 Routes
+
+nginx forwards only these paths, without rewriting them:
+
+- `/mcp`
+- `/mcp/authorize`, `/mcp/signin`, `/mcp/token`, `/mcp/register`, `/mcp/revoke`
+- `/.well-known/oauth-protected-resource/mcp`
+- `/.well-known/oauth-authorization-server/mcp`
+
+The upstream is a variable resolved through Docker DNS (`127.0.0.11`), so nginx starts and reloads when the container is absent **(verify)**. In that case these paths return 503.
+
+nginx overwrites `X-Real-IP` with its own `$remote_addr`. The application uses only that header for the client address. The application rejects any `Host` other than the public one, because the nginx hook also applies to other site names.
+
+### 3.4 Configuration
+
+Environment variables with working defaults:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_PUBLIC_URL` | `https://${MAILCOW_HOSTNAME}/mcp` | Public URL, OAuth issuer and resource. The path must be `/mcp`; set this for a non-standard HTTPS port |
+| `MCP_MAX_PERMISSION` | `send` | Highest permission users can grant: `read`, `organise` or `send` |
+| `MCP_REQUIRE_APP_PASSWORD` | `true` | Refuse passwords that also open ManageSieve |
+| `MCP_ALLOW_DCR` | `true` | Offer the DCR fallback |
+| `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox |
+| `MCP_REFRESH_TOKEN_DAYS` | `90` | Sign-in expires after this many days without use |
+| `MCP_TLS_CA_FILE` | unset | Extra CA for installations with a private certificate |
+
+Invalid configuration stops startup with a clear message. TLS verification cannot be disabled.
+
+## 4. Sign-in and authorization
+
+The service is both OAuth authorization server and resource server, which the MCP specification permits. Issuer and resource are both `MCP_PUBLIC_URL`.
+
+### 4.1 Permissions
+
+Each level includes the previous one.
+
+| OAuth scope | Checkbox | Default |
+|---|---|---|
+| `mail:read` | Read | Always on |
+| `mail:organise` | Organise | Ticked |
+| `mail:send` | Send | Not ticked |
+
+The sign-in page, not the scopes a client requests, determines the grant. The token response states the scopes granted. Levels above `MCP_MAX_PERMISSION` are not shown. The maximum is also applied on every request, so lowering it affects existing connections. Ticking Send also ticks Organise.
+
+`offline_access` is accepted and listed only in the authorization server metadata, because some clients need it to request refresh tokens.
+
+### 4.2 Flow
+
+1. A request to `/mcp` without a valid token gets 401 with `WWW-Authenticate` pointing to the protected resource metadata.
+2. The client discovers the authorization server and opens `/mcp/authorize` with PKCE S256 and `resource`.
+3. We validate the client, exact redirect URI, PKCE and resource, then show the sign-in page. It displays the client's name, its client ID host and its redirect host.
+4. The user enters mailbox address and app password and chooses permissions.
+5. We verify the credentials (4.3), create the connection and redirect with a single-use code valid for 60 seconds, including `iss` (RFC 9207).
+6. The client exchanges the code for tokens.
+
+The page has CSRF protection, a strict Content Security Policy, `frame-ancestors 'none'` and `Referrer-Policy: no-referrer`. It loads no external resources and links to mailcow's app password page, with a note to enable only IMAP and SMTP.
+
+### 4.3 Credential checks
+
+Run in this order; the first failure ends the attempt.
+
+1. **IMAP login** must succeed.
+2. **SMTP AUTH** must succeed, only if Send is ticked.
+3. **ManageSieve login** must be refused, if `MCP_REQUIRE_APP_PASSWORD` is on. If it succeeds, the password is a main password or an overly broad app password. The page explains how to create a suitable one.
+
+If a service is unreachable, sign-in reports a temporary error and stores nothing.
+
+**Known gap:** a main password goes undetected if the mailbox has ManageSieve access disabled.
+
+This step sits behind a `SignInMethod` interface that returns a verified mailbox address and password. A later mailcow login implements the same interface.
+
+### 4.4 Client registration
+
+- **CIMD:** HTTPS on port 443 only; no redirects, credentials in URLs or IP literals. The host must resolve only to public addresses, and the connection goes to the address that was checked. 5-second total timeout and 10 KB limit. The document's `client_id` must equal its URL. Cached for at most 24 hours.
+- **DCR (deprecated fallback):** rate-limited per IP, with size limits. Unused registrations are deleted after 24 hours and the total is capped.
+- **Redirect URIs:** HTTPS, or HTTP on loopback, where the port may vary. Other schemes are refused.
+
+### 4.5 Tokens and stored credentials
+
+- Tokens are random opaque strings; only their SHA-256 hashes are stored.
+- Access tokens last one hour. Refresh tokens rotate on use. Reusing an old one ends the connection, except within 30 seconds of rotation, when it is only refused.
+- Every token is bound to the resource `MCP_PUBLIC_URL`, and this is checked on each request.
+- Each connection has a random 256-bit key. The app password is encrypted with it using AES-256-GCM, bound to the connection ID and mailbox address.
+- The connection key is stored only in wrapped form, once per live code or token. The wrapping key is derived with HKDF-SHA256 from that code or token plus the server secret.
+
+The database alone, or the database plus the server secret, cannot reveal an app password. A live token is also needed. An attacker controlling the running container can capture passwords in use; this is a documented limit.
+
+### 4.6 Ending access
+
+- If IMAP or SMTP rejects the stored password, the connection and its tokens are deleted. The current tool call returns "sign in again" and the next request gets 401.
+- Timeouts and temporary server errors never delete a connection.
+- Clients can revoke tokens at `/mcp/revoke`.
+- Replacing the server secret ends all connections.
+
+## 5. Mail tools
+
+### 5.1 Tool list
+
+| Permission | Tool | Behaviour |
+|---|---|---|
+| Read | `list_folders` | Folders with role, total and unread counts |
+| Read | `search_messages` | Filter by folder, sender, recipient, subject, text, dates, unread, flagged; paginated, newest first |
+| Read | `read_message` | Headers, text body and attachment list; does not mark as read |
+| Read | `read_thread` | Messages of one conversation |
+| Read | `get_attachment` | Text as text, images as images, anything else as binary; 5 MB limit |
+| Organise | `set_flags` | Read/unread, flagged/unflagged |
+| Organise | `move_messages` | Move between folders, including Archive; Junk trains the spam filter |
+| Organise | `trash_messages` | Move to Trash; refuses messages already there |
+| Organise | `save_draft` | New draft or reply draft; does not send |
+| Send | `send_message` | New, reply or forward; forwards can include the original attachments |
+
+### 5.2 Rules
+
+- Tools the user has not permitted are absent from the tool list. The server also checks permission on each call and returns an error explaining how to reconnect with more access.
+- Tools carry MCP read-only and destructive annotations.
+- Message IDs are opaque and encode folder, UIDVALIDITY and UID. Stale IDs produce a clear error, never an action on a different message.
+- Organise tools accept at most 50 messages per call and report results per message.
+- Folder roles come from IMAP special-use flags, with mailcow's default names as fallback.
+- HTML is converted to text. Remote content is never fetched. Bodies are truncated at 50,000 characters, with a marker and a way to read on.
+- Sender-controlled content is returned in clearly delimited fields labelled as untrusted. This reduces prompt injection risk but cannot remove it.
+
+### 5.3 Sending
+
+- Submission goes to Postfix port 465 and always authenticates. The SMTP module has no unauthenticated code path.
+- `From` defaults to the mailbox address. Aliases are allowed; Postfix enforces mailcow's sender rules.
+- At most 20 recipients per message. Header values containing line breaks are rejected.
+- A copy is saved to Sent. If that fails, the tool reports the message as sent with a warning.
+- Sends are never retried automatically. If the connection fails after the message data was sent, the tool says delivery is uncertain.
+
+### 5.4 Connections to mailcow
+
+| Service | Address | Encryption |
+|---|---|---|
+| IMAP | `dovecot:993` | TLS |
+| SMTP | `postfix:465` | TLS |
+| ManageSieve | `dovecot:4190` | STARTTLS, required before login |
+
+Certificates are verified against `MAILCOW_HOSTNAME`. IMAP connections are reused per connection for up to 60 seconds idle, with at most 3 per connection. Operations time out after 30 seconds.
+
+## 6. Abuse protection and logging
+
+| Limit | Value |
+|---|---|
+| Failed sign-ins per IP (IPv6: per /64) | 5 in 15 minutes |
+| Failed sign-ins per mailbox | 10 per hour |
+| Sends per mailbox | `MCP_SEND_LIMIT_PER_HOUR` |
+
+The mailbox limit blocks new sign-ins only, so an attacker cannot interrupt existing connections. Limits are stored in SQLite and survive restarts.
+
+Logs are JSON lines on stdout. Tool calls record time, connection ID, mailbox, tool, result count and outcome. Passwords, tokens, subjects, recipients, search terms and message content are never logged.
+
+Failed sign-ins use a stable format, treated as a public interface:
+
+```json
+{"event":"signin_failed","ip":"203.0.113.7","mailbox":"user@example.org","reason":"bad_credentials"}
+```
+
+The CrowdSec parser reads this event, and the scenario counts only `bad_credentials`. Outages, main-password refusals and app passwords without SMTP access are logged with other reasons.
+
+## 7. Code structure
+
+Python 3.13, official `mcp` SDK 2.x, Starlette, uvicorn, `cryptography`. IMAP and SMTP libraries are selected in the implementation plan and must be licence-compatible with MIT.
+
+| Module | Responsibility | Depends on |
+|---|---|---|
+| `config` | Parse and validate settings | none |
+| `store` | SQLite schema and queries | none |
+| `vault` | Encrypt and wrap credentials | none |
+| `oauth` | Metadata, CIMD, DCR, codes, tokens | `store`, `vault` |
+| `signin` | Page, `SignInMethod`, app password checks | `mail`, `limits` |
+| `limits` | Rate limits | `store` |
+| `mail` | IMAP, SMTP and ManageSieve clients, parsing, composing | none |
+| `tools` | MCP tools and permission checks | `mail`, `limits` |
+| `app` | Wiring, HTTP server, logging | all |
+
+`mail` knows nothing about MCP or OAuth. Calendar and contacts will be added as a `dav` module using SOGo's `/SOGo/dav/`, with their own scopes; users will then need an app password with DAV enabled.
+
+No code is copied from the GPL, AGPL or LGPL projects studied (`mrworf/imap-smtp-mcp`, `wadejbeckett/mcp-server-imap-smtp`, `codefuturist/email-mcp`).
+
+## 8. Testing
+
+- **Unit:** vault, token rotation and reuse, CIMD address checks, permission checks, limits, message parsing, header injection.
+- **Integration in CI:** Dovecot and Postfix containers configured with mailcow-like users: a narrow app password, a main password and an IMAP-only app password. Covers every tool, credential check and failure path.
+- **Protocol in CI:** full OAuth flow and tool calls with an MCP client on the 2026-07-28 revision and on 2025-11-25.
+- **Deployment in CI:** compose merge check, and nginx start with the add-on container absent.
+- **Manual before release, on a real mailcow:** all **(verify)** items, revocation timing, CrowdSec ban on a test IP, and connection from Claude and one other client.
+
+CI builds the image, scans it for vulnerabilities and publishes on version tags.
+
+## 9. Documentation
+
+The README follows the Mailcow-Crowdsec structure: what it does, architecture, prerequisites, installation, verification, creating an app password, connecting a client, configuration, updating, uninstalling and security limits. It states plainly that mail content the AI reads is sent to the user's AI provider.
