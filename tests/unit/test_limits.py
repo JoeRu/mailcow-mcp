@@ -45,8 +45,8 @@ def store(path: Path, clock: Clock) -> Iterator[Store]:
 
 
 @pytest.fixture
-def limits(store: Store, clock: Clock) -> Limits:
-    return Limits(store, settings(), clock)
+def limits(store: Store) -> Limits:
+    return Limits(store, settings())
 
 
 def retry_after(limits: Limits, mailbox: str = BOX) -> int:
@@ -88,11 +88,11 @@ def test_a_lower_limit_counts_earlier_sends(store: Store, limits: Limits, clock:
     for number in range(20):
         clock.now = NOW + number
         limits.take_send(BOX)
-    assert retry_after(Limits(store, settings(5), clock)) == 3596
+    assert retry_after(Limits(store, settings(5))) == 3596
 
 
 def test_limit_zero_never_blocks(store: Store, clock: Clock) -> None:
-    limits = Limits(store, settings(0), clock)
+    limits = Limits(store, settings(0))
     for _ in range(100):
         limits.take_send(BOX)
 
@@ -101,10 +101,10 @@ def test_limit_survives_reopening(path: Path, clock: Clock) -> None:
     for _ in range(2):
         store = Store(path, clock)
         for _ in range(10):
-            Limits(store, settings(), clock).take_send(BOX)
+            Limits(store, settings()).take_send(BOX)
         store.close()
     store = Store(path, clock)
-    assert retry_after(Limits(store, settings(), clock)) == 3600
+    assert retry_after(Limits(store, settings())) == 3600
     store.close()
 
 
@@ -118,11 +118,23 @@ def test_purge_removes_only_old_sends(limits: Limits, store: Store, clock: Clock
 
 
 def test_message_does_not_name_the_mailbox(store: Store, clock: Clock) -> None:
-    limits = Limits(store, settings(1), clock)
+    limits = Limits(store, settings(1))
     limits.take_send(BOX)
     with pytest.raises(Limited) as error:
         limits.take_send(BOX)
     assert BOX not in str(error.value)
+
+
+def test_the_clock_is_read_inside_the_transaction(limits: Limits, store: Store) -> None:
+    seen: list[bool] = []
+
+    def clock() -> float:
+        seen.append(store._db.in_transaction)
+        return NOW
+
+    store._clock = clock
+    limits.take_send(BOX)
+    assert seen == [True]
 
 
 @pytest.mark.parametrize("count", [1, 2], ids=["one store", "two stores"])
@@ -131,7 +143,7 @@ def test_parallel_sends_never_exceed_the_limit(path: Path, clock: Clock, count: 
     barrier = Barrier(50)
 
     def send(number: int) -> bool:
-        limits = Limits(stores[number % count], settings(), clock)
+        limits = Limits(stores[number % count], settings())
         barrier.wait()
         try:
             limits.take_send(BOX)

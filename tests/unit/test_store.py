@@ -1,11 +1,14 @@
 import json
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from random import Random
 from threading import Barrier
 
 import pytest
@@ -110,6 +113,14 @@ def test_connection_settings(store: Store) -> None:
     assert pragma("user_version") == 1
 
 
+def test_a_database_without_wal_stops_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(StoreError, match="WAL"):
+        Store(Path(":memory:"))  # SQLite keeps journal mode "memory" here
+
+
 def test_newer_schema_stops_startup(path: Path, store: Store) -> None:
     store.close()
     db = sqlite3.connect(path)
@@ -154,11 +165,13 @@ def test_clients(store: Store, clock: Clock) -> None:
 def test_only_a_used_dcr_client_stops_expiring(store: Store, clock: Clock) -> None:
     for name, source in [("used", "dcr"), ("unused", "dcr"), ("document", "cimd")]:
         store.put_client(name, source, name, NOW + 10)  # type: ignore[arg-type]
-    store.mark_client_used("used")
-    store.mark_client_used("document")
-    store.mark_client_used("unknown")
+    assert store.mark_client_used("used") is True
+    assert store.mark_client_used("document") is True
+    assert store.mark_client_used("unknown") is False
     clock.now = NOW + 10
-    store.mark_client_used("unused")  # too late
+    assert store.mark_client_used("used") is True
+    assert store.mark_client_used("unused") is False
+    assert store.mark_client_used("document") is False
     store.purge(RETENTION)
     clients = [store.get_client(name) for name in ("used", "unused", "document")]
     assert clients == ["used", None, None]
@@ -390,6 +403,17 @@ def test_purge_keeps_an_old_client_with_a_connection(store: Store, clock: Clock)
     assert store.get_client("client") is None
 
 
+def test_purge_keeps_an_expired_client_with_a_connection(store: Store, clock: Clock) -> None:
+    store.put_client("client", "dcr", "data", NOW + 10)  # never marked as used
+    store.create_connection(connection(), token_hash("one"), secret("refresh"))
+    clock.now = NOW + 10
+    store.purge(RETENTION)
+    assert store._db.execute("SELECT id FROM clients").fetchall() == [("client",)]
+    store.delete_connection("c1")
+    store.purge(RETENTION)
+    assert store._db.execute("SELECT id FROM clients").fetchall() == []
+
+
 def test_each_use_of_a_client_restarts_its_retention(store: Store, clock: Clock) -> None:
     used_client(store)
     clock.now = NOW + 500
@@ -417,11 +441,12 @@ def test_files_contain_no_password_or_token(path: Path, store: Store) -> None:
     store.create_connection(
         replace(connection(), sealed_password=sealed), *row("code-in-clear", "code")
     )
+    assert (path.parent / f"{path.name}-wal").stat().st_size > 0
+    assert sealed in raw(path) and b"in-clear" not in raw(path)
     new = [row("access-in-clear", "access"), row("refresh-in-clear", "refresh")]
     assert store.exchange(token_hash("code-in-clear"), "code", new)
 
     files = raw(path)
-    assert (path.parent / f"{path.name}-wal").stat().st_size > 0
     assert sealed in files and token_hash("access-in-clear").encode() in files
     assert b"in-clear" not in files
     assert key not in files and server_secret not in files
@@ -436,13 +461,181 @@ def test_files_contain_no_password_or_token(path: Path, store: Store) -> None:
     assert unseal(opened, stored.sealed_password, context) == password.encode()
 
 
-def test_used_and_deleted_keys_leave_the_files(path: Path, store: Store) -> None:
-    old = replace(secret("refresh"), wrapped_key=b"wrapped-for-used-token")
-    store.create_connection(connection(), token_hash("one"), old)
-    assert store.exchange(token_hash("one"), "refresh", [(token_hash("two"), secret("refresh"))])
-    store.purge(RETENTION)
-    assert old.wrapped_key not in raw(path)
+def test_ended_keys_leave_the_files_at_once(path: Path, store: Store) -> None:
+    def row(kind: Kind, key: bytes) -> SecretRow:
+        return replace(secret(kind), wrapped_key=key)
+
+    keys = [b"wrapped-key-number-%d" % number for number in range(3)]
+    store.create_connection(connection(), token_hash("0"), row("code", keys[0]))
+    new = [(token_hash("1"), row("access", keys[1])), (token_hash("2"), row("refresh", keys[2]))]
+    assert store.exchange(token_hash("0"), "code", new)
+    assert [key in raw(path) for key in keys] == [False, True, True]
+    assert store.delete_secret(token_hash("1"))
+    assert [key in raw(path) for key in keys] == [False, False, True]
     assert connection().sealed_password in raw(path)
-    store.delete_connection("c1")
+    assert store.delete_connection("c1")
+    assert [key in raw(path) for key in keys] == [False] * 3
     assert connection().sealed_password not in raw(path)
-    assert secret("refresh").wrapped_key not in raw(path)
+
+
+@contextmanager
+def reader(path: Path) -> Iterator[None]:
+    """Another connection with an open read transaction, which blocks checkpoints."""
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute("BEGIN")
+    db.execute("SELECT count(*) FROM connections").fetchone()
+    try:
+        yield
+    finally:
+        db.close()
+
+
+def end_by_exchange(store: Store) -> bool:
+    return store.exchange(token_hash("one"), "refresh", [])
+
+
+def end_by_revocation(store: Store) -> bool:
+    return store.delete_secret(token_hash("one"))
+
+
+def end_by_deletion(store: Store) -> bool:
+    return store.delete_connection("c1")
+
+
+@pytest.mark.parametrize("end", [end_by_exchange, end_by_revocation, end_by_deletion])
+def test_blocked_cleanup_is_quick_and_retried_on_the_next_write(
+    path: Path, store: Store, end: Callable[[Store], bool]
+) -> None:
+    store.create_connection(connection(), token_hash("one"), secret("refresh"))
+    key = secret("refresh").wrapped_key
+    with reader(path):
+        start = time.monotonic()
+        assert end(store) is True
+        assert time.monotonic() - start < 2
+        assert key in raw(path)  # the reader still needs the old page
+        row = store.get_secret(token_hash("one"), "refresh")
+        assert row is None or row.wrapped_key == b""
+    store.put_pending("p", "any write", NOW + 10)
+    assert key not in raw(path)
+    assert store._db.execute("PRAGMA busy_timeout").fetchone()[0] >= 5000
+
+
+def test_purge_reports_blocked_cleanup(path: Path, store: Store) -> None:
+    store.create_connection(connection(), token_hash("one"), secret("refresh"))
+    with reader(path):
+        store.delete_connection("c1")
+        assert store.purge(RETENTION) is False
+        assert connection().sealed_password in raw(path)
+    assert store.purge(RETENTION) is True
+    assert connection().sealed_password not in raw(path)
+    assert store.purge(RETENTION) is True
+
+
+def test_purge_reports_and_repeats_a_failed_rebuild(store: Store) -> None:
+    def deny_vacuum(action: int, *_: object) -> int:
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_ATTACH else sqlite3.SQLITE_OK
+
+    store.create_connection(connection(), token_hash("one"), secret("refresh"))
+    store._db.set_authorizer(deny_vacuum)
+    assert store.purge(RETENTION) is False
+    assert store.purge(RETENTION) is False
+    store._db.set_authorizer(None)
+    assert store.purge(RETENTION) is True
+
+
+def rebuilds(store: Store) -> int:
+    """Run purge and count the VACUUM statements."""
+    statements: list[str] = []
+    store._db.set_trace_callback(statements.append)
+    assert store.purge(RETENTION) is True
+    store._db.set_trace_callback(None)
+    return statements.count("VACUUM")
+
+
+def test_purge_rebuilds_only_after_changes(path: Path, store: Store, clock: Clock) -> None:
+    assert rebuilds(store) == 1  # what an earlier process left behind is unknown
+    assert rebuilds(store) == 0
+    store.create_connection(connection(), token_hash("one"), secret("refresh"))
+    store.delete_connection("c1")
+    assert rebuilds(store) == 1
+    assert rebuilds(store) == 0
+    other = Store(path, clock)
+    other.create_connection(connection(), token_hash("one"), secret("refresh"))
+    other.delete_connection("c1")
+    other.close()
+    assert rebuilds(store) == 1
+
+
+def test_leftovers_of_a_crash_leave_the_wal_at_startup(path: Path, store: Store) -> None:
+    store.create_connection(connection(), token_hash("one"), secret("refresh"))
+    with reader(path):
+        store.delete_connection("c1")
+        crashed = raw(path)
+        assert secret("refresh").wrapped_key in crashed
+        copy = path.parent.parent / "copy" / path.name
+        copy.parent.mkdir()
+        for file in path.parent.iterdir():
+            (copy.parent / file.name).write_bytes(file.read_bytes())
+    again = Store(copy)
+    assert secret("refresh").wrapped_key not in raw(copy)
+    again.close()
+
+
+@pytest.mark.parametrize("seed", [3, 5])  # both fail without VACUUM
+def test_no_ended_key_is_left_after_many_operations(
+    path: Path, store: Store, clock: Clock, seed: int
+) -> None:
+    random = Random(seed)
+    written: set[bytes] = set()
+    tokens: dict[str, str] = {}  # live refresh token hash -> connection
+
+    def blob(size: int) -> bytes:
+        written.add(value := random.randbytes(size))
+        return value
+
+    def row(kind: Kind, name: str) -> tuple[str, SecretRow]:
+        lifetime = random.choice([50, 5000])
+        data = json.dumps({"x": "y" * random.randrange(200)})
+        new = SecretRow(kind, name, blob(61), clock.now + lifetime, None, data)
+        return token_hash(str(random.random())), new
+
+    for number in range(1000):
+        clock.now += random.random()
+        action = random.random()
+        if action < 0.4 or not tokens:
+            name = f"{random.getrandbits(64):x}"
+            new = replace(connection(name), sealed_password=blob(random.randrange(40, 120)))
+            first = row("refresh", name)
+            store.create_connection(new, *first)
+            tokens[first[0]] = name
+            continue
+        old = random.choice(list(tokens))
+        name = tokens[old]
+        if action < 0.7:
+            access, refresh = row("access", name), row("refresh", name)
+            if store.exchange(old, "refresh", [access, refresh]):
+                tokens[refresh[0]] = name
+            del tokens[old]
+        elif action < 0.8:
+            store.delete_secret(old)
+            del tokens[old]
+        elif action < 0.9:
+            store.delete_connection(name)
+            tokens = {key: value for key, value in tokens.items() if value != name}
+        else:
+            store.touch_connection(name)
+        if number % 200 == 199:
+            store.purge(RETENTION)
+    store.purge(RETENTION)
+
+    live = {
+        value
+        for table, column in (("connections", "sealed_password"), ("secrets", "wrapped_key"))
+        for (value,) in store._db.execute(f"SELECT {column} FROM {table}")
+    }
+    files = raw(path)
+    ended = written - live
+    assert len(ended) > 100 and len(live & written) > 20
+    assert all(value in files for value in live & written)
+    # The middle is enough: a partly overwritten copy counts as well.
+    assert [value for value in ended if value[12:36] in files] == []

@@ -1,6 +1,8 @@
 import errno
+import fcntl
 import os
 import stat
+import traceback
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from multiprocessing import get_context
@@ -129,6 +131,20 @@ def test_errors_do_not_show_secrets_or_the_cause() -> None:
     assert error.value.__cause__ is None and error.value.__suppress_context__
 
 
+def test_a_token_that_is_no_valid_text_is_not_shown() -> None:
+    token = "hunter2\ud800"
+    calls: list[Callable[[], object]] = [
+        lambda: token_hash(token),
+        lambda: wrap_key(KEY, token, SECRET, "access"),
+        lambda: unwrap_key(wrap_key(KEY, TOKEN, SECRET, "access"), token, SECRET, "access"),
+    ]
+    for call in calls:
+        with pytest.raises(VaultError) as error:
+            call()
+        assert "hunter2" not in repr(error.value)
+        assert "hunter2" not in "".join(traceback.format_exception(error.value))
+
+
 def test_connection_keys_are_random() -> None:
     keys = {new_connection_key() for _ in range(100)}
     assert len(keys) == 100
@@ -205,10 +221,56 @@ def test_volume_without_hard_links_stops_startup(
     assert list(tmp_path.iterdir()) == []
 
 
+LEFTOVER = f".{vault.SECRET_FILE}.0123456789abcdef"
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_leftover_temporary_files_are_removed(tmp_path: Path, existing: bool) -> None:
+    secret = load_server_secret(tmp_path) if existing else None
+    (tmp_path / LEFTOVER).write_bytes(b"x" * 7)
+    others = {f".{vault.SECRET_FILE}.backup", f"{LEFTOVER}.txt", LEFTOVER[1:]}
+    for name in others:
+        (tmp_path / name).write_text("keep")
+    loaded = load_server_secret(tmp_path)
+    assert secret in (None, loaded)
+    assert {file.name for file in tmp_path.iterdir()} == others | {vault.SECRET_FILE}
+
+
+def test_a_symlink_named_like_a_leftover_is_not_followed(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.write_text("keep")
+    (tmp_path / LEFTOVER).symlink_to(target)
+    load_server_secret(tmp_path)
+    assert (tmp_path / LEFTOVER).is_symlink()
+    assert target.read_text() == "keep"
+
+
+def test_no_other_process_can_clean_up_during_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link, locked = os.link, []
+
+    def checked_link(source: Path, target: Path) -> None:
+        descriptor = os.open(tmp_path, os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            locked.append(True)
+        finally:
+            os.close(descriptor)
+        link(source, target)
+
+    monkeypatch.setattr(os, "link", checked_link)
+    load_server_secret(tmp_path)
+    assert locked == [True]
+
+
 def test_processes_creating_the_secret_at_once_agree(tmp_path: Path) -> None:
     directories = [tmp_path / str(number) for number in range(20)]
     with ProcessPoolExecutor(4, mp_context=get_context("spawn")) as pool:
         for directory in directories:
+            directory.mkdir()
+            (directory / LEFTOVER).write_bytes(b"x")
             results = list(pool.map(load_server_secret, [directory] * 4))
             assert len(set(results)) == 1
 

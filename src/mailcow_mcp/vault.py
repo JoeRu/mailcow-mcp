@@ -6,10 +6,14 @@ server secret together still do not reveal a password.
 """
 
 import errno
+import fcntl
 import hashlib
 import os
+import re
 import secrets
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -29,11 +33,31 @@ class VaultError(Exception):
     """Sealed data cannot be opened, or the server secret cannot be used."""
 
 
-def _create_secret(path: Path) -> None:
+@contextmanager
+def _locked(directory: Path) -> Iterator[int]:
+    """Keep other processes out of load_server_secret. Closing the descriptor unlocks."""
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _remove_leftovers(directory: Path) -> None:
+    """Delete temporary files of a creation that was killed. Needs the lock."""
+    pattern = re.compile(rf"\.{re.escape(SECRET_FILE)}\.[0-9a-f]{{16}}")
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                os.unlink(entry.path)
+
+
+def _create_secret(path: Path, directory: int) -> None:
     """Create path with a random secret unless it exists.
 
     The file is written under a temporary name and then linked, which fails like O_EXCL
-    if the name is taken. So no other process can read a half-written secret.
+    if the name is taken. So a crash cannot leave a half-written secret behind.
     """
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
@@ -55,11 +79,7 @@ def _create_secret(path: Path) -> None:
             raise
     finally:
         temporary.unlink()
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    os.fsync(directory)
 
 
 def _read_secret(path: Path) -> bytes:
@@ -82,15 +102,24 @@ def load_server_secret(directory: Path) -> bytes:
     path = directory / SECRET_FILE
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            return _read_secret(path)
-        except FileNotFoundError:
-            _create_secret(path)
-            return _read_secret(path)
+        with _locked(directory) as descriptor:
+            _remove_leftovers(directory)
+            try:
+                return _read_secret(path)
+            except FileNotFoundError:
+                _create_secret(path, descriptor)
+                return _read_secret(path)
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise VaultError(f"{path} must not be a symlink") from None
         raise VaultError(f"{path} cannot be used: {error.strerror}") from None
+
+
+def _encode(text: str) -> bytes:
+    try:
+        return text.encode()
+    except UnicodeEncodeError:  # its repr contains the text
+        raise VaultError("text is not valid Unicode") from None
 
 
 def new_connection_key() -> bytes:
@@ -102,7 +131,7 @@ def seal(key: bytes, plaintext: bytes, context: str) -> bytes:
     if len(key) != _KEY_BYTES:
         raise ValueError(f"key must have {_KEY_BYTES} bytes")
     nonce = secrets.token_bytes(_NONCE_BYTES)
-    return _VERSION + nonce + AESGCM(key).encrypt(nonce, plaintext, context.encode())
+    return _VERSION + nonce + AESGCM(key).encrypt(nonce, plaintext, _encode(context))
 
 
 def unseal(key: bytes, blob: bytes, context: str) -> bytes:
@@ -112,15 +141,15 @@ def unseal(key: bytes, blob: bytes, context: str) -> bytes:
     if not valid or len(key) != _KEY_BYTES:
         raise VaultError("sealed data cannot be opened")
     try:
-        return AESGCM(key).decrypt(blob[len(_VERSION) : header], blob[header:], context.encode())
+        return AESGCM(key).decrypt(blob[len(_VERSION) : header], blob[header:], _encode(context))
     except InvalidTag:
         raise VaultError("sealed data cannot be opened") from None
 
 
 def _wrapping_key(token: str, server_secret: bytes, purpose: str) -> bytes:
-    info = f"mailcow-mcp/{purpose}".encode()
+    info = _encode(f"mailcow-mcp/{purpose}")
     hkdf = HKDF(algorithm=hashes.SHA256(), length=_KEY_BYTES, salt=server_secret, info=info)
-    return hkdf.derive(token.encode())
+    return hkdf.derive(_encode(token))
 
 
 def wrap_key(key: bytes, token: str, server_secret: bytes, purpose: str) -> bytes:
@@ -141,4 +170,4 @@ def unwrap_key(blob: bytes, token: str, server_secret: bytes, purpose: str) -> b
 
 def token_hash(token: str) -> str:
     """Return the name under which a code or token is stored."""
-    return hashlib.sha256(token.encode()).hexdigest()
+    return hashlib.sha256(_encode(token)).hexdigest()

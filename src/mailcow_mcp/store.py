@@ -1,4 +1,15 @@
-"""SQLite storage. It receives hashes and sealed data only, never tokens or passwords."""
+"""SQLite storage. It receives hashes and sealed data only, never tokens or passwords.
+
+Using or deleting a secret, or deleting a connection, takes effect at once: no query
+returns the wrapped key or sealed password again. Copies of them can remain in the files:
+
+- in the WAL until it is truncated. That is tried right after the change, and again
+  after each later write and in purge while a reader of the file blocks it.
+- in unused parts of the main file, where SQLite leaves copies when it rearranges
+  pages, even with secure_delete.
+
+Only when purge has returned True are the files free of everything ended before it.
+"""
 
 import os
 import sqlite3
@@ -15,6 +26,8 @@ Kind = Literal["code", "access", "refresh"]
 
 _SCHEMA_VERSION = 1
 _BUSY_SECONDS = 10
+# For cleanup, which can be repeated later, so that callers do not wait long.
+_CLEANUP_BUSY_SECONDS = 0.1
 
 # connections.client_id is no foreign key: a cached client ID document expires while
 # connections made with it live on.
@@ -80,7 +93,10 @@ class SecretRow:
     kind: Kind
     connection_id: str
     wrapped_key: bytes = field(repr=False)
-    """Empty once the secret is used: only live secrets may open the connection key."""
+    """Empty once the secret is used, so the row can no longer open the connection key.
+
+    Copies can stay in the database files until a purge has returned True.
+    """
     expires_at: float
     used_at: float | None
     data: str = field(repr=False)
@@ -93,6 +109,9 @@ class Store:
     def __init__(self, path: Path, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
         self._lock = RLock()
+        # An earlier process may have left something behind, so both start as not done.
+        self._wal_pending = True
+        self._rebuilt_state: tuple[int, int] | None = None
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # SQLite gives the WAL and SHM files the mode of the database. The file is not
         # opened here, because closing it would drop the locks of other connections.
@@ -110,6 +129,7 @@ class Store:
         try:
             self._db.execute("PRAGMA foreign_keys = ON")
             self._db.execute("PRAGMA secure_delete = ON")
+            self._db.execute("PRAGMA temp_store = MEMORY")  # VACUUM copies all rows
             self._enable_wal()
             self._db.execute("PRAGMA synchronous = FULL")
             self._create_schema()
@@ -122,13 +142,18 @@ class Store:
         deadline = time.monotonic() + _BUSY_SECONDS
         while True:
             try:
-                self._db.execute("PRAGMA journal_mode = WAL")
-                return
+                mode = self._db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                break
             except sqlite3.OperationalError as error:
                 busy = error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
                 if not busy or time.monotonic() > deadline:
                     raise
                 time.sleep(0.01)
+        if mode != "wal":
+            raise StoreError(
+                f"the database cannot use WAL mode (SQLite chose {mode}); "
+                "its directory must be on a local file system"
+            )
 
     def _create_schema(self) -> None:
         with self._transaction() as db:
@@ -144,7 +169,8 @@ class Store:
                 db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, ends_keys: bool = False) -> Iterator[sqlite3.Connection]:
+        """Run one write transaction. With ends_keys, truncate the WAL afterwards."""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -154,15 +180,44 @@ class Store:
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
                 raise
+            self._wal_pending |= ends_keys
+            if self._wal_pending:
+                self._truncate_wal()
 
     def _row(self, query: str, *values: object) -> Any:
         with self._lock:
             return self._db.execute(query, values).fetchone()
 
+    def _cleanup(self, statement: str) -> Any:
+        """Run a cleanup statement and return its first row, or None if it failed.
+
+        The caller's change is committed already, so a failure must not reach the caller.
+        It is repeated later, and purge reports it.
+        """
+        self._db.execute(f"PRAGMA busy_timeout = {int(_CLEANUP_BUSY_SECONDS * 1000)}")
+        try:
+            return self._db.execute(statement).fetchone() or ()
+        except sqlite3.Error:
+            return None
+        finally:
+            self._db.execute(f"PRAGMA busy_timeout = {_BUSY_SECONDS * 1000}")
+
     def _truncate_wal(self) -> None:
-        """Remove old page versions, which may hold deleted keys, from the WAL file."""
-        with self._lock:
-            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        row = self._cleanup("PRAGMA wal_checkpoint(TRUNCATE)")
+        self._wal_pending = not row or row[0] != 0  # the first column is 1 if blocked
+
+    def _rebuild(self) -> bool:
+        """Rewrite the main file without unused parts, if anything changed since the last time."""
+        # Changes made here, and a number that changes with commits made elsewhere. Read
+        # first: a commit from elsewhere during VACUUM then causes another rebuild.
+        version = self._db.execute("PRAGMA data_version").fetchone()[0]
+        before = (self._db.total_changes, version)
+        if before == self._rebuilt_state:
+            return True
+        if self._cleanup("VACUUM") is None:
+            return False
+        self._rebuilt_state = before
+        return True
 
     def close(self) -> None:
         with self._lock:
@@ -189,18 +244,21 @@ class Store:
         )
         return row[0] if row else None
 
-    def mark_client_used(self, client_id: str) -> None:
-        """Record the use of a DCR client, which then stays until purge finds it abandoned.
+    def mark_client_used(self, client_id: str) -> bool:
+        """Record the use of a client. Returns False if it is unknown or expired.
 
-        Client ID documents still expire.
+        A DCR client then stays until purge finds it abandoned. Client ID documents
+        still expire.
         """
         with self._transaction() as db:
             now = self._clock()
-            db.execute(
-                "UPDATE clients SET expires_at = NULL, last_used_at = ? "
-                "WHERE id = ? AND source = 'dcr' AND (expires_at IS NULL OR expires_at > ?)",
+            updated = db.execute(
+                "UPDATE clients SET last_used_at = ?, "
+                "expires_at = CASE source WHEN 'dcr' THEN NULL ELSE expires_at END "
+                "WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)",
                 (now, client_id, now),
             )
+            return updated.rowcount > 0
 
     # Sign-ins in progress
 
@@ -294,11 +352,9 @@ class Store:
 
     def delete_connection(self, connection_id: str) -> bool:
         """Delete a connection with all its codes and tokens."""
-        with self._transaction() as db:
-            deleted = db.execute("DELETE FROM connections WHERE id = ?", (connection_id,)).rowcount
-        if deleted:
-            self._truncate_wal()
-        return deleted > 0
+        with self._transaction(ends_keys=True) as db:
+            deleted = db.execute("DELETE FROM connections WHERE id = ?", (connection_id,))
+            return deleted.rowcount > 0
 
     def get_secret(self, secret_hash: str, kind: Kind) -> SecretRow | None:
         """Return a secret even if it is used or expired. The caller must check both."""
@@ -326,7 +382,7 @@ class Store:
         several concurrent callers gets True. The used secret loses its wrapped key, so
         unwrap the key before the call.
         """
-        with self._transaction() as db:
+        with self._transaction(ends_keys=True) as db:
             now = self._clock()
             row = db.execute(
                 "UPDATE secrets SET used_at = ?, wrapped_key = x'' "
@@ -343,39 +399,49 @@ class Store:
             return True
 
     def delete_secret(self, secret_hash: str) -> bool:
-        with self._transaction() as db:
+        with self._transaction(ends_keys=True) as db:
             return db.execute("DELETE FROM secrets WHERE hash = ?", (secret_hash,)).rowcount > 0
 
-    def purge(self, client_retention: float) -> None:
+    def purge(self, client_retention: float) -> bool:
         """Delete what has expired, and connections that no code or refresh token can renew.
 
         Used secrets stay until they expire, so that their reuse is noticed. Used clients
         without a connection stay for client_retention seconds after their last use,
         because they return with the same ID when the user signs in again.
+
+        Then remove all traces of ended keys from the files. Returns False if that could
+        not be completed, for example because another process reads the file; the next
+        call tries again.
         """
-        with self._transaction() as db:
-            now = self._clock()
-            for table in ("pending", "clients", "secrets", "sends"):
-                db.execute(f"DELETE FROM {table} WHERE expires_at <= ?", (now,))
-            db.execute(
-                "DELETE FROM connections WHERE id NOT IN (SELECT connection_id FROM secrets "
-                "WHERE kind IN ('code', 'refresh') AND used_at IS NULL)"
-            )
-            db.execute(
-                "DELETE FROM clients WHERE expires_at IS NULL AND last_used_at < ? "
-                "AND id NOT IN (SELECT client_id FROM connections)",
-                (now - client_retention,),
-            )
-        self._truncate_wal()
+        with self._lock:
+            with self._transaction() as db:
+                now = self._clock()
+                for table in ("pending", "secrets", "sends"):
+                    db.execute(f"DELETE FROM {table} WHERE expires_at <= ?", (now,))
+                db.execute(
+                    "DELETE FROM connections WHERE id NOT IN (SELECT connection_id FROM secrets "
+                    "WHERE kind IN ('code', 'refresh') AND used_at IS NULL)"
+                )
+                db.execute("DELETE FROM clients WHERE source = 'cimd' AND expires_at <= ?", (now,))
+                db.execute(
+                    "DELETE FROM clients WHERE source = 'dcr' "
+                    "AND (expires_at <= ? OR (expires_at IS NULL AND last_used_at < ?)) "
+                    "AND id NOT IN (SELECT client_id FROM connections)",
+                    (now, now - client_retention),
+                )
+            rebuilt = self._rebuild()
+            self._truncate_wal()
+            return rebuilt and not self._wal_pending
 
     # Sent messages, for limits.py only
 
-    def count_send(self, mailbox: str, limit: int, seconds: int, now: float) -> float | None:
+    def count_send(self, mailbox: str, limit: int, seconds: int) -> float | None:
         """Count a message for the given time and return None, in one transaction.
 
         If limit messages are counted already, return the seconds until there is room.
         """
         with self._transaction() as db:
+            now = self._clock()
             # The message that must expire before the count is below the limit.
             row = db.execute(
                 "SELECT expires_at FROM sends WHERE mailbox = ? AND expires_at > ? "
