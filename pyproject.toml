@@ -12,6 +12,7 @@ dependencies = [
     "aiosmtplib>=5.1,<6",
     "selectolax>=1.0,<2",
     "cryptography",
+    "pydantic>=2,<3",
     "starlette",
     "uvicorn",
 ]
