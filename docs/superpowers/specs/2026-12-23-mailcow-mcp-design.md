@@ -1,7 +1,7 @@
 # mailcow-mcp: design
 
 - **Date:** 2026-12-23
-- **Status:** design approved in conversation; this document awaits review
+- **Status:** approved 2026-12-23; amended the same day for site-dependent limits
 - **Licence:** MIT
 
 ## 1. Purpose
@@ -44,7 +44,7 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 
 | Path in the mailcow root | Purpose |
 |---|---|
-| `docker-compose.override.yml` | Service definition, to copy or merge |
+| `docker-compose.override.yml` | Service definition, to copy, or to merge into an existing file |
 | `data/conf/nginx/site.mailcow-mcp.custom` | nginx routes |
 | `post_update_hook.sh` | Optional: pulls and restarts the service after `update.sh`; to copy or merge |
 | `crowdsec/...` | Optional parser, scenario and acquisition snippet |
@@ -53,6 +53,7 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 
 - Image `ghcr.io/joeru/mailcow-mcp`, for amd64 and arm64, tagged by version and `latest`.
 - Joins `mailcow-network` with alias `mailcow-mcp`; no static IP and no published ports.
+- Memory limit 512 MB.
 - Runs as non-root with a read-only root filesystem, `cap_drop: ALL`, `no-new-privileges` and a tmpfs `/tmp`.
 - Two volumes: `mailcow-mcp-data` (SQLite) and `mailcow-mcp-secret` (server secret, generated on first start with mode 0600). They are separate so a database backup does not contain the secret.
 - Gets no Docker socket, mailcow database, Redis or API credentials.
@@ -81,7 +82,9 @@ Environment variables with working defaults:
 | `MCP_MAX_PERMISSION` | `send` | Highest permission users can grant: `read`, `organise` or `send` |
 | `MCP_REQUIRE_APP_PASSWORD` | `true` | Refuse passwords that also open ManageSieve |
 | `MCP_ALLOW_DCR` | `true` | Offer the DCR fallback |
-| `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox |
+| `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox; `0` disables our limit, mailcow's own limits always apply |
+| `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
+| `MCP_ATTACHMENT_MAX_MB` | `5` | Largest attachment `get_attachment` returns; protects the AI client's context |
 | `MCP_REFRESH_TOKEN_DAYS` | `90` | Sign-in expires after this many days without use |
 | `MCP_TLS_CA_FILE` | unset | Extra CA for installations with a private certificate |
 
@@ -160,10 +163,10 @@ The database alone, or the database plus the server secret, cannot reveal an app
 | Permission | Tool | Behaviour |
 |---|---|---|
 | Read | `list_folders` | Folders with role, total and unread counts |
-| Read | `search_messages` | Filter by folder, sender, recipient, subject, text, dates, unread, flagged; paginated, newest first |
+| Read | `search_messages` | Filter by folder, sender, recipient, subject, dates, unread, flagged; paginated, newest first. Body text search is a separate, explicit filter that requires a date range, because full-text search may be off (`SKIP_FTS=y`) |
 | Read | `read_message` | Headers, text body and attachment list; does not mark as read |
 | Read | `read_thread` | Messages of one conversation |
-| Read | `get_attachment` | Text as text, images as images, anything else as binary; 5 MB limit |
+| Read | `get_attachment` | Text as text, images as images, anything else as binary; limited by `MCP_ATTACHMENT_MAX_MB` |
 | Organise | `set_flags` | Read/unread, flagged/unflagged |
 | Organise | `move_messages` | Move between folders, including Archive; Junk trains the spam filter |
 | Organise | `trash_messages` | Move to Trash; refuses messages already there |
@@ -176,6 +179,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 - Tools carry MCP read-only and destructive annotations.
 - Message IDs are opaque and encode folder, UIDVALIDITY and UID. Stale IDs produce a clear error, never an action on a different message.
 - Organise tools accept at most 50 messages per call and report results per message.
+- Failures and timeouts are always reported as errors, never as an empty result.
 - Folder roles come from IMAP special-use flags, with mailcow's default names as fallback.
 - HTML is converted to text. Remote content is never fetched. Bodies are truncated at 50,000 characters, with a marker and a way to read on.
 - Sender-controlled content is returned in clearly delimited fields labelled as untrusted. This reduces prompt injection risk but cannot remove it.
@@ -184,8 +188,10 @@ The database alone, or the database plus the server secret, cannot reveal an app
 
 - Submission goes to Postfix port 465 and always authenticates. The SMTP module has no unauthenticated code path.
 - `From` defaults to the mailbox address. Aliases are allowed; Postfix enforces mailcow's sender rules.
-- At most 20 recipients per message. Header values containing line breaks are rejected.
+- At most `MCP_MAX_RECIPIENTS` recipients per message. Header values containing line breaks are rejected.
 - A copy is saved to Sent. If that fails, the tool reports the message as sent with a warning.
+- Message size is checked against the `SIZE` limit Postfix announces on connect (mailcow default 100 MB, changeable in `extra.cf`). We set no limit of our own.
+- If mailcow's own rate limit rejects a message, the tool says so.
 - Sends are never retried automatically. If the connection fails after the message data was sent, the tool says delivery is uncertain.
 
 ### 5.4 Connections to mailcow
@@ -244,7 +250,9 @@ No code is copied from the GPL, AGPL or LGPL projects studied (`mrworf/imap-smtp
 - **Integration in CI:** Dovecot and Postfix containers configured with mailcow-like users: a narrow app password, a main password and an IMAP-only app password. Covers every tool, credential check and failure path.
 - **Protocol in CI:** full OAuth flow and tool calls with an MCP client on the 2026-07-28 revision and on 2025-11-25.
 - **Deployment in CI:** compose merge check, and nginx start with the add-on container absent.
-- **Manual before release, on a real mailcow:** all **(verify)** items, revocation timing, CrowdSec ban on a test IP, and connection from Claude and one other client.
+- **Disposable mailcow:** a script starts a throwaway stack from mailcow's real images, without netfilter and without outbound mail. It covers all **(verify)** items, revocation timing and an end-to-end run. Netfilter counting is observed on the Redis `F2B_CHANNEL`.
+- **CrowdSec:** parser and scenario are tested offline against sample log lines.
+- **Production pilot before release:** one test mailbox, connected from Claude and one other client. Every change on production needs the owner's approval at that moment.
 
 CI builds the image, scans it for vulnerabilities and publishes on version tags.
 
