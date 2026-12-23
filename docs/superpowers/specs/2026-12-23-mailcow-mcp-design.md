@@ -129,7 +129,7 @@ The sign-in page, not the scopes a client requests, determines the grant. The to
 2. The client discovers the authorization server and opens `/mcp/authorize` with PKCE S256 and `resource`.
 3. We validate the client, exact redirect URI, PKCE and resource, then show the sign-in page. It displays the client's name, its client ID host and its redirect host.
 4. The user enters mailbox address and app password and chooses permissions.
-5. We verify the credentials (4.3), create the connection and redirect with a single-use code valid for 60 seconds, including `iss` (RFC 9207).
+5. We verify the credentials (4.3), create the connection and send the browser back, through a short forwarding page, with a single-use code valid for 60 seconds, including `iss` (RFC 9207).
 6. The client exchanges the code for tokens.
 
 Errors before the user has acted never redirect automatically, except to loopback addresses. We show an error page with the redirect host and a link back to the client, which carries `error`, `state` and `iss`. Otherwise anyone could register a client and use our address as an open redirector (RFC 9700, 4.11.2).
