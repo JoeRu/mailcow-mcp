@@ -132,6 +132,10 @@ The sign-in page, not the scopes a client requests, determines the grant. The to
 5. We verify the credentials (4.3), create the connection and redirect with a single-use code valid for 60 seconds, including `iss` (RFC 9207).
 6. The client exchanges the code for tokens.
 
+Errors before the user has acted never redirect automatically, except to loopback addresses. We show an error page with the redirect host and a link back to the client, which carries `error`, `state` and `iss`. Otherwise anyone could register a client and use our address as an open redirector (RFC 9700, 4.11.2).
+
+Each sign-in is bound to the browser that started it: the response to `/mcp/authorize` sets a random `__Host-` cookie, and only its hash is stored. Without the matching cookie, the sign-in can be neither viewed, finished nor cancelled.
+
 The page has CSRF protection, a strict Content Security Policy, `frame-ancestors 'none'` and `Referrer-Policy: no-referrer`. It loads no external resources and links to mailcow's app password page, with a note to enable only IMAP and SMTP.
 
 ### 4.3 Credential checks
@@ -150,7 +154,7 @@ This step sits behind a `SignInMethod` interface that returns a verified mailbox
 
 ### 4.4 Client registration
 
-- **CIMD:** HTTPS on port 443 only; no redirects, credentials in URLs or IP literals. The host must resolve only to public addresses, and the connection goes to the address that was checked. 5-second total timeout and 10 KB limit. The document's `client_id` must equal its URL. Cached for at most 24 hours.
+- **CIMD:** HTTPS on port 443 only; no redirects, credentials in URLs or IP literals. The host must resolve only to public addresses, and the connection goes to the address that was checked. 5-second total timeout and 10 KB limit. The document's `client_id` must equal its URL. Cached for at most 24 hours, and at most 1,000 documents. A client that supports several authentication methods is accepted if `none` is among them (ChatGPT lists them this way).
 - **DCR (deprecated fallback):** size limits apply. Unused registrations are deleted after 24 hours.
 - **Redirect URIs:** HTTPS, or HTTP on loopback, where the port may vary. Other schemes are refused.
 
