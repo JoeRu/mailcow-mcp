@@ -60,6 +60,8 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 - Image `ghcr.io/joeru/mailcow-mcp`, for amd64 and arm64, tagged by version and `latest`.
 - Joins `mailcow-network` with alias `mailcow-mcp`; fixed address `${IPV4_NETWORK}.211`, changeable through `MCP_IPV4_ADDRESS`; no published ports.
 - Memory limit 512 MB. The process divides about 300 MB of it itself: a request reserves what it may need, from the sizes the server announces, before it fetches anything, and gives it back when its answer was read or its client is gone. Who gets no memory within 30 seconds receives "try again"; nothing was done or sent then. A part is kept for small requests, so that a large forward and small requests do not block each other. At most two memory-heavy requests per mailbox run at a time. A client that needs more than 2 minutes to read an answer is disconnected.
+- At most 512 processes and threads; it needs about 200 at most. No limit for processor time.
+- A container that somebody took over must be treated like a mailcow that was taken over: on `mailcow-network`, dockerapi, PHP-FPM and Postfix ask for no password. A network of its own is a later improvement.
 - Runs as non-root with a read-only root filesystem, `cap_drop: ALL`, `no-new-privileges` and a tmpfs `/tmp`. The temporary file of a database cleanup is in the data volume instead, because a tmpfs is memory.
 - Two volumes: `mailcow-mcp-data` (SQLite) and `mailcow-mcp-secret` (server secret, generated on first start with mode 0600). They are separate so a database backup does not contain the secret.
 - Gets no Docker socket, mailcow database, Redis or API credentials.

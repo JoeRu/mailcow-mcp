@@ -805,6 +805,7 @@ class TestAddon:
         host, config = info["HostConfig"], info["Config"]
         assert host["ReadonlyRootfs"] and host["CapDrop"] == ["ALL"] and not host["CapAdd"]
         assert host["SecurityOpt"] == ["no-new-privileges:true"] and not host["Privileged"]
+        assert host["PidsLimit"] == 512
         assert host["Memory"] == 512 * 1024**2 and not host["PortBindings"]
         assert host["RestartPolicy"]["Name"] == "always" and config["StopTimeout"] == 45
         assert config["User"] == "10211:10211"

@@ -19,6 +19,12 @@
 # If step 4 fails, or if mailcow does not start:
 #      docker compose rm -sf mailcow-mcp
 #    Then remove the service and the two volumes from the file again, and run: docker compose up -d
+#
+# If somebody takes over this container, treat all of mailcow as taken over. The settings below
+# protect the host, but the container is in mailcow's internal network, like most of mailcow's own
+# ones. Some services there ask for no password: dockerapi, which controls mailcow's containers;
+# PHP-FPM, which can run code with access to mailcow's database; and Postfix, which accepts mail
+# from any sender.
 
 services:
 
@@ -44,8 +50,9 @@ services:
         # Messages per mailbox. 0 leaves only mailcow's own limits.
         MCP_SEND_LIMIT_PER_HOUR: ${MCP_SEND_LIMIT_PER_HOUR:-20}
         MCP_MAX_RECIPIENTS: ${MCP_MAX_RECIPIENTS:-20}
-        # The largest attachment that is given to an AI client
+        # The largest attachment that is given to an AI client, at most 20
         MCP_ATTACHMENT_MAX_MB: ${MCP_ATTACHMENT_MAX_MB:-5}
+        # All attachments of a forwarded message together, at most 50
         MCP_FORWARD_MAX_MB: ${MCP_FORWARD_MAX_MB:-25}
         # A sign-in ends after this many days without use
         MCP_REFRESH_TOKEN_DAYS: ${MCP_REFRESH_TOKEN_DAYS:-90}
@@ -79,6 +86,8 @@ services:
       security_opt:
         - no-new-privileges:true
       mem_limit: 512m
+      # Threads count, too. The service has at most about 200.
+      pids_limit: 512
       # mailcow leaves the log to Docker, whose default has no limit. CrowdSec can read this one.
       logging:
         driver: json-file
