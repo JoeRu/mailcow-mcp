@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 
 from mailcow_mcp.config import Permission, Settings
-from mailcow_mcp.oauth.metadata import auth_settings, server_metadata
+from mailcow_mcp.oauth.metadata import server_metadata
 
 URL = "https://mail.example.org/mcp"
 
@@ -39,10 +39,3 @@ def test_registration_is_listed_only_if_offered(settings: Settings) -> None:
 def test_scopes_above_the_maximum_are_not_listed(settings: Settings) -> None:
     limited = replace(settings, max_permission=Permission.READ)
     assert server_metadata(limited)["scopes_supported"] == ["mail:read", "offline_access"]
-    assert auth_settings(limited).scopes_supported == ["mail:read"]
-
-
-def test_settings_for_the_sdk_bind_tokens_to_this_resource(settings: Settings) -> None:
-    auth = auth_settings(settings)
-    assert str(auth.issuer_url) == str(auth.resource_server_url) == URL
-    assert auth.validate_token_resource is True

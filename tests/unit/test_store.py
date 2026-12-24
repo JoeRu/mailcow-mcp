@@ -56,7 +56,6 @@ def connection(name: str = "c1") -> Connection:
         scopes=("mail:read", "mail:organise"),
         sealed_password=b"sealed-" + name.encode(),
         created_at=NOW,
-        last_used_at=NOW,
     )
 
 
@@ -208,14 +207,6 @@ def test_repr_shows_no_key_or_sealed_data() -> None:
     assert "wrapped-" not in repr(row) and "private" not in repr(row)
 
 
-def test_touch_connection(store: Store, clock: Clock) -> None:
-    store.create_connection(connection(), token_hash("code"), secret("code"))
-    clock.now = NOW + 5
-    store.touch_connection("c1")
-    assert store.get_connection("c1") == replace(connection(), last_used_at=NOW + 5)
-    assert store.get_connection("unknown") is None
-
-
 def test_create_connection_is_one_transaction(store: Store) -> None:
     store.create_connection(connection("c1"), token_hash("same"), secret("code", "c1"))
     with pytest.raises(sqlite3.IntegrityError):
@@ -247,9 +238,7 @@ def test_secret_is_found_only_with_its_kind(store: Store) -> None:
     store.create_connection(connection(), token_hash("code"), secret("code"))
     assert store.get_secret(token_hash("code"), "access") is None
     assert store.exchange(token_hash("code"), "refresh", []) is False
-    assert store.delete_secret(token_hash("code")) is True
-    assert store.delete_secret(token_hash("code")) is False
-    assert store.get_connection("c1") is not None
+    assert store.get_secret(token_hash("code"), "code") is not None
 
 
 def test_exchange(store: Store, clock: Clock) -> None:
@@ -541,8 +530,6 @@ def test_ended_keys_leave_the_files_at_once(path: Path, store: Store) -> None:
     new = [(token_hash("1"), row("access", keys[1])), (token_hash("2"), row("refresh", keys[2]))]
     assert store.exchange(token_hash("0"), "code", new)
     assert [key in raw(path) for key in keys] == [False, True, True]
-    assert store.delete_secret(token_hash("1"))
-    assert [key in raw(path) for key in keys] == [False, False, True]
     assert connection().sealed_password in raw(path)
     assert store.delete_connection("c1")
     assert [key in raw(path) for key in keys] == [False] * 3
@@ -565,15 +552,11 @@ def end_by_exchange(store: Store) -> bool:
     return store.exchange(token_hash("one"), "refresh", [])
 
 
-def end_by_revocation(store: Store) -> bool:
-    return store.delete_secret(token_hash("one"))
-
-
 def end_by_deletion(store: Store) -> bool:
     return store.delete_connection("c1")
 
 
-@pytest.mark.parametrize("end", [end_by_exchange, end_by_revocation, end_by_deletion])
+@pytest.mark.parametrize("end", [end_by_exchange, end_by_deletion])
 def test_blocked_cleanup_is_quick_and_retried_on_the_next_write(
     path: Path, store: Store, end: Callable[[Store], bool]
 ) -> None:
@@ -716,13 +699,11 @@ def test_no_ended_key_is_left_after_many_operations(
                 tokens[refresh[0]] = name
             del tokens[old]
         elif action < 0.8:
-            store.delete_secret(old)
-            del tokens[old]
-        elif action < 0.9:
             store.delete_connection(name)
             tokens = {key: value for key, value in tokens.items() if value != name}
         else:
-            store.touch_connection(name)
+            store.mark_secret_used(old)
+            del tokens[old]
         if number % 200 == 199:
             store.purge(RETENTION)
     store.purge(RETENTION)

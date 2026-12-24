@@ -1,6 +1,6 @@
 """SQLite storage. It receives hashes and sealed data only, never tokens or passwords.
 
-Using or deleting a secret, or deleting a connection, takes effect at once: no query
+Using a secret, or deleting a connection, takes effect at once: no query
 returns the wrapped key or sealed password again. Copies of them can remain in the files:
 
 - in the WAL until it is truncated. That is tried right after the change. While a reader
@@ -56,8 +56,7 @@ _SCHEMA = (
         client_id TEXT NOT NULL,
         scopes TEXT NOT NULL,
         sealed_password BLOB NOT NULL,
-        created_at REAL NOT NULL,
-        last_used_at REAL NOT NULL
+        created_at REAL NOT NULL
     ) STRICT""",
     # The check on hash refuses a raw token passed by mistake.
     """CREATE TABLE secrets (
@@ -91,7 +90,6 @@ class Connection:
     scopes: tuple[str, ...]
     sealed_password: bytes = field(repr=False)
     created_at: float
-    last_used_at: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,8 +351,8 @@ class Store:
         with self._transaction() as db:
             db.execute(
                 "INSERT INTO connections "
-                "(id, mailbox, client_id, scopes, sealed_password, created_at, last_used_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(id, mailbox, client_id, scopes, sealed_password, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     connection.id,
                     connection.mailbox,
@@ -362,14 +360,13 @@ class Store:
                     " ".join(connection.scopes),
                     connection.sealed_password,
                     connection.created_at,
-                    connection.last_used_at,
                 ),
             )
             self._insert_secret(db, secret_hash, secret)
 
     def get_connection(self, connection_id: str) -> Connection | None:
         row = self._row(
-            "SELECT id, mailbox, client_id, scopes, sealed_password, created_at, last_used_at "
+            "SELECT id, mailbox, client_id, scopes, sealed_password, created_at "
             "FROM connections WHERE id = ?",
             connection_id,
         )
@@ -382,15 +379,7 @@ class Store:
             scopes=tuple(row[3].split()),
             sealed_password=row[4],
             created_at=row[5],
-            last_used_at=row[6],
         )
-
-    def touch_connection(self, connection_id: str) -> None:
-        with self._transaction() as db:
-            db.execute(
-                "UPDATE connections SET last_used_at = ? WHERE id = ?",
-                (self._clock(), connection_id),
-            )
 
     def delete_connection(self, connection_id: str) -> bool:
         """Delete a connection with all its codes and tokens."""
@@ -455,10 +444,6 @@ class Store:
             "AND connection_id = (SELECT connection_id FROM secrets WHERE hash = ?)"
         )
         return self._row(query, secret_hash, secret_hash) is not None
-
-    def delete_secret(self, secret_hash: str) -> bool:
-        with self._transaction(ends_keys=True) as db:
-            return db.execute("DELETE FROM secrets WHERE hash = ?", (secret_hash,)).rowcount > 0
 
     def purge(
         self, client_retention: float, on_expired: Callable[[str], None] = lambda _: None

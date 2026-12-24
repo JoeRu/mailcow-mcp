@@ -337,7 +337,6 @@ class Provider:
                 scopes=permission.scopes,
                 sealed_password=seal(key, password.encode(), _context(connection_id, mailbox)),
                 created_at=now,
-                last_used_at=now,
             )
             bound = {name: values[name] for name in ("redirect_uri", "code_challenge")}
             name, row = self._new_secret("code", code, connection_id, key, _CODE_SECONDS, bound)

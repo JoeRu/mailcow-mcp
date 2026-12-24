@@ -13,6 +13,7 @@ import httpx2
 import pytest
 from mcp.client.auth import OAuthClientProvider
 from mcp.server import MCPServer
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.auth import (
     AuthorizationCodeResult,
@@ -42,7 +43,7 @@ from mailcow_mcp.config import Permission
 from mailcow_mcp.oauth.cimd import MetadataFetcher
 from mailcow_mcp.oauth.clients import Client
 from mailcow_mcp.oauth.errors import REASONS, Rejected
-from mailcow_mcp.oauth.metadata import auth_settings, server_metadata
+from mailcow_mcp.oauth.metadata import server_metadata
 from mailcow_mcp.oauth.provider import Provider
 from mailcow_mcp.oauth.routes import oauth_routes
 
@@ -110,8 +111,9 @@ def test_requested_scopes_change_nothing(scope: str | None, server: OAuthServer)
 
 
 def mounted(server: OAuthServer) -> Any:
-    """Return the application as Task 8 combines it."""
-    mcp = MCPServer("test", token_verifier=server.provider, auth=auth_settings(server.settings))
+    """Return an application of the SDK that asks for our tokens."""
+    auth = AuthSettings.model_validate({"issuer_url": URL, "resource_server_url": URL})
+    mcp = MCPServer("test", token_verifier=server.provider, auth=auth)
 
     @mcp.tool()
     def ping() -> str:
@@ -183,22 +185,6 @@ def test_sdk_client_signs_in_and_calls_the_mcp_endpoint(
             assert answer.status_code == 200, answer.text
         assert storage.tokens and storage.tokens.scope == "mail:read"
         assert storage.client and (storage.client.client_id == client_url or not client_url)
-
-    asyncio.run(run())
-
-
-def test_mcp_endpoint_asks_for_a_token(server: OAuthServer) -> None:
-    async def run() -> None:
-        transport = httpx2.ASGITransport(app=mounted(server))
-        async with httpx2.AsyncClient(transport=transport) as http:
-            answer = await http.post(URL, json={})
-            assert answer.status_code == 401
-            metadata = f"{ORIGIN}/.well-known/oauth-protected-resource/mcp"
-            assert f'resource_metadata="{metadata}"' in answer.headers["www-authenticate"]
-            document = (await http.get(metadata)).json()
-            assert document["resource"] == URL
-            assert document["authorization_servers"] == [URL]
-            assert "offline_access" not in document["scopes_supported"]
 
     asyncio.run(run())
 

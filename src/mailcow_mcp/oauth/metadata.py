@@ -1,8 +1,5 @@
 """What clients can discover about the authorization server (RFC 8414)."""
 
-from mcp.server.auth.settings import AuthSettings
-from pydantic import AnyHttpUrl
-
 from mailcow_mcp.config import Settings
 
 
@@ -28,14 +25,3 @@ def server_metadata(settings: Settings) -> dict[str, object]:
     if settings.allow_dcr:
         metadata["registration_endpoint"] = f"{url}/register"
     return metadata
-
-
-def auth_settings(settings: Settings) -> AuthSettings:
-    """Return the settings with which MCPServer checks tokens and serves its own metadata."""
-    url = AnyHttpUrl(settings.public_url)
-    return AuthSettings(
-        issuer_url=url,
-        resource_server_url=url,
-        scopes_supported=list(settings.max_permission.scopes),
-        validate_token_resource=True,
-    )
