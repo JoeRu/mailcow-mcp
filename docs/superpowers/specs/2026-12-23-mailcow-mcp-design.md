@@ -206,6 +206,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 - Failures and timeouts are always reported as errors, never as an empty result.
 - Folder roles come from IMAP special-use flags, with mailcow's default names as fallback.
 - Shared folders can be read. Messages, drafts and copies are put only into folders of the user's personal namespace (`NAMESPACE`), because the owner of a shared folder would get them. Drafts, Sent and Trash are never a shared folder.
+- Characters that a reader does not see are removed, and HTML text that is hidden with common means: display, size, colour, position, also through simple class rules. This cannot be complete.
 - HTML is converted to text. Remote content is never fetched. HTML with more than 100,000 elements is cut, and marked as cut. Bodies are truncated at 50,000 characters, with a marker and a way to read on.
 - Sender-controlled content is returned in clearly delimited fields labelled as untrusted. This reduces prompt injection risk but cannot remove it.
 

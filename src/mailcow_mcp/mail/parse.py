@@ -11,7 +11,7 @@ import encodings
 import pkgutil
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -89,7 +89,10 @@ def parse_response(records: Iterable[bytes | tuple[bytes, bytes]]) -> list[Any]:
 # byte order mark, surrogates and tag characters (used to hide text from readers).
 _UNWANTED = re.compile(
     "[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff"
-    "\U000e0000-\U000e007f]"
+    "\U000e0000-\U000e0fff]"
+    # Joiners, variation selectors and fillers: scripts and emoji need one, or two in a row.
+    # Longer runs can only carry something that the reader does not see.
+    "|[\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200c\u200d\u3164\ufe00-\ufe0f\uffa0]{3,}"
 )
 
 
@@ -789,14 +792,26 @@ _ENDS = dict.fromkeys(_PARAGRAPHS | _LINES, frozenset({"p"})) | {
 }
 
 
-def _simplify(html: str) -> tuple[str, bool]:
+_ATTRIBUTES = frozenset(
+    {"href", "style", "hidden", "alt", "class", "id", "color", "bgcolor", "background"}
+)
+_STYLED = frozenset({"a", "pre", "template"})  # have a style without any attribute
+_MAX_STYLES = 1000  # that are remembered
+_MAX_CLASSES = 200  # characters
+
+
+def _simplify(html: str) -> tuple[str, bool, "_Rules"]:
     """Reduce HTML to well-nested neutral elements with a limited depth.
 
     An HTML5 parser needs quadratic time for deep or badly nested input (selectolax:
     16 s for 256 KB of "<div>"). Elements called x-... have no parsing rules, so the
     result is parsed in linear time.
+
+    Elements with a class or an ID get the numbers of the rules that apply to them.
     """
     out: list[str] = []
+    rules = _Rules()
+    ruled: list[int] = []  # places in out with name, classes and ID of an element
     stack: list[str] = []
     open_count: dict[str, int] = {}
 
@@ -805,12 +820,18 @@ def _simplify(html: str) -> tuple[str, bool]:
         open_count[name] -= 1
         out.append(f"</x-{name if name in _KNOWN else 'other'}>")
 
+    def result(partial: bool) -> tuple[str, bool, _Rules]:
+        for place in ruled:
+            numbers = rules.matching(*out[place].split("\0"))
+            out[place] = f' r="{" ".join(map(str, numbers))}"' if numbers else ""
+        return "".join(out), partial, rules
+
     position = 0
     for _ in range(MAX_HTML_TAGS):
         start = html.find("<", position)
         if start < 0:
             out.append(html[position:])
-            return "".join(out), False
+            return result(False)
         out.append(html[position:start])
         tag = _TAG.match(html, start)
         if tag is None:
@@ -821,7 +842,7 @@ def _simplify(html: str) -> tuple[str, bool]:
             comment = html.startswith("<!--", start)
             end = html.find("-->", start + 2) if comment else html.find(">", start)
             if end < 0:
-                return "".join(out), False
+                return result(False)
             position = end + (3 if comment else 1)
             continue
 
@@ -830,11 +851,11 @@ def _simplify(html: str) -> tuple[str, bool]:
         while attribute := _ATTRIBUTE.match(html, position):
             position = attribute.end()
             key = attribute[1].lower()
-            if key in ("href", "style", "hidden", "alt") and key not in attributes:
+            if key in _ATTRIBUTES and key not in attributes:
                 attributes[key] = attribute[2] or attribute[3] or attribute[4] or ""
         position = html.find(">", position) + 1
         if not position:
-            return "".join(out), False
+            return result(False)
 
         name = tag[2].lower()
         if tag[1]:
@@ -846,7 +867,9 @@ def _simplify(html: str) -> tuple[str, bool]:
         if name in _RAW:
             raw_end = _RAW[name].search(html, position)
             if raw_end is None:
-                return "".join(out), False
+                return result(False)
+            if name == "style":
+                rules.add(html[position : raw_end.start()])
             position = raw_end.start()
             continue
         if name in _VOID:
@@ -859,8 +882,13 @@ def _simplify(html: str) -> tuple[str, bool]:
                 close()
             close()
         if len(stack) >= MAX_HTML_DEPTH:
-            return "".join(out), True
+            return result(True)
         out.append(f"<x-{name if name in _KNOWN else 'other'}")
+        classes, identifier = attributes.pop("class", ""), attributes.pop("id", "")
+        if classes or identifier or name in rules.elements:
+            ruled.append(len(out))
+            chosen = (name, classes[:_MAX_CLASSES], identifier[:_MAX_CLASSES])
+            out.append("\0".join(text.replace("\0", "") for text in chosen))
         for key, value in attributes.items():
             if len(value) <= _MAX_URL:
                 out.append(f' {key}="{value.replace('"', "&quot;")}"')
@@ -871,9 +899,9 @@ def _simplify(html: str) -> tuple[str, bool]:
             close()
     rest = html[position:]
     if "<" in rest:
-        return "".join(out), True
+        return result(True)
     out.append(rest)
-    return "".join(out), False
+    return result(False)
 
 
 class _TextWriter:
@@ -898,7 +926,139 @@ class _TextWriter:
             self.out.append(text)
 
 
-_ZERO = re.compile(r"(0+(\.0*)?|\.0+)(px|pt|em|rem|%)?")
+type _Colour = tuple[int, int, int]
+
+_CLEAR: _Colour = (-1, -1, -1)  # not visible on any background
+_WHITE: _Colour = (255, 255, 255)
+_COLOURS = {"white": _WHITE, "black": (0, 0, 0), "transparent": _CLEAR}
+_HEX = re.compile(r"#(?:([0-9a-f]{3})[0-9a-f]?|([0-9a-f]{6})(?:[0-9a-f]{2})?)")
+_RGB = re.compile(r"rgba?\((\d+)[\s,]+(\d+)[\s,]+(\d+)(?:[\s,/]+([\d.]+%?))?\s*\)")
+_NUMBER = re.compile(r"(-?(?:\d+\.?\d*|\.\d+))(px|pt|em|rem|%)?")
+_TINY = {None: 2.0, "px": 2.0, "pt": 1.5, "em": 0.15, "rem": 0.15, "%": 15.0}
+_FAR = {None: 400.0, "px": 400.0, "pt": 300.0, "em": 30.0, "rem": 30.0, "%": 90.0}
+_PROPERTIES = frozenset(
+    {
+        *("display", "visibility", "opacity", "mso-hide", "font-size", "color"),
+        *("background", "background-color", "background-image", "overflow", "position", "clip"),
+        *("height", "max-height", "width", "left", "top", "right", "text-indent"),
+    }
+)
+_CLIPPED = re.compile(r"rect\((?:[01](?:px)?[\s,]*)+\)")
+_MAX_CSS = 256 * 1024
+_MAX_RULES = 2000
+_MAX_RULES_PER_ELEMENT = 20
+_SELECTOR = re.compile(r"([a-z][a-z0-9]*|\*)?([.#][\w-]+)?")
+
+
+def _declarations(text: str) -> dict[str, str]:
+    css: dict[str, str] = {}
+    for declaration in text.split(";"):
+        key, _, value = declaration.partition(":")
+        if (key := key.strip().lower()) in _PROPERTIES and len(value) <= 200:
+            css[key] = value.partition("!")[0].strip().lower()
+    return css
+
+
+def _colour(text: str) -> _Colour | None:
+    """Return a colour, or None if it is not known."""
+    if match := _HEX.fullmatch(text):
+        if (len(text) == 5 and text[4] == "0") or (len(text) == 9 and int(text[7:], 16) < 10):
+            return _CLEAR
+        digits = match[2] or "".join(digit * 2 for digit in match[1])
+        return int(digits[:2], 16), int(digits[2:4], 16), int(digits[4:], 16)
+    if match := _RGB.fullmatch(text):
+        if match[4] and _is_small(match[4], {None: 0.05, "%": 5.0}):
+            return _CLEAR
+        return int(match[1][:3]), int(match[2][:3]), int(match[3][:3])
+    return _COLOURS.get(text)
+
+
+def _is_small(length: str | None, limits: Mapping[str | None, float] = _TINY) -> bool:
+    """Whether a length is given and is at most the limit for its unit."""
+    if not (match := _NUMBER.fullmatch(length or "")) or match[2] not in limits:
+        return False
+    return float(match[1][:20]) <= limits[match[2]]
+
+
+def _is_far(length: str | None) -> bool:
+    """Whether a position is far outside."""
+    match = _NUMBER.fullmatch(length or "")
+    return match is not None and float(match[1][:20]) <= -_FAR[match[2]]
+
+
+class _Rules:
+    """Rules of <style> elements for one class, ID or element name. Others are ignored."""
+
+    def __init__(self) -> None:
+        self.known: list[dict[str, str]] = []
+        self.background: _Colour | None = _WHITE
+        """Of the page. None if an ignored rule can change some background."""
+        self.elements: set[str] = set()
+        """Names for which there are rules without a class or ID."""
+        self._numbers: dict[tuple[str, str], list[int]] = {}
+
+    def add(self, text: str) -> None:
+        text = re.sub(r"<!--|-->", " ", text[:_MAX_CSS])
+        depth = 0
+        selector = ""
+        # Comments and nested blocks such as @media, which holds only on some devices, are
+        # left out, in one pass.
+        pieces = re.split(r"(/\*|\*/|[{}])", text)
+        comment = False
+        body: list[str] = []
+        for piece in pieces:
+            if comment:
+                comment = piece != "*/"
+            elif piece == "/*":
+                comment = True
+            elif piece == "{":
+                if depth == 0:
+                    selector, body = "".join(body).rpartition(";")[2].strip().lower(), []
+                depth += 1
+            elif piece == "}":
+                if depth == 1 and not selector.startswith("@"):
+                    self._add(selector, _declarations("".join(body)))
+                if depth <= 1:
+                    body = []
+                depth = max(depth - 1, 0)
+            elif depth <= 1 and piece != "*/":
+                body.append(piece)
+
+    def _add(self, selectors: str, css: dict[str, str]) -> None:
+        if not css or len(self.known) >= _MAX_RULES:
+            return
+        used = False
+        for selector in selectors.split(",")[:_MAX_RULES]:
+            match = _SELECTOR.fullmatch(selector.strip())
+            element, rest = (match[1] or "", match[2] or "") if match else ("", "")
+            changes_background = any(name.startswith("background") for name in css)
+            if element in ("html", "body") and not rest:
+                if changes_background:
+                    self.background = _Style(background=self.background).behind(css, {})
+            elif element == "*" or not (element or rest):
+                if changes_background:
+                    self.background = None
+            else:
+                self._numbers.setdefault((element, rest), []).append(len(self.known))
+                used = True
+                if not rest:
+                    self.elements.add(element)
+                    if changes_background:  # also of elements before this <style>
+                        self.background = None
+        if used:
+            self.known.append(css)
+
+    def matching(self, name: str, classes: str, identifier: str) -> list[int]:
+        """Return the numbers of the rules for an element, the most important last."""
+        found = self._numbers.get((name, ""), [])[-_MAX_RULES_PER_ELEMENT:]
+        names = [f".{word}" for word in classes.lower().split()[:_MAX_RULES_PER_ELEMENT]]
+        for keys in (names, [f"#{identifier.lower()}"] if identifier else []):
+            numbers: list[int] = []
+            for key in keys:
+                for element in ("", name):
+                    numbers += self._numbers.get((element, key), [])[-_MAX_RULES_PER_ELEMENT:]
+            found += sorted(set(numbers))
+        return found[-_MAX_RULES_PER_ELEMENT:]
 
 
 @dataclass(frozen=True, slots=True)
@@ -909,29 +1069,67 @@ class _Style:
     invisible: bool = False
     tiny: bool = False
     pre: bool = False
+    colour: _Colour | None = None
+    """None if it is not known. Text is then visible."""
+    background: _Colour | None = _WHITE
 
     @property
     def shown(self) -> bool:
-        return not (self.removed or self.invisible or self.tiny)
+        return not (self.removed or self.invisible or self.tiny or self._faded)
 
-    def inside(self, name: str, attributes: dict[str, str | None]) -> "_Style":
+    @property
+    def _faded(self) -> bool:
+        """Whether the text has the colour of its background, or nearly."""
+        if self.colour is None or self.background is None:
+            return self.colour == _CLEAR
+        difference = max(abs(a - b) for a, b in zip(self.colour, self.background, strict=True))
+        return self.colour == _CLEAR or difference <= 8
+
+    def behind(self, css: dict[str, str], attributes: dict[str, str | None]) -> _Colour | None:
+        """Return the background of an element inside this one."""
+        found = self.background
+        given = [attributes.get("bgcolor"), css.get("background"), css.get("background-color")]
+        for value in given:
+            if not value or value in ("none", "inherit", "initial", "unset"):
+                continue
+            colour = _colour(value.strip().lower())
+            if colour != _CLEAR:
+                found = colour
+        image = css.get("background-image", "none")
+        return None if attributes.get("background") or image not in ("none", "") else found
+
+    def inside(self, name: str, attributes: dict[str, str | None], rules: _Rules) -> "_Style":
         css: dict[str, str] = {}
-        for declaration in (attributes.get("style") or "").split(";"):
-            key, _, value = declaration.partition(":")
-            css[key.strip().lower()] = value.partition("!")[0].strip().lower()
+        for number in (attributes.get("r") or "").split():
+            css |= rules.known[int(number)]
+        css |= _declarations(attributes.get("style") or "")
         size = css.get("font-size")
         visibility = css.get("visibility")
+        colour = self.colour if name != "a" or self.colour == _CLEAR else None
+        if given := css.get("color") or attributes.get("color"):
+            given = given.strip().lower()
+            if given not in ("inherit", "unset", "currentcolor"):
+                colour = _colour(given)
+        clipped = css.get("overflow", "").startswith(("hidden", "clip"))
+        boxes = ("height", "max-height", "width")
+        outside = css.get("position") in ("absolute", "fixed")
         return _Style(
             removed=self.removed
             or name == "template"
             or "hidden" in attributes
             or css.get("display") == "none"
             or css.get("mso-hide") == "all"
-            or bool(_ZERO.fullmatch(css.get("opacity", "")))
-            or bool(_ZERO.fullmatch(css.get("max-height", ""))),
+            or _is_small(css.get("opacity"), {None: 0.05, "%": 5.0})
+            or _is_small(css.get("max-height"), dict.fromkeys(_TINY, 0.0))
+            or (clipped and any(_is_small(css.get(box)) for box in boxes))
+            or (outside and any(_is_far(css.get(side)) for side in ("left", "top", "right")))
+            or (outside and bool(_CLIPPED.fullmatch(css.get("clip", ""))))
+            or _is_far(css.get("text-indent")),
             invisible=visibility in ("hidden", "collapse") if visibility else self.invisible,
-            tiny=bool(_ZERO.fullmatch(size)) if size else self.tiny,
+            tiny=_is_small(size) if size else self.tiny,
             pre=self.pre or name == "pre",
+            colour=colour,
+            background=self.behind(css, attributes),
         )
 
 
@@ -945,11 +1143,12 @@ def _link(href: str | None) -> str:
 
 def html_to_text(html: str) -> tuple[str, bool]:
     """Return the visible text with link targets, and whether some was left out."""
-    simple, partial = _simplify(html)
+    simple, partial, rules = _simplify(html)
     body = LexborHTMLParser(clean_text(simple)).body
     writer = _TextWriter()
+    styles: dict[tuple[_Style, str, tuple[tuple[str, str | None], ...]], _Style] = {}
     # One entry per open element: name, style, link target, position in the output.
-    stack: list[tuple[str, _Style, str, int]] = [("", _Style(), "", 0)]
+    stack: list[tuple[str, _Style, str, int]] = [("", _Style(background=rules.background), "", 0)]
     node = body.child if body is not None else None
     while node is not None:
         style = stack[-1][1]
@@ -960,7 +1159,14 @@ def html_to_text(html: str) -> tuple[str, bool]:
         else:
             name = (node.tag or "").removeprefix("x-")
             attributes = node.attributes
-            style = style.inside(name, attributes)
+            if attributes or name in _STYLED:
+                # Most elements of a page have the same few combinations.
+                key = (style, name if name in _STYLED else "", tuple(attributes.items()))
+                if (known := styles.get(key)) is None:
+                    known = style.inside(name, attributes, rules)
+                    if len(styles) < _MAX_STYLES and len(str(key[2])) < 1000:
+                        styles[key] = known
+                style = known
             if not style.removed:
                 if name in _PARAGRAPHS:
                     writer.need(2)

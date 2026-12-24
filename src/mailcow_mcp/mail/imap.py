@@ -70,7 +70,7 @@ MAX_FOLDER_LIST_BYTES = 4 * 1024 * 1024
 # the server or, for files, of the decoded size. Measured with the worst content that was found.
 _TEXT_ROOM = 30
 _HTML_ROOM = 100  # many short elements
-_MAX_HTML_ROOM = 60 * 1024 * 1024  # because the number of elements is limited
+_MAX_HTML_ROOM = 72 * 1024 * 1024  # because the number of elements is limited
 _FILE_ROOM = 4
 _TEXT_FILE_ROOM = 8  # for one byte per character, see room_for_text()
 _FORWARD_ROOM = 4  # until it is sent and the copy is saved

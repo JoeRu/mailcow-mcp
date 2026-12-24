@@ -341,6 +341,23 @@ def test_html_to_text() -> None:
         '<div style="opacity:0">',
         '<div style="mso-hide:all">',
         '<div style="display&#58;none">',
+        '<div style="color:#fff">',
+        '<div style="color:WHITE">',
+        '<div style="color:rgb(254, 255,250)">',
+        '<div style="color:transparent">',
+        '<div style="color:rgba(0,0,0,0)">',
+        '<div style="color:#12345600">',
+        '<div style="background-color:#222;color:#232323">',
+        '<div style="background:black;color:#000">',
+        '<font color="#ffffff">',
+        '<div style="font-size:1px">',
+        '<div style="font-size:.1em">',
+        '<div style="opacity:0.01">',
+        '<div style="height:0;overflow:hidden">',
+        '<div style="width:1px;height:1px;overflow:hidden">',
+        '<div style="position:absolute;left:-9999px">',
+        '<div style="position:absolute; clip: rect(1px, 1px, 1px, 1px)">',
+        '<div style="text-indent:-9999px">',
         "<template>",
         "<head><title>",
         "<style>",
@@ -356,9 +373,77 @@ def test_hidden_content_is_dropped(tag: str) -> None:
     assert text.split() == ["a", "b"]
 
 
-def test_visible_styles_are_kept() -> None:
-    html = '<p style="font-size:0.9em;opacity:0.5;display:block">a</p>'
-    assert html_to_text(html)[0] == "a"
+@pytest.mark.parametrize(
+    "tag",
+    [
+        '<p style="font-size:0.9em;opacity:0.5;display:block">',
+        '<p style="font-size:3px;color:#eee">',
+        '<p style="background:#000;color:#fff">',
+        '<p style="background:url(x.png);color:#fff">',
+        '<p style="background-image:url(x.png);color:#fff">',
+        '<p style="background:linear-gradient(red,blue);color:#fff">',
+        '<p style="color:var(--x)">',
+        '<p style="color:#fff9;background:#333">',
+        '<p style="position:absolute;left:-20px;height:0">',
+        '<p style="text-indent:-2em">',
+        '<div bgcolor="#000000"><p style="color:#fff">',
+        '<div background="x.png"><font color="white">',
+        '<div style="color:#fff"><a href="x">',  # links have a colour of their own
+        '<div style="color:#fff"><p style="color:#000">',
+        '<div style="color:#000;background:#fff"><p style="color:inherit">',
+        "<style>.x{background:#000}</style><div class=x><p style='color:#fff'>",
+        "<style>td{background:#000}</style><p style='color:#fff'>",
+        "<style>body{background:#000}</style><p style='color:#fff'>",
+        "<p style='color:#fff'><style>.a .b{background:#000}</style>",
+        "<style>@media (max-width:600px){.x{display:none}}</style><p class=x>",
+        "<style>/* .x{display:none} */ .y{display:none}</style><p class=x>",
+        "<!--[if mso]><style>.x{display:none}</style><![endif]--><p class=x>",
+        "<style>.x{display:none}</style><p class=x style='display:block'>",
+        "<style>.x .y{display:none} p:hover{display:none}</style><p class='x y'>",
+    ],
+)
+def test_visible_styles_are_kept(tag: str) -> None:
+    """Text that the user sees must not be missing. If in doubt, it stays."""
+    assert html_to_text(f"{tag}a</p>")[0] == "a"
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        ".x{display:none}",
+        "p{color:red} p.x , .other { DISPLAY : none !important }",
+        "#i{font-size:0}",
+        "p{display:none}",
+        "div.x{color:red}.x{color:#fff;}",
+        "<!-- .x{opacity:0} -->",
+        "/* } */ .x{visibility:hidden}",
+        "@charset 'utf-8'; .x{display:none}",
+        "@media print{p{color:red}} .x{display:none}",
+        "body{background:#123456}.x{color:#123456}",
+        ".x{display:block}.x{display:none}",
+    ],
+)
+@pytest.mark.parametrize("before", [True, False])
+def test_text_hidden_by_a_rule_is_dropped(rule: str, before: bool) -> None:
+    text = "<p class='y X' id=i>secret</p><div>a</div>"
+    style = f"<style type='text/css'>{rule}</style>"
+    assert html_to_text(style + text if before else text + style)[0] == "a"
+
+
+@pytest.mark.parametrize(
+    ("text", "clean"),
+    [
+        ("a\U000e0100b\U000e01efc", "abc"),
+        ("a" + "\u200d\u200c" * 20 + "b", "ab"),
+        ("a" + "\ufe00\ufe0f\u034f" * 9 + "b", "ab"),
+        ("\u2764\ufe0f\u200d\U0001f525 \U0001f469\u200d\U0001f4bb", None),
+        ("\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", None),  # Persian
+        ("\u0915\u094d\u200d\u0937 Zei\xadlen 1\ufe0f\u20e3", None),
+    ],
+)
+def test_long_runs_of_invisible_characters_are_removed(text: str, clean: str | None) -> None:
+    assert parse.clean_text(text) == (text if clean is None else clean)
+    assert parse.header_text(text) == (text if clean is None else clean)
 
 
 @pytest.mark.parametrize(
@@ -389,6 +474,9 @@ HOSTILE = {
     "closed": "<b></b>",
     "attributes": "<p a a=b ",
     "style": "<p style='display :  : ",
+    "rules": "<style>.a,.b,p{color:red}</style><p class='a b a'>x",
+    "braces": "<style>{{{{}}/*",
+    "one-style": "a{{,/*",
 }
 
 
@@ -396,6 +484,8 @@ HOSTILE = {
 def test_html_conversion_is_linear(name: str) -> None:
     if name == "many-attributes":
         html = "<p " + " ".join(f"a{i}=1" for i in range(SIZE // 8)) + ">x"
+    elif name == "one-style":
+        html = "<style>" + HOSTILE[name] * (SIZE // 6) + "</style><p class=x>x"
     elif name == "one-text":
         html = "<p>" + " x" * (SIZE // 2)
     elif name == "newlines":
