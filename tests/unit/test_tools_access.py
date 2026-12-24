@@ -6,14 +6,17 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any, get_args
 
 import pytest
 from mcp_site import (
+    MID,
     MODES,
     McpSite,
     Session,
+    attachment,
     data,
     error,
     issue_tokens,
@@ -24,7 +27,7 @@ from oauth_server import MAILBOX, PASSWORD, events
 
 from mailcow_mcp.config import Permission
 from mailcow_mcp.logging import Outcome
-from mailcow_mcp.mail import errors
+from mailcow_mcp.mail import errors, ids
 from mailcow_mcp.tools import access, send
 from mailcow_mcp.tools.results import Answer, Result
 
@@ -398,6 +401,41 @@ def test_slow_mailboxes_do_not_block_the_rest(mcp: McpSite, capsys: Capture) -> 
     for thread in threads:
         thread.join(30)
     assert {event["outcome"] for event in tool_calls(capsys)} == {"ok"}
+
+
+def test_few_attachments_at_once(mcp: McpSite) -> None:
+    """Each takes several times its size in memory. Other tools go on meanwhile."""
+    gate, lock = threading.Event(), threading.Lock()
+    busy = 0
+
+    def read(*_: object) -> object:
+        nonlocal busy
+        with lock:
+            busy += 1
+        gate.wait(30)
+        return attachment(b"%PDF", "application/pdf")
+
+    mcp.mailbox.answers["attachment"] = read
+    tokens = [mcp.token() for _ in range(access.ATTACHMENT_THREADS + 4)]
+    arguments = {"id": ids.encode(MID), "part": "2"}
+    results: list[Any] = []
+    threads = [
+        threading.Thread(
+            target=lambda t=token: results.append(mcp.call(t, "get_attachment", arguments)),
+            daemon=True,
+        )
+        for token in tokens
+    ]
+    for thread in threads:
+        thread.start()
+    wait_until(lambda: busy >= access.ATTACHMENT_THREADS, 60)
+    time.sleep(1)
+    assert busy == access.ATTACHMENT_THREADS == 4
+    data(mcp.call(tokens[-1], "list_folders"))
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+    assert [data(result)["size"] for result in results] == [4] * len(tokens)
 
 
 def test_one_mailbox_cannot_use_all_threads(mcp: McpSite, capsys: Capture) -> None:

@@ -327,6 +327,32 @@ def test_utf16_text(mcp: McpSite, token: str) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("line", "kind"),
+    [
+        ("An ordinary line of text, as in many files.", "text"),
+        ('"' * 43, "binary"),
+        ("\\" * 43, "binary"),
+        ("\x1b" * 43, "text"),  # is removed
+        ("🙂" * 11, "text"),
+    ],
+    ids=["ordinary", "quotation marks", "backslashes", "control characters", "emoji"],
+)
+def test_no_text_makes_a_huge_answer(line: str, kind: str, mcp: McpSite, token: str) -> None:
+    """The text is in the answer twice, once escaped twice. Quotation marks were six times
+    the size of the file."""
+    content = (f"{line}\n" * (5 * 1024**2 // len(f"{line}\n".encode()))).encode()
+    mcp.mailbox.answers["attachment"] = attachment(content, "text/plain")
+    arguments = {"name": "get_attachment", "arguments": {"id": ID, "part": "2"}}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": arguments}
+    answer = mcp.rpc(token, request)
+    result = answer.json()["result"]
+    assert result["structuredContent"]["kind"] == kind
+    assert len(answer.content) < 12.1 * 1024**2
+    if kind == "binary":
+        assert base64.b64decode(result["content"][1]["resource"]["blob"]) == content
+
+
 def test_large_attachments_are_not_cut(mcp: McpSite, token: str) -> None:
     mcp.mailbox.answers["attachment"] = attachment(b"x" * 1_500_000, "text/plain")
     found = data(mcp.call(token, "get_attachment", {"id": ID, "part": "2"}))

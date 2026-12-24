@@ -24,6 +24,9 @@ from mailcow_mcp.tools.results import Answer, Arguments, Result
 
 THREADS = 32
 """For mail. Token checks and the sign-in page use others."""
+ATTACHMENT_THREADS = 4
+"""For reading attachments, which take several times their size in memory: with as many as
+THREADS at once next to a large message, the container would need more than its 512 MB."""
 COPY_THREADS = 8
 """For saving copies of sent messages, so that nothing else can hold them up."""
 COPIES_PER_CONNECTION = 2
@@ -233,6 +236,7 @@ class Mailboxes:
         self._pool = pool
         self._copies = copies
         self._threads = CapacityLimiter(THREADS)
+        self._attachment_threads = CapacityLimiter(ATTACHMENT_THREADS)
         self._copy_threads = CapacityLimiter(COPY_THREADS)
         self._calls = Unfinished()
         self.running: dict[str, int] = {}
@@ -256,8 +260,15 @@ class Mailboxes:
             raise
         return session
 
-    async def run[T](self, credentials: Credentials, use: Callable[[ImapSession], T]) -> T:
+    async def run[T](
+        self,
+        credentials: Credentials,
+        use: Callable[[ImapSession], T],
+        *,
+        attachment: bool = False,
+    ) -> T:
         """Call use with a session. Cancelling this cuts the session, which is not reused."""
+        threads = self._attachment_threads if attachment else self._threads
         connection_id = credentials.connection_id
         if self.running.get(connection_id, 0) >= MAX_CALLS:
             raise errors.TemporaryFailure(
@@ -267,7 +278,7 @@ class Mailboxes:
         async def counted() -> T:
             try:
                 login = lambda: self._login(credentials)  # noqa: E731
-                return await self._run(credentials, use, self._pool, self._threads, lent, login)
+                return await self._run(credentials, use, self._pool, threads, lent, login)
             finally:
                 self.running[connection_id] -= 1
                 if not self.running[connection_id]:
@@ -400,8 +411,8 @@ class Call:
     def settings(self) -> Settings:
         return self.services.settings
 
-    async def mailbox[T](self, use: Callable[[ImapSession], T]) -> T:
-        return await self.services.mailboxes.run(self.credentials, use)
+    async def mailbox[T](self, use: Callable[[ImapSession], T], *, attachment: bool = False) -> T:
+        return await self.services.mailboxes.run(self.credentials, use, attachment=attachment)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

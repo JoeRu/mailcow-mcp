@@ -23,6 +23,8 @@ from mailcow_mcp.tools.access import Call, Tool
 from mailcow_mcp.tools.results import Answer, Arguments, MessageRef
 
 _READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+_MAX_TEXT_ANSWER = 12 * 1024 * 1024
+"""Bytes. Enough for ordinary text of 5 MB. What gets larger is returned as binary data."""
 
 
 class NoArguments(Arguments):
@@ -207,6 +209,17 @@ def _is_text(attachment: Attachment, declared: str) -> bool:
     return wide or b"\0" not in attachment.data
 
 
+def _fits(text: str) -> bool:
+    """Whether the answer does not become much larger than the file.
+
+    It has the text twice: in the structured result, and in the text block, which is JSON
+    in JSON. So a quotation mark takes six bytes and a line end five instead of two.
+    """
+    size = 2 * len(text.encode(errors="replace"))
+    size += 4 * (text.count('"') + text.count("\\")) + 3 * (text.count("\n") + text.count("\t"))
+    return size <= _MAX_TEXT_ANSWER
+
+
 async def get_attachment(call: Call, arguments: GetAttachment) -> Answer:
     mid = ids.decode(arguments.id)
 
@@ -217,8 +230,8 @@ async def get_attachment(call: Call, arguments: GetAttachment) -> Answer:
         if image := _image_type(attachment.data):
             data = base64.b64encode(attachment.data).decode()
             return attachment, {"kind": "image"}, (ImageContent(data=data, mime_type=image),)
-        if _is_text(attachment, declared):
-            return attachment, {"kind": "text", "untrusted_text": attachment.text()}, ()
+        if _is_text(attachment, declared) and _fits(text := attachment.text()):
+            return attachment, {"kind": "text", "untrusted_text": text}, ()
         contents = BlobResourceContents(
             uri="attachment:content",
             mime_type=declared if declared in _BINARY_TYPES else "application/octet-stream",
@@ -226,7 +239,7 @@ async def get_attachment(call: Call, arguments: GetAttachment) -> Answer:
         )
         return attachment, {"kind": "binary"}, (EmbeddedResource(resource=contents),)
 
-    attachment, fields, content = await call.mailbox(fetch)
+    attachment, fields, content = await call.mailbox(fetch, attachment=True)
     notes = [f"{results.UNTRUSTED} This also applies to the content of the attachment."]
     if attachment.damaged:
         notes.append("damaged: the attachment is broken in the message. Its end is missing.")
