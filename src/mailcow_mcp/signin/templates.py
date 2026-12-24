@@ -62,8 +62,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "read_help": "See folders, messages and attachments, and search your mail. Always "
         "included.",
         "organise": "Organise",
-        "organise_help": "Mark messages, move them to other folders or to the trash, and save "
-        "drafts. Cannot delete anything permanently.",
+        "organise_help": "Mark messages, move them to other folders of yours or to the trash, and "
+        "save drafts. Cannot delete anything permanently.",
         "send": "Send",
         "send_help": "Send, answer and forward mail in your name. Includes “Organise”.",
         "lasting": "The access lasts until it is ended. This server keeps the app password "
@@ -136,7 +136,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "read_help": "Ordner, Nachrichten und Anhänge ansehen und Ihre E-Mails durchsuchen. "
         "Immer enthalten.",
         "organise": "Organisieren",
-        "organise_help": "Nachrichten markieren, in andere Ordner oder in den Papierkorb "
+        "organise_help": "Nachrichten markieren, in andere eigene Ordner oder in den Papierkorb "
         "verschieben und Entwürfe speichern. Kann nichts endgültig löschen.",
         "send": "Senden",
         "send_help": "E-Mails in Ihrem Namen senden, beantworten und weiterleiten. Schließt "

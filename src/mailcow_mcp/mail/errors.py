@@ -33,6 +33,15 @@ class TemporaryFailure(MailError):
     default = "The mail server is not available at the moment. Try again later."
 
 
+class SharedFolder(InvalidInput):
+    """The folder is not one of the user's own."""
+
+    default = (
+        "The target folder is shared or belongs to another person, who would get the messages. "
+        "Messages can be moved only to the user's own folders."
+    )
+
+
 class Busy(TemporaryFailure):
     """This server has no room for the request now. Nothing was done."""
 

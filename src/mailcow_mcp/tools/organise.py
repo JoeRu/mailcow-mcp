@@ -208,7 +208,8 @@ TOOLS: list[Tool[Any]] = [
         description=(
             "Move up to 50 messages to another folder, for example the archive. Moving to or "
             "out of the junk folder also trains the spam filter. Returns a result for each "
-            "message; use new_id from then on."
+            "message; use new_id from then on. Folders that other people share cannot be a "
+            "target."
         ),
         permission=Permission.ORGANISE,
         arguments=MoveMessages,

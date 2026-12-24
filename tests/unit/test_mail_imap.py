@@ -24,6 +24,7 @@ from mailcow_mcp.mail.errors import (
     InvalidInput,
     MailError,
     NotFound,
+    SharedFolder,
     StaleId,
     TemporaryFailure,
     TooLarge,
@@ -34,7 +35,10 @@ from mailcow_mcp.mail.imap import ImapSession, SearchQuery
 HOSTNAME = "mail.example.org"
 MAILBOX = "user@example.org"
 PASSWORD = 'pässword "\\{5}'
-CAPABILITIES = b"IMAP4rev1 LITERAL+ ID SORT THREAD=REFERENCES LIST-EXTENDED LIST-STATUS SPECIAL-USE"
+CAPABILITIES = (
+    b"IMAP4rev1 LITERAL+ ID SORT THREAD=REFERENCES LIST-EXTENDED LIST-STATUS SPECIAL-USE NAMESPACE"
+)
+NAMESPACE = b'* NAMESPACE (("" "/")) (("Shared/" "/")) NIL\r\n'
 MID = MessageId("INBOX", 77, 5)
 
 Handler = Callable[[bytes], bytes]
@@ -60,6 +64,7 @@ class Server:
         self.hung_up = threading.Event()  # the client closed the connection
         self.handlers: list[tuple[bytes, Handler | bytes]] = [
             (rb"CAPABILITY", b"* CAPABILITY " + CAPABILITIES + b"\r\n"),
+            (rb"NAMESPACE", NAMESPACE),
             (rb"ID ", b"* ID NIL\r\n"),
             (rb"EXAMINE ", b"* 3 EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n"),
         ]
@@ -1314,6 +1319,88 @@ def test_impossible_move_targets(
     assert all(command.startswith(b"LIST") for command in server.commands)
 
 
+@pytest.mark.parametrize(
+    ("namespaces", "target", "allowed"),
+    [
+        (NAMESPACE, "Shared/bob/Inbox", False),
+        (NAMESPACE, "Shared", False),
+        (NAMESPACE, "shared/bob", True),  # an own folder with a similar name
+        (NAMESPACE, "Sharedx", True),
+        (NAMESPACE, "a/Shared/b", True),
+        (NAMESPACE, "Archive", True),
+        (b'* NAMESPACE (("" "/")) (("Shared/" "/")) (("Public/" "/"))\r\n', "Public/x", False),
+        (b'* NAMESPACE (("INBOX/" "/")) NIL (("" "/"))\r\n', "INBOX/x", True),
+        (b'* NAMESPACE (("INBOX/" "/")) NIL (("" "/"))\r\n', "INBOX", True),
+        (b'* NAMESPACE (("INBOX/" "/")) NIL (("" "/"))\r\n', "Archive", False),
+        (b'* NAMESPACE (("" "/")) (("" "/")) NIL\r\n', "Archive", False),
+        (b"* NAMESPACE NIL NIL NIL\r\n", "Archive", False),
+        (b'* NAMESPACE (("" NIL)) (("Gr&APY-/" "/")) NIL\r\n', "Gr\u00f6/x", False),
+    ],
+)
+def test_nothing_is_moved_to_other_people(
+    organiser: ImapSession,
+    store: Store,
+    server: Server,
+    namespaces: bytes,
+    target: str,
+    allowed: bool,
+) -> None:
+    store.folders[target if target.isascii() else "Gr&APY-/x"] = {}
+    server.on(b"NAMESPACE", namespaces)
+    if allowed:
+        assert outcome(organiser.move([*ids("INBOX", 5), *ids("INBOX", 6)], target)) in (
+            [True, True],
+            [False, False],  # it is the INBOX
+        )
+        return
+    with pytest.raises(SharedFolder, match="own folders"):
+        organiser.move([MID], target)
+    assert not any(b"MOVE" in command for command in server.commands)
+    assert {5, 6} <= store.folders["INBOX"].keys()
+
+
+@pytest.mark.parametrize("answer", [b"NO [UNAVAILABLE] x", b"NO x", b"BAD x", b"close"])
+def test_nothing_is_moved_if_the_owner_is_unknown(
+    organiser: ImapSession, server: Server, answer: bytes
+) -> None:
+    server.on(b"NAMESPACE", answer)
+    with pytest.raises(MailError):
+        organiser.move([MID], "Archive")
+    assert not any(b"MOVE" in command for command in server.commands)
+
+
+def test_server_without_namespaces(server: Server, settings: Settings, store: Store) -> None:
+    server.login = server.login.replace(b"NAMESPACE", b"")
+    session = ImapSession.login(settings, MAILBOX, PASSWORD)
+    with pytest.raises(MailError, match="own"):
+        session.move([MID], "Archive")
+    session.close()
+
+
+def test_shared_folders_have_no_role_for_the_user(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    """Reading from them is allowed, and messages can be moved out of them."""
+    store.folders = {"Shared/bob/Trash": {8: set()}} | store.folders | {"Drafts": {}}
+    store.roles = {"Shared/bob/Trash": b"\\Trash", "Shared/bob/Drafts": b"\\Drafts"}
+    store.folders["Shared/bob/Drafts"] = {}
+    server.on(b"APPEND ", b"")
+    assert outcome(organiser.trash(ids("INBOX", 5))) == [True]
+    assert len(store.folders["Trash"]) == 2
+    with pytest.raises(InvalidInput):
+        organiser.move([MID], "Trash")
+    organiser.append("drafts", MESSAGE)
+    (command,) = [command for command in server.commands if command.startswith(b"APPEND")]
+    assert command.startswith(b'APPEND "Drafts"') or command.startswith(b"APPEND Drafts")
+    assert outcome(organiser.move(ids("Shared/bob/Trash", 8), "Archive")) == [True]
+    del store.folders["Trash"], store.folders["Drafts"]
+    with pytest.raises(NotFound):
+        organiser.trash([MID])
+    with pytest.raises(NotFound):
+        organiser.append("drafts", MESSAGE)
+    assert sum(command.startswith(b"NAMESPACE") for command in server.commands) == 1
+
+
 def test_move_out_of_trash_and_into_junk(organiser: ImapSession, store: Store) -> None:
     store.folders["Junk"] = {}
     store.roles["Junk"] = b"\\Junk"
@@ -1550,6 +1637,7 @@ def test_memory_for_storing_a_large_message(
     store.folders["Sent"] = {}
     message = MESSAGE + (b"x" * 76 + b"\r\n") * 150_000
     folders = organiser._folders()
+    organiser._own(folders)  # asks the server only once
     monkeypatch.setattr(organiser, "_folders", lambda: folders)
     monkeypatch.setattr(organiser._imap, "send", lambda data: None)
     monkeypatch.setattr(organiser._imap, "_command_complete", lambda name, tag: ("OK", [b""]))

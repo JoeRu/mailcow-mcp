@@ -57,6 +57,7 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.RateLimited, "rate_limited"),
     (errors.Busy, "busy"),
     (errors.TemporaryFailure, "temporary"),
+    (errors.SharedFolder, "shared_folder_refused"),
     (errors.InvalidInput, "invalid_input"),
     (errors.CredentialsRejected, "signed_out"),
     (errors.StaleId, "stale_id"),

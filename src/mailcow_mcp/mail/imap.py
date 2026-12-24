@@ -39,6 +39,7 @@ from mailcow_mcp.mail.errors import (
     MailError,
     NotFound,
     OverQuota,
+    SharedFolder,
     StaleId,
     TemporaryFailure,
     TooLarge,
@@ -603,6 +604,7 @@ class ImapSession:
         self._imap = client._imap
         self._attachment_max_bytes = settings.attachment_max_bytes
         self._forward_max_bytes = settings.forward_max_bytes
+        self._namespaces: list[tuple[str, str | None, bool]] | None = None
         self.broken = False
 
     @classmethod
@@ -752,9 +754,47 @@ class ImapSession:
             for f in folders
         ]
 
+    def _own(self, folders: list[Folder]) -> list[Folder]:
+        """Return the folders in the user's personal namespace (RFC 2342).
+
+        The others are shared by somebody, who can read what is put there.
+        """
+        if self._namespaces is None:
+            if not self._client.has_capability("NAMESPACE"):
+                raise MailError("The mail server does not tell which folders are the user's own.")
+            own, *shared = self._client.namespace()
+            # Of prefixes that match, the longest counts, and a shared one before an own one.
+            self._namespaces = sorted(
+                [(prefix, separator, True) for prefix, separator in own or ()]
+                + [
+                    (prefix, separator, False)
+                    for part in shared
+                    for prefix, separator in part or ()
+                ],
+                key=lambda namespace: (-len(namespace[0]), namespace[2]),
+            )
+
+        def is_own(name: str) -> bool:
+            for prefix, separator, own in self._namespaces or ():
+                # The folder above a namespace does not have the separator at its end.
+                if name.startswith(prefix) or name + (separator or "") == prefix:
+                    return own
+            return name == "INBOX"
+
+        return [folder for folder in folders if is_own(_canonical(folder.name))]
+
     def _role_folder(self, folders: list[Folder], role: Role) -> str | None:
-        """Return the folder to use for a role: mailcow's own if several have it."""
-        names = [folder.name for folder in folders if folder.role == role and folder.selectable]
+        """Return the user's own folder for a role: mailcow's own if several have it."""
+        # The server may mark only a shared one, so names count for each folder by itself.
+        found = [
+            folder
+            for folder in folders
+            if folder.selectable
+            and (folder.role == role or _DEFAULT_NAMES.get(folder.name) == role)
+        ]
+        own = self._own(found) if found else []
+        marked = [folder.name for folder in own if folder.role == role]
+        names = marked or [folder.name for folder in own]
         return min(names, key=lambda name: name != role.capitalize(), default=None)
 
     # Search
@@ -1283,8 +1323,10 @@ class ImapSession:
         found = next((f for f in self._folders() if _canonical(f.name) == target), None)
         if found is None or not found.selectable:
             raise NotFound("The target folder does not exist.")
-        if found.role == "trash":
+        if found.role == "trash" or _DEFAULT_NAMES.get(found.name) == "trash":
             raise InvalidInput("The target is a Trash folder. Use the tool for trashing instead.")
+        if not self._own([found]):
+            raise SharedFolder
         refuse = {target: "The message is already in the target folder."}
         return self._organise(ids, self._move_to(target), refuse)
 

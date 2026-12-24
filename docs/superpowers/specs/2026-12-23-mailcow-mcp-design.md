@@ -205,6 +205,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 - Organise tools accept at most 50 messages per call and report results per message.
 - Failures and timeouts are always reported as errors, never as an empty result.
 - Folder roles come from IMAP special-use flags, with mailcow's default names as fallback.
+- Shared folders can be read. Messages, drafts and copies are put only into folders of the user's personal namespace (`NAMESPACE`), because the owner of a shared folder would get them. Drafts, Sent and Trash are never a shared folder.
 - HTML is converted to text. Remote content is never fetched. HTML with more than 100,000 elements is cut, and marked as cut. Bodies are truncated at 50,000 characters, with a marker and a way to read on.
 - Sender-controlled content is returned in clearly delimited fields labelled as untrusted. This reduces prompt injection risk but cannot remove it.
 
@@ -277,7 +278,7 @@ Reasons of `forwarding_inactive`: `not_trusted`, `certificate`, `check_failed`.
 
 Reasons of `purge_incomplete`: `blocked`, `failed`.
 
-Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `certificate`, `storage_unavailable`, `internal_error`.
+Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `shared_folder_refused`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `certificate`, `storage_unavailable`, `internal_error`.
 
 Events that may carry an AI provider's address must not lead to bans by default; the README says so.
 

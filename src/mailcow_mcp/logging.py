@@ -38,6 +38,7 @@ Outcome = Literal[
     "unknown_tool",
     "permission_denied",
     "invalid_input",
+    "shared_folder_refused",
     "signed_out",
     "not_found",
     "stale_id",
