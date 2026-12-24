@@ -253,6 +253,8 @@ START = "mcptest-start"
 NETWORK, FREE = f"{START}_mailcow-network", "10.249.78.211"
 UNREACHABLE = "127.0.0.1:24999/mcptest/mailcow-mcp:latest"  # nothing listens there
 SERVICE = "mcptest/service:local"  # exists only here, so that no test pulls it
+# Images that the tests need, and where a fresh machine gets them: IMAGE and SERVICE are built
+# from the Dockerfile. "docker run" pulls NGINX and the one in crowdsec.py if they are missing.
 Compose = Callable[..., tuple[int, str]]
 
 
@@ -273,7 +275,8 @@ def project(image: str, tmp_path: Path) -> Iterator[Compose]:
         return done.returncode, done.stdout + done.stderr
 
     docker("tag", image, UNREACHABLE)
-    docker("tag", "python:3.13-alpine", SERVICE)
+    # Python without the add-on, so that no volumes are created for it
+    docker("build", "-t", SERVICE, "--target", "base", str(REPO))
     try:
         assert compose("up", "-d")[0] == 0
         yield compose
