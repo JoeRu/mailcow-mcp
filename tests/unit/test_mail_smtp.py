@@ -8,12 +8,14 @@ import socket
 import ssl
 import threading
 import traceback
+import tracemalloc
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from aiosmtplib import SMTPResponse
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail import smtp
@@ -466,6 +468,47 @@ def test_silence_after_data_means_not_sent(
 BIG = 11 * 1024 * 1024
 
 
+@pytest.mark.parametrize("before", range(6))
+def test_dots_at_the_borders_of_pieces(
+    before: int, server: Server, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every line that starts with a dot gets another one, wherever the message is cut."""
+    monkeypatch.setattr(smtp, "_PIECE", 5)
+    mail = message(settings, "x") + b"y" * before + b"\r\n.\r\n..\r\n.a.\r\n\r\n.\r\n" * 3
+    assert run(settings, mail) is SendResult.SENT
+    (data,) = server.messages
+    assert data == mail.replace(b"\r\n.", b"\r\n..")
+
+
+def test_dots_need_no_second_copy(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Protocol:
+        size = 0
+
+        def write(self, piece: bytes) -> None:
+            self.size += len(piece)
+
+    class Client:
+        protocol = Protocol()
+
+        async def execute_command(self, *_: bytes) -> SMTPResponse:
+            return SMTPResponse(354, "go")
+
+    mail = message(settings) + (b"." * 76 + b"\r\n") * 200_000
+
+    def prepare_and_start() -> int:
+        asyncio.run(smtp._start(Client(), mail))  # type: ignore[arg-type]
+        return Client.protocol.size
+
+    assert prepare_and_start() == len(mail) + 200_000 + len(b".\r\n")
+    tracemalloc.start()
+    try:
+        prepare_and_start()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < len(mail) / 10
+
+
 def test_large_message_arrives_unchanged(server: Server, settings: Settings) -> None:
     server.answers["EHLO"] = b"250-x\r\n250 AUTH PLAIN"
     mail = message(settings) + b".\r\n..a\r\nb.\r\n" * (BIG // 13)
@@ -477,13 +520,13 @@ def test_large_message_arrives_unchanged(server: Server, settings: Settings) -> 
 def test_preparing_does_not_block_the_event_loop(
     server: Server, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    prepare = smtp._prepare
+    prepare = smtp._check
     threads = []
 
-    def recorded(mail: bytes) -> tuple[str, bytes]:
+    def recorded(mail: bytes) -> str:
         threads.append(threading.current_thread())
         return prepare(mail)
 
-    monkeypatch.setattr(smtp, "_prepare", recorded)
+    monkeypatch.setattr(smtp, "_check", recorded)
     assert run(settings) is SendResult.SENT
     assert len(threads) == 1 and threads[0] is not threading.main_thread()

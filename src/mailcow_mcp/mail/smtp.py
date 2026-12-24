@@ -142,8 +142,8 @@ async def check_login(settings: Settings, mailbox: str, password: str) -> None:
     await _with_login(settings, mailbox, password, nothing)
 
 
-def _prepare(message: bytes) -> tuple[str, bytes]:
-    """Check a message. Return its sender and the message with dots doubled.
+def _check(message: bytes) -> str:
+    """Check a message. Return its sender.
 
     Postfix compares only the envelope with the signed-in mailbox. So the sender of the
     envelope is the one that people see.
@@ -165,9 +165,7 @@ def _prepare(message: bytes) -> tuple[str, bytes]:
     address = check_address(sender.email)
     if address != sender.email:
         raise InvalidInput("The sender address is not in its normal form.")
-    # Every line that starts with a dot gets another one; a single dot ends the message.
-    # The first line is a header.
-    return address, message.replace(b"\r\n.", b"\r\n..")
+    return address
 
 
 async def _envelope(client: SMTP, sender: str, recipients: list[str], size: int) -> None:
@@ -186,11 +184,8 @@ async def _envelope(client: SMTP, sender: str, recipients: list[str], size: int)
             raise _refusal(response, RecipientRefused())
 
 
-async def _start(client: SMTP, data: bytes) -> SMTPProtocol:
-    """Hand the whole message to the connection, from where it cannot be taken back.
-
-    `data` has its dots doubled already.
-    """
+async def _start(client: SMTP, message: bytes) -> SMTPProtocol:
+    """Hand the whole message to the connection, from where it cannot be taken back."""
     response = await client.execute_command(b"DATA")
     if response.code != 354:
         raise _refusal(response, MailError(_REFUSED))
@@ -198,8 +193,12 @@ async def _start(client: SMTP, data: bytes) -> SMTPProtocol:
         raise ConnectionError
     # In pieces, because each is copied several times on its way. Nothing waits in between,
     # so this is a single step: if it fails, the final dot was not written.
-    for start in range(0, len(data), _PIECE):
-        client.protocol.write(data[start : start + _PIECE])
+    # Every line that starts with a dot gets another one; a single dot ends the message. The
+    # line end before it may be in the last piece. The first line is a header.
+    for start in range(0, len(message), _PIECE):
+        overlap = min(start, 2)
+        piece = message[start - overlap : start + _PIECE].replace(b"\r\n.", b"\r\n..")
+        client.protocol.write(piece[overlap:])
     client.protocol.write(b".\r\n")
     return client.protocol
 
@@ -249,7 +248,7 @@ async def send(
         try:
             async with asyncio.timeout(ENVELOPE_TIMEOUT):
                 await _envelope(client, sender, addresses, len(message))
-                protocol = await _start(client, data)
+                protocol = await _start(client, message)
         except MailError:
             raise
         except Exception:
@@ -258,5 +257,5 @@ async def send(
             return await _finish(client, protocol)
         raise failure
 
-    sender, data = await asyncio.to_thread(_prepare, message)
+    sender = await asyncio.to_thread(_check, message)
     return await _with_login(settings, mailbox, password, action)
