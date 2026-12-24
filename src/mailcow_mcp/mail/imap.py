@@ -886,9 +886,12 @@ class ImapSession:
 
     @_guarded
     def _attachment_to_forward(self, mid: MessageId, part: str) -> Attachment:
-        return self._attachment(mid, part, MAX_FORWARD_BYTES)
+        return self._attachment(mid, part, MAX_FORWARD_BYTES, COMMAND_TIMEOUT)
 
-    def _attachment(self, mid: MessageId, part: str, limit: int) -> Attachment:
+    def _attachment(
+        self, mid: MessageId, part: str, limit: int, per_chunk: float | None = None
+    ) -> Attachment:
+        """per_chunk: begin a new deadline with every chunk, for sizes that take long."""
         self._open(mid)
         row = self._fetch_one(mid.uid, "BODYSTRUCTURE")
         found = parse.read_structure(row[b"BODYSTRUCTURE"]).parts.get(part)
@@ -899,10 +902,13 @@ class ImapSession:
         factor = {"base64": 2, "quoted-printable": 6}.get(found.encoding, 1)
         if found.size > limit * factor + 100:
             raise TooLarge
-        chunks = (
-            self._section(mid.uid, found, start, min(_CHUNK, found.size - start))
-            for start in range(0, found.size, _CHUNK)
-        )
+
+        def chunk(start: int) -> bytes:
+            if per_chunk is not None:
+                self._imap.start(per_chunk)
+            return self._section(mid.uid, found, start, min(_CHUNK, found.size - start))
+
+        chunks = map(chunk, range(0, found.size, _CHUNK))
         data, damaged = parse.decode_transfer(chunks, found.encoding, limit)
         return Attachment(part, found.filename, found.content_type, found.charset, data, damaged)
 

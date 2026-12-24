@@ -530,6 +530,38 @@ def test_one_deadline_for_the_whole_operation(
         session.attachment(MID, "2")
 
 
+@pytest.mark.parametrize("hangs", [False, True])
+def test_forwarding_has_a_deadline_for_every_piece(
+    hangs: bool,
+    server: Server,
+    session: ImapSession,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """100 MB can take more than 30 seconds. The server only has to go on answering."""
+    monkeypatch.setattr(imap, "_CHUNK", 400)
+    serve_attachment(server, "7bit", b"x" * 1900)
+    fetch = server.handlers[0][1]
+    assert callable(fetch)
+
+    def slow(command: bytes) -> bytes:
+        if hangs and b"<800." in command:
+            clock.now += 31
+            return b"* OK Searched 5%\r\n"
+        if b"BODY.PEEK[2]" in command:
+            clock.now += 16
+        return fetch(command)
+
+    server.on(b"UID FETCH", slow)
+    if hangs:
+        with pytest.raises(TemporaryFailure):
+            session.original(MID, attachments=True)
+        assert session.broken
+    else:
+        (attachment,) = session.original(MID, attachments=True).attachments
+        assert attachment.data == b"x" * 1900
+
+
 # --- folders
 
 
