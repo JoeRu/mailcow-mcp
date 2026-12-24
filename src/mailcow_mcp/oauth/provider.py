@@ -15,6 +15,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -41,7 +42,10 @@ from mailcow_mcp.vault import (
     wrap_key,
 )
 
+CONNECTION = "connection"
+"""The claim of an access token with the ID of its connection, for the log."""
 _CODE_SECONDS = 60
+_DROPPED_SECONDS = 60
 _ACCESS_SECONDS = 3600
 _UNUSED_CLIENT_SECONDS = 24 * 3600
 # Processes of one client that share the stored tokens may refresh at the same moment, and a
@@ -101,8 +105,33 @@ def _response_url(redirect_uri: str, **params: str | None) -> str:
     return f"{redirect_uri}{'&' if '?' in redirect_uri else '?'}{query}"
 
 
-def _log_dropped(reason: StorageReason) -> None:
-    log_event("storage_limit_reached", reason=reason)
+class _Dropped:
+    """Logs what gave way to something new, at most once a minute for each reason.
+
+    So a flood does not push everything else out of the log.
+    """
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._counts: dict[StorageReason, int] = {}  # since the last event
+        self._logged_at: dict[StorageReason, float] = {}
+
+    def add(self, reason: StorageReason) -> None:
+        with self._lock:
+            self._counts[reason] = self._counts.get(reason, 0) + 1
+            last = self._logged_at.get(reason)
+            if last is None or self._clock() - last >= _DROPPED_SECONDS:
+                self._log(reason)
+
+    def flush(self) -> None:
+        with self._lock:
+            for reason in list(self._counts):
+                self._log(reason)
+
+    def _log(self, reason: StorageReason) -> None:
+        self._logged_at[reason] = self._clock()
+        log_event("storage_limit_reached", reason=reason, count=self._counts.pop(reason))
 
 
 def _is_unicode(text: str) -> bool:
@@ -142,6 +171,7 @@ class Provider:
         self._fetcher = fetcher or MetadataFetcher()
         self._clock = clock
         self._on_end = on_end
+        self._dropped = _Dropped(clock)
 
     async def _run[T](self, function: Callable[[], T]) -> T:
         try:
@@ -181,7 +211,7 @@ class Provider:
         if await self._run(
             lambda: self._store.put_client(client.id, "dcr", client.to_json(), expires_at)
         ):
-            _log_dropped("registrations")
+            self._dropped.add("registrations")
         return int(now)
 
     # Sign-ins
@@ -213,7 +243,7 @@ class Provider:
             if is_client_url(client.id):
                 self._store.mark_client_used(client.id)
             if self._store.put_pending(pending_id, data, self._clock() + PENDING_SECONDS):
-                _log_dropped("signins")
+                self._dropped.add("signins")
 
         await self._run(start)
         return StartedSignIn(f"{self._url}/signin?id={pending_id}", pending_id, secret)
@@ -312,12 +342,14 @@ class Provider:
             bound = {name: values[name] for name in ("redirect_uri", "code_challenge")}
             name, row = self._new_secret("code", code, connection_id, key, _CODE_SECONDS, bound)
             self._store.create_connection(connection, name, row)
+            verified = is_client_url(client_id)
             log_event(
                 "connection_created",
                 connection=connection_id,
                 mailbox=mailbox,
                 permission=permission.name.lower(),
-                client=client_url_host(client_id) if is_client_url(client_id) else "unverified",
+                client=client_url_host(client_id) if verified else "unverified",
+                **({} if verified else {"client_id": client_id}),  # as in client_registered
             )
             return values
 
@@ -521,6 +553,7 @@ class Provider:
             expires_at=int(row.expires_at),
             resource=self._url,
             subject=connection.mailbox,
+            claims={CONNECTION: connection.id},
         )
 
     def credentials(self, access_token: str) -> Credentials:
@@ -556,6 +589,7 @@ class Provider:
             log_event("connection_ended", connection=connection_id, reason=reason)
             self._on_end(connection_id)
 
+        self._dropped.flush()
         return self._store.purge(self._refresh_seconds, expired)
 
     def drop_connection(self, connection_id: str) -> None:

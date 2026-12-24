@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import sqlite3
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -1067,6 +1068,9 @@ def test_log_calls_registered_clients_unverified(server: OAuthServer, capsys: Ca
     server.sign_in(client_id=client_id)
     output = capsys.readouterr().out
     assert '"client":"unverified"' in output and "Known" not in output
+    registered, created = (json.loads(line) for line in output.splitlines())
+    assert registered["event"] == "client_registered"
+    assert created["client_id"] == registered["client_id"] == client_id
 
 
 def test_log_of_documents_that_cannot_be_used(server: OAuthServer, capsys: Capture) -> None:
@@ -1087,14 +1091,32 @@ def test_log_says_when_something_gave_way(
 ) -> None:
     monkeypatch.setattr("mailcow_mcp.store._MAX_UNUSED", 1)
 
-    def reasons() -> list[str]:
+    def reasons() -> list[tuple[str, int]]:
         logged = events(capsys)
-        return [e["reason"] for e in logged if e["event"] == "storage_limit_reached"]
+        return [(e["reason"], e["count"]) for e in logged if e["event"] == "storage_limit_reached"]
 
     server.register()
     server.start()
     assert reasons() == []
     server.register()
-    assert reasons() == ["registrations"]
+    assert reasons() == [("registrations", 1)]
     server.start()
-    assert reasons() == ["signins"]
+    assert reasons() == [("signins", 1)]
+    # A flood must not push everything else out of the log, but its size is reported.
+    for _ in range(5):
+        server.register()
+        server.start()
+    server.clock.now += 59
+    server.register()
+    assert reasons() == []
+    server.clock.now += 1
+    server.register()
+    assert reasons() == [("registrations", 7)]
+    assert server.provider.purge()  # says what is left
+    assert reasons() == [("signins", 5)]
+    server.register()
+    server.clock.now += 3600
+    assert server.provider.purge()
+    assert reasons() == [("registrations", 1)]
+    assert server.provider.purge()
+    assert reasons() == []
