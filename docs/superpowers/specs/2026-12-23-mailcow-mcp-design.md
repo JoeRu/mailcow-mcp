@@ -191,7 +191,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 | Read | `list_folders` | Folders with role, total and unread counts |
 | Read | `search_messages` | Filter by folder, sender, recipient, subject, dates, unread, flagged; paginated, newest first. Body text search is a separate, explicit filter that requires a date range, because full-text search may be off (`SKIP_FTS=y`) |
 | Read | `read_message` | Headers, text body and attachment list; does not mark as read |
-| Read | `read_thread` | Messages of one conversation |
+| Read | `read_thread` | Messages of one conversation in the folder of the given message, at most 50. Searches the 1,000 messages of the folder nearest to it: 500 on each side, or more on one side if there are fewer on the other. If the folder is larger, the result says that older or newer messages may be missing (`incomplete`). Messages belong together by `Message-ID`, `References` and `In-Reply-To`, not by subject. The IMAP command `THREAD` is not used, because Dovecot reads the whole folder for it, however few messages it is asked for: more than two minutes for 20,000 messages it has not read before |
 | Read | `get_attachment` | Text as text, images as images, anything else as binary, also text too large to be returned as text; limited by `MCP_ATTACHMENT_MAX_MB` |
 | Organise | `set_flags` | Read/unread, flagged/unflagged |
 | Organise | `move_messages` | Move between folders, including Archive; Junk trains the spam filter |

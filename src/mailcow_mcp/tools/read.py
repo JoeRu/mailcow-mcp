@@ -19,6 +19,7 @@ from mailcow_mcp.mail import ids
 from mailcow_mcp.mail.errors import InvalidInput
 from mailcow_mcp.mail.imap import (
     TEXT_TYPE,
+    THREAD_WINDOW,
     Attachment,
     ImapSession,
     NeedsRoom,
@@ -158,12 +159,22 @@ class ReadThread(Arguments):
     id: MessageRef
 
 
+_INCOMPLETE = (
+    f"incomplete: only the {THREAD_WINDOW:,} messages of the folder that are nearest to this one "
+    "were searched, or a header was too long. So older or newer messages of the conversation "
+    "may be missing. search_messages may find them, for example by subject and date range."
+)
+
+
 async def read_thread(call: Call, arguments: ReadThread) -> Answer:
     mid = ids.decode(arguments.id)
-    thread = await call.roomy(lambda session, room: session.thread(mid, room=room))
+    thread = await call.mailbox(lambda session: session.thread(mid))
 
     def make(**fields: Any) -> results.Conversation:
-        return results.Conversation(truncated=thread.truncated, **fields)
+        if thread.incomplete:
+            fields["notes"].append(_INCOMPLETE)
+        incomplete = thread.incomplete or None
+        return results.Conversation(truncated=thread.truncated, incomplete=incomplete, **fields)
 
     return Answer(result=results.summaries(thread.messages, make), count=len(thread.messages))
 
@@ -324,7 +335,9 @@ TOOLS: list[Tool[Any]] = [
         title="List a conversation",
         description=(
             "List the messages of the conversation that a message belongs to, oldest first and "
-            "without their text. Covers only the message's folder and at most 50 messages. "
+            "without their text. Covers only the message's folder and at most 50 messages. In a "
+            f"folder with more than {THREAD_WINDOW:,} messages, only the {THREAD_WINDOW:,} "
+            "messages nearest to this one are searched, so others may be missing. "
             "Use read_message for the text."
         ),
         permission=Permission.READ,

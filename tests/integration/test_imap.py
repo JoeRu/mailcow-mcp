@@ -154,18 +154,16 @@ def test_5000_messages_without_gaps_or_duplicates(session: ImapSession, folder: 
     assert [message.id.uid for message in second.messages] == seen[50:100]
 
 
-def test_thread(session: ImapSession, folder: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_thread(session: ImapSession, folder: str) -> None:
     a, b, c = (f"<{secrets.token_hex(8)}@example.org>" for _ in range(3))
     append(session, folder, simple("Topic", Message_ID=a))
     append(session, folder, simple("unrelated", Message_ID=c))
     append(session, folder, simple("Re: Topic", Message_ID=b, In_Reply_To=a, References=a))
     page = session.search(SearchQuery(folder=folder, subject="Re: Topic"), None, 10)
     mid = page.messages[0].id
-    for _ in range(2):
-        thread = session.thread(mid)
-        assert [message.subject for message in thread.messages] == ["Topic", "Re: Topic"]
-        # Second round: as if the server did not offer THREAD.
-        monkeypatch.setattr(session._client, "has_capability", lambda name: name == "LITERAL+")
+    thread = session.thread(mid)
+    assert [message.subject for message in thread.messages] == ["Topic", "Re: Topic"]
+    assert not thread.incomplete
     assert session.message(mid).references == (a,)
 
 

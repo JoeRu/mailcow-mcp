@@ -538,63 +538,57 @@ def large_folder(server: Server, count: int, uid_next: int) -> None:
     server.on(b"UID FETCH", lambda c: b"".join(map(summary_row, numbers(c.split(b" ")[2]))))
 
 
+def test_list_in_several_lines(server: Server, session: ImapSession) -> None:
+    server.on(b"UID SORT", b"* SORT 1 2\r\n* SORT 3 4\r\n")
+    server.on(b"UID FETCH", lambda c: b"".join(map(summary_row, numbers(c.split(b" ")[2]))))
+    page = session.search(SearchQuery(), None, 50)
+    assert [message.id.uid for message in page.messages] == [1, 2, 3, 4]
+
+
 def numbers(uids: bytes) -> list[int]:
     return [int(uid) for uid in uids.split(b",")]
 
 
-@pytest.mark.parametrize("command", ["SORT", "THREAD", "one thread"])
-def test_memory_for_a_large_folder(server: Server, session: ImapSession, command: str) -> None:
+def test_memory_for_a_large_folder(server: Server, session: ImapSession) -> None:
     """The call says how much it needs before it asks the server for the list."""
     count, last = 300_000, 4_000_000
     large_folder(server, count, last + 1)
-    first = last - count + 1
-    uids = [b"%d" % uid for uid in range(first, last + 1)]
-    if command == "SORT":
-        server.on(b"UID SORT", b"* SORT " + b" ".join(uids) + b"\r\n")
-    elif command == "THREAD":
-        server.on(b"UID THREAD", b"* THREAD (" + b")(".join(uids) + b")\r\n")
-    else:
-        server.on(b"UID THREAD", b"* THREAD (" + b" ".join(uids) + b")\r\n")
-
-    def call(room: int | None) -> object:
-        if command == "SORT":
-            return session.search(SearchQuery(), None, 1, room=room)
-        return session.thread(MessageId("INBOX", 77, last), room=room)
-
+    uids = b" ".join(b"%d" % uid for uid in range(last - count + 1, last + 1))
+    server.on(b"UID SORT", b"* SORT " + uids + b"\r\n")
     with pytest.raises(NeedsRoom) as caught:
-        call(ORDINARY)
-    assert not any(b"SORT" in sent or b"THREAD" in sent for sent in server.commands)
-    call(caught.value.size)  # so that everything is loaded that is needed only once
+        session.search(SearchQuery(), None, 1, room=ORDINARY)
+    assert not any(b"SORT" in sent for sent in server.commands)
+
+    def call() -> None:
+        session.search(SearchQuery(), None, 1, room=caught.value.size)
+
+    # The scripted server is in the same process, but had its answer before.
+    assert peak_of(call) < caught.value.size < 24 * MIB
+
+
+def peak_of(call: Callable[[], object]) -> int:
+    call()  # so that everything is loaded that is needed only once
     tracemalloc.start()
     try:
-        call(caught.value.size)
-        _, peak = tracemalloc.get_traced_memory()
+        call()
+        return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    # The scripted server is in the same process, but had its answer before.
-    assert peak < caught.value.size < 24 * MIB
 
 
 def test_ordinary_folders_need_no_more_memory(server: Server, session: ImapSession) -> None:
     large_folder(server, 8_000, 1_000_000)
     server.on(b"UID SORT", b"* SORT 5\r\n")
-    server.on(b"UID THREAD", b"* THREAD (5)\r\n")
     assert session.search(SearchQuery(), None, 1, room=ORDINARY).total == 1
-    assert len(session.thread(MID, room=ORDINARY).messages) == 1
 
 
-@pytest.mark.parametrize("command", ["SORT", "THREAD"])
-def test_folder_with_too_many_messages(server: Server, session: ImapSession, command: str) -> None:
+def test_folder_with_too_many_messages(server: Server, session: ImapSession) -> None:
     """The error says so. The list is neither empty nor cut."""
     large_folder(server, 5_000_000, 9_000_000)
     too_many = b" ".join([b"1234567"] * (imap.MAX_UID_LIST_BYTES // 8 + 20_000))
-    server.on(b"UID " + command.encode(), b"* %b (%b)\r\n" % (command.encode(), too_many))
-    with pytest.raises(TooLarge, match="too many messages") as caught:
-        if command == "SORT":
-            session.search(SearchQuery(), None, 1)
-        else:
-            session.thread(MID)
-    assert ("filter" in caught.value.user_message) == (command == "SORT")
+    server.on(b"UID SORT", b"* SORT " + too_many + b"\r\n")
+    with pytest.raises(TooLarge, match="too many messages.*filter"):
+        session.search(SearchQuery(), None, 1)
     assert session.broken
 
 
@@ -1139,56 +1133,162 @@ def test_quoted_printable_overhead_is_no_reason_to_refuse(
 # --- threads
 
 
+class Conversations:
+    """A folder with messages given as uid -> headers. Answers as Dovecot does."""
+
+    def __init__(self, server: Server, headers: dict[int, bytes]) -> None:
+        self.server = server
+        self.uids = sorted(headers)
+        self.headers = headers
+        self.read = 0
+        server.on(b"EXAMINE", b"* %d EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n" % len(self.uids))
+        server.on(b"UID SEARCH", self.search)
+        server.on(b"UID FETCH", self.fetch)
+
+    def search(self, command: bytes) -> bytes:
+        found = re.fullmatch(rb"UID SEARCH (\d+):(\d+|\*)", command)
+        assert found, command
+        last = len(self.uids) if found[2] == b"*" else int(found[2])
+        uids = self.uids[int(found[1]) - 1 : last]
+        return b"* SEARCH" + b"".join(b" %d" % uid for uid in uids) + b"\r\n"
+
+    def fetch(self, command: bytes) -> bytes:
+        rows = []
+        limit = re.search(rb"<0\.(\d+)>", command)
+        for uid in numbers(command.split(b" ")[2]):
+            if uid not in self.headers:
+                continue
+            sequence = b"* %d FETCH" % (self.uids.index(uid) + 1)
+            if b"REFERENCES" in command:
+                assert limit
+                self.read += 1
+                header = literal(self.headers[uid][: int(limit[1])])
+                answer = row(uid, b"BODY[HEADER.FIELDS (MESSAGE-ID)]<0> " + header)
+            else:
+                answer = summary_row(uid)
+            rows.append(re.sub(rb"^\* \d+ FETCH", sequence, answer))
+        return b"".join(rows)
+
+
+def linked(own: int, *references: int, reply_to: int | None = None) -> bytes:
+    lines = [b"Message-ID: <%d@x>" % own]
+    if references:
+        lines.append(b"References:" + b"".join(b"\r\n <%d@x>" % each for each in references))
+    if reply_to is not None:
+        lines.append(b"In-Reply-To: <%d@x>" % reply_to)
+    return b"\r\n".join(lines) + b"\r\n\r\n"
+
+
+def uids_of(thread: imap.Thread) -> list[int]:
+    return [message.id.uid for message in thread.messages]
+
+
 def test_thread(server: Server, session: ImapSession) -> None:
-    server.on(b"UID THREAD", b"* THREAD (1)(2 (5 9)(3))(4)\r\n")
-    Mailbox(server, {uid: uid for uid in range(1, 10)})
+    headers = {
+        1: linked(1),
+        2: linked(2, 100),  # 100 is not in this folder, but 5 refers to it, too
+        3: linked(3, reply_to=9),
+        4: b"\r\n",
+        5: linked(5, 100, 101),
+        6: b"Subject: no ID\r\n\r\n",
+        7: linked(7, 1),
+        8: linked(8, 200, reply_to=5),  # only without References (RFC 5256)
+        9: linked(9, 5),
+    }
+    Conversations(server, headers)
     thread = session.thread(MID)
-    assert [message.id.uid for message in thread.messages] == [2, 3, 5, 9]
-    assert not thread.truncated
+    assert uids_of(thread) == [2, 3, 5, 9]
+    assert not thread.truncated and not thread.incomplete
+    assert uids_of(session.thread(replace(MID, uid=6))) == [6]
+    assert uids_of(session.thread(replace(MID, uid=1))) == [1, 7]
 
 
 def test_long_thread_is_cut_but_contains_the_message(server: Server, session: ImapSession) -> None:
-    server.on(b"UID THREAD", b"* THREAD (" + b" ".join(b"%d" % i for i in range(1, 60)) + b")\r\n")
-    Mailbox(server, dict.fromkeys(range(1, 60), 1))
+    Conversations(server, {uid: linked(uid, 1) for uid in range(1, 60)})
     thread = session.thread(MID)
-    assert [message.id.uid for message in thread.messages] == [5, *range(11, 60)]
-    assert thread.truncated
+    assert uids_of(thread) == [5, *range(11, 60)]
+    assert thread.truncated and not thread.incomplete
 
 
-def test_deeply_nested_thread(server: Server, session: ImapSession) -> None:
-    large_folder(server, 19_999, 20_000)
-    nested = b"".join(b"(%d " % i for i in range(1, 20_000)) + b")" * 19_999
-    server.on(b"UID THREAD", b"* THREAD " + nested + b"\r\n")
-    Mailbox(server, dict.fromkeys(range(1, 20_000), 1))
-    assert len(session.thread(MID).messages) == 50
+@pytest.mark.parametrize(
+    ("position", "first", "last"),
+    [
+        (1, 1, 1000),
+        (300, 1, 1000),
+        (501, 1, 1000),
+        (1000, 500, 1499),
+        (2500, 2000, 2999),
+        (2501, 2001, 3000),
+        (3000, 2001, 3000),
+    ],
+)
+def test_only_the_nearest_messages_are_read(
+    server: Server, session: ImapSession, position: int, first: int, last: int
+) -> None:
+    """The server may never have read the others, and needs a while for each."""
+    uids = [number * 1000 + number % 7 for number in range(1, 3001)]  # with gaps
+    folder = Conversations(server, dict.fromkeys(uids, linked(1)))
+    asked: list[int] = []
+    fetch = folder.fetch
+
+    def count(command: bytes) -> bytes:
+        if b"REFERENCES" in command:
+            asked.extend(numbers(command.split(b" ")[2]))
+        return fetch(command)
+
+    server.on(b"UID FETCH", count)
+    thread = session.thread(replace(MID, uid=uids[position - 1]))
+    assert asked == uids[first - 1 : last]
+    assert uids[position - 1] in uids_of(thread)
+    assert thread.incomplete
 
 
-def test_thread_without_server_support(server: Server, settings: Settings) -> None:
-    server.login = b"OK [CAPABILITY IMAP4rev1 LITERAL+ SORT] Logged in"
-    session = ImapSession.login(settings, MAILBOX, PASSWORD)
-    header = b"Message-ID: <m@x>\r\nReferences: <o@x>\r\n\r\n"
-    server.on(
-        b"UID FETCH",
-        lambda c: b"".join(
-            summary_row(int(uid), 0, header) for uid in c.split(b" ")[2].split(b",")
-        ),
-    )
-    server.on(b"UID SEARCH", b"* SEARCH 5 8\r\n")
+def test_folder_that_is_read_completely(server: Server, session: ImapSession) -> None:
+    folder = Conversations(server, {uid: linked(uid, uid - 1) for uid in range(1, 1001)})
     thread = session.thread(MID)
-    assert [message.id.uid for message in thread.messages] == [5, 8]
-    search = next(command for command in server.commands if b"SEARCH" in command)
-    assert search.count(b"<<o@x>>") == 2 and search.count(b"<<m@x>>") == 2
-    session.close()
+    assert folder.read == 1000 and len(thread.messages) == 50
+    assert not thread.incomplete
 
 
-def test_thread_search_without_a_result_is_an_error(server: Server, settings: Settings) -> None:
-    server.login = b"OK [CAPABILITY IMAP4rev1 LITERAL+ SORT] Logged in"
-    session = ImapSession.login(settings, MAILBOX, PASSWORD)
-    server.on(b"UID FETCH", summary_row(5, 0, b"Message-ID: <m@x>\r\n\r\n"))
-    server.on(b"UID SEARCH", b"")
-    with pytest.raises(TemporaryFailure):
+def test_messages_that_vanish_meanwhile(server: Server, session: ImapSession) -> None:
+    """Then the positions have changed, or a message is listed that no longer exists."""
+    folder = Conversations(server, {uid: linked(uid, 5) for uid in range(1, 10)})
+    server.on(b"UID SEARCH", b"* SEARCH 7 8 9 10\r\n")
+    assert uids_of(session.thread(MID)) == [5, 7, 8, 9]
+    del folder.headers[5]
+    with pytest.raises(NotFound):
         session.thread(MID)
-    session.close()
+
+
+def test_headers_that_are_cut_are_mentioned(server: Server, session: ImapSession) -> None:
+    long = linked(1, *range(1000, 3000))
+    Conversations(server, {1: long, 5: linked(5, 1000)})
+    thread = session.thread(MID)
+    assert uids_of(thread) == [1, 5] and thread.incomplete
+
+
+def test_slow_thread(server: Server, session: ImapSession, clock: Clock) -> None:
+    """Dovecot keeps what it has read, so a second attempt gets further."""
+    folder = Conversations(server, {uid: linked(1) for uid in range(1, 1001)})
+
+    def slow(command: bytes) -> bytes:
+        clock.now += 4
+        return folder.fetch(command)
+
+    server.on(b"UID FETCH", slow)
+    with pytest.raises(TemporaryFailure, match="second attempt often works") as caught:
+        session.thread(MID)
+    assert caught.value.__context__ is None and session.broken
+
+
+def test_memory_for_a_thread(server: Server, session: ImapSession) -> None:
+    """An ordinary amount is enough, whatever the messages contain."""
+    headers = {}
+    for uid in range(1, 1001):
+        names = b"".join(b"<%x-%x>" % (uid, number) for number in range(600))
+        headers[uid] = b"Message-ID: <%d@x>\r\nReferences: <1@x> " % uid + names + b"\r\n\r\n"
+    Conversations(server, headers)
+    assert peak_of(lambda: session.thread(MID)) < ORDINARY
 
 
 # --- organising

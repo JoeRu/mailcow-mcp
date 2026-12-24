@@ -233,11 +233,21 @@ def test_hostile_mail_stays_in_its_fields(mode: str, mcp: McpSite, token: str) -
 
 
 def test_read_thread(mcp: McpSite, token: str, capsys: Any) -> None:
-    mcp.mailbox.answers["thread"] = Thread((summary(1), summary()), True)
+    mcp.mailbox.answers["thread"] = Thread((summary(1), summary()), True, False)
     result = data(mcp.call(token, "read_thread", {"id": ID}))
     assert mcp.mailbox.called("thread") == [((MID,), {})]
+    assert "incomplete" not in result and len(result["notes"]) == 1
     assert [each["id"] for each in result["messages"]][1] == ID and result["truncated"] is True
     assert logged(capsys)["count"] == 2
+
+
+def test_thread_in_a_large_folder(mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["thread"] = Thread((summary(),), False, True)
+    result = data(mcp.call(token, "read_thread", {"id": ID}))
+    assert result["incomplete"] is True and result["truncated"] is False
+    assert "older or newer messages of the conversation may be missing" in result["notes"][-1]
+    [tool] = [tool for tool in read.TOOLS if tool.name == "read_thread"]
+    assert "1,000 messages" in tool.description
 
 
 def test_stale_id(mcp: McpSite, token: str, capsys: Any) -> None:

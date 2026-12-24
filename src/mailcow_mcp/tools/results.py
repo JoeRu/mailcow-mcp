@@ -161,6 +161,9 @@ class Messages(Result):
 class Conversation(Result):
     messages: Annotated[list[Summary], Field(description="Oldest first.")]
     truncated: Annotated[bool, Field(description="True: there are more messages.")]
+    incomplete: Annotated[
+        bool | None, Field(description="True: there may be more messages. See notes.")
+    ] = None
 
 
 class FileItem(BaseModel):

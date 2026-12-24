@@ -58,6 +58,7 @@ BODY_SEARCH_TIMEOUT = 60.0
 
 MAX_PAGE = 50
 MAX_THREAD = 50
+THREAD_WINDOW = 1000  # messages that are searched for a conversation
 MAX_ITEMS = 50  # messages to organise in one call
 MAX_BODY_SEARCH_DAYS = 366
 MAX_ADDRESSES = 100
@@ -65,8 +66,8 @@ BODY_PAGE = 50_000  # characters
 MAX_BODY_BYTES = 2 * 1024 * 1024  # encoded, all text parts of a message together
 # Limits for everything the server sends in answer to one command.
 MAX_RESPONSE_BYTES = 1024 * 1024
-MAX_UID_LIST_BYTES = 8 * 1024 * 1024  # SORT and THREAD: about a million messages
-MAX_FOUND_BYTES = 64 * 1024  # SEARCH for one conversation
+MAX_UID_LIST_BYTES = 8 * 1024 * 1024  # SORT: about a million messages
+MAX_FOUND_BYTES = 64 * 1024  # SEARCH around one message
 MAX_FOLDER_LIST_BYTES = 4 * 1024 * 1024
 
 # Memory that a call takes at most until its result is dropped, as a multiple of the bytes on
@@ -82,6 +83,8 @@ _MESSAGE_ROOM = 2 * 1024 * 1024  # headers, structure and the text of the caller
 _MAX_TERM = 1000
 _CHUNK = 1024 * 1024
 _SUMMARY_HEADER_BYTES = 16 * 1024
+_THREAD_HEADER_BYTES = 4 * 1024
+_THREAD_BATCH = 50
 
 # IMAPClient logs whole commands and responses at DEBUG, and undecodable text at WARNING.
 logging.getLogger("imapclient").setLevel(logging.CRITICAL + 1)
@@ -151,10 +154,15 @@ class SearchPage:
 
 @dataclass(frozen=True, slots=True)
 class Thread:
-    """Messages of one conversation in one folder, oldest first."""
+    """Messages of one conversation in one folder, oldest first.
+
+    `truncated`: more were found. `incomplete`: not the whole folder was searched, or some
+    headers were too long, so there may be more.
+    """
 
     messages: tuple[MessageSummary, ...]
     truncated: bool
+    incomplete: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,8 +374,14 @@ _TIMEOUT_TEXT = (
     "for example with a shorter date range."
 )
 _TOO_LARGE_TEXT = "The message or the list of results is too large to be processed."
-_TOO_MANY_TEXT = "There are too many messages in this folder to put them in order."
-_NARROW_TEXT = f"{_TOO_MANY_TEXT} Use more filters, for example a date range."
+_TOO_MANY_TEXT = (
+    "There are too many messages in this folder to put them in order. "
+    "Use more filters, for example a date range."
+)
+_SLOW_THREAD_TEXT = (
+    "The mail server took too long to read the messages around this one. A second attempt "
+    "often works, because the server remembers what it has read."
+)
 _UNKNOWN_TEXT = (
     "It is not known whether this message was changed, because the mail server did not "
     "confirm it. Check before trying again."
@@ -465,6 +479,38 @@ def _read_uids(data: bytes) -> array[int]:
     return array("I", (int(found[0]) for found in re.finditer(rb"[^ ]+", data)))
 
 
+class _Groups:
+    """Puts numbers that belong together into groups."""
+
+    def __init__(self) -> None:
+        self._parents: dict[int, int] = {}
+
+    def find(self, number: int) -> int:
+        """Return the number that stands for the whole group."""
+        while (parent := self._parents.setdefault(number, number)) != number:
+            self._parents[number] = number = self._parents[parent]
+        return number
+
+    def join(self, numbers: list[int]) -> None:
+        for number in numbers:
+            self._parents[self.find(number)] = self.find(numbers[0])
+
+
+def _links(raw: bytes) -> list[int]:
+    """Return its own message ID and those it refers to, as numbers to save memory.
+
+    Of many references, the first and the last few are enough: the first is the same in the
+    whole conversation, and the last ones are the messages that it answers.
+    """
+    headers = parse.parse_headers(raw)
+
+    def ids(name: str) -> tuple[str, ...]:
+        return parse.message_ids(headers.get(name, [""])[0])
+
+    others = ids("references") or ids("in-reply-to")[:1]
+    return [hash(each) for each in (*ids("message-id")[:1], *others[:1], *others[1:][-9:])]
+
+
 def _check_room(needed: int, room: int | None) -> None:
     if room is not None and needed > room:
         raise NeedsRoom(needed)
@@ -483,9 +529,10 @@ _FLAG_ROLES: dict[bytes, Role] = {
 _DEFAULT_NAMES = {role.capitalize(): role for role in _FLAG_ROLES.values()}
 
 _SUMMARY_FIELDS = "FROM TO CC SUBJECT DATE"
-_THREAD_FIELDS = "MESSAGE-ID REFERENCES"
-_MESSAGE_FIELDS = f"{_SUMMARY_FIELDS} REPLY-TO IN-REPLY-TO {_THREAD_FIELDS}"
+_THREAD_FIELDS = "MESSAGE-ID REFERENCES IN-REPLY-TO"
+_MESSAGE_FIELDS = f"{_SUMMARY_FIELDS} REPLY-TO {_THREAD_FIELDS}"
 _SECTION = b"BODY[]"  # our key for the one body section of a FETCH
+_SEQUENCE = b"SEQUENCE"  # and for the position in the folder
 
 _CURSOR = struct.Struct(">IqI8s")  # UIDVALIDITY, arrival, UID, query
 
@@ -683,27 +730,23 @@ class ImapSession:
         if self._examine(mid.folder) != mid.uidvalidity:
             raise StaleId
 
-    def _uid_list(
-        self, command: str, arguments: list[bytes], room: int | None, too_many: str
-    ) -> bytes:
-        """Send a command that lists messages of the open folder. Return the list as it came.
+    def _sort(self, arguments: list[bytes], room: int | None) -> array[int]:
+        """Return the UIDs of messages of the open folder in the order asked for.
 
         How long it can get follows from the number of messages.
         """
         digits = len(str(self._opened.get(b"UIDNEXT") or 2**32))
-        # With a space each, or for THREAD with up to two pairs of brackets instead.
-        size = self._opened[b"EXISTS"] * (digits + (4 if command == "THREAD" else 1))
-        size = min(size, MAX_UID_LIST_BYTES)
+        size = min(self._opened[b"EXISTS"] * (digits + 1), MAX_UID_LIST_BYTES)
         _check_room(_MESSAGE_ROOM + size * _UID_LIST_ROOM, room)
         self._imap.allow(size + MAX_FOUND_BYTES)  # new messages may have arrived
         try:
-            data = self._client._raw_command_untagged(command.encode(), arguments)
+            data = self._client._raw_command_untagged(b"SORT", arguments)
         except _ResponseTooLarge:
             pass
         else:
-            return data[0] if len(data) == 1 else b"".join(data)
+            return _read_uids(data[0] if len(data) == 1 else b" ".join(data))
         self.broken = True  # the rest of the list was not read
-        raise TooLarge(too_many)
+        raise TooLarge(_TOO_MANY_TEXT)
 
     def _fetch(
         self, uids: Sequence[int], items: str, limit: int = MAX_RESPONSE_BYTES
@@ -718,8 +761,8 @@ class ImapSession:
             self._client._checkok("FETCH", typ, data)
         values = parse.parse_response(self._imap.untagged_responses.pop("FETCH", []))
         rows: dict[int, _Row] = {}
-        for value in values[1::2]:  # after each sequence number
-            row = {
+        for sequence, value in zip(values[::2], values[1::2], strict=True):
+            row = {_SEQUENCE: sequence} | {
                 _SECTION if key.upper().startswith(b"BODY[") else key.upper(): item
                 for key, item in zip(value[::2], value[1::2], strict=True)
             }
@@ -930,7 +973,7 @@ class ImapSession:
             b"UTF-8",
             *_normalise_search_criteria(criteria, "UTF-8"),
         ]
-        uids = _read_uids(self._uid_list("SORT", arguments, room, _NARROW_TEXT))
+        uids = self._sort(arguments, room)
         total = len(uids)
         start = self._position_after(uids, position[1], position[2]) if position else 0
         messages: list[MessageSummary] = []
@@ -1134,54 +1177,68 @@ class ImapSession:
 
     # Threads
 
-    def _thread_uids(self, mid: MessageId, row: _Row, room: int | None) -> Sequence[int]:
-        if self._client.has_capability("THREAD=REFERENCES"):
-            data = self._uid_list("THREAD", [b"REFERENCES", b"UTF-8", b"ALL"], room, _TOO_MANY_TEXT)
-            depth = 0
-            group = array("I")
-            for token in re.finditer(rb"[()]|\d+", data):
-                if token[0] == b"(":
-                    group = group if depth else array("I")
-                    depth += 1
-                elif token[0] == b")":
-                    depth -= 1
-                    if not depth and mid.uid in group:
-                        return group
-                else:
-                    group.append(int(token[0]))
-            return [mid.uid]
-        headers = parse.parse_headers(row[_SECTION] or b"")
-        known = [
-            *parse.message_ids(headers.get("message-id", [""])[0])[:1],
-            *parse.message_ids(headers.get("references", [""])[0])[-20:],
-        ]
-        terms = [
-            ["HEADER", name, literal(known_id.encode())]
-            for known_id in known
-            for name in ("MESSAGE-ID", "REFERENCES")
-        ]
-        if not terms:
-            return [mid.uid]
-        criteria: list[Any] = []
-        for term in terms[:-1]:
-            criteria += ["OR", *term]
+    def _around(self, uid: int) -> list[int]:
+        """Return the UIDs of the THREAD_WINDOW messages of the open folder around a message.
+
+        If there are fewer on one side, there are more on the other.
+        """
+        position = self._fetch_one(uid, "FLAGS")[_SEQUENCE]
+        exists = self._opened[b"EXISTS"]
+        first = max(1, min(position - THREAD_WINDOW // 2, exists - THREAD_WINDOW + 1))
+        last = first + THREAD_WINDOW - 1
         self._imap.allow(MAX_FOUND_BYTES)
-        found = self._client.search([*criteria, *terms[-1]])
-        return [*{mid.uid, *found}]
+        # "*" because a number above the current last one could be an error.
+        found = self._client.search([f"{first}:{last if last < exists else '*'}"])
+        return sorted({uid, *found})  # positions change when messages are deleted meanwhile
+
+    def _conversation(self, uid: int, uids: list[int]) -> tuple[list[int], bool]:
+        """Return which of the messages belong to the same conversation as uid, which is one.
+
+        Also returns whether a header was too long to be read completely.
+        """
+        groups = _Groups()
+        first_id: dict[int, int] = {}
+        cut = False
+        for start in range(0, len(uids), _THREAD_BATCH):
+            batch = uids[start : start + _THREAD_BATCH]
+            limit = len(batch) * _THREAD_HEADER_BYTES + MAX_RESPONSE_BYTES
+            rows = self._fetch(batch, _header_item(_THREAD_FIELDS, _THREAD_HEADER_BYTES), limit)
+            for each, row in rows.items():
+                raw = row[_SECTION] or b""
+                cut = cut or len(raw) >= _THREAD_HEADER_BYTES
+                if links := _links(raw):
+                    first_id[each] = links[0]
+                    groups.join(links)
+        if uid not in first_id:
+            return [uid], cut
+        group = groups.find(first_id[uid])
+        return [each for each, link in first_id.items() if groups.find(link) == group], cut
 
     @_guarded
-    def thread(self, mid: MessageId, *, room: int | None = None) -> Thread:
-        """Return the conversation around a message, as far as it is in the same folder."""
+    def thread(self, mid: MessageId) -> Thread:
+        """Return the conversation around a message, as far as it is in the same folder.
+
+        The IMAP command THREAD is not used: even if it is limited to a few messages, Dovecot
+        first reads every message of the folder that it has not read yet. That took 160 s for
+        20,000 messages.
+        """
         self._open(mid)
-        row = self._fetch_one(mid.uid, _header_item(_THREAD_FIELDS, _SUMMARY_HEADER_BYTES))
-        found = self._thread_uids(mid, row, room)
-        truncated = len(found) > MAX_THREAD
-        uids = sorted(heapq.nlargest(MAX_THREAD, found))
-        if mid.uid not in uids:
-            uids[0] = mid.uid
-        messages = self._summaries(mid.folder, mid.uidvalidity, uids)
-        messages.sort(key=lambda message: (message.received, message.id.uid))
-        return Thread(tuple(messages), truncated)
+        try:
+            uids = self._around(mid.uid)
+            found, cut = self._conversation(mid.uid, uids)
+            truncated = len(found) > MAX_THREAD
+            chosen = sorted(heapq.nlargest(MAX_THREAD, found))
+            if mid.uid not in chosen:
+                chosen[0] = mid.uid
+            messages = self._summaries(mid.folder, mid.uidvalidity, chosen)
+        except TimeoutError:
+            pass
+        else:
+            messages.sort(key=lambda message: (message.received, message.id.uid))
+            incomplete = cut or self._opened[b"EXISTS"] > THREAD_WINDOW
+            return Thread(tuple(messages), truncated, incomplete)
+        self.broken = True
+        raise TemporaryFailure(_SLOW_THREAD_TEXT)
 
     # Organising
 

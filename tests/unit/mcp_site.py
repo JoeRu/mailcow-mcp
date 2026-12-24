@@ -144,7 +144,7 @@ class Mailbox:
             "folders": [Folder("INBOX", "inbox", 3, 1), Folder("Entwürfe", "drafts", 0, 0)],
             "search": SearchPage((summary(),), None, 1),
             "message": message(),
-            "thread": Thread((summary(1), summary()), False),
+            "thread": Thread((summary(1), summary()), False, False),
             "attachment": attachment(b"\x00\x01", "application/octet-stream"),
             "original": lambda _, mid, attachments: Original(message(summary=summary(id=mid))),
             "set_flags": lambda _, ids, read, flagged: [ItemResult(i, True) for i in ids],

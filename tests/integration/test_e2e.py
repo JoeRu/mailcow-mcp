@@ -63,6 +63,7 @@ from helpers import ALICE, BOB, DOMAIN, Password, append, find, simple, wait_for
 from mcp_site import MODES, data, error
 from test_deploy import ADDON, ADDRESS, DOVECOT, HOST, NGINX, docker, wait_until, web
 
+from mailcow_mcp.mail import ids
 from mailcow_mcp.mail.errors import CredentialsRejected
 
 pytestmark = [
@@ -931,7 +932,7 @@ class TestLargeMail:
         note("32 forwards of 6.8 MB", sent=sent, others=dict(others), **memory())
         # F6's limit of ten calls is not reached. Only memory can be missing.
         assert all("other large messages" in text and "not sent" in text for text in others)
-        assert sent >= 8  # two of each user at a time, and all have to wait at most 30 s
+        assert sent >= 20  # two of each user at a time, and all have to wait at most 30 s
         wait_until(lambda: recipient.count(subject) >= sent, 60)
         time.sleep(3)
         assert recipient.count(subject) == sent
@@ -1342,6 +1343,84 @@ class TestMailcowSettings:
         assert account.count(subject, "Trash") == 1 and account.count(subject, "Sent") == 0
 
 
+# --- 8a. A conversation in a large folder
+
+
+@pytest.mark.usefixtures("running")
+def test_conversations_in_a_large_folder(accounts: Accounts) -> None:
+    """Dovecot has never read any of its 20,000 messages. Only the nearest 1,000 are searched."""
+    account, folder = accounts("many", 1024), "Conversations"
+    make_folders(account, folder, "Filler")
+    fill(account, "Filler", 1000)
+    word = f"e2e-{secrets.token_hex(6)}"
+    PRIVATE.add("subject", word)
+    uids: dict[str, int] = {}
+    session = account.session()
+
+    def add(name: str, *references: str) -> None:
+        headers = {"Message_ID": f"<{word}-{name}@example.org>"}
+        if references:
+            headers["References"] = " ".join(f"<{word}-{each}@example.org>" for each in references)
+        uids[name] = filled + len(uids) + 1  # they are counted from 1 in a new folder
+        session._imap.start(60)
+        session._client.append(folder, simple(f"{word} {name}", **headers))
+
+    def filler(count: int) -> int:
+        session._imap.start(60)
+        session._client.select_folder("Filler", readonly=True)
+        for start in range(0, count, 1000):
+            session._imap.start(60)
+            session._client.copy(f"1:{min(1000, count - start)}", folder)
+        return filled + count
+
+    filled = 0
+    add("first")
+    filled = filler(900)
+    add("answer", "first")
+    filled = filler(9000)
+    add("root")
+    filled = filler(700)
+    add("middle", "root")
+    filled = filler(5300)
+    add("late", "root", "middle")
+    filled = filler(8193)
+    add("near")
+    filled = filler(900)
+    add("end", "near")
+    # A gap of 5,000 UIDs between "middle" and "late"
+    session._imap.start(120)
+    opened = session._client.select_folder(folder)
+    session._client.delete_messages(f"{uids['middle'] + 1}:{uids['middle'] + 5000}", silent=True)
+    session._client.expunge()
+    uidvalidity = session._client.select_folder(folder, readonly=True)[b"UIDVALIDITY"]
+    [last] = session._client.search(["*"])
+    session.close()
+    assert opened[b"UIDNEXT"] == uids["end"] + 1 == last + 1
+    total = opened[b"EXISTS"] - 5000
+    assert total == 20_000
+
+    client = sign_in(account)
+    expected = {
+        "first": ["first", "answer"],
+        "end": ["near", "end"],
+        "late": ["middle", "late"],  # "root" is 1,001 messages away
+        "middle": ["middle", "late"],
+        "root": ["root"],
+    }
+    for name, names in expected.items():
+        mid = ids.encode(ids.MessageId(folder, uidvalidity, uids[name]))
+        started = time.monotonic()
+        thread = data(client.call("read_thread", {"id": mid}))
+        first = time.monotonic() - started
+        started = time.monotonic()
+        assert data(client.call("read_thread", {"id": mid})) == thread
+        note(f"conversation of {name!r}", first=first, again=time.monotonic() - started)
+        assert [each["untrusted_subject"] for each in thread["messages"]] == [
+            f"{word} {each}" for each in names
+        ]
+        assert thread["incomplete"] and "may be missing" in thread["notes"][-1]
+
+
 # --- 9. Folders that somebody else shares
 
 
@@ -1598,6 +1677,10 @@ class TestSlowClients:
             holders = sign_in_all(holding, raw, other)
             found = data(searchers[0].call("search_messages", {"folder": folder}))
             assert found["total"] == self.MESSAGES
+            thread = {"id": found["messages"][0]["id"]}
+            started = time.monotonic()
+            assert data(searchers[0].call("read_thread", thread))["incomplete"]
+            note("first conversation", seconds=time.monotonic() - started)
             note("before", **memory())
             unread = [
                 Unread(holder, "get_attachment", {"id": mid, "part": "2"})
@@ -1607,17 +1690,28 @@ class TestSlowClients:
             sending = Background(lambda: forward(client, big))
             statuses, refused = Counter[int](), Counter[str]()
 
+            calls = Counter[str]()
+
+            def ask(searcher: Connected, tool: str, arguments: dict[str, Any]) -> Any:
+                answer = searcher.raw(tool, arguments)
+                statuses[answer.status_code] += 1
+                if answer.status_code != 200:
+                    return None
+                if answer.json()["result"].get("isError"):
+                    refused[text_of(answer)] += 1
+                    return None
+                calls[tool] += 1
+                return answer.json()["result"]["structuredContent"]
+
             def search(searcher: Connected) -> None:
                 while sending.running:
-                    answer = searcher.raw("search_messages", {"folder": folder, "limit": 50})
-                    statuses[answer.status_code] += 1
-                    if answer.status_code != 200:
+                    page = ask(searcher, "search_messages", {"folder": folder, "limit": 50})
+                    if page is None:
                         continue
-                    if answer.json()["result"].get("isError"):
-                        refused[text_of(answer)] += 1
-                    else:
-                        total = answer.json()["result"]["structuredContent"]["total"]
-                        assert total == self.MESSAGES
+                    assert page["total"] == self.MESSAGES
+                    mid = secrets.choice(page["messages"])["id"]
+                    thread = ask(searcher, "read_thread", {"id": mid})
+                    assert thread is None or [each["id"] for each in thread["messages"]] == [mid]
 
             try:
                 searches = Background(
@@ -1630,13 +1724,14 @@ class TestSlowClients:
                 for each in unread:
                     each.close()
             note("everything", seconds=seconds, statuses=dict(statuses), refused=dict(refused))
+            note("everything", calls=dict(calls))
             held = sum(size > 1024**2 for _, size in begun)
             note("48 unread answers", large=held, statuses=dict(Counter(begun)))
             note("everything", **memory())
             check_delivery(recipient, subject)
             running.check_running()
             assert set(statuses) <= {200, 503} and all("Try again" in text for text in refused)
-            assert statuses[503] + refused.total() <= statuses.total() * MOST_REFUSED
+            assert statuses[503] + refused.total() <= 3
             assert statuses[200] >= 30 and {status for status, _ in begun} == {200}
             assert held >= 36
             end = memory()
