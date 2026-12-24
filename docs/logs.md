@@ -1,0 +1,174 @@
+# Reading the logs
+
+The add-on writes one line of JSON for each event. Passwords, tokens, subjects, folder names, search terms, recipients and mail text are never logged. **Mailbox and IP addresses are:** they are personal data, so remove them before you post a log in public.
+
+```json
+{"event":"signin_failed","ip":"203.0.113.7","mailbox":"user@example.org","reason":"bad_credentials","time":"2026-12-24T10:15:02.113Z"}
+```
+
+Run this once in your mailcow directory. All commands below use it. `jq` is there already, because mailcow needs it.
+
+```bash
+ADDRESS=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(docker compose ps -q mailcow-mcp)")
+mcplog() { docker compose logs --no-log-prefix --since "${1:-24h}" mailcow-mcp | jq -cR 'fromjson?'; }
+```
+
+`mcplog` shows the last 24 hours, `mcplog 7d` is not possible: use hours, such as `mcplog 168h`. Docker keeps 30 MB of this log, and deletes it when the container is replaced, for example by an update.
+
+## Every day
+
+**1. The overview.** How often did what happen?
+
+```bash
+mcplog | jq -r '[.event, .outcome // .reason // empty] | join(" ")' | sort | uniq -c | sort -rn
+```
+
+A normal day:
+
+```
+    212 tool_call ok
+     31 connection_refreshed
+      4 token_rejected token_invalid
+      2 tool_call not_found
+      1 signin_ok
+      1 connection_created
+      1 client_registered
+```
+
+**2. New connections.** Do you know all of them?
+
+```bash
+mcplog | jq -c 'select(.event == "connection_created") | {time, mailbox, permission, client, connection}'
+```
+
+`client` is the host that published the application's description, or `unverified` if the application registered itself. Neither proves who it is.
+
+**3. Failed sign-ins,** by address and reason:
+
+```bash
+mcplog | jq -r 'select(.event == "signin_failed") | [.ip, .reason, .mailbox] | join(" ")' | sort | uniq -c | sort -rn
+```
+
+A few are normal. Many `bad_credentials` from one address: somebody guesses passwords. Check that netfilter reacts, see [below](#compare-with-mailcows-own-logs).
+
+**4. Tool calls that failed:**
+
+```bash
+mcplog | jq -r 'select(.event == "tool_call" and .outcome != "ok") | [.outcome, .tool, .mailbox] | join(" ")' | sort | uniq -c | sort -rn
+```
+
+**5. Sent mails** by mailbox. Is the number plausible?
+
+```bash
+mcplog | jq -r 'select(.event == "tool_call" and .tool == "send_message" and .recipient_count) | [.mailbox, .recipient_count] | join(" ")' |
+  awk '{ mails[$1]++; to[$1] += $2 } END { for (m in mails) print mails[m], "mails to", to[m], "recipients:", m }' | sort -rn
+```
+
+**6. Memory and restarts:**
+
+```bash
+ID=$(docker compose ps -q mailcow-mcp)
+docker stats --no-stream --format '{{.MemUsage}}' "$ID"
+docker inspect -f 'restarts={{.RestartCount}} killed_for_memory={{.State.OOMKilled}} since={{.State.StartedAt}}' "$ID"
+mcplog | jq -c 'select(.event == "started" or .event == "stopped" or .event == "internal_error")'
+```
+
+About 70 MB are normal when idle, up to about 400 MB under load. The limit is 768 MB. `restarts=0` is normal. A `started` without a `stopped` before it means that the add-on crashed or was killed.
+
+## When something looks wrong
+
+**Follow one connection** from the sign-in to its end, with the ID from `connection`:
+
+```bash
+mcplog 168h | grep -F '0123456789abcdef0123456789abcdef'
+```
+
+**Refresh tokens that were used twice:**
+
+```bash
+mcplog | jq -c 'select(.reason == "refresh_repeated" or .reason == "refresh_reused")'
+```
+
+`refresh_repeated` now and then is harmless: two windows of one application refreshed at the same moment. If it repeats for one connection, or if `refresh_reused` ends it, somebody else may have the token. Ask the user, and let them delete the app password if in doubt.
+
+**Refused requests,** by reason and address:
+
+```bash
+mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected" or .event == "token_rejected") | [.event, .reason, .ip // "-"] | join(" ")' | sort | uniq -c | sort -rn
+```
+
+## All events
+
+| Event | Meaning | What to do |
+|---|---|---|
+| `started`, `stopped` | The add-on started, with its settings, or stopped in good order | |
+| `signin_ok`, `connection_created` | A user connected an application | Check that you know it |
+| `connection_refreshed` | An application renewed its access, about once an hour in use | |
+| `connection_ended` | A connection was deleted. `credentials_rejected`: the app password was deleted. `revoked`: disconnected in the application. `expired`: not used for long. `refresh_reused`, `code_reused`: a token was used twice | For the last two, ask the user |
+| `signin_failed` | A sign-in was refused | See above |
+| `tool_call` | The AI used a tool, see `outcome` | |
+| `client_registered`, `client_document_fetched` | An application introduced itself | |
+| `client_document_refused`, `oauth_rejected` | An application made a mistake, or somebody tries things out | Watch if there are many |
+| `token_rejected` | An expired or unknown token. Normal now and then | **Do not ban the address** |
+| `request_rejected` | A malformed or refused request, or too many at once (`server_busy`) | Watch if there are many |
+| `storage_limit_reached` | More than 1,000 unused registrations or sign-ins. Somebody floods the add-on | CrowdSec or a firewall |
+| `forwarding_inactive` | Dovecot does not trust the add-on, so netfilter bans nobody | [Troubleshooting](troubleshooting.md) |
+| `purge_incomplete` | Expired data could not be removed yet | Watch if it repeats |
+| `internal_error` | A fault of the add-on | Please report it with this line |
+
+The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed.
+
+## Compare with mailcow's own logs
+
+**If somebody took over the container, its own log would be worthless.** Dovecot and Postfix write down what the container does, and it cannot change that. Do this daily during a test, later from time to time, and whenever something is strange.
+
+**Mailboxes that the add-on opened,** according to Dovecot:
+
+```bash
+docker compose logs --no-log-prefix --since 24h dovecot-mailcow | grep -F "rip=$ADDRESS," | grep -o 'Login: user=<[^>]*>' | sort | uniq -c
+```
+
+There must be no mailbox whose owner has not connected an application.
+
+**Mails that the add-on sent,** according to Postfix:
+
+```bash
+docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F "client=" | grep -F "[$ADDRESS]" | grep -o 'sasl_username=.*' | sort | uniq -c
+```
+
+The numbers must match those of "sent mails" above.
+
+**Mails without a sign-in.** The add-on always signs in, so this must show nothing. **If it shows a line, treat mailcow as taken over:** stop the add-on, keep the logs, and change the passwords.
+
+```bash
+docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F ": client=" | grep -F "[$ADDRESS]" | grep -v sasl_username=
+```
+
+**netfilter's view** of wrong passwords:
+
+```bash
+docker compose logs --no-log-prefix --since 24h netfilter-mailcow | grep -E 'matched rule id|more attempts|Banning'
+```
+
+For each `signin_failed` with `bad_credentials` there must be a line `<address> matched rule id ...` with the same address. After 10 (mailcow's default), `Banning <address> for ... minutes` follows. If the address is the container's own, Dovecot does not trust the add-on.
+
+**nginx** logs all requests, those of the sign-in pages without the part after the `?`:
+
+```bash
+docker compose logs --no-log-prefix --since 24h nginx-mailcow | grep -E '"(GET|POST|HEAD|OPTIONS|DELETE) [^" ]*/mcp' | awk '{ print $1, $9 }' | sort | uniq -c | sort -rn | head
+```
+
+This shows how often each address got which status. 401 is normal at the start of each connection.
+
+## Which lines are for CrowdSec and netfilter
+
+| Line | Use for bans? |
+|---|---|
+| `signin_failed` with `bad_credentials` | **Yes.** The address is that of a person. netfilter gets the same from mailcow, CrowdSec from this log |
+| `signin_failed` with another reason | No. An outage or a mistake |
+| `token_rejected`, `oauth_rejected`, `request_rejected`, `client_registered` | **No.** The address often belongs to an AI provider and stands for all of its users |
+| everything else | No address, or nothing to ban |
+
+The supplied scenario for CrowdSec, `local/mailcow-mcp-bf`, counts only the first line. netfilter does not read the add-on's log. It reacts to mailcow's own message about the wrong password.
+
+**CrowdSec also reads nginx's log,** and there its general scenarios can ban an AI provider for normal refusals, such as a few expired tokens. The optional file `mailcow-mcp-ai-providers.yaml` prevents that. On the other hand, the scenario `http-generic-403-bf` from CrowdSec's hub bans after about seven wrong passwords on the sign-in page, earlier than ours.

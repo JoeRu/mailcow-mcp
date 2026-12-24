@@ -1,0 +1,48 @@
+# Troubleshooting
+
+Look at the log first: `docker compose logs --no-log-prefix --since 10m mailcow-mcp`. The events are explained in [logs.md](logs.md). `$PROJECT` and other variables are those of [step 1 of the installation](../README.md#1-get-the-files-and-note-your-values).
+
+## Installation and operation
+
+| Problem | Likely cause and solution |
+|---|---|
+| mailcow does not start | `docker compose rm -sf mailcow-mcp`, take the service and the two volumes out of `docker-compose.override.yml`, then `docker compose up -d` |
+| "Address already in use" at the start | Another container has the address. Choose another one as in step 2 of the installation, set `MCP_IPV4_ADDRESS`, and change `extra.conf` |
+| `mailcow-mcp` restarts again and again | The log names a wrong setting in one line, such as `mailcow-mcp: MCP_MAX_PERMISSION must be read, organise or send` |
+| Dovecot does not start | Mistake in `extra.conf`. Restore your backup, then `docker compose up -d dovecot-mailcow` |
+| nginx does not start | Remove `site.mailcow-mcp.custom` and `mailcow-mcp.conf` from `data/conf/nginx/`, then `docker compose restart nginx-mailcow` |
+| 503 at `/mcp` | The add-on is not running |
+| 503 only at `/mcp/signin` and `/mcp/authorize` | `mailcow-mcp.conf` is missing in `data/conf/nginx/` |
+| 504 | The add-on did not finish its answer. If a mail was being sent, look into **Sent** before you repeat it |
+| 404 at `/mcp` | `site.mailcow-mcp.custom` is missing, or nginx was not reloaded |
+| `forwarding_inactive` with `not_trusted` | Step 5 of the installation is missing, the address is wrong, or Dovecot was not reloaded |
+| `forwarding_inactive` with `check_failed` | Dovecot could not be reached, for example during a restart of mailcow. Watch whether it repeats |
+| `certificate` as reason or outcome | mailcow's certificate is not valid for `MAILCOW_HOSTNAME`. For a private CA, see below |
+| `request_rejected` with `host_refused` | The client used another name than `MAILCOW_HOSTNAME`, or HTTPS has another port. Use that name, or set `MCP_PUBLIC_URL` |
+| `internal_error` | A fault of the add-on, or it needed too long to stop (`shutdown_timeout`). Please open an issue with this line |
+
+**Private CA:** put its certificate into `data/assets/ssl/mailcow-mcp-ca.pem`, run `chmod 644` on it, remove the `#` before the line with `/ca.pem` in the Compose file, add `MCP_TLS_CA_FILE=/ca.pem` to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. AI clients must trust the certificate, too. Those of large providers accept only public CAs.
+
+## Sign-in
+
+| The page or client says | Likely cause and solution |
+|---|---|
+| "Sign-in failed" | Wrong address or password, or IMAP is not allowed for the app password. Mind spaces when copying |
+| "This password allows too much" | A main password, or an app password that also allows Sieve. Create one with only IMAP, or IMAP and SMTP |
+| "This app password cannot send mail" | SMTP is not allowed for it. Create another one, or remove the tick at **Send** |
+| "The mail server did not answer in time" | Try again. It can happen once after `doveadm reload`. If it repeats, look for many `signin_failed` and for `forwarding_inactive` |
+| "This sign-in is no longer valid" | More than 10 minutes, or another browser. Start again in the AI application |
+| "Sign-in not possible", and the server is not set up completely | nginx did not pass on the address of the user. Copy both nginx files again |
+| The client cannot find the server | Not reachable from the internet, another port than 443, or the certificate is not valid |
+
+## In use
+
+| Problem | Likely cause and solution |
+|---|---|
+| A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION` forbids it. Disconnect and connect again |
+| The client has to sign in again | The app password was deleted, the connection was unused for 90 days, or a refresh token was used twice (`refresh_reused`) |
+| "Too many requests for this mailbox are running" | About ten slow requests at once. Try again |
+| "The server is processing other large messages" | The memory for large mail is in use. Try again in a minute |
+| Attachment too large | `MCP_ATTACHMENT_MAX_MB` or, for a forward, `MCP_FORWARD_MAX_MB` |
+| Mail cannot be moved to a shared folder | On purpose, see the [roadmap](roadmap.md) |
+| Many clients of one provider fail at once | Look whether the provider's address is banned: in the Fail2ban parameters of mailcow, and with `cscli decisions list` in CrowdSec. See [logs.md](logs.md#which-lines-are-for-crowdsec-and-netfilter) |
