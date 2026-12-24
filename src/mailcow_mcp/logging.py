@@ -120,11 +120,20 @@ def log_internal_error(error: BaseException) -> None:
     log_event("internal_error", detail=f"{type(error).__name__} in {place}")
 
 
+_TOO_MANY_CONNECTIONS = ("uvicorn.error", "Exceeded concurrency limit.")
+"""What uvicorn warns of when it refuses a request because of limit_concurrency."""
+
+
 class _LibraryHandler(logging.Handler):
     """Reports that a library logged an error, without its text, which may contain mail,
     credentials or requests."""
 
     def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno < logging.ERROR:
+            if (record.name, record.msg) == _TOO_MANY_CONNECTIONS:
+                busy: RequestReason = "server_busy"
+                log_event("request_rejected", ip=None, reason=busy)
+            return
         log_event("internal_error", detail=record.name.partition(".")[0])
 
 
@@ -132,7 +141,7 @@ def replace_library_logs() -> None:
     """Send the log of all libraries to our own. Nothing they say about a request gets out."""
     logging.raiseExceptions = False  # would print the record if a handler fails
     root = logging.getLogger()
-    root.handlers = [_LibraryHandler(logging.ERROR)]
-    root.setLevel(logging.ERROR)
+    root.handlers = [_LibraryHandler(logging.WARNING)]
+    root.setLevel(logging.WARNING)
     for name in list(logging.root.manager.loggerDict):
         logging.getLogger(name).handlers.clear()

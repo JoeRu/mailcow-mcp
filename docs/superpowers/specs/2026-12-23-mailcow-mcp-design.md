@@ -263,7 +263,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `storage_limit_reached` | An unused registration or sign-in gave way to a new one. Field `reason` | none |
 | `oauth_rejected` | Invalid client, redirect URI, code, refresh token or registration | the user's or the AI provider's |
 | `token_rejected` | A request to `/mcp` carried an invalid or expired token | the AI provider's |
-| `request_rejected` | Wrong `Host`, `Origin`, method or size, or failed CSRF check | either |
+| `request_rejected` | Wrong `Host`, `Origin`, method or size, failed CSRF check, or a limit of the server was reached | either; none if there are too many connections |
 | `tool_call` | A tool ran | not logged |
 | `connection_ended` | A connection was deleted, with the reason | not logged |
 | `forwarding_inactive` | See above | none |

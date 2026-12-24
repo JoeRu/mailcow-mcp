@@ -280,6 +280,15 @@ def test_too_many_requests(mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys
     assert mcp.rpc(token, LIST).status_code == 200
 
 
+def test_too_many_connections(
+    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, library_logs: None, capsys: Capture
+) -> None:
+    """uvicorn refuses them itself, before anything knows the client's address."""
+    monkeypatch.setattr(mcp.server.config, "limit_concurrency", 1)
+    assert mcp.request("GET", "/mcp/authorize").status_code == 503
+    assert events(capsys) == [{"event": "request_rejected", "ip": None, "reason": "server_busy"}]
+
+
 def test_sign_ins_cannot_take_the_places_of_mail(
     mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
 ) -> None:
