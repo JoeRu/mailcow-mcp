@@ -437,6 +437,22 @@ class Store:
                 self._insert_secret(db, new_hash, secret)
             return True
 
+    def mark_secret_used(self, secret_hash: str) -> None:
+        """Record the first use of an access token, which stays valid."""
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE secrets SET used_at = ? WHERE hash = ? AND used_at IS NULL",
+                (self._clock(), secret_hash),
+            )
+
+    def successor_used(self, secret_hash: str) -> bool:
+        """Whether a secret with this one as "parent" in its data was used."""
+        query = (
+            "SELECT 1 FROM secrets WHERE used_at IS NOT NULL AND data ->> 'parent' = ? "
+            "AND connection_id = (SELECT connection_id FROM secrets WHERE hash = ?)"
+        )
+        return self._row(query, secret_hash, secret_hash) is not None
+
     def delete_secret(self, secret_hash: str) -> bool:
         with self._transaction(ends_keys=True) as db:
             return db.execute("DELETE FROM secrets WHERE hash = ?", (secret_hash,)).rowcount > 0

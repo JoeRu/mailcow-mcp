@@ -730,6 +730,34 @@ def test_old_refresh_token_is_only_refused_for_30_seconds(
     assert server.refresh(new["refresh_token"]).json()["error"] == "invalid_grant"
 
 
+@pytest.mark.parametrize("used", ["access", "refresh"])
+def test_repeated_refresh_after_its_tokens_were_used(
+    used: str, server: OAuthServer, capsys: Capture
+) -> None:
+    """A lost answer cannot be the reason then: somebody else has the old token."""
+    old = server.tokens()
+    new = server.refresh(old["refresh_token"]).json()
+    for _ in range(2):  # neither the old access token nor a repetition counts as such a use
+        assert server.alive(old)
+        assert server.refresh(old["refresh_token"]).status_code == 400
+        assert events(capsys) == rejected("refresh_repeated")
+    if used == "access":
+        assert server.alive(new)
+        newest = new
+    else:
+        newest = server.refresh(new["refresh_token"]).json()
+    assert server.refresh(old["refresh_token"]).json()["error"] == "invalid_grant"
+    assert [event["reason"] for event in events(capsys)] == ["refresh_reused"] * 2
+    assert not server.alive(newest)
+
+
+def test_use_of_an_access_token_is_written_once(server: OAuthServer) -> None:
+    tokens = server.tokens()
+    assert server.alive(tokens)
+    before = server.store._db.total_changes
+    assert server.alive(tokens) and server.store._db.total_changes == before
+
+
 def test_refresh_token_lifetime_starts_anew(server: OAuthServer, capsys: Capture) -> None:
     token = server.tokens()["refresh_token"]
     for _ in range(3):

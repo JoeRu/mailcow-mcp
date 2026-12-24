@@ -357,10 +357,19 @@ class Provider:
         finally:
             self._on_end(connection_id)
 
-    def _refuse_used(self, row: SecretRow) -> NoReturn:
-        """Refuse a used code or refresh token. It may be stolen, so the connection ends."""
+    def _refuse_used(self, token: str, row: SecretRow) -> NoReturn:
+        """Refuse a used code or refresh token. It may be stolen, so the connection ends.
+
+        Not if a refresh is repeated soon and nobody has used its new tokens: then the client
+        lost the answer, or sent the request twice at once. After that, two different parties
+        have the token, and one of them stole it.
+        """
         assert row.used_at is not None
-        if row.kind == "refresh" and self._clock() - row.used_at <= _REPEAT_SECONDS:
+        if (
+            row.kind == "refresh"
+            and self._clock() - row.used_at <= _REPEAT_SECONDS
+            and not self._store.successor_used(token_hash(token))
+        ):
             raise Rejected("refresh_repeated")
         reason: EndReason = "refresh_reused" if row.kind == "refresh" else "code_reused"
         self._end(row.connection_id, reason)
@@ -387,7 +396,7 @@ class Provider:
         if connection.client_id != client_id:
             raise Rejected(f"{kind}_wrong_client")
         if row.used_at is not None:
-            self._refuse_used(row)
+            self._refuse_used(token, row)
         if row.expires_at <= self._clock():
             raise Rejected(f"{kind}_expired")
         opened = self._open(row, connection, token)
@@ -400,15 +409,16 @@ class Provider:
             raise Rejected("client_unknown")
 
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        parent = {"parent": token_hash(token)}
         new = [
-            self._new_secret("access", access, connection.id, key, _ACCESS_SECONDS),
-            self._new_secret("refresh", refresh, connection.id, key, self._refresh_seconds),
+            self._new_secret("access", access, connection.id, key, _ACCESS_SECONDS, parent),
+            self._new_secret("refresh", refresh, connection.id, key, self._refresh_seconds, parent),
         ]
         if not self._store.exchange(token_hash(token), kind, new):
             # Something happened since the checks, usually a parallel request.
             found = self._find(token, kind)
             if found and found[0].used_at is not None:
-                self._refuse_used(found[0])
+                self._refuse_used(token, found[0])
             raise Rejected(f"{kind}_unknown")
         return {
             "access_token": access,
@@ -470,7 +480,14 @@ class Provider:
 
     async def verify_token(self, token: str) -> AccessToken | None:
         """Return the client, mailbox (as subject) and scopes of a valid access token."""
-        access = await self._run(lambda: self._access(token))
+
+        def use() -> tuple[SecretRow, Connection, bytes, tuple[str, ...]] | None:
+            access = self._access(token)
+            if access and access[0].used_at is None:
+                self._store.mark_secret_used(token_hash(token))
+            return access
+
+        access = await self._run(use)
         if access is None:
             return None
         row, connection, _, scopes = access
