@@ -73,7 +73,9 @@ class WebServer:
             with self._context.wrap_socket(raw, server_side=True) as connection:
                 request = b""
                 while not request.endswith(b"\r\n\r\n"):
-                    request += connection.recv(4096)
+                    if not (piece := connection.recv(4096)):
+                        return  # a client that ran out of time
+                    request += piece
                 self.requests.append(request)
                 if callable(self.answer):
                     self.answer(connection)
@@ -449,8 +451,12 @@ def test_hanging_lookups_never_use_more_than_sixteen_threads(network: Network) -
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("host", "limit"), [("h{}.example.org", 16), ("same.example.org", 2)])
-def test_fetches_at_a_time_are_limited(host: str, limit: int, network: Network) -> None:
+@pytest.mark.parametrize(
+    ("host", "limit", "fetched"), [("h{}.example.org", 16, 40), ("same.example.org", 2, 10)]
+)
+def test_fetches_at_a_time_are_limited(
+    host: str, limit: int, fetched: int, network: Network
+) -> None:
     active = most = total = 0
 
     async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
@@ -469,7 +475,7 @@ def test_fetches_at_a_time_are_limited(host: str, limit: int, network: Network) 
         )
 
     asyncio.run(run())
-    assert (most, total) == (limit, 40)
+    assert (most, total) == (limit, fetched)
 
 
 def test_a_slow_host_does_not_delay_others(network: Network) -> None:
@@ -480,12 +486,43 @@ def test_a_slow_host_does_not_delay_others(network: Network) -> None:
 
     async def run() -> None:
         fetcher = MetadataFetcher(network.resolve, connect, 0.5)
-        slow = [asyncio.create_task(fetcher.fetch(url)) for url in urls(40, "slow.example.org")]
+        slow = [asyncio.create_task(fetcher.fetch(url)) for url in urls(10, "slow.example.org")]
         await asyncio.sleep(0.05)
         with pytest.raises(Rejected):
             await fetcher.fetch(URL)
         assert not any(task.done() for task in slow)
         await asyncio.gather(*slow, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_one_host_cannot_take_all_places_to_wait(network: Network) -> None:
+    async def run() -> None:
+        opened = asyncio.Event()
+
+        async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
+            await opened.wait()
+            raise ConnectionRefusedError
+
+        fetcher = MetadataFetcher(network.resolve, connect, 30)
+        slow = [asyncio.create_task(fetcher.fetch(url)) for url in urls(64, "slow.example.org")]
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        refused = [task for task in slow if task.done()]
+        assert len(refused) == 64 - 10
+        assert all(
+            isinstance(e := task.exception(), Rejected) and e.reason == "client_fetches_busy"
+            for task in refused
+        )
+        others = [asyncio.create_task(fetcher.fetch(url)) for url in urls(54)]
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not any(task.done() for task in others)
+        opened.set()
+        await asyncio.gather(*slow, *others, return_exceptions=True)
+        with pytest.raises(Rejected) as caught:  # the places are free again
+            await fetcher.fetch(urls(1, "slow.example.org")[0])
+        assert caught.value.reason == "client_unreachable"
 
     asyncio.run(run())
 

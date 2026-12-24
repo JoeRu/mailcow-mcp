@@ -10,6 +10,7 @@ import re
 import socket
 import ssl
 from asyncio import StreamReader, StreamWriter
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
@@ -40,6 +41,7 @@ _MAX_HEAD = 16 * 1024
 _MAX_FETCHES = 16
 _MAX_FETCHES_PER_HOST = 2
 _MAX_WAITING = 48  # for one of these places
+_MAX_WAITING_PER_HOST = 8
 _MIN_LIFETIME = 5 * 60
 _MAX_LIFETIME = 24 * 3600
 
@@ -233,6 +235,8 @@ class MetadataFetcher:
         self._places = asyncio.Semaphore(_MAX_FETCHES)
         self._host_places: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()
         self._running: dict[str, asyncio.Task[tuple[Client, int]]] = {}
+        self._hosts = Counter[str]()
+        """Number of these by host."""
         # A lookup cannot be interrupted. Its thread stays occupied beyond the time limit,
         # so the lookups have their own few threads.
         self._threads = ThreadPoolExecutor(_MAX_FETCHES, thread_name_prefix="client-lookup")
@@ -245,16 +249,23 @@ class MetadataFetcher:
         host, target = _split(url)
         task = self._running.get(url)
         if task is None:
-            if len(self._running) >= _MAX_FETCHES + _MAX_WAITING:
+            if (
+                len(self._running) >= _MAX_FETCHES + _MAX_WAITING
+                or self._hosts[host] >= _MAX_FETCHES_PER_HOST + _MAX_WAITING_PER_HOST
+            ):
                 raise Rejected("client_fetches_busy")
             task = asyncio.create_task(self._fetch(url, host, target))
             self._running[url] = task
-            task.add_done_callback(lambda done: self._finished(url, done))
+            self._hosts[host] += 1
+            task.add_done_callback(lambda done: self._finished(url, host, done))
         # A caller that goes away must not stop the request for the others.
         return await asyncio.shield(task)
 
-    def _finished(self, url: str, task: asyncio.Task[tuple[Client, int]]) -> None:
+    def _finished(self, url: str, host: str, task: asyncio.Task[tuple[Client, int]]) -> None:
         del self._running[url]
+        self._hosts[host] -= 1
+        if not self._hosts[host]:
+            del self._hosts[host]
         if not task.cancelled():
             task.exception()  # otherwise asyncio reports it if no caller is left
 
