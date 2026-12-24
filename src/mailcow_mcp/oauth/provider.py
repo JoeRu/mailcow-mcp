@@ -44,7 +44,9 @@ from mailcow_mcp.vault import (
 _CODE_SECONDS = 60
 _ACCESS_SECONDS = 3600
 _UNUSED_CLIENT_SECONDS = 24 * 3600
-# A client that lost the answer may repeat a refresh. That is no sign of a stolen token.
+# Processes of one client that share the stored tokens may refresh at the same moment, and a
+# client that lost the answer may repeat a refresh. That is no sign of a stolen token.
+_SAME_MOMENT_SECONDS = 10
 _REPEAT_SECONDS = 30
 
 
@@ -379,15 +381,15 @@ class Provider:
     def _refuse_used(self, token: str, row: SecretRow) -> NoReturn:
         """Refuse a used code or refresh token. It may be stolen, so the connection ends.
 
-        Not if a refresh is repeated soon and nobody has used its new tokens: then the client
-        lost the answer, or sent the request twice at once. After that, two different parties
-        have the token, and one of them stole it.
+        Not if a refresh is repeated at almost the same moment, nor if it is repeated soon and
+        nobody has used its new tokens. After that, two different parties have the token, and
+        one of them stole it.
         """
         assert row.used_at is not None
-        if (
-            row.kind == "refresh"
-            and self._clock() - row.used_at <= _REPEAT_SECONDS
-            and not self._store.successor_used(token_hash(token))
+        age = self._clock() - row.used_at
+        if row.kind == "refresh" and (
+            age <= _SAME_MOMENT_SECONDS
+            or (age <= _REPEAT_SECONDS and not self._store.successor_used(token_hash(token)))
         ):
             raise Rejected("refresh_repeated")
         reason: EndReason = "refresh_reused" if row.kind == "refresh" else "code_reused"

@@ -265,6 +265,9 @@ class TestFlow:
         assert running.events("connection_ended", reason="refresh_reused") == []
 
         assert renew(new).status_code == 200
+        assert renew(old).status_code == 400  # another process of the client, a bit later
+        assert running.events("connection_ended", reason="refresh_reused") == []
+        time.sleep(11)
         repeated = renew(old)  # now two parties have it
         assert (repeated.status_code, repeated.json()["error"]) == (400, "invalid_grant")
         assert client.raw("list_folders").status_code == 401

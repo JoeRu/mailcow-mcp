@@ -168,7 +168,7 @@ This step sits behind a `SignInMethod` interface that returns a verified mailbox
 ### 4.5 Tokens and stored credentials
 
 - Tokens are random opaque strings; only their SHA-256 hashes are stored.
-- Access tokens last one hour. Refresh tokens rotate on use. Reusing an old one ends the connection, except within 30 seconds of rotation and while none of the new tokens has been used, when it is only refused.
+- Access tokens last one hour. Refresh tokens rotate on use. Reusing an old one ends the connection, with two exceptions, when it is only refused: within 10 seconds of the rotation, because processes of one client that share stored tokens may refresh at the same moment; and within 30 seconds while none of the new tokens has been used, because the client may have lost the answer.
 - Every token is bound to the resource `MCP_PUBLIC_URL`, and this is checked on each request.
 - Each connection has a random 256-bit key. The app password is encrypted with it using AES-256-GCM, bound to the connection ID and mailbox address.
 - The connection key is stored only in wrapped form, once per live code or token. The wrapping key is derived with HKDF-SHA256 from that code or token plus the server secret.

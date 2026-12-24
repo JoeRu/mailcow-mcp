@@ -731,12 +731,31 @@ def test_old_refresh_token_is_only_refused_for_30_seconds(
 
 
 @pytest.mark.parametrize("used", ["access", "refresh"])
+def test_processes_of_one_client_refresh_at_the_same_time(
+    used: str, server: OAuthServer, capsys: Capture
+) -> None:
+    """They share the stored tokens. The first may use the new ones before the second asks."""
+    old = server.tokens()
+    new = server.refresh(old["refresh_token"]).json()
+    if used == "refresh":
+        new = server.refresh(new["refresh_token"]).json()
+    assert server.alive(new)
+    for seconds in (0, 10):
+        server.clock.now += seconds
+        assert server.refresh(old["refresh_token"]).json()["error"] == "invalid_grant"
+        assert events(capsys) == rejected("refresh_repeated")
+        assert server.alive(new)
+    assert server.refresh(new["refresh_token"]).status_code == 200
+
+
+@pytest.mark.parametrize("used", ["access", "refresh"])
 def test_repeated_refresh_after_its_tokens_were_used(
     used: str, server: OAuthServer, capsys: Capture
 ) -> None:
-    """A lost answer cannot be the reason then: somebody else has the old token."""
+    """After 10 seconds, neither a lost answer nor a second process can be the reason."""
     old = server.tokens()
     new = server.refresh(old["refresh_token"]).json()
+    server.clock.now += 11
     for _ in range(2):  # neither the old access token nor a repetition counts as such a use
         assert server.alive(old)
         assert server.refresh(old["refresh_token"]).status_code == 400
