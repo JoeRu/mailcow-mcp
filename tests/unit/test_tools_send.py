@@ -1,0 +1,288 @@
+"""Sending, over HTTP with the SDK's client."""
+
+import asyncio
+import threading
+from collections.abc import Iterator
+from email import message_from_bytes, policy
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp_site import (
+    MID,
+    MODES,
+    McpSite,
+    attachment,
+    data,
+    error,
+    make_settings,
+    message,
+    wait_until,
+)
+from oauth_server import MAILBOX, PASSWORD, events
+
+from mailcow_mcp.mail import errors, ids, large, smtp
+from mailcow_mcp.mail.imap import AttachmentInfo, Original
+from mailcow_mcp.mail.smtp import SendResult
+
+ID = ids.encode(MID)
+NEW = {"to": ["bob@x.example"], "subject": "Hi", "text": "Grüße"}
+
+
+class Smtp:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, bytes, tuple[str, ...]]] = []
+        self.result: SendResult | Exception = SendResult.SENT
+        self.gate: threading.Event | None = None
+        self.exclusive: list[bool] = []
+
+    async def send(
+        self, settings: Any, mailbox: str, password: str, raw: bytes, recipients: Any
+    ) -> SendResult:
+        self.sent.append((mailbox, password, raw, tuple(recipients)))
+        self.exclusive.append(large._held.get())
+        if self.gate:
+            await asyncio.to_thread(self.gate.wait, 10)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+@pytest.fixture
+def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[Smtp]:
+    server = Smtp()
+    monkeypatch.setattr(smtp, "send", server.send)
+    yield server
+
+
+@pytest.fixture
+def token(mcp: McpSite) -> str:
+    return mcp.token()
+
+
+def last(capsys: pytest.CaptureFixture[str]) -> tuple[Any, ...]:
+    event = [event for event in events(capsys) if event["event"] == "tool_call"][-1]
+    return event["count"], event["outcome"]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_new_message(mode: str, mcp: McpSite, server: Smtp, token: str, capsys: Any) -> None:
+    arguments = NEW | {"cc": ["c@x.example"], "bcc": ["d@x.example"], "sender_name": "Jörg"}
+    result = data(mcp.call(token, "send_message", arguments, mode))
+    assert result["status"] == "sent" and result["recipients"] == 3 and result["copy_saved"]
+    ((mailbox, password, raw, recipients),) = server.sent
+    assert (mailbox, password) == (MAILBOX, PASSWORD)
+    assert recipients == ("bob@x.example", "c@x.example", "d@x.example")
+    sent = message_from_bytes(raw, policy=policy.default)
+    assert sent["from"].addresses[0].addr_spec == MAILBOX and b"d@x.example" not in raw
+    assert mcp.mailbox.called("append") == [(("sent", raw), {})]
+    assert last(capsys) == (1, "ok")
+
+
+def test_alias_as_sender(mcp: McpSite, server: Smtp, token: str) -> None:
+    data(mcp.call(token, "send_message", NEW | {"sender": "alias@example.org"}))
+    assert b"From: <alias@example.org>" in server.sent[0][2]
+
+
+def test_reply(mcp: McpSite, server: Smtp, token: str) -> None:
+    arguments = {"to": ["joerg@sender.example"], "text": "Yes", "reply_to_id": ID}
+    data(mcp.call(token, "send_message", arguments))
+    assert mcp.mailbox.called("original") == [((MID,), {"attachments": False})]
+    assert b"In-Reply-To: <1@sender.example>" in server.sent[0][2]
+
+
+FILE = AttachmentInfo("2", "a.bin", "application/octet-stream", 4)
+
+
+@pytest.mark.parametrize("include", [True, False, None])
+def test_forward(include: bool | None, mcp: McpSite, server: Smtp, token: str) -> None:
+    held = []
+
+    def original(_: Any, mid: Any, attachments: bool) -> Original:
+        held.append(large._held.get())
+        files = (attachment(b"\x00\x01", "application/octet-stream"),) if attachments else ()
+        return Original(message(attachments=(FILE,)), files)
+
+    mcp.mailbox.answers["message"] = message(
+        attachments=(AttachmentInfo("2", "a.bin", "application/octet-stream", 20 * 1024**2),)
+    )
+    mcp.mailbox.answers["original"] = original
+    arguments: dict[str, Any] = {"to": ["bob@x.example"], "text": "FYI", "forward_id": ID}
+    if include is not None:
+        arguments["include_attachments"] = include
+    result = data(mcp.call(token, "send_message", arguments))
+    sent = message_from_bytes(server.sent[0][2], policy=policy.default)
+    files = [part.get_filename() for part in sent.iter_attachments()]
+    if include is False:
+        assert files == [] and result["attachments"] == 0
+        assert any("1 attachment" in note for note in result["notes"])
+        assert held == [False]
+    else:
+        assert files == ["a.bin"] and result["attachments"] == 1
+        assert held == server.exclusive == [True]
+    wait_until(lambda: not large._lock.locked())
+
+
+@pytest.mark.parametrize(
+    ("arguments", "word"),
+    [
+        ({"text": "x", "to": []}, "'to'"),
+        ({"text": "x", "subject": "x", "to": ["not an address"]}, "address"),
+        ({"text": "x", "subject": "a\nb", "to": ["b@x.example"]}, "line break"),
+        ({"text": "x", "subject": "x", "to": ["b@x.example"], "sender": "x"}, "address"),
+        ({"text": "x", "to": ["b@x.example"]}, "subject"),
+        ({"text": "x", "to": ["b@x.example"], "forward_id": ID, "reply_to_id": ID}, "not both"),
+        ({"text": "x", "to": ["b@x.example"], "subject": "x", "include_attachments": True}, "for"),
+        ({"text": "x", "subject": "x", "to": [f"b{i}@x.example" for i in range(21)]}, "20"),
+    ],
+)
+def test_wrong_messages_do_not_count(
+    arguments: Any, word: str, mcp: McpSite, server: Smtp, token: str, capsys: Any
+) -> None:
+    assert word in error(mcp.call(token, "send_message", arguments))
+    assert server.sent == [] and last(capsys) == (0, "invalid_input")
+    for _ in range(20):
+        mcp.services.limits.take_send(MAILBOX)
+
+
+def test_hourly_limit(mcp: McpSite, server: Smtp, token: str, capsys: Any) -> None:
+    for _ in range(19):
+        mcp.services.limits.take_send(MAILBOX)
+    server.result = errors.TemporaryFailure()  # not sent, but it counts
+    error(mcp.call(token, "send_message", NEW))
+    text = error(mcp.call(token, "send_message", NEW))
+    assert "20 messages" in text and "60 minutes" in text and "not sent" in text
+    assert len(server.sent) == 1 and last(capsys) == (0, "send_limit")
+
+
+@pytest.mark.parametrize(
+    ("failure", "outcome"),
+    [
+        (errors.RecipientRefused(), "recipient_refused"),
+        (errors.SenderRefused(), "sender_refused"),
+        (errors.RateLimited(), "rate_limited"),
+        (errors.TooLarge("large"), "too_large"),
+    ],
+)
+def test_refused_by_the_server(
+    failure: Any, outcome: str, mcp: McpSite, server: Smtp, token: str, capsys: Any
+) -> None:
+    server.result = failure
+    text = error(mcp.call(token, "send_message", NEW))
+    assert text.startswith(failure.user_message) and text.count("not sent") == 1
+    assert last(capsys) == (0, outcome) and mcp.mailbox.called("append") == []
+
+
+def test_password_rejected(mcp: McpSite, server: Smtp, token: str) -> None:
+    server.result = errors.CredentialsRejected()
+    text = error(mcp.call(token, "send_message", NEW))
+    assert "sign in again" in text.lower() and "not sent" in text
+    assert not mcp.alive(token)
+
+
+def test_uncertain(mcp: McpSite, server: Smtp, token: str, capsys: Any) -> None:
+    server.result = SendResult.UNCERTAIN
+    result = data(mcp.call(token, "send_message", NEW))
+    assert result["status"] == "uncertain" and result["copy_saved"] is False
+    assert any("Do not send it again" in note for note in result["notes"])
+    assert mcp.mailbox.called("append") == [] and last(capsys) == (1, "uncertain")
+
+
+def test_unexpected_error_while_sending(mcp: McpSite, server: Smtp, token: str) -> None:
+    server.result = RuntimeError("secret")
+    text = error(mcp.call(token, "send_message", NEW))
+    assert "not known" in text and "secret" not in text
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "No copy was saved to the Sent folder.",
+        errors.TemporaryFailure(),
+        RuntimeError("secret"),
+    ],
+)
+def test_copy_that_fails(failure: Any, mcp: McpSite, server: Smtp, token: str, capsys: Any) -> None:
+    mcp.mailbox.answers["append"] = failure
+    result = data(mcp.call(token, "send_message", NEW))
+    assert result["status"] == "sent" and result["copy_saved"] is False
+    assert any("copy" in note for note in result["notes"]) and "secret" not in str(result)
+    assert last(capsys) == (1, "sent_copy_failed") and mcp.alive(token)
+
+
+@pytest.mark.parametrize("ending", [True, False])
+def test_login_for_the_copy_fails(
+    ending: bool, mcp: McpSite, server: Smtp, token: str, capsys: Any
+) -> None:
+    def fail() -> None:
+        raise errors.CredentialsRejected if ending else errors.TemporaryFailure
+
+    mcp.mailbox.on_login = fail
+
+    async def use(client: Any) -> Any:
+        await client.list_tools()  # else the client does it later, with a token that has ended
+        return await client.call_tool("send_message", NEW)
+
+    result = data(mcp.client(use, MODES[0], token))
+    assert result["status"] == "sent" and result["copy_saved"] is False
+    assert any("sign in again" in note.lower() for note in result["notes"]) == ending
+    assert last(capsys) == (1, "sent_copy_failed")
+    assert mcp.alive(token) is not ending
+
+
+def test_sending_goes_on_after_the_client_left(
+    mcp: McpSite, server: Smtp, token: str, capsys: Any
+) -> None:
+    server.gate = threading.Event()
+
+    async def leave() -> None:
+        async with mcp.http() as http:
+            body = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "send_message", "arguments": NEW},
+            }
+            headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+            request = asyncio.create_task(http.post("/mcp", json=body, headers=headers))
+            while not server.sent:
+                await asyncio.sleep(0.01)
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+            await asyncio.sleep(0.2)
+
+    asyncio.run(leave())
+    assert mcp.mailbox.called("append") == []
+    server.gate.set()
+    wait_until(lambda: not mcp.services.unfinished.tasks)
+    assert len(mcp.mailbox.called("append")) == len(server.sent) == 1
+    assert last(capsys) == (1, "ok")
+
+
+def test_shutdown_waits_for_a_message(
+    tmp_path: Path, mailbox: Any, server: Smtp, capsys: Any
+) -> None:
+    server.gate = threading.Event()
+    site = McpSite(make_settings(tmp_path), mailbox)
+    with site.serve():
+        token = site.token()
+
+        async def leave() -> None:
+            async with site.http() as http:
+                body = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "send_message", "arguments": NEW},
+                }
+                headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+                request = asyncio.create_task(http.post("/mcp", json=body, headers=headers))
+                while not server.sent:
+                    await asyncio.sleep(0.01)
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+        asyncio.run(leave())
+        threading.Timer(0.5, server.gate.set).start()
+    assert len(mailbox.called("append")) == 1 and last(capsys) == (1, "ok")
+    assert all(session.closed for session in mailbox.sessions)

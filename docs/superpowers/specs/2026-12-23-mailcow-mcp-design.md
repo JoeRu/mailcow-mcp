@@ -257,6 +257,18 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 
 The CrowdSec scenario counts only `signin_failed` with reason `bad_credentials`. Outages, main-password refusals and app passwords without SMTP access have other reasons. Reasons of `signin_failed`: `bad_credentials`, `smtp_not_allowed`, `main_password`, `temporary`, `certificate`, `invalid_address`, `invalid_password`, `client_address_unknown`, `signin_expired`, `client_unknown`, `storage_unavailable`, `internal_error`.
 
+Reasons of `oauth_rejected`: `request_malformed`, `request_too_large`, `resource_unknown`, `storage_unavailable`, `client_unknown`, `client_authentication_refused`, `client_url_refused`, `client_address_refused`, `client_unreachable`, `client_response_refused`, `client_document_invalid`, `registration_invalid`, `registration_redirect_uri_refused`, `redirect_uri_refused`, `response_type_unsupported`, `pkce_refused`, `grant_type_unsupported`, `redirect_uri_mismatch`, `verifier_mismatch`, `code_unknown`, `code_wrong_client`, `code_expired`, `code_reused`, `refresh_unknown`, `refresh_wrong_client`, `refresh_expired`, `refresh_repeated`, `refresh_reused`, `revocation_wrong_client`.
+
+Reasons of `token_rejected`: `token_invalid`.
+
+Reasons of `request_rejected`: `host_refused`, `origin_refused`, `method_refused`, `request_too_large`, `request_malformed`, `csrf_failed`, `permission_refused`, `signin_unknown`, `signin_expired`, `signin_busy`.
+
+Reasons of `connection_ended`: `credentials_rejected`, `revoked`, `code_reused`, `refresh_reused`, `expired`.
+
+Reasons of `forwarding_inactive`: `not_trusted`, `certificate`, `check_failed`.
+
+Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `certificate`, `storage_unavailable`, `internal_error`.
+
 Events that may carry an AI provider's address must not lead to bans by default; the README says so.
 
 Tool calls record connection ID, mailbox, tool, result count, outcome and duration. Passwords, tokens, subjects, recipients, search terms and message content are never logged.

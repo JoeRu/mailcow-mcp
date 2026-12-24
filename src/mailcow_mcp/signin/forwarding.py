@@ -1,7 +1,7 @@
 """Watches whether Dovecot accepts the client addresses that we forward (spec 3.5)."""
 
 from mailcow_mcp.config import ConfigError, Settings
-from mailcow_mcp.logging import log_event
+from mailcow_mcp.logging import ForwardingReason, log_event
 from mailcow_mcp.mail.errors import CertificateInvalid
 from mailcow_mcp.mail.sieve import probe_forwarding
 
@@ -16,6 +16,7 @@ class Forwarding:
 
     async def refresh(self) -> None:
         """Check again and log if addresses are not accepted. Never raises."""
+        reason: ForwardingReason
         try:
             self.accepted = await probe_forwarding(self._settings)
             reason = "not_trusted"

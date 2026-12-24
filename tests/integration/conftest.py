@@ -1,13 +1,18 @@
 """Access to the test mailcow. Start with tests/integration/run.sh."""
 
 import secrets
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
-from helpers import ALICE, RUN, MakeFolder, Password
+from helpers import ALICE, BOB, RUN, MakeFolder, Password
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail.imap import ImapSession
+
+# For the HTTP client that the tests of the whole application use.
+sys.path.append(str(Path(__file__).parents[1] / "unit"))
 
 
 @pytest.fixture(scope="session")
@@ -62,3 +67,26 @@ def make_folder(settings: Settings, password: str) -> Iterator[MakeFolder]:
 @pytest.fixture
 def folder(make_folder: MakeFolder) -> str:
     return make_folder(f"mcptest-{secrets.token_hex(4)}")
+
+
+@pytest.fixture
+def bob(settings: Settings, credentials: dict[str, str]) -> Iterator[ImapSession]:
+    session = ImapSession.login(settings, BOB, credentials["BOB_NARROW"])
+    yield session
+    session.close()
+
+
+@pytest.fixture
+def subject(settings: Settings, credentials: dict[str, str]) -> Iterator[str]:
+    """A subject of its own for each test. Everything with it is deleted afterwards."""
+    token = f"mcptest-{secrets.token_hex(6)}"
+    yield f"{token} Größe"
+    for mailbox, name in ((ALICE, "ALICE_NARROW"), (BOB, "BOB_NARROW")):
+        session = ImapSession.login(settings, mailbox, credentials[name])
+        for folder in session.folders():
+            session._imap.start(30)
+            session._client.select_folder(folder.name)
+            if found := session._client.search(["SUBJECT", token]):
+                session._client.add_flags(found, [rb"\Deleted"], silent=True)
+                session._client.uid_expunge(found)
+        session.close()

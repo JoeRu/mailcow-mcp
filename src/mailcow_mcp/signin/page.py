@@ -15,7 +15,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from mailcow_mcp.config import Permission, Settings
-from mailcow_mcp.logging import log_event
+from mailcow_mcp.logging import RequestReason, log_event
 from mailcow_mcp.oauth.browser import (
     csrf_token,
     csrf_valid,
@@ -40,9 +40,10 @@ _TICKS = {level.name.lower(): level for level in Permission}
 class _Refused(Exception):
     """A request that our page would not have sent."""
 
-    def __init__(self, reason: str, problem: Problem, status: int) -> None:
+    def __init__(self, reason: RequestReason, problem: Problem, status: int) -> None:
         super().__init__(reason)
-        self.reason, self.problem, self.status = reason, problem, status
+        self.reason: RequestReason = reason
+        self.problem, self.status = problem, status
 
 
 def _check_origin(request: Request, own: str) -> None:
@@ -62,8 +63,9 @@ async def _read(request: Request) -> Parameters:
         for name in ("csrf", "cancel", "mailbox", "password"):
             form.get(name)  # refuses repeated fields
     except Rejected as error:
-        status = 413 if error.reason == "request_too_large" else 400
-        raise _Refused(error.reason, Problem.FOREIGN, status) from None
+        if error.reason == "request_too_large":
+            raise _Refused("request_too_large", Problem.FOREIGN, 413) from None
+        raise _Refused("request_malformed", Problem.FOREIGN, 400) from None
     return form
 
 
@@ -173,7 +175,8 @@ def signin_routes(
                 lambda: check(pending_id, secret, entered, password, permission, ip),
             )
         except Busy:
-            log_event("request_rejected", ip=ip, reason="signin_busy")
+            busy: RequestReason = "signin_busy"
+            log_event("request_rejected", ip=ip, reason=busy)
             return replace(shown, reason="busy").response(request)
         except UsedUp:
             raise _Refused("signin_expired", Problem.EXPIRED, 404) from None

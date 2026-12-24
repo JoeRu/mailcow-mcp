@@ -1,5 +1,7 @@
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cryptography import x509
@@ -46,3 +48,28 @@ def certificate(tmp_path_factory: pytest.TempPathFactory) -> Path:
         )
     )
     return path
+
+
+@pytest.fixture
+def mailbox(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from mcp_site import Mailbox
+
+    from mailcow_mcp.mail.imap import ImapSession
+    from mailcow_mcp.signin import forwarding
+
+    async def probe(_: object) -> bool:
+        return True
+
+    mailbox = Mailbox()
+    monkeypatch.setattr(ImapSession, "login", mailbox.login)
+    monkeypatch.setattr(forwarding, "probe_forwarding", probe)
+    return mailbox
+
+
+@pytest.fixture
+def mcp(tmp_path: Path, mailbox: Any) -> Iterator[Any]:
+    from mcp_site import McpSite, make_settings
+
+    site = McpSite(make_settings(tmp_path), mailbox)
+    with site.serve():
+        yield site

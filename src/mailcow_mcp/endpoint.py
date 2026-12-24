@@ -1,0 +1,190 @@
+"""HTTP rules around the MCP server and all other routes (spec 6).
+
+The SDK's own checks are not used: they cover only the MCP route, log requests as text, read
+bodies of up to 4 MB, and let a call of an older client go on after it disconnected.
+"""
+
+from collections.abc import MutableMapping
+from ipaddress import ip_address
+from typing import Any
+from urllib.parse import urlsplit
+
+import anyio
+from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
+from mcp.server.auth.routes import build_resource_metadata_url
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from pydantic import AnyHttpUrl
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import HTTPConnection, Request
+from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from mailcow_mcp.config import Settings
+from mailcow_mcp.logging import RequestReason, TokenReason, log_event
+from mailcow_mcp.oauth.errors import Rejected
+from mailcow_mcp.oauth.provider import Provider
+from mailcow_mcp.signin.address import client_ip
+
+MAX_BODY = 1024 * 1024
+MAX_HEADERS = 32 * 1024
+HEALTH_PATH = "/healthz"
+MCP_PATH = "/mcp"
+_SIGNIN_PATH = "/mcp/signin"  # logs its own refusals
+_DEFAULT_PORTS = {"https": ":443", "http": ":80"}
+
+
+def _reject(scope: Scope, reason: RequestReason) -> None:
+    log_event("request_rejected", ip=client_ip(Request(scope)), reason=reason)
+
+
+def _error(status: int, text: str, headers: dict[str, str] | None = None) -> Response:
+    """Return an error in the form that MCP clients expect. No request ID is known."""
+    error = {"code": -32600, "message": text}
+    return JSONResponse({"jsonrpc": "2.0", "id": None, "error": error}, status, headers)
+
+
+class Front:
+    """Goes around the whole application: checks Host, answers /healthz, logs wrong methods."""
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        self._app = app
+        url = urlsplit(settings.public_url)
+        self._hosts = {url.netloc.lower()}
+        if url.port is None:
+            self._hosts.add(url.netloc.lower() + _DEFAULT_PORTS[url.scheme])
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        # h11 has a limit, too, but it does not see headers that arrive in one piece.
+        if sum(len(name) + len(value) for name, value in scope["headers"]) > MAX_HEADERS:
+            _reject(scope, "request_too_large")
+            await _error(431, "The request headers are too large.")(scope, receive, send)
+            return
+        path = scope["path"]
+        if path == HEALTH_PATH:
+            await self._health(scope)(scope, receive, send)
+            return
+        hosts = Headers(scope=scope).getlist("host")
+        if len(hosts) != 1 or hosts[0].lower() not in self._hosts:
+            _reject(scope, "host_refused")
+            await _error(421, "This server is not available under this name.")(scope, receive, send)
+            return
+
+        async def watched(message: Message) -> None:
+            if (
+                message["type"] == "http.response.start"
+                and message["status"] == 405
+                and path != _SIGNIN_PATH
+            ):
+                _reject(scope, "method_refused")
+            await send(message)
+
+        await self._app(scope, receive, watched)
+
+    @staticmethod
+    def _health(scope: Scope) -> Response:
+        """Answer only Docker's health check, not requests that come through nginx."""
+        peer = scope["client"][0] if scope["client"] else ""
+        try:
+            direct = ip_address(peer).is_private and "x-real-ip" not in Headers(scope=scope)
+        except ValueError:
+            direct = False
+        if not direct:
+            return Response("Not Found", 404)
+        return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
+
+async def _read(scope: Scope, receive: Receive) -> bytes | None:
+    """Return the body, or None if it is too large. Raises EOFError if the client left."""
+    length = Headers(scope=scope).get("content-length", "")
+    if length.isdecimal() and int(length[:20]) > MAX_BODY:
+        return None
+    body = bytearray()
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            raise EOFError
+        body += message.get("body", b"")
+        if len(body) > MAX_BODY:
+            return None
+        if not message.get("more_body"):
+            return bytes(body)
+
+
+class McpEndpoint:
+    """The route /mcp. Checks a request, then gives it to the SDK."""
+
+    def __init__(
+        self, manager: StreamableHTTPSessionManager, provider: Provider, settings: Settings
+    ) -> None:
+        url = AnyHttpUrl(settings.public_url)
+        parts = urlsplit(settings.public_url)
+        self._origin = f"{parts.scheme}://{parts.netloc}".lower()
+        self._manager = manager
+        self._tokens = BearerAuthBackend(provider, resource_server_url=url)
+        self._protected = RequireAuthMiddleware(
+            self._serve,
+            [],
+            build_resource_metadata_url(url),
+            scopes_supported=list(settings.max_permission.scopes),
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def uncached(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(raw=message["headers"])["Cache-Control"] = "no-store"
+            await send(message)
+
+        response = await self._check(scope)
+        await (response or self._protected)(scope, receive, uncached)
+
+    async def _check(self, scope: MutableMapping[str, Any]) -> Response | None:
+        """Refuse a request, or add the user to its scope if it has a valid token."""
+        headers = Headers(scope=scope)
+        if any(origin.lower() != self._origin for origin in headers.getlist("origin")):
+            _reject(scope, "origin_refused")
+            return _error(403, "Requests from this origin are not allowed.")
+        if scope["method"] != "POST":  # logged by Front
+            return _error(405, "Only POST is supported.", {"Allow": "POST"})
+        try:
+            found = await self._tokens.authenticate(HTTPConnection(scope))
+        except Rejected as error:  # the store failed, which says nothing about the token
+            log_event("oauth_rejected", ip=client_ip(Request(scope)), reason=error.reason)
+            return _error(503, "The server is not available at the moment.", {"Retry-After": "30"})
+        if found:
+            scope["auth"], scope["user"] = found
+        elif headers.get("authorization", "").lower().startswith("bearer "):
+            reason: TokenReason = "token_invalid"
+            log_event("token_rejected", ip=client_ip(Request(scope)), reason=reason)
+        return None
+
+    async def _serve(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            body = await _read(scope, receive)
+        except EOFError:
+            return
+        if body is None:
+            _reject(scope, "request_too_large")
+            await _error(413, "The request is larger than 1 MB.")(scope, receive, send)
+            return
+
+        messages: list[Message] = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def replay() -> Message:
+            if not messages:
+                await anyio.sleep_forever()  # the watcher ends everything on a disconnect
+            return messages.pop()
+
+        # Cancelling the SDK's request also cancels the tool call.
+        async with anyio.create_task_group() as group:
+
+            async def watch() -> None:
+                while (await receive())["type"] != "http.disconnect":
+                    pass
+                group.cancel_scope.cancel()
+
+            group.start_soon(watch)
+            await self._manager.handle_request(scope, replay, send)
+            group.cancel_scope.cancel()

@@ -1,0 +1,478 @@
+"""The application as a whole: HTTP rules, background jobs and complete sessions."""
+
+import asyncio
+import json
+import logging
+import re
+import sqlite3
+import warnings
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, get_args
+
+import httpx2
+import pytest
+from mcp_site import (
+    IP,
+    MID,
+    MODES,
+    ORIGIN,
+    McpSite,
+    Storage,
+    data,
+    make_settings,
+    message,
+    oauth,
+    summary,
+    wait_until,
+)
+from oauth_server import CLIENT_URL, PASSWORD, URL, events
+from signin_site import MAILBOX
+
+from mailcow_mcp import logging as event_log
+from mailcow_mcp.app import Jobs, create_app
+from mailcow_mcp.config import ConfigError, Permission
+from mailcow_mcp.mail import ids
+from mailcow_mcp.mail.imap import Address
+from mailcow_mcp.oauth.errors import REASONS, Rejected
+from mailcow_mcp.signin import forwarding
+
+type Capture = pytest.CaptureFixture[str]
+
+PING = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+
+# --- complete sessions
+
+
+@pytest.mark.parametrize("client_url", [CLIENT_URL, None])
+@pytest.mark.parametrize("mode", MODES)
+def test_from_discovery_to_tool_calls(
+    mode: str, client_url: str | None, mcp: McpSite, capsys: Capture
+) -> None:
+    storage = Storage()
+
+    async def use(client: Any) -> Any:
+        assert client.protocol_version == ("2025-11-25" if mode == "legacy" else mode)
+        assert len((await client.list_tools()).tools) == 9
+        return await client.call_tool("list_folders", {})
+
+    auth = oauth(mcp, storage, client_url, MAILBOX, PASSWORD, "organise")
+    assert data(mcp.client(use, mode, auth))["folders"]
+    assert storage.tokens and storage.tokens.scope == "mail:read mail:organise"
+    assert [event["event"] for event in events(capsys)] == ["signin_ok", "tool_call"]
+
+
+def test_log_of_a_session_contains_nothing_private(mcp: McpSite, capsys: Capture) -> None:
+    mcp.mailbox.answers["message"] = message(
+        summary=summary(subject="PRIVATE", sender=Address("PRIVATE", "private@else.example")),
+        body="PRIVATE",
+    )
+    storage = Storage()
+    seen: list[str] = []
+
+    async def use(client: Any) -> None:
+        await client.call_tool("search_messages", {"subject": "PRIVATE", "folder": "PRIVATE"})
+        await client.call_tool("read_message", {"id": ids.encode(MID)})
+        await client.call_tool("save_draft", {"to": ["private@else.example"], "text": "PRIVATE"})
+        await client.call_tool("PRIVATE", {"PRIVATE": "PRIVATE"})
+        await client.call_tool("list_folders", {"PRIVATE": "PRIVATE"})
+
+    for mode in MODES:
+        auth = oauth(mcp, storage, CLIENT_URL, MAILBOX, PASSWORD, "organise")
+        mcp.client(use, mode, auth)
+        assert storage.tokens and storage.tokens.refresh_token
+        seen += [storage.tokens.access_token, storage.tokens.refresh_token]
+    mcp.rpc("PRIVATE", LIST)
+    mcp.request("POST", "/mcp", headers={"Host": "private.example"})
+    mcp.request("POST", "/mcp", headers={"Origin": "https://private.example"})
+    form = {"client_id": CLIENT_URL, "token": storage.tokens.refresh_token}  # type: ignore[union-attr]
+    mcp.request("POST", "/mcp/revoke", data=form)
+    output = capsys.readouterr()
+    assert output.err == ""
+    for secret in [*seen, PASSWORD, "correct horse"]:
+        assert secret not in output.out
+    assert "private" not in output.out.lower()
+    names = {json.loads(line)["event"] for line in output.out.splitlines()}
+    assert names == {
+        *("signin_ok", "tool_call", "token_rejected", "request_rejected", "connection_ended")
+    }
+
+
+# --- HTTP
+
+
+def rejected(reason: str) -> list[dict[str, Any]]:
+    return [{"event": "request_rejected", "ip": IP, "reason": reason}]
+
+
+def test_401_names_the_metadata(mcp: McpSite, capsys: Capture) -> None:
+    answer = mcp.rpc(None, LIST)
+    assert answer.status_code == 401
+    challenge = answer.headers["www-authenticate"]
+    metadata = f"{ORIGIN}/.well-known/oauth-protected-resource/mcp"
+    assert challenge.startswith("Bearer ") and f'resource_metadata="{metadata}"' in challenge
+    assert "error" not in challenge and events(capsys) == []
+    document = mcp.request("GET", "/.well-known/oauth-protected-resource/mcp").json()
+    assert document["resource"] == URL and document["authorization_servers"] == [URL]
+
+    answer = mcp.rpc("wrong", LIST)
+    assert (
+        answer.status_code == 401 and 'error="invalid_token"' in answer.headers["www-authenticate"]
+    )
+    assert f'resource_metadata="{metadata}"' in answer.headers["www-authenticate"]
+    assert events(capsys) == [{"event": "token_rejected", "ip": IP, "reason": "token_invalid"}]
+
+
+def test_expired_token(mcp: McpSite, capsys: Capture) -> None:
+    token = mcp.token()
+    assert mcp.rpc(token, LIST).status_code == 200
+    mcp.clock.now += 3601
+    assert mcp.rpc(token, LIST).status_code == 401
+    assert events(capsys)[-1]["reason"] == "token_invalid"
+
+
+PATHS = [
+    *("/mcp", "/mcp/authorize", "/mcp/signin", "/mcp/token", "/mcp/register", "/mcp/revoke"),
+    "/.well-known/oauth-protected-resource/mcp",
+    "/.well-known/oauth-authorization-server/mcp",
+    "/other",
+]
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_wrong_host(path: str, mcp: McpSite, capsys: Capture) -> None:
+    hosts = ["other.example", "mail.example.org:8443", "mail.example.org.", "", "127.0.0.1"]
+    for host in hosts:
+        assert mcp.request("GET", path, headers={"Host": host}).status_code == 421, host
+        assert events(capsys) == rejected("host_refused")
+
+
+def test_host_with_other_spelling(mcp: McpSite) -> None:
+    for host in ("MAIL.example.org", "mail.example.org:443"):
+        answer = mcp.request(
+            "GET", "/.well-known/oauth-protected-resource/mcp", headers={"Host": host}
+        )
+        assert answer.status_code == 200
+
+
+def test_host_with_a_port(tmp_path: Path, mailbox: Any) -> None:
+    url = "https://mail.example.org:8443/mcp"
+    site = McpSite(make_settings(tmp_path, MCP_PUBLIC_URL=url), mailbox)
+    with site.serve():
+        for host, status in (("mail.example.org:8443", 401), ("mail.example.org", 421)):
+            headers = {"Host": host, "Origin": "https://mail.example.org:8443"}
+            assert site.request("POST", "/mcp", headers=headers).status_code == status
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["https://other.example", "null", "http://mail.example.org", "https://mail.example.org.x"],
+)
+def test_wrong_origin(origin: str, mcp: McpSite, capsys: Capture) -> None:
+    token = mcp.token()
+    assert mcp.rpc(token, LIST, Origin=origin).status_code == 403
+    assert events(capsys) == rejected("origin_refused")
+    assert mcp.rpc(token, LIST, Origin=ORIGIN).status_code == 200
+
+
+def test_other_endpoints_keep_their_origin_rules(mcp: McpSite) -> None:
+    foreign = {"Origin": "https://inspector.example"}
+    for path in PATHS[6:8]:
+        answer = mcp.request("GET", path, headers=foreign)
+        assert answer.status_code == 200 and answer.headers["access-control-allow-origin"] == "*"
+    answer = mcp.request("POST", "/mcp/token", headers=foreign, data={"x": "y"})
+    assert answer.status_code == 401 and answer.headers["access-control-allow-origin"] == "*"
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE", "PUT", "HEAD", "OPTIONS"])
+def test_mcp_accepts_only_post(method: str, mcp: McpSite, capsys: Capture) -> None:
+    for version in ("2025-11-25", "2026-07-28"):
+        answer = mcp.request(
+            method,
+            "/mcp",
+            headers={
+                "Authorization": f"Bearer {mcp.token()}",
+                "Accept": "text/event-stream",
+                "MCP-Protocol-Version": version,
+            },
+        )
+        assert answer.status_code == 405 and answer.headers["allow"] == "POST"
+        assert events(capsys) == rejected("method_refused")
+
+
+@pytest.mark.parametrize("path", ["/mcp/token", "/mcp/signin", "/mcp/authorize"])
+def test_wrong_methods_are_logged_once(path: str, mcp: McpSite, capsys: Capture) -> None:
+    assert mcp.request("DELETE", path).status_code == 405
+    assert events(capsys) == rejected("method_refused")
+
+
+def test_large_bodies(mcp: McpSite, capsys: Capture) -> None:
+    token = mcp.token()
+    limit = 1024 * 1024
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    filler = json.dumps(PING).encode()
+    fits = filler + b" " * (limit - len(filler))
+    assert mcp.request("POST", "/mcp", headers=headers, content=fits).status_code == 200
+
+    async def chunks() -> Any:
+        for _ in range(17):
+            yield b" " * (64 * 1024)
+
+    for content in (fits + b" ", chunks()):
+        answer = mcp.request("POST", "/mcp", headers=headers, content=content)
+        assert answer.status_code == 413
+        assert events(capsys) == rejected("request_too_large")
+    # Without a token, nothing is read.
+    del headers["Authorization"]
+    assert mcp.request("POST", "/mcp", headers=headers, content=fits + b" ").status_code == 401
+
+
+def test_large_headers(mcp: McpSite) -> None:
+    for path in ("/mcp", "/healthz"):
+        answer = mcp.request("GET", path, headers={"X-Filler": "x" * 33_000})
+        assert answer.status_code in (400, 431)  # by h11, or by us if they come at once
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28", None])
+def test_batches_are_refused(version: str | None, mcp: McpSite) -> None:
+    answer = mcp.rpc(mcp.token(), [PING, LIST], version)
+    assert answer.status_code == 400 and "result" not in answer.text
+
+
+def test_unknown_protocol_version(mcp: McpSite) -> None:
+    answer = mcp.rpc(mcp.token(), LIST, "2099-01-01")
+    assert answer.status_code == 400 and "error" in answer.json()
+
+
+def test_answers_are_not_cached(mcp: McpSite) -> None:
+    answer = mcp.rpc(mcp.token(), LIST)
+    assert answer.headers["cache-control"] == "no-store"
+    assert "mcp-session-id" not in answer.headers and "server" not in answer.headers
+
+
+def test_store_that_fails_is_no_401(
+    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    async def fail(_: str) -> None:
+        raise Rejected("storage_unavailable")
+
+    monkeypatch.setattr(mcp.provider, "verify_token", fail)
+    assert mcp.rpc("x", LIST).status_code == 503
+    assert events(capsys) == [
+        {"event": "oauth_rejected", "ip": IP, "reason": "storage_unavailable"}
+    ]
+
+
+def test_health(mcp: McpSite, capsys: Capture) -> None:
+    answer = mcp.request("GET", "/healthz", {}, headers={"Host": "localhost:8080"})
+    assert (answer.status_code, answer.json()) == (200, {"status": "ok"})
+    assert mcp.request("GET", "/healthz").status_code == 404  # through nginx
+    assert mcp.mailbox.logins == [] and events(capsys) == []
+
+
+def test_health_only_for_private_peers(tmp_path: Path, mailbox: Any) -> None:
+    app = create_app(make_settings(tmp_path))
+    for peer, status in (("10.1.2.3", 200), ("8.8.8.8", 404)):
+        transport = httpx2.ASGITransport(app=app, client=(peer, 1))
+
+        async def get(transport: Any = transport) -> int:
+            async with httpx2.AsyncClient(transport=transport, base_url="http://x") as http:
+                return int((await http.get("/healthz")).status_code)
+
+        assert asyncio.run(get()) == status
+    app.state.services.store.close()
+
+
+# --- background jobs
+
+
+class Sleeps:
+    """Records waiting times instead of waiting, and ends the job after some of them."""
+
+    def __init__(self, count: int) -> None:
+        self.count = count
+        self.seconds: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.seconds.append(seconds)
+        if len(self.seconds) == self.count:
+            raise asyncio.CancelledError
+
+
+def run_job(job: Callable[[Jobs], Any], services: Any, count: int) -> list[float]:
+    sleeps = Sleeps(count)
+
+    async def run() -> None:
+        with pytest.raises(asyncio.CancelledError):
+            await job(Jobs(services, sleeps))
+
+    asyncio.run(run())
+    return sleeps.seconds
+
+
+def test_purge_is_repeated_soon_if_incomplete(
+    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    results: list[Any] = [True, False, sqlite3.OperationalError("secret"), True]
+    retentions = []
+
+    def purge(retention: float, *_: Any) -> bool:
+        retentions.append(retention)
+        result = results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return bool(result)
+
+    monkeypatch.setattr(mcp.store, "purge", purge)
+    assert run_job(Jobs.purge, mcp.services, 4) == [3600, 60, 60, 3600]
+    assert set(retentions) == {90 * 86400}
+    assert events(capsys) == [
+        {"event": "purge_incomplete", "reason": "blocked"},
+        {"event": "purge_incomplete", "reason": "failed"},
+    ]
+
+
+def test_other_jobs_survive_errors(
+    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    calls = []
+
+    def fail() -> None:
+        calls.append(1)
+        raise RuntimeError("secret")
+
+    monkeypatch.setattr(mcp.pool, "close_expired", fail)
+    assert run_job(Jobs.close_sessions, mcp.services, 3) == [15] * 3
+    assert len(calls) == 3
+    assert (
+        events(capsys)
+        == [
+            {
+                "event": "internal_error",
+                "detail": f"RuntimeError in test_app:{fail.__code__.co_firstlineno + 2}",
+            }
+        ]
+        * 3
+    )
+    monkeypatch.setattr(mcp.services.forwarding, "refresh", fail)
+    assert run_job(Jobs.check_forwarding, mcp.services, 2) == [300] * 2
+
+
+def test_slow_forwarding_check_does_not_delay_the_start(
+    tmp_path: Path, mailbox: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ended = []
+
+    async def never(_: object) -> bool:
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            ended.append(1)
+        return True
+
+    monkeypatch.setattr(forwarding, "probe_forwarding", never)
+    monkeypatch.setattr("mailcow_mcp.app.FIRST_CHECK_SECONDS", 0.1)
+    site = McpSite(make_settings(tmp_path), mailbox)
+    with site.serve():
+        assert site.request("GET", "/healthz", {}).status_code == 200
+    assert ended == [1]
+
+
+def test_shutdown_closes_everything(tmp_path: Path, mailbox: Any) -> None:
+    site = McpSite(make_settings(tmp_path), mailbox)
+    with site.serve():
+        data(site.call(site.token(), "list_folders"))
+        assert not mailbox.sessions[0].closed
+    assert mailbox.sessions[0].closed
+    with pytest.raises(sqlite3.ProgrammingError):
+        site.store.get_client("x")
+
+
+# --- startup
+
+
+@pytest.mark.parametrize(
+    ("break_it", "named"),
+    [
+        (lambda path: (path / "data").write_text(""), "MCP_DATA_DIR"),
+        (lambda path: (path / "secret").write_text(""), "MCP_SECRET_DIR"),
+        (
+            lambda path: (
+                (path / "data").mkdir(),
+                (path / "data/mailcow-mcp.db").write_text("x" * 999),
+            ),
+            "MCP_DATA_DIR",
+        ),
+    ],
+)
+def test_unusable_directories(break_it: Any, named: str, tmp_path: Path) -> None:
+    break_it(tmp_path)
+    with pytest.raises(ConfigError, match=named):
+        create_app(make_settings(tmp_path))
+
+
+def test_unusable_ca_file(tmp_path: Path) -> None:
+    (tmp_path / "ca.pem").write_text("nothing")
+    with pytest.raises(ConfigError, match="MCP_TLS_CA_FILE"):
+        create_app(make_settings(tmp_path, MCP_TLS_CA_FILE=str(tmp_path / "ca.pem")))
+
+
+# --- the log
+
+
+def test_libraries_cannot_write_to_the_log(capsys: Capture) -> None:
+    root = logging.getLogger()
+    before = root.handlers, root.level, logging.raiseExceptions
+    try:
+        event_log.replace_library_logs()
+        for name in ("mcp.server.runner", "uvicorn.error", "imapclient.x", "aiosmtplib", "asyncio"):
+            logger = logging.getLogger(name)
+            logger.setLevel(logging.DEBUG)
+            logger.debug("secret")
+            logger.warning("secret")
+            try:
+                raise ValueError("secret")
+            except ValueError:
+                logger.exception("secret %s", "secret")
+            logger.setLevel(logging.NOTSET)
+    finally:
+        root.handlers, logging.raiseExceptions = before[0], before[2]
+        root.setLevel(before[1])
+        logging.getLogger("imapclient").setLevel(logging.CRITICAL + 1)
+    output = capsys.readouterr()
+    assert "secret" not in output.out + output.err
+    details = [json.loads(line)["detail"] for line in output.out.splitlines()]
+    assert details == ["mcp", "uvicorn", "imapclient", "aiosmtplib", "asyncio"]
+
+
+@pytest.mark.parametrize(
+    ("event", "used"),
+    [
+        ("oauth_rejected", REASONS),
+        ("token_rejected", get_args(event_log.TokenReason)),
+        ("request_rejected", get_args(event_log.RequestReason)),
+        ("connection_ended", get_args(event_log.EndReason)),
+        ("forwarding_inactive", get_args(event_log.ForwardingReason)),
+        ("tool_call", get_args(event_log.Outcome)),
+    ],
+)
+def test_reasons_are_those_of_the_spec(event: str, used: Any) -> None:
+    path = Path(__file__).parents[2] / "docs/superpowers/specs/2026-12-23-mailcow-mcp-design.md"
+    word = "Outcomes" if event == "tool_call" else "Reasons"
+    [sentence] = re.findall(rf"{word} of `{event}`: (.*?)\.", path.read_text())
+    listed = re.findall(r"`(\w+)`", sentence)
+    assert len(listed) == len(set(listed)) and set(listed) == set(used)
+
+
+def test_permissions_of_the_files(mcp: McpSite) -> None:
+    warnings.simplefilter("error")
+    assert mcp.token(Permission.READ)
+    for path in Path(mcp.settings.data_dir).iterdir():
+        assert path.stat().st_mode & 0o077 == 0
+    wait_until(lambda: True)

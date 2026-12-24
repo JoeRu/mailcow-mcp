@@ -412,12 +412,15 @@ class Store:
         with self._transaction(ends_keys=True) as db:
             return db.execute("DELETE FROM secrets WHERE hash = ?", (secret_hash,)).rowcount > 0
 
-    def purge(self, client_retention: float) -> bool:
+    def purge(
+        self, client_retention: float, on_expired: Callable[[str], None] = lambda _: None
+    ) -> bool:
         """Delete what has expired, and connections that no code or refresh token can renew.
 
         Used secrets stay until they expire, so that their reuse is noticed. Used clients
         without a connection stay for client_retention seconds after their last use,
-        because they return with the same ID when the user signs in again.
+        because they return with the same ID when the user signs in again. on_expired is
+        called with the ID of each connection that was deleted.
 
         Then remove all traces of ended keys from the files. Returns False if that could
         not be completed, for example because another process reads the file; the next
@@ -428,10 +431,10 @@ class Store:
                 now = self._clock()
                 for table in ("pending", "secrets", "sends"):
                     db.execute(f"DELETE FROM {table} WHERE expires_at <= ?", (now,))
-                db.execute(
+                expired = db.execute(
                     "DELETE FROM connections WHERE id NOT IN (SELECT connection_id FROM secrets "
-                    "WHERE kind IN ('code', 'refresh') AND used_at IS NULL)"
-                )
+                    "WHERE kind IN ('code', 'refresh') AND used_at IS NULL) RETURNING id"
+                ).fetchall()
                 db.execute("DELETE FROM clients WHERE source = 'cimd' AND expires_at <= ?", (now,))
                 db.execute(
                     "DELETE FROM clients WHERE source = 'dcr' "
@@ -442,7 +445,10 @@ class Store:
             self._wal_pending = True  # VACUUM writes the whole database to the WAL
             rebuilt = self._rebuild()
             self._truncate_wal()
-            return rebuilt and not self._wal_pending
+            complete = rebuilt and not self._wal_pending
+        for (connection_id,) in expired:
+            on_expired(connection_id)
+        return complete
 
     # Sent messages, for limits.py only
 

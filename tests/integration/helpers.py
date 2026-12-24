@@ -2,18 +2,22 @@ import http.client
 import json
 import socket
 import ssl
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail import tls
-from mailcow_mcp.mail.imap import ImapSession
+from mailcow_mcp.mail.imap import ImapSession, MessageSummary, SearchQuery
 
 DOMAIN = "mcptest.example"
 ALICE = f"alice@{DOMAIN}"
+BOB = f"bob@{DOMAIN}"
 RUN = Path("/run/mcptest")
 
 type MakeFolder = Callable[[str], str]
@@ -78,3 +82,18 @@ def api(settings: Settings, path: str, data: object) -> None:
     # Deleting a mailbox gives an additional warning, because the test stack has no dockerapi.
     kinds = [answer["type"] for answer in answers]
     assert "success" in kinds and not {"danger", "error"} & set(kinds), f"API {path}: {kinds}"
+
+
+def find(session: ImapSession, subject: str, folder: str = "INBOX") -> list[MessageSummary]:
+    token = subject.split()[0]
+    query = SearchQuery(folder=folder, subject=token)
+    return list(session.search(query, None, 50).messages)
+
+
+def wait_for(session: ImapSession, subject: str, sender: str | None = None) -> MessageSummary:
+    for _ in range(60):
+        for message in find(session, subject):
+            if sender is None or (message.sender and message.sender.email == sender):
+                return message
+        time.sleep(0.5)
+    pytest.fail("the message did not arrive")

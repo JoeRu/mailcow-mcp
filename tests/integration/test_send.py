@@ -5,13 +5,13 @@ import base64
 import re
 import secrets
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from email.message import EmailMessage
 
 import pytest
-from helpers import ALICE, DOMAIN, MakeFolder, Password, api, append, simple
+from helpers import ALICE, BOB, DOMAIN, MakeFolder, Password, api, append, find, simple, wait_for
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail.compose import Outgoing, build, envelope_recipients
@@ -30,45 +30,6 @@ from mailcow_mcp.mail.smtp import SendResult, check_login, send
 pytestmark = pytest.mark.mailcow
 
 ALIAS = f"alice-alias@{DOMAIN}"
-BOB = f"bob@{DOMAIN}"
-
-
-@pytest.fixture
-def bob(settings: Settings, credentials: dict[str, str]) -> Iterator[ImapSession]:
-    session = ImapSession.login(settings, BOB, credentials["BOB_NARROW"])
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def subject(settings: Settings, credentials: dict[str, str]) -> Iterator[str]:
-    """A subject of its own for each test. Everything with it is deleted afterwards."""
-    token = f"mcptest-{secrets.token_hex(6)}"
-    yield f"{token} Größe"
-    for mailbox, name in ((ALICE, "ALICE_NARROW"), (BOB, "BOB_NARROW")):
-        session = ImapSession.login(settings, mailbox, credentials[name])
-        for folder in session.folders():
-            session._imap.start(30)
-            session._client.select_folder(folder.name)
-            if found := session._client.search(["SUBJECT", token]):
-                session._client.add_flags(found, [rb"\Deleted"], silent=True)
-                session._client.uid_expunge(found)
-        session.close()
-
-
-def find(session: ImapSession, subject: str, folder: str = "INBOX") -> list[MessageSummary]:
-    token = subject.split()[0]
-    query = SearchQuery(folder=folder, subject=token)
-    return list(session.search(query, None, 50).messages)
-
-
-def wait_for(session: ImapSession, subject: str, sender: str | None = None) -> MessageSummary:
-    for _ in range(60):
-        for message in find(session, subject):
-            if sender is None or (message.sender and message.sender.email == sender):
-                return message
-        time.sleep(0.5)
-    pytest.fail("the message did not arrive")
 
 
 def raw_header(session: ImapSession, message: MessageSummary) -> str:

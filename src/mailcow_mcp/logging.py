@@ -1,8 +1,55 @@
 """Event log: one JSON object per line on stdout (spec 6)."""
 
 import json
+import logging
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+# The reasons are a public interface, like the event names. Those of signin_failed are in
+# signin/method.py, those of oauth_rejected in oauth/errors.py.
+RequestReason = Literal[
+    # Any request
+    "host_refused",
+    "origin_refused",
+    "method_refused",
+    "request_too_large",
+    # The sign-in page
+    "request_malformed",
+    "csrf_failed",
+    "permission_refused",
+    "signin_unknown",
+    "signin_expired",
+    "signin_busy",
+]
+TokenReason = Literal["token_invalid"]
+EndReason = Literal["credentials_rejected", "revoked", "code_reused", "refresh_reused", "expired"]
+ForwardingReason = Literal["not_trusted", "certificate", "check_failed"]
+Outcome = Literal[
+    "ok",
+    "partial",  # some messages could not be changed
+    "sent_copy_failed",
+    "uncertain",  # the message may have been sent
+    "cancelled",
+    "unknown_tool",
+    "permission_denied",
+    "invalid_input",
+    "signed_out",
+    "not_found",
+    "stale_id",
+    "too_large",
+    "over_quota",
+    "send_limit",
+    "rate_limited",
+    "sender_refused",
+    "recipient_refused",
+    "refused",
+    "temporary",
+    "certificate",
+    "storage_unavailable",
+    "internal_error",
+]
 
 # An allowlist, so that logging a subject or password fails visibly.
 _FIELDS = frozenset(
@@ -38,3 +85,30 @@ def log_event(event: str, /, **fields: str | int | float | bool | None) -> None:
     line = json.dumps(record, separators=(",", ":"), allow_nan=False)
     sys.stdout.write(line + "\n")
     sys.stdout.flush()
+
+
+def log_internal_error(error: BaseException) -> None:
+    """Report a mistake in our code: where it happened and its type, but not its text."""
+    trace = error.__traceback__
+    while trace and trace.tb_next:
+        trace = trace.tb_next
+    place = f"{Path(trace.tb_frame.f_code.co_filename).stem}:{trace.tb_lineno}" if trace else "?"
+    log_event("internal_error", detail=f"{type(error).__name__} in {place}")
+
+
+class _LibraryHandler(logging.Handler):
+    """Reports that a library logged an error, without its text, which may contain mail,
+    credentials or requests."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        log_event("internal_error", detail=record.name.partition(".")[0])
+
+
+def replace_library_logs() -> None:
+    """Send the log of all libraries to our own. Nothing they say about a request gets out."""
+    logging.raiseExceptions = False  # would print the record if a handler fails
+    root = logging.getLogger()
+    root.handlers = [_LibraryHandler(logging.ERROR)]
+    root.setLevel(logging.ERROR)
+    for name in list(logging.root.manager.loggerDict):
+        logging.getLogger(name).handlers.clear()

@@ -25,7 +25,7 @@ from mcp.server.auth.provider import AccessToken
 from starlette.concurrency import run_in_threadpool
 
 from mailcow_mcp.config import Permission, Settings
-from mailcow_mcp.logging import log_event
+from mailcow_mcp.logging import EndReason, log_event
 from mailcow_mcp.oauth.browser import PENDING_SECONDS
 from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, is_client_url
 from mailcow_mcp.oauth.clients import Client, is_loopback, redirect_host
@@ -121,8 +121,13 @@ class Provider:
         server_secret: bytes,
         fetcher: MetadataFetcher | None = None,
         clock: Callable[[], float] = time.time,
+        on_end: Callable[[str], None] = lambda _: None,
     ) -> None:
-        """clock must be the store's clock."""
+        """clock must be the store's clock.
+
+        on_end is called in a worker thread with the ID of a connection that was ended, for
+        whatever reason, or that could not be ended because the store failed.
+        """
         self._url = settings.public_url
         self._max_permission = settings.max_permission
         self._refresh_seconds = settings.refresh_token_days * 24 * 3600
@@ -130,6 +135,7 @@ class Provider:
         self._server_secret = server_secret
         self._fetcher = fetcher or MetadataFetcher()
         self._clock = clock
+        self._on_end = on_end
 
     async def _run[T](self, function: Callable[[], T]) -> T:
         try:
@@ -343,16 +349,19 @@ class Provider:
             return None
         return key, min(granted, self._max_permission).scopes
 
-    def _end(self, connection_id: str, reason: str) -> None:
-        if self._store.delete_connection(connection_id):
-            log_event("connection_ended", connection=connection_id, reason=reason)
+    def _end(self, connection_id: str, reason: EndReason) -> None:
+        try:
+            if self._store.delete_connection(connection_id):
+                log_event("connection_ended", connection=connection_id, reason=reason)
+        finally:
+            self._on_end(connection_id)
 
     def _refuse_used(self, row: SecretRow) -> NoReturn:
         """Refuse a used code or refresh token. It may be stolen, so the connection ends."""
         assert row.used_at is not None
         if row.kind == "refresh" and self._clock() - row.used_at <= _REPEAT_SECONDS:
             raise Rejected("refresh_repeated")
-        reason = f"{row.kind}_reused"
+        reason: EndReason = "refresh_reused" if row.kind == "refresh" else "code_reused"
         self._end(row.connection_id, reason)
         raise Rejected(reason)
 
@@ -489,6 +498,24 @@ class Provider:
         except VaultError:
             raise InvalidToken from None
         return Credentials(connection.id, connection.mailbox, password.decode())
+
+    def is_connected(self, connection_id: str) -> bool:
+        """Whether a connection still exists. Blocks and raises like credentials()."""
+        return self._store.get_connection(connection_id) is not None
+
+    def purge(self) -> bool:
+        """Delete what has expired. Return False if traces of it remain; then call it again.
+
+        Blocks and raises like credentials(). Connections end here if nobody used them for
+        the lifetime of a refresh token.
+        """
+
+        def expired(connection_id: str) -> None:
+            reason: EndReason = "expired"
+            log_event("connection_ended", connection=connection_id, reason=reason)
+            self._on_end(connection_id)
+
+        return self._store.purge(self._refresh_seconds, expired)
 
     def drop_connection(self, connection_id: str) -> None:
         """Delete a connection whose credentials the mail server rejected.

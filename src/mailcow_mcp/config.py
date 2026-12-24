@@ -54,13 +54,17 @@ def _boolean(env: Mapping[str, str], name: str, default: bool) -> bool:
         raise ConfigError(f"{name} must be true or false") from None
 
 
-def _number(env: Mapping[str, str], name: str, default: int, minimum: int = 1) -> int:
+def _number(
+    env: Mapping[str, str], name: str, default: int, minimum: int = 1, maximum: int = 10**9
+) -> int:
     value = env.get(name)
     if not value:
         return default
     # int() alone would also take signs, spaces, underscores and non-ASCII digits.
     if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) < minimum:
         raise ConfigError(f"{name} must be a whole number of at least {minimum}")
+    if int(value) > maximum:
+        raise ConfigError(f"{name} must be at most {maximum}")
     return int(value)
 
 
@@ -153,6 +157,9 @@ class Settings:
     secret_dir: Path
     imap_host: str
     smtp_host: str
+    # Only tests change these.
+    listen_host: str = "0.0.0.0"
+    listen_port: int = 8080
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Self:
@@ -176,4 +183,6 @@ class Settings:
             secret_dir=Path(env.get("MCP_SECRET_DIR") or "/secret"),
             imap_host=env.get("MCP_IMAP_HOST") or "dovecot",
             smtp_host=env.get("MCP_SMTP_HOST") or "postfix",
+            listen_host=env.get("MCP_LISTEN_HOST") or "0.0.0.0",
+            listen_port=_number(env, "MCP_LISTEN_PORT", 8080, maximum=65535),
         )
