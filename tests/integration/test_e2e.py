@@ -25,6 +25,7 @@ from statistics import median
 from typing import Any
 from urllib.parse import quote
 
+import httpx2
 import pytest
 import test_deploy as deploy
 from e2e import (
@@ -239,7 +240,8 @@ class TestFlow:
         assert [user.count(subject, folder) for folder in ("Sent", "Trash", "Drafts")] == [1, 1, 1]
 
     def test_refresh(self, user: Account, running: Addon) -> None:
-        """The SDK's client renews its tokens. Using an old refresh token later ends all."""
+        """The SDK's client renews its tokens. Repeating a refresh ends all
+        if the tokens from it were used."""
         client = sign_in(user)
         access, refresh = client.token, client.refresh_token
 
@@ -252,15 +254,19 @@ class TestFlow:
         assert access != client.token and refresh != client.refresh_token
         data(client.call("list_folders"))
 
-        def use_again() -> str:
-            answer = client.post("/mcp/token", grant_type="refresh_token", refresh_token=refresh)
-            assert answer.status_code == 400
-            return str(answer.json()["error"])
+        def renew(token: str) -> Any:
+            return client.post("/mcp/token", grant_type="refresh_token", refresh_token=token)
 
-        assert use_again() == "invalid_grant"
-        data(client.call("list_folders"))  # a repeated request is only refused
-        time.sleep(31)
-        assert use_again() == "invalid_grant"
+        old = client.refresh_token
+        new = renew(old).json()["refresh_token"]
+        repeated = renew(old)  # the answer may have been lost, so this is only refused
+        assert (repeated.status_code, repeated.json()["error"]) == (400, "invalid_grant")
+        data(client.call("list_folders"))
+        assert running.events("connection_ended", reason="refresh_reused") == []
+
+        assert renew(new).status_code == 200
+        repeated = renew(old)  # now two parties have it
+        assert (repeated.status_code, repeated.json()["error"]) == (400, "invalid_grant")
         assert client.raw("list_folders").status_code == 401
         [ended] = running.events("connection_ended", reason="refresh_reused")
         assert ended["connection"]
@@ -656,6 +662,23 @@ def large(accounts: Accounts) -> Account:
     return accounts("large", 2048)
 
 
+@pytest.fixture(scope="class")
+def crowd(accounts: Accounts) -> Iterator[list[Account]]:
+    """Other users, because one mailbox can have only ten calls at a time. Only three, and
+    removed at once, because the test domain can have only ten mailboxes."""
+    names = [f"crowd-{number}" for number in range(3)]
+    yield [accounts(name) for name in names]
+    accounts.remove_all(*(name for name in accounts.names() if name not in names))
+
+
+def sign_in_all(crowd: list[Account], raw: bytes, subject: str) -> list[tuple[Connected, str]]:
+    """Put a message into each inbox. Return clients and the ID of the message for each."""
+    for account in crowd:
+        put(account, "INBOX", raw)
+    clients = [sign_in(account) for account in crowd]
+    return [(client, message_id(client, "INBOX", subject)) for client in clients]
+
+
 def with_file(subject: str, content: bytes) -> bytes:
     message = EmailMessage()
     message["From"], message["To"], message["Subject"] = SENDER, ALICE, subject
@@ -693,11 +716,26 @@ def forward(client: Connected, mid: str) -> float:
     return time.monotonic() - started
 
 
+def read_file(client: Connected, mid: str, refused: Counter[str]) -> httpx2.Response:
+    """Get an attachment. Like a client, try again if the server says so, but not for ever."""
+    for _ in range(5):
+        answer = client.raw("get_attachment", {"id": mid, "part": "2"})
+        assert answer.status_code == 200, answer.text[:200]
+        if not answer.json()["result"].get("isError"):
+            return answer
+        assert "Try again" in text_of(answer), text_of(answer)
+        refused[text_of(answer)] += 1
+        time.sleep(5)
+    raise AssertionError("refused five times")
+
+
 class TestLargeMail:
     """Every test begins with a new process, so that the peak is its own."""
 
     @pytest.fixture(autouse=True)
-    def fresh(self, large: Account, recipient: Account, running: Addon) -> Iterator[None]:
+    def fresh(
+        self, large: Account, crowd: list[Account], recipient: Account, running: Addon
+    ) -> Iterator[None]:
         assert shutil.disk_usage("/").free > 40 * 10**9
         running.recreate(MCP_FORWARD_MAX_MB="50")
         note("memory in MiB before", **memory())
@@ -706,6 +744,8 @@ class TestLargeMail:
         note("memory in MiB after", **after)
         empty(recipient, "INBOX")
         empty(large, "INBOX", "Sent", "Archive")
+        for account in crowd:
+            empty(account, "INBOX")
         running.recreate()
         assert after["oom_kill"] == 0
         # With swap, the kernel does not have to kill it. Not every host has swap.
@@ -734,29 +774,31 @@ class TestLargeMail:
         assert recipient.count(subject) == 1  # only the one without the file
         note("refused forward of 51 MB", **memory())
 
-    def test_attachments(self, large: Account, subject: str) -> None:
+    def test_attachments(self, large: Account, crowd: list[Account], subject: str) -> None:
         """The largest that is allowed, by one user and by many, and one that is not."""
-        put(large, "INBOX", with_file(subject, large_file()[:SMALL]))
+        raw = with_file(subject, large_file()[:SMALL])
+        put(large, "INBOX", raw)
         put(large, "Archive", with_file(subject, large_file()))
-        clients = [sign_in(large) for _ in range(11)]
-        mid = message_id(clients[0], "INBOX", subject)
+        client = sign_in(large)
+        mine = client, message_id(client, "INBOX", subject)
+        others = sign_in_all(crowd, raw, subject)
 
-        def read(client: Connected) -> int:
-            answer = client.raw("get_attachment", {"id": mid, "part": "2"})
-            assert answer.status_code == 200, answer.text[:200]
-            result = answer.json()["result"]
-            assert not result.get("isError"), result
-            assert result["structuredContent"]["size"] == SMALL
+        refused = Counter[str]()
+
+        def read(client: Connected, mid: str) -> int:
+            answer = read_file(client, mid, refused)
+            assert answer.json()["result"]["structuredContent"]["size"] == SMALL
             return len(answer.content)
 
-        size = read(clients[0])
+        size = read(*mine)
+        assert not refused
         note("one attachment of 5 MiB", size_of_the_answer=size, **memory())
-        at_once([lambda: read(clients[0])] * 9)
-        note("9 at once, 1 connection", **memory())
-        at_once([lambda c=c: read(c) for c in clients for _ in range(3)])
-        note("33 at once, 11 connections", **memory())
-        too_large = {"id": message_id(clients[0], "Archive", subject), "part": "2"}
-        assert "large" in error(clients[0].call("get_attachment", too_large))
+        at_once([lambda: read(*mine)] * 9)
+        note("9 at once, 1 mailbox", **memory())
+        at_once([lambda o=o: read(*o) for o in others for _ in range(10)])
+        note("30 at once, 3 mailboxes", refused=dict(refused), **memory())
+        too_large = {"id": message_id(client, "Archive", subject), "part": "2"}
+        assert "large" in error(client.call("get_attachment", too_large))
 
     def test_all_together(self, large: Account, recipient: Account, subject: str) -> None:
         other = f"e2e-{secrets.token_hex(6)}"
@@ -788,7 +830,7 @@ class TestLargeMail:
         [('"' * 70, "binary"), ("x" * 70, "text"), ("🙂" + "x" * 66, "text")],
         ids=["quotes", "plain", "emoji"],
     )
-    def test_text_files(self, line: str, kind: str, large: Account, subject: str) -> None:
+    def test_text_files(self, line: str, kind: str, crowd: list[Account], subject: str) -> None:
         """The largest answers. JSON escapes quotation marks, in one place even twice, and
         Python needs four bytes for every character of a text with an emoji."""
         content = (f"{line}\r\n" * (5 * 1024**2 // len(f"{line}\r\n".encode()))).encode()
@@ -796,20 +838,20 @@ class TestLargeMail:
         message["From"], message["To"], message["Subject"] = SENDER, ALICE, subject
         message.set_content("a text file")
         message.add_attachment(content, "text", "plain", filename="text.txt")
-        put(large, "INBOX", message.as_bytes().replace(b"\n", b"\r\n"))
-        clients = [sign_in(large) for _ in range(3)]
-        arguments = {"id": message_id(clients[0], "INBOX", subject), "part": "2"}
+        raw = message.as_bytes().replace(b"\n", b"\r\n")
+        readers = sign_in_all(crowd, raw, subject)
 
-        def read(client: Connected) -> int:
-            answer = client.raw("get_attachment", arguments)
-            assert answer.status_code == 200
+        refused = Counter[str]()
+
+        def read(client: Connected, mid: str) -> int:
+            answer = read_file(client, mid, refused)
             assert answer.json()["result"]["structuredContent"]["kind"] == kind
             return len(answer.content)
 
-        size = read(clients[0])
+        size = read(*readers[0])
         note(f"5 MiB of {line[:2]}", size_of_the_answer=size, **memory())
-        at_once([lambda c=c: read(c) for c in clients for _ in range(8)])
-        note("24 at once, 3 connections", **memory())
+        at_once([lambda r=r: read(*r) for r in readers for _ in range(8)])
+        note("24 at once, 3 mailboxes", refused=dict(refused), **memory())
 
     def test_many_medium_forwards(
         self, large: Account, recipient: Account, subject: str, running: Addon
@@ -838,32 +880,39 @@ class TestLargeMail:
 
     @pytest.mark.parametrize("delay", [0, 4, 8, 12])
     def test_most_memory(
-        self, delay: int, large: Account, recipient: Account, subject: str
+        self,
+        delay: int,
+        large: Account,
+        crowd: list[Account],
+        recipient: Account,
+        subject: str,
     ) -> None:
         """Attachments keep all threads for mail busy, from different moments of a large
         forward on. The forward may fail then, but it has to say so."""
         other = f"e2e-{secrets.token_hex(6)}"
-        put(
-            large, "INBOX", with_file(other, large_file()[:SMALL]), with_file(subject, large_file())
-        )
+        put(large, "INBOX", with_file(subject, large_file()))
         sender = sign_in(large, "organise", "send")
-        readers = [sign_in(large) for _ in range(11)]
-        mid, big = message_id(sender, "INBOX", other), message_id(sender, "INBOX", subject)
+        readers = sign_in_all(crowd, with_file(other, large_file()[:SMALL]), other)
+        big = message_id(sender, "INBOX", subject)
         arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": big}
         sending = Background(lambda: sender.raw("send_message", arguments))
         time.sleep(delay)
-        statuses = Counter[int]()
+        statuses, refused = Counter[int](), Counter[str]()
 
-        def read(client: Connected) -> None:
+        def read(client: Connected, mid: str) -> None:
             while sending.running:
                 answer = client.raw("get_attachment", {"id": mid, "part": "2"})
                 statuses[answer.status_code] += 1
+                if answer.status_code == 200 and answer.json()["result"].get("isError"):
+                    refused[text_of(answer)] += 1
 
-        at_once([lambda c=c: read(c) for c in readers for _ in range(3)])
+        at_once([lambda r=r: read(*r) for r in readers for _ in range(10)])
         text = text_of(sending.result())
-        note(f"33 readers after {delay} s", statuses=dict(statuses), **memory())
-        note(f"33 readers after {delay} s", seconds=sending.seconds, text=repr(text[-200:]))
-        assert set(statuses) <= {200}
+        note(f"30 readers after {delay} s", statuses=dict(statuses), **memory())
+        note(f"30 readers after {delay} s", seconds=sending.seconds, text=repr(text[-200:]))
+        note(f"30 readers after {delay} s", refused=dict(refused))
+        assert set(statuses) <= {200, 503} and statuses[200] > refused.total()
+        assert all("Try again" in text for text in refused)
         if '"sent"' in text:
             check_delivery(recipient, subject)
         else:

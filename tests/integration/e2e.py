@@ -14,7 +14,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -342,7 +342,9 @@ class Account:
 
     def session(self) -> ImapSession:
         """Look into the mailbox directly, not through the add-on."""
-        return ImapSession.login(settings(), self.mailbox, self.password)
+        # The largest limit there is, so that it can read whatever the add-on forwarded.
+        most = replace(settings(), forward_max_bytes=50 * 1024**2)
+        return ImapSession.login(most, self.mailbox, self.password)
 
     def count(self, subject: str, folder: str = "INBOX") -> int:
         session = self.session()
@@ -371,6 +373,9 @@ class Accounts:
         account = self.all[mailbox] = Account(mailbox, main)
         account.password = account.add_password("imap_access", "smtp_access")
         return account
+
+    def names(self) -> list[str]:
+        return [mailbox.partition("@")[0].removeprefix("e2e-") for mailbox in self.all]
 
     @staticmethod
     def remove(*mailboxes: str) -> None:
