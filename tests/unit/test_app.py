@@ -7,7 +7,7 @@ import re
 import socket
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, get_args
 
@@ -387,8 +387,16 @@ def run_job(job: Callable[[Jobs], Any], services: Any, count: int) -> list[float
     return sleeps.seconds
 
 
+@pytest.fixture
+def idle(tmp_path: Path) -> Iterator[Any]:
+    """The services of a server that does not run, so that its own jobs do not interfere."""
+    services = create_app(make_settings(tmp_path)).state.services
+    yield services
+    services.store.close()
+
+
 def test_purge_is_repeated_soon_if_incomplete(
-    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+    idle: Any, monkeypatch: pytest.MonkeyPatch, capsys: Capture
 ) -> None:
     results: list[Any] = [True, False, sqlite3.OperationalError("secret"), True]
     retentions = []
@@ -400,8 +408,8 @@ def test_purge_is_repeated_soon_if_incomplete(
             raise result
         return bool(result)
 
-    monkeypatch.setattr(mcp.store, "purge", purge)
-    assert run_job(Jobs.purge, mcp.services, 4) == [3600, 60, 60, 3600]
+    monkeypatch.setattr(idle.store, "purge", purge)
+    assert run_job(Jobs.purge, idle, 4) == [3600, 60, 60, 3600]
     assert set(retentions) == {90 * 86400}
     assert events(capsys) == [
         {"event": "purge_incomplete", "reason": "blocked"},
@@ -410,7 +418,7 @@ def test_purge_is_repeated_soon_if_incomplete(
 
 
 def test_other_jobs_survive_errors(
-    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+    idle: Any, monkeypatch: pytest.MonkeyPatch, capsys: Capture
 ) -> None:
     calls = []
 
@@ -418,8 +426,8 @@ def test_other_jobs_survive_errors(
         calls.append(1)
         raise RuntimeError("secret")
 
-    monkeypatch.setattr(mcp.pool, "close_expired", fail)
-    assert run_job(Jobs.close_sessions, mcp.services, 3) == [15] * 3
+    monkeypatch.setattr(idle.pool, "close_expired", fail)
+    assert run_job(Jobs.close_sessions, idle, 3) == [15] * 3
     assert len(calls) == 3
     assert (
         events(capsys)
@@ -431,8 +439,8 @@ def test_other_jobs_survive_errors(
         ]
         * 3
     )
-    monkeypatch.setattr(mcp.services.forwarding, "refresh", fail)
-    assert run_job(Jobs.check_forwarding, mcp.services, 2) == [300] * 2
+    monkeypatch.setattr(idle.forwarding, "refresh", fail)
+    assert run_job(Jobs.check_forwarding, idle, 2) == [300] * 2
 
 
 def test_slow_forwarding_check_does_not_delay_the_start(
@@ -497,25 +505,31 @@ def test_unusable_ca_file(tmp_path: Path) -> None:
 # --- the log
 
 
-def test_libraries_cannot_write_to_the_log(capsys: Capture) -> None:
+@pytest.fixture
+def library_logs() -> Iterator[None]:
+    """The log as the real process sets it up."""
     root = logging.getLogger()
     before = root.handlers, root.level, logging.raiseExceptions
     try:
         event_log.replace_library_logs()
-        for name in ("mcp.server.runner", "uvicorn.error", "imapclient.x", "aiosmtplib", "asyncio"):
-            logger = logging.getLogger(name)
-            logger.setLevel(logging.DEBUG)
-            logger.debug("secret")
-            logger.warning("secret")
-            try:
-                raise ValueError("secret")
-            except ValueError:
-                logger.exception("secret %s", "secret")
-            logger.setLevel(logging.NOTSET)
+        yield
     finally:
         root.handlers, logging.raiseExceptions = before[0], before[2]
         root.setLevel(before[1])
         logging.getLogger("imapclient").setLevel(logging.CRITICAL + 1)
+
+
+def test_libraries_cannot_write_to_the_log(library_logs: None, capsys: Capture) -> None:
+    for name in ("mcp.server.runner", "uvicorn.error", "imapclient.x", "aiosmtplib", "asyncio"):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.DEBUG)
+        logger.debug("secret")
+        logger.warning("secret")
+        try:
+            raise ValueError("secret")
+        except ValueError:
+            logger.exception("secret %s", "secret")
+        logger.setLevel(logging.NOTSET)
     output = capsys.readouterr()
     assert "secret" not in output.out + output.err
     details = [json.loads(line)["detail"] for line in output.out.splitlines()]

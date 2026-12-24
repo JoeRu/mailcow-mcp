@@ -496,7 +496,11 @@ def unread(
         "MCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\n\r\n"
     )
-    with socket.create_connection(("127.0.0.1", mcp.port), 30) as sock:
+    with socket.socket() as sock:
+        # Before connecting, so that not much fits into the kernel's buffers on any machine.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+        sock.settimeout(30)
+        sock.connect(("127.0.0.1", mcp.port))
         sock.sendall((head + body).encode())
         yield sock
 
@@ -536,12 +540,15 @@ def test_client_that_does_not_read_is_cut(
     mcp.mailbox.needs["attachment"] = 48 * MIB
     budget = mcp.services.memory.budget
     with unread(mcp, mcp.token(), "get_attachment", PDF) as sock:
+        assert sock.recv(15) == b"HTTP/1.1 200 OK"
+        # Nothing is read before the cut. A client that is as fast as the server would get the
+        # whole answer, and rightly so.
+        wait_until(lambda: budget.small == 0 and not mcp.server.server_state.connections)
         got = 0
         with suppress(ConnectionResetError):
             while piece := sock.recv(1_000_000):
                 got += len(piece)
         assert got < SIZE
-    wait_until(lambda: budget.small == 0)
     assert [event for event in events(capsys) if event["event"] != "tool_call"] == [
         {"event": "request_rejected", "ip": "203.0.113.7", "reason": "answer_not_read"}
     ]
