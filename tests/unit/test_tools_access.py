@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import weakref
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any, get_args
 
@@ -549,9 +549,33 @@ def test_client_that_does_not_read_is_cut(
             while piece := sock.recv(1_000_000):
                 got += len(piece)
         assert got < SIZE
-    assert [event for event in events(capsys) if event["event"] != "tool_call"] == [
-        {"event": "request_rejected", "ip": "203.0.113.7", "reason": "answer_not_read"}
+    events_seen = events(capsys)
+    assert [event for event in events_seen if event["event"] != "tool_call"] == [
+        {
+            "event": "request_rejected",
+            "ip": "203.0.113.7",
+            "reason": "answer_not_read",
+            "connection": events_seen[0]["connection"],
+        }
     ]
+
+
+def test_unread_answers_count_as_calls(mcp: McpSite, capsys: Capture) -> None:
+    """Otherwise one mailbox could collect any number of them, each below HEAVY."""
+    mcp.mailbox.answers["attachment"] = attachment(bytes(3 * MIB), "application/pdf")
+    tokens = [mcp.token() for _ in range(2)]
+    running = mcp.services.mailboxes.running
+    with ExitStack() as stack:
+        for number in range(access.MAX_CALLS):
+            sock = stack.enter_context(unread(mcp, tokens[number % 2], "get_attachment", PDF))
+            assert sock.recv(15) == b"HTTP/1.1 200 OK"
+        assert running == {MAILBOX: access.MAX_CALLS}
+        assert "Too many requests" in error(mcp.call(tokens[0], "list_folders"))
+        assert tool_calls(capsys)[-1]["outcome"] == "busy"
+        sock.close()
+        wait_until(lambda: running == {MAILBOX: access.MAX_CALLS - 1})
+        data(mcp.call(tokens[0], "list_folders"))
+    wait_until(lambda: running == {})
 
 
 @pytest.mark.parametrize("ends", [True, False])
@@ -616,6 +640,7 @@ def test_requests_wait_for_memory(
     assert answer.status_code == 503 and answer.headers["retry-after"]
     (event,) = events(capsys)
     assert event["reason"] == "server_busy"
+    assert event["connection"] == mcp.services.provider.credentials(token).connection_id
     gate.set()
     for thread in threads:
         thread.join(30)
@@ -738,7 +763,7 @@ def test_task_of_a_call_is_cancelled(
         tokens = await issue_tokens(site.provider, Permission.SEND)
         call = access.call_tool(
             *(site.services, {tool.name: tool}, tool.name, arguments, tokens["access_token"]),
-            *(MAILBOX, Permission.SEND),
+            *(MAILBOX, Permission.SEND, site.services.memory.room()),
         )
         waiting = asyncio.create_task(call)
         await asyncio.wait_for(begun.wait(), 10)

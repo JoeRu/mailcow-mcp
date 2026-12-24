@@ -28,7 +28,7 @@ from oauth_server import MAILBOX, PASSWORD, events
 from mailcow_mcp.mail import compose, errors, ids, smtp
 from mailcow_mcp.mail.imap import AttachmentInfo, Original
 from mailcow_mcp.mail.smtp import SendResult
-from mailcow_mcp.memory import MIB
+from mailcow_mcp.memory import MIB, Room
 from mailcow_mcp.tools import access, send
 
 ID = ids.encode(MID)
@@ -637,6 +637,21 @@ def test_preparing_has_a_limit(
     text = error(mcp.call(token, "send_message", arguments))
     assert "too long" in text and text.count("not sent") == 1
     assert server.sent == [] and last(capsys) == (0, "temporary") and mcp.alive(token)
+
+
+def test_waiting_for_memory_counts_as_well(
+    mcp: McpSite, server: Smtp, token: str, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """nginx ends the request 330 s after it has arrived."""
+    enough = Room.enough
+
+    async def late(self: Room, *arguments: Any) -> None:
+        self.arrived -= send.SEND_SECONDS  # as if it took so long
+        await enough(self, *arguments)
+
+    monkeypatch.setattr(Room, "enough", late)
+    assert "too long" in error(mcp.call(token, "send_message", NEW))
+    assert server.sent == [] and last(capsys) == (0, "temporary")
 
 
 def test_limits_fit_into_the_one_of_nginx() -> None:

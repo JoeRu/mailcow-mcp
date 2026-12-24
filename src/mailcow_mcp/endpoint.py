@@ -11,7 +11,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import anyio
-from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
+from mcp.server.auth.middleware.bearer_auth import (
+    AuthenticatedUser,
+    BearerAuthBackend,
+    RequireAuthMiddleware,
+)
 from mcp.server.auth.routes import build_resource_metadata_url
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from pydantic import AnyHttpUrl
@@ -25,7 +29,7 @@ from mailcow_mcp.logging import RequestReason, TokenReason, log_event
 from mailcow_mcp.mail.errors import Busy
 from mailcow_mcp.memory import ORDINARY, ROOM, Memory, Room
 from mailcow_mcp.oauth.errors import Rejected
-from mailcow_mcp.oauth.provider import Provider
+from mailcow_mcp.oauth.provider import CONNECTION, Provider
 from mailcow_mcp.signin.address import client_ip
 
 MAX_BODY = 1024 * 1024
@@ -36,6 +40,8 @@ ANSWER_SECONDS = 120.0
 """How long a client may take to read an answer of /mcp. Until then, the memory is reserved."""
 ABORT = "abort"
 """Key in the ASGI state of a function that cuts the connection."""
+_ARRIVED = "mailcow_mcp.arrived"
+"""Key of the time in the ASGI scope."""
 _PIECE = 64 * 1024
 HEALTH_PATH = "/healthz"
 MCP_PATH = "/mcp"
@@ -45,7 +51,11 @@ _DEFAULT_PORTS = {"https": ":443", "http": ":80"}
 
 
 def _reject(scope: Scope, reason: RequestReason) -> None:
-    log_event("request_rejected", ip=client_ip(Request(scope)), reason=reason)
+    user = scope.get("user")
+    known: dict[str, str] = {}
+    if isinstance(user, AuthenticatedUser):
+        known = {"connection": (user.access_token.claims or {})[CONNECTION]}
+    log_event("request_rejected", ip=client_ip(Request(scope)), reason=reason, **known)
 
 
 def _error(status: int, text: str, headers: dict[str, str] | None = None) -> Response:
@@ -195,6 +205,7 @@ class McpEndpoint:
                 MutableHeaders(raw=message["headers"])["Cache-Control"] = "no-store"
             await send(message)
 
+        scope[_ARRIVED] = asyncio.get_running_loop().time()
         response = await self._check(scope)
         await (response or self._protected)(scope, receive, uncached)
 
@@ -219,7 +230,7 @@ class McpEndpoint:
         return None
 
     async def _serve(self, scope: Scope, receive: Receive, send: Send) -> None:
-        room = scope[ROOM] = self._memory.room()
+        room = scope[ROOM] = self._memory.room(scope[_ARRIVED])
         try:
             await room.enough(ORDINARY)
             await self._handle(scope, receive, send, room)

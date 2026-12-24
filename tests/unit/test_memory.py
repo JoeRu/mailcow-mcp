@@ -180,6 +180,39 @@ def test_memory_is_kept_while_somebody_uses_it() -> None:
     scenario(run)
 
 
+def test_amount_is_corrected_only_when_nobody_else_uses_it() -> None:
+    """Such as the copy of a sent message, which is being saved after the call has ended."""
+
+    async def run(shared: Memory) -> None:
+        room = shared.room()
+        await room.enough(LARGEST, "a")
+        with room.used():
+            room.now(1000)
+            assert shared.budget.large == LARGEST
+        assert shared.budget.large == 1000  # the answer is not read yet
+        room.leave()
+
+    scenario(run)
+
+
+def test_ordinary_ones_do_not_wait_behind_a_heavy_one() -> None:
+    async def run(shared: Memory) -> None:
+        large, _ = begin(shared, LARGEST, "a")
+        first, _ = begin(shared, SMALL_SHARE // 2, "b")
+        heavy, waiting = begin(shared, 60 * MIB, "c")
+        rooms = [begin(shared, ORDINARY, "")[0] for _ in range(5)]
+        await settle()
+        assert not heavy.size and all(room.size for room in rooms)
+        first.leave()
+        for room in rooms[1:]:
+            room.leave()
+        await waiting  # it is not forgotten either
+        for room in (large, heavy, rooms[0]):
+            room.leave()
+
+    scenario(run)
+
+
 def test_everything_that_is_allowed_fits() -> None:
     most = config.MAX_FORWARD_MB * MIB * imap._FORWARD_ROOM + imap._MESSAGE_ROOM
     assert most <= LARGEST

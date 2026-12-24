@@ -140,7 +140,8 @@ async def _save_copy(call: Call, message: bytes, on_login: Callable[[], None]) -
 
 async def send_message(call: Call, arguments: SendMessage) -> Answer:
     try:
-        async with asyncio.timeout(SEND_SECONDS) as limit:
+        # From the arrival of the request, which may have waited for memory.
+        async with asyncio.timeout_at(call.room.arrived + SEND_SECONDS) as limit:
             return await _send(call, arguments)
     except TimeoutError:
         if not limit.expired():

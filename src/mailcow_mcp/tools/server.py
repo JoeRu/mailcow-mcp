@@ -19,7 +19,7 @@ from mcp_types import Tool as ToolDescription
 
 from mailcow_mcp import __version__
 from mailcow_mcp.config import Permission
-from mailcow_mcp.memory import ROOM
+from mailcow_mcp.memory import ROOM, Room
 from mailcow_mcp.tools import organise, read, send
 from mailcow_mcp.tools.access import Services, Tool, call_tool, permission_of
 from mailcow_mcp.tools.results import schema
@@ -53,12 +53,13 @@ def _describe(tool: Tool[Any]) -> ToolDescription:
 def make_server(services: Services) -> Server[Any]:
     descriptions = {name: _describe(tool) for name, tool in TOOLS.items()}
 
-    def user(ctx: ServerRequestContext[Any]) -> tuple[AuthenticatedUser, Permission | None]:
-        # RequireAuthMiddleware lets nobody else through.
-        found = ctx.request.scope["user"] if ctx.request else None
+    def user(ctx: ServerRequestContext[Any]) -> tuple[AuthenticatedUser, Permission | None, Room]:
+        # RequireAuthMiddleware lets nobody else through, and McpEndpoint adds the room.
+        scope = ctx.request.scope if ctx.request else {}
+        found = scope.get("user")
         if not isinstance(found, AuthenticatedUser):
             raise RuntimeError("request without a user")
-        return found, permission_of(found.scopes)
+        return found, permission_of(found.scopes), scope[ROOM]
 
     async def list_tools(
         ctx: ServerRequestContext[Any], _: PaginatedRequestParams | None
@@ -75,7 +76,7 @@ def make_server(services: Services) -> Server[Any]:
     async def on_call(
         ctx: ServerRequestContext[Any], params: CallToolRequestParams
     ) -> CallToolResult:
-        found, granted = user(ctx)
+        found, granted, room = user(ctx)
         token = found.access_token
         return await call_tool(
             services,
@@ -85,7 +86,7 @@ def make_server(services: Services) -> Server[Any]:
             token.token,
             token.subject,
             granted,
-            ctx.request.scope.get(ROOM) if ctx.request else None,
+            room,
         )
 
     def input_schema(name: str) -> dict[str, Any] | None:

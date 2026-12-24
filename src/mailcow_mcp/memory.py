@@ -10,6 +10,7 @@ import traceback
 from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from typing import Literal
 
 from mailcow_mcp.mail.errors import Busy, TooLarge
 
@@ -94,20 +95,25 @@ class Turns:
             self.give(key)
 
 
+type _Kind = Literal["large", "medium", "ordinary"]
+
+
 class Budget:
     """Hands out amounts of memory. Used by one event loop.
 
-    Small and large amounts wait in queues of their own, each in order. While a large one
-    waits, small ones get no more than SMALL_SHARE, so it has its turn as soon as those
-    before it are done. And large ones never get the small ones' share.
+    Large, medium and ordinary amounts wait in queues of their own, each in order. The last
+    two count as small. While a large one waits, small ones get no more than SMALL_SHARE, so
+    it has its turn as soon as those before it are done. And large ones never get the small
+    ones' share.
     """
 
     def __init__(self) -> None:
         self.small = 0
         self.large = 0
-        self._waiting: dict[bool, deque[tuple[int, asyncio.Future[None]]]] = {
-            False: deque(),
-            True: deque(),
+        self._waiting: dict[_Kind, deque[tuple[int, asyncio.Future[None]]]] = {
+            "large": deque(),
+            "medium": deque(),
+            "ordinary": deque(),
         }
 
     @property
@@ -118,7 +124,7 @@ class Budget:
         fits = self.small + self.large + size <= TOTAL
         if large:
             return fits and self.large + size <= LARGEST
-        return self.small + size <= SMALL_SHARE or (fits and not self._waiting[True])
+        return self.small + size <= SMALL_SHARE or (fits and not self._waiting["large"])
 
     def count(self, size: int, large: bool) -> None:
         """Add an amount, or take it away if it is negative."""
@@ -126,13 +132,13 @@ class Budget:
             self.large += size
         else:
             self.small += size
-        for kind in (True, False):
-            queue = self._waiting[kind]
-            while queue and (queue[0][1].cancelled() or self._fits(queue[0][0], kind)):
+        for kind, queue in self._waiting.items():
+            is_large = kind == "large"
+            while queue and (queue[0][1].cancelled() or self._fits(queue[0][0], is_large)):
                 amount, turn = queue.popleft()
                 if turn.cancelled():
                     continue
-                if kind:
+                if is_large:
                     self.large += amount
                 else:
                     self.small += amount
@@ -142,7 +148,8 @@ class Budget:
         """Wait for an amount. The caller must not hold another one, or two could block."""
         if size > (LARGEST if large else SMALL_SHARE):
             raise TooLarge("This is too large to be processed by this server.")
-        queue = self._waiting[large]
+        kind: _Kind = "large" if large else "medium" if size > ORDINARY else "ordinary"
+        queue = self._waiting[kind]
         if not queue and self._fits(size, large):
             self.count(size, large)
             return
@@ -164,12 +171,16 @@ class Budget:
 class Room:
     """The memory of one request. It is given back once, when nobody uses it any more."""
 
-    def __init__(self, budget: Budget, heavy: Turns) -> None:
+    def __init__(self, budget: Budget, heavy: Turns, arrived: float) -> None:
+        self.arrived = arrived
+        """When the request came, by the clock of the event loop."""
         self._budget = budget
         self._heavy = heavy
         self._large = False
         self._mailbox: str | None = None
         self._users = 1
+        self._later: int | None = None
+        self._counted: tuple[dict[str, int], str] | None = None
         self.size = 0
 
     def _set(self, size: int) -> None:
@@ -206,9 +217,26 @@ class Room:
         self._large, self.size = large, size
 
     def now(self, size: int) -> None:
-        """Correct the amount to what is really used from now on."""
-        if self._users:
-            self._set(size)
+        """Correct the amount to what the request really uses from now on.
+
+        This waits until nobody else uses the memory, such as a copy that is being saved.
+        """
+        self._later = size
+        self._correct()
+
+    def _correct(self) -> None:
+        if self._users == 1 and self._later is not None:
+            self._set(self._later)
+
+    def count_in(self, numbers: dict[str, int], key: str) -> None:
+        """Add one to a number until nobody uses the memory any more. Only once."""
+        if self._counted is None:
+            self._counted = numbers, key
+            numbers[key] = numbers.get(key, 0) + 1
+
+    @property
+    def is_counted(self) -> bool:
+        return self._counted is not None
 
     @contextmanager
     def used(self) -> Iterator[None]:
@@ -221,8 +249,15 @@ class Room:
 
     def leave(self) -> None:
         self._users -= 1
-        if not self._users:
-            self._give_back()
+        self._correct()
+        if self._users:
+            return
+        self._give_back()
+        if self._counted:
+            numbers, key = self._counted
+            numbers[key] -= 1
+            if not numbers[key]:
+                del numbers[key]
 
 
 class Memory:
@@ -232,5 +267,7 @@ class Memory:
         self.budget = Budget()
         self.heavy = Turns(HEAVY_PER_MAILBOX)
 
-    def room(self) -> Room:
-        return Room(self.budget, self.heavy)
+    def room(self, arrived: float | None = None) -> Room:
+        """Return an empty room. arrived is now unless given."""
+        now = asyncio.get_running_loop().time()
+        return Room(self.budget, self.heavy, now if arrived is None else arrived)

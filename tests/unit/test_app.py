@@ -230,7 +230,9 @@ def test_large_bodies(mcp: McpSite, capsys: Capture) -> None:
     for content in (fits + b" ", chunks()):
         answer = mcp.request("POST", "/mcp", headers=headers, content=content)
         assert answer.status_code == 413
-        assert events(capsys) == rejected("request_too_large")
+        connection = mcp.services.provider.credentials(token).connection_id
+        (event,) = events(capsys)
+        assert [event] == [rejected("request_too_large")[0] | {"connection": connection}]
     # Without a token, nothing is read.
     del headers["Authorization"]
     assert mcp.request("POST", "/mcp", headers=headers, content=fits + b" ").status_code == 401

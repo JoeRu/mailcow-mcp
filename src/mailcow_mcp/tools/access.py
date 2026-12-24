@@ -32,7 +32,8 @@ COPIES_PER_CONNECTION = 2
 ABORT_SECONDS = 3.0
 """How long a call may take to end after it was cancelled, before it is answered."""
 MAX_CALLS = 10
-"""At the same time for one mailbox, so that it cannot use up the threads."""
+"""At the same time for one mailbox, so that it cannot use up threads or memory. A call lasts
+until its answer is sent."""
 SESSION_SECONDS = 10.0
 """How long a call may wait for a session of its connection."""
 
@@ -236,7 +237,8 @@ class Mailboxes:
         """By connection. Calls wait here and not in the pool, where they would need a thread."""
         self._copying = Turns(COPIES_PER_CONNECTION)
         self.running: dict[str, int] = {}
-        """Number of calls by mailbox, also of those that nobody waits for."""
+        """Number of calls by mailbox, also of those that nobody waits for or whose answer is
+        still being sent."""
         self.copying = self._copying.queues
         """By connection, only while it has copies to save."""
         self.rejected: set[str] = set()
@@ -267,32 +269,25 @@ class Mailboxes:
         The memory in room stays reserved until the thread is done.
         """
         connection_id, mailbox = credentials.connection_id, credentials.mailbox
-        if self.running.get(mailbox, 0) >= MAX_CALLS:
+        if not room.is_counted and self.running.get(mailbox, 0) >= MAX_CALLS:
             raise errors.Busy
 
-        async def counted() -> T:
-            try:
-                with room.used():
-                    try:
-                        async with asyncio.timeout(SESSION_SECONDS):
-                            await self._sessions.take(connection_id)
-                    except TimeoutError:
-                        raise errors.Busy from None
-                    try:
-                        login = lambda: self._login(credentials)  # noqa: E731
-                        return await self._run(
-                            credentials, use, self._pool, self._threads, lent, login
-                        )
-                    finally:
-                        self._sessions.give(connection_id)
-            finally:
-                self.running[mailbox] -= 1
-                if not self.running[mailbox]:
-                    del self.running[mailbox]
+        async def in_turn() -> T:
+            with room.used():
+                try:
+                    async with asyncio.timeout(SESSION_SECONDS):
+                        await self._sessions.take(connection_id)
+                except TimeoutError:
+                    raise errors.Busy from None
+                try:
+                    login = lambda: self._login(credentials)  # noqa: E731
+                    return await self._run(credentials, use, self._pool, self._threads, lent, login)
+                finally:
+                    self._sessions.give(connection_id)
 
         lent = _Lent()
-        self.running[mailbox] = self.running.get(mailbox, 0) + 1
-        return await self._watched(counted(), lent)
+        room.count_in(self.running, mailbox)
+        return await self._watched(in_turn(), lent)
 
     async def run_apart[T](
         self,
@@ -490,13 +485,9 @@ async def call_tool(
     access_token: str,
     mailbox: str | None,
     granted: Permission | None,
-    room: Room | None = None,
+    room: Room,
 ) -> CallToolResult:
-    """Run a tool and log exactly one event, whatever happens.
-
-    room is the memory of the request, if it has reserved any.
-    """
-    room = room or services.memory.room()
+    """Run a tool and log exactly one event, whatever happens. room is the request's."""
     started = time.monotonic()
     tool = tools.get(name)
     connection: str | None = None
