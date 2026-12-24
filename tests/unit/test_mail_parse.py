@@ -436,6 +436,8 @@ def test_text_hidden_by_a_rule_is_dropped(rule: str, before: bool) -> None:
         ("a\U000e0100b\U000e01efc", "abc"),
         ("a" + "\u200d\u200c" * 20 + "b", "ab"),
         ("a" + "\ufe00\ufe0f\u034f" * 9 + "b", "ab"),
+        ("a" + "\u200d\u200c\u200b" * 40 + "b", "ab"),  # with one that is always removed
+        ("a" + "\ufe00\U000e0100" * 9 + "b", "ab"),
         ("\u2764\ufe0f\u200d\U0001f525 \U0001f469\u200d\U0001f4bb", None),
         ("\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", None),  # Persian
         ("\u0915\u094d\u200d\u0937 Zei\xadlen 1\ufe0f\u20e3", None),

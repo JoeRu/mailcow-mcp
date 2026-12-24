@@ -90,21 +90,28 @@ def parse_response(records: Iterable[bytes | tuple[bytes, bytes]]) -> list[Any]:
 _UNWANTED = re.compile(
     "[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff"
     "\U000e0000-\U000e0fff]"
-    # Joiners, variation selectors and fillers: scripts and emoji need one, or two in a row.
-    # Longer runs can only carry something that the reader does not see.
-    "|[\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200c\u200d\u3164\ufe00-\ufe0f\uffa0]{3,}"
 )
+# Joiners, variation selectors and fillers: scripts and emoji need one, or two in a row.
+# Longer runs can only carry something that the reader does not see.
+_UNWANTED_RUNS = re.compile(
+    "[\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200c\u200d\u3164\ufe00-\ufe0f\uffa0]{3,}"
+)
+
+
+def _remove_unwanted(text: str) -> str:
+    # In this order: characters that are always removed could divide a run.
+    return _UNWANTED_RUNS.sub("", _UNWANTED.sub("", text))
 
 
 def clean_text(text: str) -> str:
     """Normalise line ends and remove characters that a reader would not see."""
-    return _UNWANTED.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    return _remove_unwanted(text.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def _clean_line(text: str) -> str:
     # Everything that some program takes for a line break becomes a space.
     text = re.sub("[\t-\r\x1c-\x1e\x85\u2028\u2029]", " ", text)
-    return " ".join(_UNWANTED.sub("", text).split())
+    return " ".join(_remove_unwanted(text).split())
 
 
 # Python also has codecs that are no charsets or take quadratic time, such as punycode.
@@ -1135,7 +1142,7 @@ class _Style:
 
 def _link(href: str | None) -> str:
     """Return a link target that is worth showing, or an empty string."""
-    href = _UNWANTED.sub("", re.sub(r"\s+", "", href or ""))
+    href = _remove_unwanted(re.sub(r"\s+", "", href or ""))
     if not re.match(r"(https?|mailto|tel):", href, re.IGNORECASE):
         return ""
     return href.replace("<", "%3C").replace(">", "%3E")
