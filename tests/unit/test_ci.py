@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-IS_LATEST = Path(__file__).parents[2] / ".github/is-latest.sh"
+REPO = Path(__file__).parents[2]
+IS_LATEST = REPO / ".github/is-latest.sh"
 
 
 @pytest.mark.parametrize(
@@ -26,3 +27,9 @@ IS_LATEST = Path(__file__).parents[2] / ".github/is-latest.sh"
 def test_latest_does_not_move_backwards(version: str, tags: str, expected: bool) -> None:
     done = subprocess.run(["sh", str(IS_LATEST), version], input=tags.replace(" ", "\n"), text=True)
     assert done.returncode == (0 if expected else 1)
+
+
+def test_tests_run_with_the_python_of_the_image() -> None:
+    """The standard library's IMAP client behaves differently even between patch versions."""
+    version = (REPO / ".python-version").read_text().strip()
+    assert f"FROM python:{version}-alpine" in (REPO / "Dockerfile").read_text()

@@ -303,7 +303,8 @@ def test_update_while_the_registry_is_unreachable(project: Compose, tmp_path: Pa
     assert project("up", "-d", "mailcow-mcp")[0] == 0
     project("down")
     status, output = project("pull")
-    assert status != 0 and UNREACHABLE in output
+    # Docker names the image or, with its older image store, only the address of the registry.
+    assert status != 0 and UNREACHABLE.partition("/")[0] in output
     assert "Pulled" not in output  # nothing came from a real registry
     status, output = project("up", "-d", "--remove-orphans")
     assert status == 0, output

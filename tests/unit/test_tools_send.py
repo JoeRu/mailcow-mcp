@@ -348,8 +348,8 @@ def test_one_connection_cannot_use_all_threads_for_copies(
     started = time.monotonic()
     assert data(mcp.call(mcp.token(), "send_message", NEW))["copy_saved"]
     assert time.monotonic() - started < 5
-    time.sleep(0.5)
-    assert slow in mcp.services.mailboxes.copying
+    copying = mcp.services.mailboxes.copying
+    wait_until(lambda: slow in copying and copying[slow].users == count)
     gate.set()
     for thread in threads:
         thread.join(30)

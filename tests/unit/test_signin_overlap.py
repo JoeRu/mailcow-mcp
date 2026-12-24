@@ -480,32 +480,40 @@ def test_no_password_is_kept(clicks: Clicks) -> None:
         assert PASSWORD not in repr([getattr(entry, name) for name in entry.__slots__])
 
 
-def test_results_are_forgotten_in_time(clicks: Clicks, monkeypatch: pytest.MonkeyPatch) -> None:
-    """They contain a code, so they must not stay until somebody sends the next form."""
-
-    def kept() -> bool:
-        everything = gc.get_objects()
-        found = [each for each in everything if isinstance(each, attempts.Attempts)]
-        return any(clicks.pending in each._attempts for each in found)
-
-    monkeypatch.setattr(attempts, "SHARED_SECONDS", 0.3)
-    clicks.gate.set()
-    returned(clicks.post())
-    assert kept()
-    time.sleep(0.5)
-    assert not kept()
+def kept(clicks: Clicks) -> list[attempts._Attempt]:
+    found = [each for each in gc.get_objects() if isinstance(each, attempts.Attempts)]
+    return [each._attempts[clicks.pending] for each in found if clicks.pending in each._attempts]
 
 
-def test_old_timer_does_not_end_a_newer_check(
-    clicks: Clicks, site: Site, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(attempts, "SHARED_SECONDS", 0.3)
-    site.method.reason = "temporary"
+def finished_attempt(clicks: Clicks) -> attempts._Attempt:
     clicks.gate.set()
     clicks.post()
+    (attempt,) = kept(clicks)
+    return attempt
+
+
+def test_results_are_forgotten_in_time(clicks: Clicks) -> None:
+    """They contain a code, so they must not stay until somebody sends the next form."""
+
+    attempt = finished_attempt(clicks)
+    timer = attempt.timer
+    assert timer and clicks.site.http.portal
+
+    async def seconds_left() -> float:
+        return timer.when() - asyncio.get_running_loop().time()
+
+    assert 0 < clicks.site.http.portal.call(seconds_left) <= attempts.SHARED_SECONDS == 30
+    clicks.site.http.portal.call(timer._run)
+    assert not kept(clicks)
+
+
+def test_old_timer_does_not_end_a_newer_check(clicks: Clicks, site: Site) -> None:
+    site.method.reason = "temporary"
+    timer = finished_attempt(clicks).timer
+    assert timer and not timer.cancelled()
     clicks.gate.clear()
     second = clicks.click()
-    time.sleep(0.5)
+    assert timer.cancelled()
     assert clicks.pool.submit(clicks.post, password="other").result(5).status_code == 409
     clicks.gate.set()
     second.result(5)

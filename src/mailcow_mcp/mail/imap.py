@@ -238,7 +238,9 @@ class _DeadlineReader(io.RawIOBase):
 
     def readinto(self, buffer: Any) -> int:
         self._sock.settimeout(self._remaining())
-        return self._sock.recv_into(buffer)
+        count = self._sock.recv_into(buffer)
+        self._remaining()  # so that an answer that is late never counts, however it was awaited
+        return count
 
 
 class _ResponseTooLarge(Exception):

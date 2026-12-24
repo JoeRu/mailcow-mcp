@@ -55,6 +55,7 @@ class Server:
         self.context = context
         self.greeting = b"* OK [CAPABILITY " + CAPABILITIES + b"] ready\r\n"
         self.login = b"OK [CAPABILITY " + CAPABILITIES + b"] Logged in"
+        self.before_login: Callable[[], None] = lambda: None
         self.commands: list[bytes] = []
         self.hung_up = threading.Event()  # the client closed the connection
         self.handlers: list[tuple[bytes, Handler | bytes]] = [
@@ -97,6 +98,7 @@ class Server:
             if command.startswith(b"AUTHENTICATE"):
                 sock.sendall(b"+ \r\n")
                 self.commands.append(base64.b64decode(file.readline()))
+                self.before_login()
                 sock.sendall(self.login if self.login[:1] == b"*" else tag + b" " + self.login)
                 sock.sendall(b"\r\n")
                 if self.login[:1] == b"*":
@@ -273,11 +275,10 @@ def test_sign_in_waits_longer_than_a_tool_call(
     error: type[MailError],
 ) -> None:
     # Dovecot answers repeated wrong passwords after 11 to 19 s.
-    def slow(_: bytes) -> bytes:
+    def slow() -> None:
         clock.now += seconds
-        return b"* CAPABILITY " + CAPABILITIES + b"\r\n"
 
-    server.on(b"CAPABILITY", slow)
+    server.before_login = slow
     server.login = b"NO [AUTHENTICATIONFAILED] x"
     with pytest.raises(MailError) as caught:
         ImapSession.login(settings, MAILBOX, PASSWORD, client_ip, clock=clock)
@@ -336,12 +337,28 @@ def test_refused_connection_is_temporary(
         ImapSession.login(settings, MAILBOX, PASSWORD)
 
 
-def test_slow_login_is_temporary(server: Server, settings: Settings, clock: Clock) -> None:
-    def slow(_: bytes) -> bytes:
-        clock.now += 11
-        return b"* CAPABILITY " + CAPABILITIES + b"\r\n"
+@pytest.mark.parametrize("waiting", [False, True])
+def test_late_answer_is_a_timeout(waiting: bool) -> None:
+    """Whether the time ran out before the client began to wait for the answer or after."""
+    left = [1.0, 0.0] if waiting else [0.0]
 
-    server.on(b"CAPABILITY", slow)
+    def remaining() -> float:
+        if not left[0]:
+            raise TimeoutError
+        return left.pop(0)
+
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        theirs.sendall(b"late")
+        with pytest.raises(TimeoutError):
+            imap._DeadlineReader(ours, remaining).readinto(bytearray(10))
+
+
+def test_slow_login_is_temporary(server: Server, settings: Settings, clock: Clock) -> None:
+    def slow() -> None:
+        clock.now += 11
+
+    server.before_login = slow
     with pytest.raises(TemporaryFailure):
         ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock)
 

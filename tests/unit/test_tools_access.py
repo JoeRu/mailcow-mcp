@@ -6,7 +6,6 @@ import json
 import re
 import sqlite3
 import threading
-import time
 from pathlib import Path
 from typing import Any, get_args
 
@@ -428,8 +427,13 @@ def test_few_attachments_at_once(mcp: McpSite) -> None:
     ]
     for thread in threads:
         thread.start()
-    wait_until(lambda: busy >= access.ATTACHMENT_THREADS, 60)
-    time.sleep(1)
+    limiter = mcp.services.mailboxes._attachment_threads
+
+    def all_there() -> bool:
+        numbers = limiter.statistics()
+        return (numbers.borrowed_tokens, numbers.tasks_waiting) == (access.ATTACHMENT_THREADS, 4)
+
+    wait_until(lambda: all_there() and busy >= access.ATTACHMENT_THREADS, 60)
     assert busy == access.ATTACHMENT_THREADS == 4
     data(mcp.call(tokens[-1], "list_folders"))
     gate.set()
