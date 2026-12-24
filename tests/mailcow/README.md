@@ -49,6 +49,14 @@ docker run --rm --network mcptest_mailcow-network --label com.docker.compose.pro
 
 The label lets `down` remove containers that were left behind.
 
+`tests/integration/test_deploy.py` installs the add-on in the test mailcow with the files in `deploy/`, and
+removes everything afterwards. It runs on the host, once without and once with `extra.conf`:
+
+```sh
+uv run pytest -m deploy tests/integration/test_deploy.py
+MCPTEST_FORWARDING=1 uv run pytest -m deploy tests/integration/test_deploy.py
+```
+
 ## Safety rules
 
 - The network is internal. Containers cannot reach other machines, and no ports are published.

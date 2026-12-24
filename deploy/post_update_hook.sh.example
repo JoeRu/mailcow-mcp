@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# mailcow's update.sh runs post_update_hook.sh in the mailcow directory after each update.
+# This one fetches the newest mailcow-mcp and restarts it if there is one.
+#
+# Copy it to post_update_hook.sh. If you already have one, add everything below to it.
+
+update_mailcow_mcp() (
+  cd "$(dirname "${BASH_SOURCE[0]}")" || exit
+  # update.sh supports both ways to call Compose.
+  compose="docker compose"
+  timeout 10 $compose version >/dev/null 2>&1 || compose="docker-compose"
+
+  # Do not start it if you stopped it, or after "update.sh --skip-start".
+  running=$(timeout 30 $compose ps -q mailcow-mcp 2>/dev/null </dev/null) || running=
+  if [ -z "$running" ]; then
+    echo "mailcow-mcp is not running, so it was not updated."
+    exit
+  fi
+  # The time limits keep an unreachable registry from holding up the update.
+  # --no-deps: no other container is touched.
+  if ! { timeout -k 10 300 $compose pull mailcow-mcp &&
+    timeout -k 10 120 $compose up -d --no-deps mailcow-mcp; } </dev/null; then
+    echo "mailcow-mcp was not updated. mailcow itself is not affected." >&2
+  fi
+)
+# Whatever happens to the add-on, the update of mailcow has succeeded.
+update_mailcow_mcp || true

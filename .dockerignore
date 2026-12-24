@@ -1,0 +1,8 @@
+# Only what the image needs gets into the build context.
+*
+!LICENSE
+!pyproject.toml
+!uv.lock
+!src
+**/__pycache__
+**/*.pyc

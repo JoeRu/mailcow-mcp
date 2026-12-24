@@ -1,0 +1,376 @@
+"""The image and the files in deploy/. Needs Docker, but no mailcow:
+
+uv run pytest -m docker tests/integration/test_packaging.py
+"""
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from crowdsec import DEPLOY, replay
+
+pytestmark = pytest.mark.docker
+
+REPO = Path(__file__).parents[2]
+IMAGE = "mcptest/mailcow-mcp:test"
+NGINX = "ghcr.io/mailcow/nginx:1.30.9-1"
+OVERRIDE = DEPLOY / "docker-compose.override.yml"
+HARDENED = ["--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--tmpfs=/tmp"]
+
+
+def docker(*args: str, check: bool = True, **options: Any) -> str:
+    done = subprocess.run(["docker", *args], text=True, capture_output=True, timeout=600, **options)
+    assert not check or done.returncode == 0, done.stdout + done.stderr
+    return done.stdout + done.stderr
+
+
+def wait_until(condition: Callable[[], object], seconds: float = 30) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "it did not happen"
+        time.sleep(0.2)
+
+
+# --- the image
+
+
+@pytest.fixture(scope="module")
+def image() -> str:
+    docker("build", "-t", IMAGE, "--build-arg", "VERSION=0.0.0-test", str(REPO))
+    return IMAGE
+
+
+@pytest.fixture
+def container() -> Iterator[str]:
+    name = "mcptest-image"
+    docker("rm", "-fv", name, check=False)
+    yield name
+    docker("rm", "-fv", name, check=False)
+
+
+def test_settings_of_the_image(image: str) -> None:
+    [info] = json.loads(docker("image", "inspect", image))
+    config = info["Config"]
+    assert config["User"] == "10211:10211"
+    assert config["Entrypoint"] == ["python3", "-m", "mailcow_mcp"] and not config.get("Cmd")
+    assert config["Healthcheck"]["Test"][0] == "CMD"
+    labels = {key.rpartition(".")[2]: value for key, value in config["Labels"].items()}
+    assert labels["licenses"] == "MIT" and labels["version"] == "0.0.0-test"
+    assert labels["source"] == "https://github.com/JoeRu/mailcow-mcp"
+
+
+def test_content_of_the_image(image: str) -> None:
+    script = """
+        for name in uv pip pip3 gcc cc make; do command -v $name && exit 1; done
+        python3 -c 'import pip' 2>/dev/null && exit 1
+        find / -xdev \\( -name tests -path '*mailcow*' -o -name 'pip-*' -o -name '.git' \\
+            -o -name '*spike-results*' -o -name '.superpowers' \\) | grep . && exit 1
+        find / -xdev -perm /6000 -type f | grep . && exit 1
+        stat -c '%u:%g %a %n' /data /secret
+        find /app -name '*.py' -path '*site-packages*' | wc -l
+        find /app -name '*.pyc' | wc -l
+    """
+    output = docker("run", "--rm", "--network=none", "-u0", "--entrypoint=sh", image, "-c", script)
+    data, secret, sources, compiled = output.splitlines()
+    assert data == "10211:10211 700 /data" and secret == "10211:10211 700 /secret"
+    assert int(sources) == int(compiled) > 500
+
+
+def test_versions_are_those_of_the_lock_file(image: str) -> None:
+    code = (
+        "from importlib.metadata import distributions as d;"
+        "print(*sorted(f'{i.name}=={i.version}' for i in d()), sep='\\n')"
+    )
+    command = ["run", "--rm", "--network=none", "--entrypoint=python3", image, "-c", code]
+    installed = {line.lower().replace("_", "-") for line in docker(*command).splitlines()}
+    exported = subprocess.run(
+        ["uv", "export", "--quiet", "--locked", "--no-dev", "--no-emit-project", "--no-hashes"],
+        cwd=REPO,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    locked = set(re.findall(r"^([\w.-]+==[^\s;]+)", exported, re.M))
+    ours = {name for name in installed if name.startswith("mailcow-mcp==")}
+    assert len(ours) == 1 and installed - ours <= {name.lower() for name in locked}
+    assert len(installed) > 20
+
+
+def test_starts_hardened_and_stops_cleanly(image: str, container: str) -> None:
+    docker(
+        *("run", "-d", "--name", container, "--network=none", *HARDENED),
+        *("-e", "MAILCOW_HOSTNAME=mail.mcptest.example", image),
+    )
+    health = ("inspect", "-f", "{{.State.Health.Status}}", container)
+    wait_until(lambda: docker(*health).strip() == "healthy")
+    docker("stop", "-t", "30", container)
+    assert docker("inspect", "-f", "{{.State.ExitCode}}", container).strip() == "0"
+
+
+def test_configuration_error(image: str, container: str) -> None:
+    output = docker("run", "--name", container, "--network=none", *HARDENED, image, check=False)
+    assert output == "mailcow-mcp: MAILCOW_HOSTNAME is not set\n"
+    assert docker("inspect", "-f", "{{.State.ExitCode}}", container).strip() == "1"
+
+
+# --- docker-compose.override.yml
+
+# The parts of mailcow's docker-compose.yml that the file refers to
+BASE = """
+services:
+    nginx-mailcow:
+      image: example.org/nginx
+      networks:
+        mailcow-network:
+          aliases:
+            - nginx
+networks:
+  mailcow-network:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: ${IPV4_NETWORK:-172.22.1}.0/24
+volumes:
+  vmail-vol-1:
+"""
+# As in Mailcow-Crowdsec
+EXISTING = """
+services:
+    crowdsec:
+      image: crowdsecurity/crowdsec:latest
+      volumes:
+        - crowdsec-db:/var/lib/crowdsec/data
+      networks:
+        mailcow-network:
+          ipv4_address: ${IPV4_NETWORK:-172.22.1}.210
+
+volumes:
+    crowdsec-db:
+"""
+CONF = "MAILCOW_HOSTNAME=mail.example.org\n"
+
+
+def merged(directory: Path, override: str, conf: str = CONF) -> dict[str, Any]:
+    """Return what Compose makes of the files, as it finds them in a mailcow directory."""
+    (directory / "docker-compose.yml").write_text(BASE)
+    (directory / "docker-compose.override.yml").write_text(override)
+    (directory / ".env").write_text(conf)
+    clean = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+    output = subprocess.run(
+        ["docker", "compose", "-p", "mcptest-merge", "config", "--format", "json"],
+        cwd=directory,
+        env=clean,
+        capture_output=True,
+        text=True,
+    )
+    assert output.returncode == 0 and output.stderr == "", output.stderr
+    config: dict[str, Any] = json.loads(output.stdout)
+    return config
+
+
+def test_service(tmp_path: Path) -> None:
+    config = merged(tmp_path, OVERRIDE.read_text())
+    service = config["services"]["mailcow-mcp"]
+    assert service["image"] == "ghcr.io/joeru/mailcow-mcp:latest"
+    assert service["restart"] == "always" and service["stop_grace_period"] == "45s"
+    assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
+    assert service["security_opt"] == ["no-new-privileges:true"]
+    assert int(service["mem_limit"]) == 512 * 1024**2
+    assert service["tmpfs"][0].startswith("/tmp:")
+    assert service["logging"]["options"] == {"max-size": "10m", "max-file": "3"}
+    assert service["networks"] == {
+        "mailcow-network": {"ipv4_address": "172.22.1.211", "aliases": ["mailcow-mcp"]}
+    }
+    assert {"ports", "privileged", "cap_add", "devices", "user"}.isdisjoint(service)
+    mounts = {(volume["type"], volume["source"], volume["target"]) for volume in service["volumes"]}
+    assert mounts == {
+        ("volume", "mailcow-mcp-data", "/data"),
+        ("volume", "mailcow-mcp-secret", "/secret"),
+    }
+
+
+DEFAULTS = {
+    "MAILCOW_HOSTNAME": "mail.example.org",
+    "MCP_PUBLIC_URL": "https://mail.example.org/mcp",
+    "MCP_MAX_PERMISSION": "send",
+    "MCP_REQUIRE_APP_PASSWORD": "true",
+    "MCP_ALLOW_DCR": "true",
+    "MCP_SEND_LIMIT_PER_HOUR": "20",
+    "MCP_MAX_RECIPIENTS": "20",
+    "MCP_ATTACHMENT_MAX_MB": "5",
+    "MCP_REFRESH_TOKEN_DAYS": "90",
+    "MCP_TLS_CA_FILE": "",
+}
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_missing_and_empty_settings(empty: bool, tmp_path: Path) -> None:
+    names = [name for name in DEFAULTS if name.startswith("MCP_")] + ["MCP_IPV4_ADDRESS"]
+    conf = CONF + "".join(f"{name}=\n" for name in names if empty)
+    service = merged(tmp_path, OVERRIDE.read_text(), conf)["services"]["mailcow-mcp"]
+    assert service["environment"] == DEFAULTS
+    assert service["networks"]["mailcow-network"]["ipv4_address"] == "172.22.1.211"
+
+
+def test_changed_settings(tmp_path: Path) -> None:
+    changed = {name: f"x{number}" for number, name in enumerate(DEFAULTS)}
+    conf = "".join(f"{name}={value}\n" for name, value in changed.items())
+    service = merged(tmp_path, OVERRIDE.read_text(), conf + "IPV4_NETWORK=10.1.2\n")
+    assert service["services"]["mailcow-mcp"]["environment"] == changed
+    network = service["services"]["mailcow-mcp"]["networks"]["mailcow-network"]
+    assert network["ipv4_address"] == "10.1.2.211"
+    own = merged(tmp_path, OVERRIDE.read_text(), CONF + "MCP_IPV4_ADDRESS=172.22.1.77\n")
+    network = own["services"]["mailcow-mcp"]["networks"]["mailcow-network"]
+    assert network["ipv4_address"] == "172.22.1.77"
+
+
+def test_merged_into_an_existing_file(tmp_path: Path) -> None:
+    """The service and the volumes are pasted into the file of Mailcow-Crowdsec."""
+    ours = OVERRIDE.read_text()
+    _, _, rest = ours.partition("\nservices:\n")
+    service, _, volumes = rest.partition("\nvolumes:\n")
+    text = EXISTING.replace("services:\n", f"services:\n{service}\n", 1) + volumes
+    config = merged(tmp_path, text)
+    assert set(config["services"]) == {"nginx-mailcow", "crowdsec", "mailcow-mcp"}
+    assert set(config["volumes"]) >= {"crowdsec-db", "mailcow-mcp-data", "mailcow-mcp-secret"}
+    alone = merged(tmp_path, ours)["services"]["mailcow-mcp"]
+    assert config["services"]["mailcow-mcp"] == alone
+    crowdsec = config["services"]["crowdsec"]["networks"]["mailcow-network"]
+    assert crowdsec["ipv4_address"] == "172.22.1.210"
+
+
+# --- nginx. The routes themselves are tested with a real mailcow in test_deploy.py.
+
+NGINX_CONF = r"""
+events {}
+http {
+    server {
+        listen 80;
+        access_log /var/log/nginx/access.log;
+        location / { return 200 "mailcow"; }
+        include /etc/nginx/conf.d/site.*.custom;
+        error_page 502 @awaitingupstream;
+        location @awaitingupstream { return 502 "Preparing"; }
+    }
+    include /etc/nginx/conf.d/*.conf;
+}
+"""
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_nginx_starts_without_the_container(complete: bool, container: str, tmp_path: Path) -> None:
+    conf = DEPLOY / "data/conf/nginx"
+    (tmp_path / "nginx.conf").write_text(NGINX_CONF)
+    (tmp_path / "conf.d").mkdir()
+    for file in ("site.mailcow-mcp.custom", "mailcow-mcp.conf")[: 2 if complete else 1]:
+        (tmp_path / "conf.d" / file).write_text((conf / file).read_text())
+    docker(
+        *("run", "-d", "--name", container, "--network=none"),
+        *("-v", f"{tmp_path}/nginx.conf:/etc/nginx/nginx.conf:ro"),
+        *("-v", f"{tmp_path}/conf.d:/etc/nginx/conf.d:ro"),
+        *("--entrypoint=nginx", NGINX, "-g", "daemon off;"),
+    )
+
+    def status(path: str) -> str:
+        url = f"http://127.0.0.1{path}"
+        output = docker("exec", container, "curl", "-sS", "-w", "%{http_code}", url, check=False)
+        return output.strip()
+
+    wait_until(lambda: status("/") == "mailcow200")
+    for path in ("/mcp", "/mcp/token", "/mcp/authorize?a=b", "/mcp/signin?id=x"):
+        answer = status(path)
+        assert answer.endswith("503") and "Preparing" not in answer, path
+
+
+# --- CrowdSec
+
+USER, PROVIDER = "203.0.113.7", "198.51.100.9"
+
+
+def event(name: str, second: int, **fields: Any) -> str:
+    time = f"2026-12-24T10:{second // 60:02d}:{second % 60:02d}.123Z"
+    return json.dumps({"event": name, **fields, "time": time}, separators=(",", ":"))
+
+
+def failures(count: int, reason: str = "bad_credentials", ip: str | None = USER) -> list[str]:
+    fields = {"ip": ip, "mailbox": "user@example.org", "reason": reason}
+    return [event("signin_failed", second, **fields) for second in range(count)]
+
+
+def request(second: int, line: str, status: int, address: str = PROVIDER) -> str:
+    time = f"24/Dec/2026:10:{second // 60:02d}:{second % 60:02d} +0000"
+    return f'{address} - - [{time}] "{line}" {status} 87 "-" "Example/1.0"'
+
+
+def test_crowdsec() -> None:
+    discovery = [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration/mcp",
+        "/mcp/.well-known/openid-configuration",
+    ]
+    others = [
+        event("signin_ok", 1, ip=USER, mailbox="user@example.org"),
+        event("tool_call", 2, connection="x", mailbox="user@example.org", outcome="ok"),
+        event("forwarding_inactive", 3, reason="not_trusted"),
+    ]
+    provider = [
+        *[event("token_rejected", n, ip=PROVIDER, reason="token_invalid") for n in range(40)],
+        *[event("oauth_rejected", n, ip=PROVIDER, reason="refresh_unknown") for n in range(40)],
+        *[event("request_rejected", n, ip=PROVIDER, reason="origin_refused") for n in range(40)],
+    ]
+    normal = [
+        *[request(n, "POST /mcp HTTP/2.0", 401) for n in range(40)],
+        *[request(n, "POST /mcp/token HTTP/2.0", 400) for n in range(40, 80)],
+        *[request(n, f"GET {discovery[n % 4]} HTTP/2.0", 404) for n in range(80, 120)],
+    ]
+    signin = [
+        request(1, "GET /mcp/authorize HTTP/1.1", 302, USER),
+        request(2, "POST /mcp/signin HTTP/1.1", 400, "2001:db8::7"),
+    ]
+    results = replay(
+        {
+            "ten.mailcow-mcp": failures(10),
+            "eleven.mailcow-mcp": failures(11),
+            "outage.mailcow-mcp": failures(40, "temporary") + failures(40, "main_password"),
+            "unknown.mailcow-mcp": failures(40, ip=None),
+            "others.mailcow-mcp": [*others, "mailcow-mcp: MAILCOW_HOSTNAME is not set"],
+            "provider.mailcow-mcp": provider,
+            "normal.nginx": normal,
+            "signin.nginx": signin,
+            "scan.nginx": [request(n, f"GET /{n}.php HTTP/1.1", 404, USER) for n in range(40)],
+        }
+    )
+    assert [error for result in results.values() for error in result.errors] == []
+    alerts = {name.partition(".")[0]: result.alerts for name, result in results.items()}
+    assert alerts.pop("eleven") == [("local/mailcow-mcp-bf", USER)]
+    assert ("crowdsecurity/http-probing", USER) in alerts.pop("scan")  # others still work
+    assert alerts == dict.fromkeys(alerts, [])
+
+    first = failures(1)[0]
+    found = results["ten.mailcow-mcp"].parsed[first]
+    assert (found["log_type"], found["source_ip"]) == ("mailcow-mcp_signin_failed", USER)
+    assert found["timestamp"].startswith("2026-12-24T10:00:00")
+    assert set(results["others.mailcow-mcp"].parsed) == set(others)
+    for name in ("others", "provider", "unknown"):
+        assert all("source_ip" not in m for m in results[f"{name}.mailcow-mcp"].parsed.values())
+    pages = results["signin.nginx"].parsed
+    keys = ("source_ip", "http_verb", "http_path", "http_status")
+    assert [tuple(pages[line][key] for key in keys) for line in signin] == [
+        (USER, "GET", "/mcp/authorize", "302"),
+        ("2001:db8::7", "POST", "/mcp/signin", "400"),
+    ]
+
+
+def test_crowdsec_without_our_files() -> None:
+    """Why mailcow-mcp-ai-providers.yaml is needed: expired tokens get a provider banned."""
+    lines = [request(n, "POST /mcp HTTP/2.0", 401) for n in range(40)]
+    result = replay({"normal.nginx": lines}, ours=False)["normal.nginx"]
+    assert result.alerts == [("LePresidente/http-generic-401-bf", PROVIDER)]

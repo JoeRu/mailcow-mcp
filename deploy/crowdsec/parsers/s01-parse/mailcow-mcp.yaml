@@ -1,0 +1,17 @@
+name: local/mailcow-mcp-logs
+description: "Parse the JSON log of mailcow-mcp"
+filter: "evt.Parsed.program == 'mailcow-mcp' && evt.Parsed.message startsWith '{\"event\":\"'"
+onsuccess: next_stage
+statics:
+  - target: evt.StrTime
+    expression: JsonExtract(evt.Parsed.message, 'time')
+  - meta: service
+    value: mailcow-mcp
+  - meta: log_type
+    expression: "'mailcow-mcp_' + JsonExtract(evt.Parsed.message, 'event')"
+  - meta: reason
+    expression: JsonExtract(evt.Parsed.message, 'reason')
+  # Only failed sign-ins get an address, so that no scenario can count anything else. Most other
+  # events come from the servers of AI providers, and a ban would lock out all of their users.
+  - meta: source_ip
+    expression: "JsonExtract(evt.Parsed.message, 'event') == 'signin_failed' && IsIP(JsonExtract(evt.Parsed.message, 'ip')) ? JsonExtract(evt.Parsed.message, 'ip') : ''"

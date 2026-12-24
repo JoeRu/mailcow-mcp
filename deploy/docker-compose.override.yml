@@ -1,0 +1,72 @@
+# mailcow-mcp: lets AI clients read, organise and send mail after a sign-in with an app password.
+#
+# Copy this file into the mailcow directory. If a docker-compose.override.yml exists there,
+# add the service and the two volumes below to its "services:" and "volumes:" sections instead.
+#
+# Settings go into mailcow.conf, for example MCP_MAX_PERMISSION=read. Then: docker compose up -d
+# A setting that is missing or empty has the default shown here.
+
+services:
+
+    mailcow-mcp:
+      # Another tag than "latest" pins a version, for example ghcr.io/joeru/mailcow-mcp:1.0.0
+      image: ghcr.io/joeru/mailcow-mcp:latest
+      restart: always
+      # The service finishes running calls before it stops, which takes up to 38 seconds.
+      stop_grace_period: 45s
+      environment:
+        MAILCOW_HOSTNAME: ${MAILCOW_HOSTNAME}
+        # Change this only if HTTPS has another port: https://<MAILCOW_HOSTNAME>:<port>/mcp
+        MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-https://${MAILCOW_HOSTNAME}/mcp}
+        # The most that users can allow: read, organise or send
+        MCP_MAX_PERMISSION: ${MCP_MAX_PERMISSION:-send}
+        # Refuse main passwords and app passwords that also open ManageSieve
+        MCP_REQUIRE_APP_PASSWORD: ${MCP_REQUIRE_APP_PASSWORD:-true}
+        # Let clients register themselves (DCR). Some need it, newer ones do not.
+        MCP_ALLOW_DCR: ${MCP_ALLOW_DCR:-true}
+        # Messages per mailbox. 0 leaves only mailcow's own limits.
+        MCP_SEND_LIMIT_PER_HOUR: ${MCP_SEND_LIMIT_PER_HOUR:-20}
+        MCP_MAX_RECIPIENTS: ${MCP_MAX_RECIPIENTS:-20}
+        # The largest attachment that is given to an AI client
+        MCP_ATTACHMENT_MAX_MB: ${MCP_ATTACHMENT_MAX_MB:-5}
+        # A sign-in ends after this many days without use
+        MCP_REFRESH_TOKEN_DAYS: ${MCP_REFRESH_TOKEN_DAYS:-90}
+        # Only if mailcow's certificate comes from a private CA: MCP_TLS_CA_FILE=/ca.pem in
+        # mailcow.conf, and the line for /ca.pem under "volumes" below
+        MCP_TLS_CA_FILE: ${MCP_TLS_CA_FILE:-}
+      volumes:
+        # Two volumes, so that a backup of the database does not contain the secret.
+        # Both need a local file system with hard links and file locks, so no NFS or SMB.
+        - mailcow-mcp-data:/data
+        - mailcow-mcp-secret:/secret
+        # The CA certificate must be readable by all users (chmod 644).
+        # - ./data/assets/ssl/mailcow-mcp-ca.pem:/ca.pem:ro
+      # No ports: only mailcow's nginx talks to the service.
+      networks:
+        mailcow-network:
+          # Dovecot trusts this address, see data/conf/dovecot/extra.conf. Change both together.
+          ipv4_address: ${MCP_IPV4_ADDRESS:-${IPV4_NETWORK:-172.22.1}.211}
+          aliases:
+            - mailcow-mcp
+      # mailcow's own resolver, like the other mailcow containers
+      dns:
+        - ${IPV4_NETWORK:-172.22.1}.254
+      # The container needs no rights at all and writes only to its volumes.
+      read_only: true
+      tmpfs:
+        - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+      cap_drop:
+        - ALL
+      security_opt:
+        - no-new-privileges:true
+      mem_limit: 512m
+      # mailcow leaves the log to Docker, whose default has no limit. CrowdSec can read this one.
+      logging:
+        driver: json-file
+        options:
+          max-size: 10m
+          max-file: "3"
+
+volumes:
+    mailcow-mcp-data:
+    mailcow-mcp-secret:

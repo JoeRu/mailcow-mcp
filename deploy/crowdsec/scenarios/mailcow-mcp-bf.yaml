@@ -1,0 +1,16 @@
+type: leaky
+name: local/mailcow-mcp-bf
+description: "Password guessing on the sign-in page of mailcow-mcp"
+# Only wrong passwords. Outages, main passwords and similar have other reasons.
+filter: "evt.Meta.log_type == 'mailcow-mcp_signin_failed' && evt.Meta.reason == 'bad_credentials' && evt.Meta.source_ip != ''"
+groupby: evt.Meta.source_ip
+# Like the default of mailcow's netfilter: more than 10 failures in about 10 minutes. To find slow
+# guessing, too, raise leakspeed, for example to 1h. Do not lower capacity: many people can
+# share one address, and an app password is easily mistyped.
+capacity: 10
+leakspeed: 60s
+blackhole: 5m
+labels:
+  service: mailcow-mcp
+  type: bruteforce
+  remediation: true

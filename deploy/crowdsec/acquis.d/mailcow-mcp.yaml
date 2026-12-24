@@ -1,0 +1,15 @@
+# The log of the mailcow-mcp container.
+#
+# If CrowdSec runs in Docker, mount the files in this directory in its service, for example with
+# Mailcow-Crowdsec in docker-compose.override.yml, and restart CrowdSec:
+#   - ./crowdsec/acquis.d/mailcow-mcp.yaml:/etc/crowdsec/acquis.d/mailcow-mcp.yaml:ro
+#   - ./crowdsec/parsers/s01-parse/mailcow-mcp.yaml:/etc/crowdsec/parsers/s01-parse/mailcow-mcp.yaml:ro
+#   - ./crowdsec/parsers/s02-enrich/mailcow-mcp-ai-providers.yaml:/etc/crowdsec/parsers/s02-enrich/mailcow-mcp-ai-providers.yaml:ro
+#   - ./crowdsec/scenarios/mailcow-mcp-bf.yaml:/etc/crowdsec/scenarios/mailcow-mcp-bf.yaml:ro
+#
+# "mailcowdockerized" is the default project name. Check yours: docker ps | grep mailcow-mcp
+source: docker
+container_name:
+  - mailcowdockerized-mailcow-mcp-1
+labels:
+  type: mailcow-mcp

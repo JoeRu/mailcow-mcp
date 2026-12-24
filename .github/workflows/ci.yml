@@ -7,10 +7,13 @@ on:
 permissions:
   contents: read
 
+env:
+  IMAGE: ghcr.io/joeru/mailcow-mcp
+
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,3 +24,80 @@ jobs:
       - run: uv run ruff format --check
       - run: uv run mypy --strict src
       - run: uv run pytest
+
+  # Builds the image on both architectures and tests it: the image itself, merging the Compose
+  # file, nginx without the container, and the CrowdSec files.
+  #
+  # Not here: tests marked "mailcow" and "deploy". They need the test mailcow, which takes
+  # 10 containers and 40 GB of disk. Run them by hand before a release (tests/mailcow/README.md).
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: uv run pytest -m docker tests/integration/test_packaging.py
+      # The scanner gets a file, not Docker's socket. Fails if an update would fix a finding
+      # of high or critical severity.
+      - name: Scan the image for known vulnerabilities
+        run: |
+          mkdir scan
+          docker save mcptest/mailcow-mcp:test -o scan/image.tar
+          docker run --rm -v "$PWD/scan:/scan:ro" "$GRYPE" /scan/image.tar --only-fixed --fail-on high
+        env:
+          GRYPE: anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Choose the tags
+        id: tags
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          if [ "$version" != "$(uv version --short)" ]; then
+            echo "The tag $GITHUB_REF_NAME does not match the version in pyproject.toml" >&2
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "tags<<EOF"
+            echo "$IMAGE:$version"
+            # Not for previews like 1.0.0rc1
+            if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$IMAGE:latest"; fi
+            echo "EOF"
+          } >>"$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: VERSION=${{ steps.tags.outputs.version }}
+          provenance: mode=max
+          sbom: true

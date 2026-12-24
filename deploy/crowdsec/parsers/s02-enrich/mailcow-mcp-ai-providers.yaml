@@ -1,0 +1,17 @@
+# Reads nginx's log. AI providers connect for all of their users from a few addresses, and some
+# refusals are part of the normal course: a token expires, or a client looks for a document
+# that does not exist. CrowdSec's own scenarios would ban a provider for that, for example
+# http-generic-401-bf after six expired tokens, and lock out all of its users.
+#
+# Nothing is lost: tokens cannot be guessed. The sign-in pages are not listed here.
+name: local/mailcow-mcp-ai-providers
+description: "Do not count normal refusals of AI clients on the paths of mailcow-mcp"
+filter: "evt.Meta.log_type == 'http_access-log'"
+whitelist:
+  reason: "normal refusal of an AI client by mailcow-mcp"
+  expression:
+    - evt.Meta.http_path == '/mcp' && evt.Meta.http_status == '401'
+    - evt.Meta.http_path == '/mcp/token' && evt.Meta.http_status in ['400', '401']
+    - evt.Meta.http_path startsWith '/.well-known/oauth-' && evt.Meta.http_status == '404'
+    - evt.Meta.http_path startsWith '/.well-known/openid-configuration' && evt.Meta.http_status == '404'
+    - evt.Meta.http_path startsWith '/mcp/.well-known/' && evt.Meta.http_status == '404'

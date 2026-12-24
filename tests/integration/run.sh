@@ -9,7 +9,7 @@
 # (login_trusted_networks in extra.conf). Refuses to start if extra.conf exists.
 set -eu
 
-image=${MCPTEST_IMAGE:-python:3.13-alpine}
+image=${MCPTEST_IMAGE:-python:3.13-slim-trixie} # like the Dockerfile
 stack=${MCPTEST_DIR:-/var/tmp/mcptest}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 

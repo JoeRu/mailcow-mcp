@@ -1,0 +1,77 @@
+# mailcow-mcp: the routes of the add-on. mailcow includes this file in its HTTPS sites.
+# Needs mailcow-mcp.conf in the same directory. Test and activate:
+#   docker compose exec nginx-mailcow nginx -t
+#   docker compose exec nginx-mailcow nginx -s reload
+
+location ~ ^/(mcp(/(token|register|revoke))?|\.well-known/oauth-(protected-resource|authorization-server)/mcp)$ {
+    # Through a variable, nginx looks up the name for each request. With a fixed name, nginx
+    # would not start while the container is missing.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    resolver_timeout 5s;
+    set $mailcow_mcp http://mailcow-mcp:8080;
+    proxy_pass $mailcow_mcp;
+    proxy_http_version 1.1;
+    proxy_connect_timeout 10s;
+    # Sending a large message can take 5 minutes. All other paths answer within 2 minutes.
+    proxy_read_timeout 330s;
+    proxy_send_timeout 330s;
+
+    # Answers go out at once. Neither they nor requests are stored in files on the way.
+    proxy_buffering off;
+    gzip off;
+    client_max_body_size 1m;  # the add-on has the same limit
+    client_body_buffer_size 1m;
+
+    # The add-on believes only X-Real-IP. It needs no cookies here.
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For "";
+    proxy_set_header Forwarded "";
+    proxy_set_header Cookie "";
+
+    # These replace mailcow's headers, which would contradict those of the add-on.
+    proxy_hide_header X-Content-Type-Options;
+    add_header Strict-Transport-Security "max-age=31536000;" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+
+    error_page 502 504 =503 @mailcow_mcp_down;
+}
+
+# The addresses of these pages contain data of the sign-in, which must not get into the logs.
+# So they take a detour through the server in mailcow-mcp.conf, which logs them without it.
+location ~ ^/mcp/(authorize|signin)$ {
+    access_log off;
+    error_log /var/log/nginx/error.log crit;  # lower levels would log the whole address
+
+    proxy_pass http://127.0.0.1:65480;
+    proxy_http_version 1.1;
+    proxy_read_timeout 130s;
+    proxy_send_timeout 130s;
+    proxy_buffering off;
+    proxy_buffer_size 16k;  # the address to return to can be long
+    proxy_buffers 4 16k;
+    gzip off;
+    # The other server checks the size, so that refusals are logged, too.
+    client_max_body_size 0;
+    proxy_request_buffering off;
+
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For "";
+    proxy_set_header Forwarded "";
+
+    proxy_hide_header X-Content-Type-Options;
+    add_header Strict-Transport-Security "max-age=31536000;" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+
+    error_page 502 504 =503 @mailcow_mcp_down;
+}
+
+# The container is not running, or mailcow-mcp.conf is missing. The rest of mailcow goes on.
+location @mailcow_mcp_down {
+    add_header Retry-After 60 always;
+    add_header Cache-Control no-store always;
+    return 503;
+}
