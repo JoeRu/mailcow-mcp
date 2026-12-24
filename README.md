@@ -27,7 +27,7 @@ The container has no root rights, no access to Docker and no published port. It 
 
 ## Prerequisites
 
-- mailcow, installed and running, reachable by its host name. A bare IP address is not enough.
+- mailcow, installed and running, reachable by its host name. A bare IP address is not enough. **Tested with mailcow 2026-12a.** Other releases are not tested; [compare first](docs/pilot.md#11-look-at-the-version-of-mailcow)
 - a valid HTTPS certificate for that name
 - port 443 reachable from the internet, for AI clients that connect from their provider's servers, such as Claude and ChatGPT
 - Docker Compose v2 and root access
@@ -458,7 +458,7 @@ deploy/
 - [Reading the logs](docs/logs.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Security review](docs/security-review.md)
-- [Roadmap](docs/roadmap.md) and [changelog](CHANGELOG.md)
+- [Roadmap](docs/roadmap.md) and [changelog](CHANGELOG.md). For maintainers: [releasing](docs/releasing.md)
 - [mailcow's documentation](https://docs.mailcow.email/)
 
 ## Licence

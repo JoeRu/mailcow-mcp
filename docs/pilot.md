@@ -29,7 +29,24 @@ Start bash. Other shells, such as zsh, read some commands differently:
 bash
 ```
 
-### 1.1 Look for automatic updates and restarts
+### 1.1 Look at the version of mailcow
+
+The add-on was tested with mailcow 2026-12a only. In your mailcow directory (change the path if yours is different):
+
+```bash
+cd /opt/mailcow-dockerized
+```
+
+```bash
+grep MAILCOW_GIT_VERSION data/web/inc/app_info.inc.php
+echo "2ffad5bc51b7898e60c844759955cb0a4a99e3f93f7b91e9d72e830000dbde98  data/conf/dovecot/auth/passwd-verify.lua" | sha256sum -c
+```
+
+**Expected:** `2026-12a`, and `OK` for the file. It decides how mailcow checks app passwords, and the add-on relies on that.
+
+**If it says `FAILED`, stop: do not install the add-on.** Your mailcow checks passwords in another way than the tested one. [Open an issue](https://github.com/JoeRu/mailcow-mcp/issues) with your version, and wait for the answer. If only the version is different and the file is `OK`, sign-in should work, but the rest is untested. Be more careful.
+
+### 1.2 Look for automatic updates and restarts
 
 ```bash
 systemctl list-timers --all --no-pager
@@ -40,13 +57,13 @@ grep -rhs '^Unattended-Upgrade::Automatic-Reboot' /etc/apt/apt.conf.d
 
 **Expected:** you know when the next mailcow update and the next restart come.
 
-### 1.2 Get the files
+### 1.3 Get the files
 
 ```bash
 git clone --branch v0.1.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
-### 1.3 Write down the values
+### 1.4 Write down the values
 
 Go to your mailcow directory:
 
@@ -202,7 +219,7 @@ fi
 
 **If the directory is there already:** from an earlier pilot, rename it, for example with `mv /root/mailcow-mcp-pilot /root/mailcow-mcp-pilot-1`. Each pilot needs a new one. If you only broke off this step, delete it. Never do either between part 2 and part 5.
 
-### 1.4 Get the image and check the address
+### 1.5 Get the image and check the address
 
 ```bash
 docker pull "$IMAGE" && docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
@@ -214,7 +231,7 @@ docker pull "$IMAGE" && docker image inspect --format '{{index .RepoDigests 0}}'
 
 If the address is taken: change `ADDRESS` in `env.sh` to a free one in the same network, load the file, and repeat the last two commands. Then also add `MCP_IPV4_ADDRESS=<address>` to `mailcow.conf` in step 2.2.
 
-### 1.5 Does nginx see real addresses?
+### 1.6 Does nginx see real addresses?
 
 Open `https://<your mailcow>/` on a phone without Wi-Fi, then:
 
@@ -224,7 +241,7 @@ docker compose logs --no-log-prefix --since 2m nginx-mailcow | tail
 
 **Expected:** the phone's public address. If you see only one like `172.22.1.1`, the test of bans (3.5) is impossible and there is no protection against password guessing. Solve that first. If your server has IPv6, test both.
 
-### 1.6 Create the test mailbox
+### 1.7 Create the test mailbox
 
 In mailcow, create a mailbox such as `mcp-test@example.org`. Send it a few mails: one with a PDF, one with umlauts in the subject, a conversation of three mails, and one with the word `Blaubeere` in the subject. As this mailbox, create two app passwords: `mcp-read` with only IMAP, and `mcp-send` with IMAP and SMTP.
 
@@ -563,7 +580,7 @@ In a new shell, enter `bash`, then `. /root/mailcow-mcp-pilot/env.sh`. Without t
 | mailcow does not start, for example after a restart of the server | `docker compose rm -sf mailcow-mcp; restore docker-compose.override.yml; docker compose up -d` |
 | You are banned | From another address: remove the ban in mailcow, under **Fail2ban parameters**. Restarting netfilter does not help, it restores its bans |
 | Something in the logs suggests a break-in | Note the addresses as at the start of [logs.md](logs.md), then `docker compose stop mailcow-mcp`, `savelog`, do **not** delete container and volumes yet, change passwords |
-| It is 15:00 and something is still open | Part 4. Repeat the pilot on another day, with a new directory (1.3) |
+| It is 15:00 and something is still open | Part 4. Repeat the pilot on another day, with a new directory (1.4) |
 
 More in [troubleshooting.md](troubleshooting.md).
 
@@ -572,7 +589,7 @@ More in [troubleshooting.md](troubleshooting.md).
 | | |
 |---|---|
 | Date, mailcow version | |
-| Digest of the image (1.4) | |
+| Digest of the image (1.5) | |
 | AI client and plan | |
 | Tests that failed, with the time | |
 | Highest memory use, restarts ([logs.md](logs.md)) | |

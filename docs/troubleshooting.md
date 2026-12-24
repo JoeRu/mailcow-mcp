@@ -20,8 +20,30 @@ Look at the log first: `docker compose logs --no-log-prefix --since 10m mailcow-
 | `certificate` as reason or outcome | mailcow's certificate is not valid for `MAILCOW_HOSTNAME`. For a private CA, see below |
 | `request_rejected` with `host_refused` | The client used another name than `MAILCOW_HOSTNAME`, or HTTPS has another port. Use that name, or set `MCP_PUBLIC_URL` |
 | `internal_error` | A fault of the add-on, or it needed too long to stop (`shutdown_timeout`). Please open an issue with this line |
+| `purge_incomplete` with `failed`, and `oauth_rejected` with `storage_unavailable`, again and again | The add-on cannot use its database, see [below](#damaged-database) |
+| A mailbox at its limit cannot send for much longer than an hour, or all connections are gone after a restart | The server's clock was wrong, see [below](#wrong-time) |
 
 **Private CA:** put its certificate into `data/assets/ssl/mailcow-mcp-ca.pem`, run `chmod 644` on it, remove the `#` before the line with `/ca.pem` in the Compose file, add `MCP_TLS_CA_FILE=/ca.pem` to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. AI clients must trust the certificate, too. Those of large providers accept only public CAs.
+
+### Damaged database
+
+The add-on starts and is `healthy`, but nobody can sign in, and AI clients get "The server is not available at the moment." The log repeats `purge_incomplete` with `failed` every minute, and `oauth_rejected` with `storage_unavailable` at each request.
+
+First check that the disk is not full: `df -h`. If it is not, the database is probably damaged. Stop the add-on and delete **only the data volume**, not `mailcow-mcp-secret`. In the mailcow directory:
+
+```bash
+PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
+docker compose rm -sf mailcow-mcp && docker volume rm "${PROJECT}_mailcow-mcp-data" && docker compose up -d mailcow-mcp
+```
+
+All connections are gone, and everybody has to sign in again in their AI application. No mail is lost: it is not in this database.
+
+### Wrong time
+
+**Check the server's time first:** `timedatectl` must show the right time and `System clock synchronized: yes`.
+
+- If the clock was set back, a mailbox that has reached its send limit waits longer, by the same amount of time.
+- If the clock is far ahead when the add-on starts, it takes connections for expired and deletes them. Correcting the clock does not bring them back. The users have to sign in again.
 
 ## Sign-in
 
