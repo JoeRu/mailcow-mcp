@@ -1,6 +1,7 @@
 """Sending, over HTTP with the SDK's client."""
 
 import asyncio
+import re
 import threading
 import time
 from collections.abc import Iterator
@@ -27,7 +28,7 @@ from oauth_server import MAILBOX, PASSWORD, events
 from mailcow_mcp.mail import compose, errors, ids, large, smtp
 from mailcow_mcp.mail.imap import AttachmentInfo, Original
 from mailcow_mcp.mail.smtp import SendResult
-from mailcow_mcp.tools import access
+from mailcow_mcp.tools import access, send
 
 ID = ids.encode(MID)
 NEW = {"to": ["bob@x.example"], "subject": "Hi", "text": "Grüße"}
@@ -490,25 +491,106 @@ def test_time_runs_out_during_the_copy(
     assert last(capsys) == (1, "sent_copy_failed")
 
 
+def fill_the_queue(mcp: McpSite, token: str, answers: list[Any]) -> threading.Event:
+    """Send as many messages as may save their copies at once. The copies wait for the event."""
+    gate = threading.Event()
+
+    def append(session: Any, *_: Any) -> None:
+        while not gate.is_set():
+            if session.interrupted.wait(0.01):
+                raise errors.TemporaryFailure
+
+    mcp.mailbox.answers["append"] = append
+    for _ in range(access.COPIES_PER_CONNECTION):
+        threading.Thread(
+            target=lambda: answers.append(mcp.post_call(token, "send_message", NEW)), daemon=True
+        ).start()
+    wait_until(lambda: len(mcp.mailbox.called("append")) == access.COPIES_PER_CONNECTION)
+    return gate
+
+
 def test_time_runs_out_before_the_copy(
     tmp_path: Path, mailbox: Any, server: Smtp, capsys: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 0.3)
-    gate = threading.Event()
-    waiting = threading.Event()
-
-    async def queued(*_: Any) -> None:  # all places for copies are taken
-        waiting.set()
-        await asyncio.to_thread(gate.wait, 10)
-
     site = McpSite(make_settings(tmp_path), mailbox)
-    monkeypatch.setattr(site.services.mailboxes, "run_apart", queued)
-    with stopped_during_a_call(site, "send_message", NEW, waiting.is_set) as answers:
-        wait_until(lambda: answers)
+    first: list[Any] = []
+    with site.serve():
+        token = site.token()
+        gate = fill_the_queue(site, token, first)
+        last_one: list[Any] = []
+        thread = threading.Thread(
+            target=lambda: last_one.append(site.post_call(token, "send_message", NEW))
+        )
+        thread.start()
+        wait_until(
+            lambda: [queue.users for queue in site.services.mailboxes.copying.values()] == [3]
+        )
+        site.server.should_exit = True
+        thread.join(30)
         gate.set()
-    (note,) = structured(answers)["structuredContent"]["notes"]
+    (note,) = structured(last_one)["structuredContent"]["notes"]
     assert "no copy could be saved" in note
+    assert len(server.sent) == 3 and len(mailbox.called("append")) == 2
+    wait_until(lambda: len(first) == 2)
+    for answer in first:
+        (note,) = structured([answer])["structuredContent"]["notes"]
+        assert "not known whether a copy was saved" in note
+
+
+def test_waiting_for_the_copy_has_a_limit(
+    mcp: McpSite, server: Smtp, token: str, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(send, "COPY_SECONDS", 1.5)
+    first: list[Any] = []
+    gate = fill_the_queue(mcp, token, first)
+    monkeypatch.setattr(send, "COPY_SECONDS", 0.3)
+    started = time.monotonic()
+    result = data(mcp.call(token, "send_message", NEW))  # never leaves the queue
+    assert time.monotonic() - started < 1.2
+    assert result["status"] == "sent" and result["copy_saved"] is False
+    (note,) = result["notes"]
+    assert "no copy could be saved" in note and "Do not resend" in note
     assert last(capsys) == (1, "sent_copy_failed")
+    wait_until(lambda: len(first) == 2)
+    for answer in first:  # these had begun
+        result = structured([answer])["structuredContent"]
+        (note,) = result["notes"]
+        assert result["status"] == "sent" and "not known whether a copy was saved" in note
+        assert "restarted" not in note
+    # The one that was given up does not save its copy later.
+    wait_until(lambda: mcp.services.mailboxes.copying == {})
+    gate.set()
+    assert len(mcp.mailbox.called("append")) == 2 and mcp.alive(token)
+
+
+def test_sending_has_a_limit(
+    mcp: McpSite, server: Smtp, token: str, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(send, "SEND_SECONDS", 0.5)
+    server.gate = threading.Event()
+    started = time.monotonic()
+    result = data(mcp.call(token, "send_message", NEW))
+    assert time.monotonic() - started < 5
+    server.gate.set()
+    assert result["status"] == "uncertain" and last(capsys) == (1, "uncertain")
+
+
+def test_preparing_has_a_limit(
+    mcp: McpSite, server: Smtp, token: str, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(send, "SEND_SECONDS", 0.5)
+    mcp.mailbox.answers["original"] = lambda session, *_, **__: session.interrupted.wait(10)
+    arguments = {"to": ["bob@x.example"], "text": "x", "reply_to_id": ID}
+    text = error(mcp.call(token, "send_message", arguments))
+    assert "too long" in text and text.count("not sent") == 1
+    assert server.sent == [] and last(capsys) == (0, "temporary") and mcp.alive(token)
+
+
+def test_limits_fit_into_the_one_of_nginx() -> None:
+    conf = Path(__file__).parents[2] / "deploy/data/conf/nginx/site.mailcow-mcp.custom"
+    (limit,) = re.findall(r"proxy_read_timeout (3\d\d)s;", conf.read_text())
+    assert send.COPY_SECONDS <= 60 and int(limit) > send.SEND_SECONDS + smtp.QUIT_TIMEOUT + 20
 
 
 def test_time_runs_out_before_smtp(

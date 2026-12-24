@@ -1,5 +1,6 @@
 """The tool that sends mail."""
 
+import asyncio
 import math
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -15,7 +16,12 @@ from mailcow_mcp.limits import Limited
 from mailcow_mcp.logging import Outcome, log_internal_error
 from mailcow_mcp.mail import compose, ids, large, smtp
 from mailcow_mcp.mail.compose import Outgoing
-from mailcow_mcp.mail.errors import CredentialsRejected, InvalidInput, MailError
+from mailcow_mcp.mail.errors import (
+    CredentialsRejected,
+    InvalidInput,
+    MailError,
+    TemporaryFailure,
+)
 from mailcow_mcp.mail.imap import Original
 from mailcow_mcp.mail.smtp import SendResult
 from mailcow_mcp.tools import results
@@ -29,9 +35,10 @@ _REJECTED = (
 )
 _NO_COPY = "The message was sent, but no copy could be saved in the Sent folder. Do not resend it."
 _COPY_UNKNOWN = (
-    "The message was sent. The server is being restarted, and it is not known whether a copy "
-    "was saved in the Sent folder. Do not resend it."
+    "The message was sent, but it is not known whether a copy was saved in the Sent folder. "
+    "Do not resend it."
 )
+_TOO_SLOW = "Preparing the message took too long. The message was not sent. Try again later."
 _UNCERTAIN = (
     "The connection ended at the last moment, so the message may have been sent. Do not send it "
     "again on your own. Tell the user, who can ask a recipient. No copy was saved in the Sent "
@@ -39,6 +46,11 @@ _UNCERTAIN = (
 )
 _TEXT_ROOM = 3 * 1024 * 1024
 """Bytes that the text and the quoted original can add to a message."""
+SEND_SECONDS = 300.0
+"""For the whole call. nginx ends it after 330 seconds without an answer, and then the client
+does not learn whether the message was sent."""
+COPY_SECONDS = 60.0
+"""For the copy in the Sent folder, including the wait for other copies."""
 
 
 class SendMessage(Arguments):
@@ -126,6 +138,18 @@ async def _save_copy(call: Call, message: bytes, on_login: Callable[[], None]) -
 
 
 async def send_message(call: Call, arguments: SendMessage) -> Answer:
+    try:
+        async with asyncio.timeout(SEND_SECONDS) as limit:
+            return await _send(call, arguments)
+    except TimeoutError:
+        if not limit.expired():
+            raise
+    if call.known.answer is None:
+        raise TemporaryFailure(_TOO_SLOW)
+    return call.known.answer
+
+
+async def _send(call: Call, arguments: SendMessage) -> Answer:
     out = _outgoing(call, arguments)
     recipients = compose.envelope_recipients(out, call.settings)
     now = datetime.now(UTC)
@@ -173,14 +197,17 @@ async def send_message(call: Call, arguments: SendMessage) -> Answer:
         )
         if sent is SendResult.UNCERTAIN:
             return uncertain
-        call.known.answer = answer("sent", "sent_copy_failed", _NO_COPY)
+        without_copy = call.known.answer = answer("sent", "sent_copy_failed", _NO_COPY)
 
         def copy_begins() -> None:
             call.known.answer = answer("sent", "sent_copy_failed", _COPY_UNKNOWN)
 
-        if problem := await _save_copy(call, message, copy_begins):
-            return answer("sent", "sent_copy_failed", problem)
-        return answer("sent", "ok")
+        try:
+            async with asyncio.timeout(COPY_SECONDS):
+                problem = await _save_copy(call, message, copy_begins)
+        except TimeoutError:
+            return call.known.answer or without_copy
+        return answer("sent", "sent_copy_failed", problem) if problem else answer("sent", "ok")
 
 
 TOOLS: list[Tool[Any]] = [
