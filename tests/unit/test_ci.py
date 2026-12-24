@@ -85,6 +85,38 @@ def test_kinds_of_release(tmp_path: Path) -> None:
     assert lines("0.1.0") == []  # no section: no release
 
 
+@pytest.mark.parametrize(
+    ("release", "image", "allowed"),
+    [
+        ("release not found", "ghcr.io/x/y:0.1.0: not found", True),
+        ("release not found", "denied: requested access to the resource is denied", True),
+        ("", "ghcr.io/x/y:0.1.0: not found", False),  # "Re-run all jobs" after a release
+        ("release not found", "", False),  # published, but the page is missing
+        ("HTTP 502", "ghcr.io/x/y:0.1.0: not found", False),
+        ("release not found", "dial tcp: i/o timeout", False),
+    ],
+)
+def test_nothing_is_published_twice(
+    tmp_path: Path, release: str, image: str, allowed: bool
+) -> None:
+    """An empty message: the command succeeds, so there is one."""
+    for name, message in (("gh", release), ("docker", image)):
+        script = tmp_path / name
+        script.write_text(f"#!/bin/sh\necho '{message}' >&2\nexit {1 if message else 0}\n")
+        script.chmod(0o755)
+    done = subprocess.run(
+        ["sh", str(REPO / ".github/check-unpublished.sh"), "0.1.0", "ghcr.io/x/y"],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+    )
+    assert (done.returncode == 0) is allowed
+
+
+def test_the_check_runs_before_anything_is_published() -> None:
+    workflow = (REPO / ".github/workflows/ci.yml").read_text()
+    assert "needs: [check, image, unpublished]" in workflow
+    assert workflow.index("check-unpublished.sh") < workflow.index("docker/build-push-action")
+
+
 def test_version_is_the_same_everywhere() -> None:
     version = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
     assert f"\n## {version} - " in (REPO / "CHANGELOG.md").read_text()
