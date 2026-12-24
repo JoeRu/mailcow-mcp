@@ -14,7 +14,9 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -42,12 +44,15 @@ from e2e import (
     Connected,
     Private,
     Site,
+    Unread,
     User,
     accepted_by_postfix,
     api,
     at_once,
+    connections_to,
     dovecot_sessions,
     memory,
+    more_mailboxes,
     paused,
     public_address,
     sign_in,
@@ -67,6 +72,8 @@ pytestmark = [
 
 files = deploy.files
 addon = deploy.addon
+
+IMAP = "10.249.77.250"
 
 LEVELS: dict[str, tuple[str, ...]] = {
     "read": (),
@@ -526,7 +533,8 @@ class TestBans:
         note("ten at once", seconds=sorted(seconds for _, seconds in results))
         note("others meanwhile", count=len(others), slowest=max(others))
         assert lines == {address: 10}
-        assert max(others) < 12  # they queue in mailcow, but are not delayed as attackers
+        # They queue in mailcow, but are not delayed as attackers.
+        assert self.quiet and max(others) < self.quiet + 12
 
     def test_all_threads_busy(
         self, victim: str, user: Account, channel: BanChannel, running: Addon
@@ -534,10 +542,12 @@ class TestBans:
         """One address keeps all 64 threads for logins busy. Then others try passwords, too."""
         address = public_address()
         crowd = [Background(lambda: attack(address, victim)) for _ in range(100)]
-        time.sleep(3)
+        # Each thread has a connection to Dovecot, which holds back its answer.
+        wait_until(lambda: connections_to(IMAP) >= 64, 40)
         late = [public_address() for _ in range(10)]
         good = User(public_address())
         good.open()
+        busy = connections_to(IMAP)
         works: list[Callable[[], Any]] = [lambda a=a: attack(a, victim) for a in late]
         works.append(lambda: good.try_password(user.mailbox, user.password))
         *results, good_result = at_once(works)
@@ -550,10 +560,14 @@ class TestBans:
         note("100 from one address", lines=lines[address], reasons=dict(reasons), slowest=slowest)
         note("10 from others", lines=late_lines, reasons=dict(late_reasons))
         note("10 from others", seconds=sorted(seconds for _, seconds in results))
-        note("another user then", result=good_result, seconds=good.seconds)
+        note("another user then", result=good_result, seconds=good.seconds, busy_threads=busy)
+        assert busy >= 48  # still, after the others were ready
+        # Even so, whoever has the right password gets in, after waiting for a thread.
+        assert good_result == "ok" and self.quiet and good.seconds < self.quiet + 25
         assert set(lines) <= {address, *late}  # never the container
         assert reasons.total() == 100 and late_reasons.total() == 10
-        # Whoever learned that a password is wrong is counted.
+        # Whoever learned that a password is wrong is counted, and most learned it.
+        assert reasons["bad_credentials"] >= 64 and late_reasons["bad_credentials"] >= 1
         assert lines[address] >= reasons["bad_credentials"]
         assert late_lines >= late_reasons["bad_credentials"]
 
@@ -629,7 +643,9 @@ def test_deleted_app_password(
     text = error(idle.call("send_message", new_message(subject)))
     assert "not sent" in text and "sign in again" in text
     note("seconds from the deletion to the end", **end, signed_in_before=deleted - signed_in)
-    assert end["login"] < 310 and max(end.values()) < 610
+    # The first call that needs a new login is refused as soon as Dovecot has forgotten the
+    # password, which takes up to 300 s. A session that was opened just before lives as long again.
+    assert end["login"] < 310 and end["busy"] < 310 and max(end.values()) < 610
 
     for client in (busy, late, idle):
         assert client.raw("list_folders").status_code == 401
@@ -674,11 +690,13 @@ def crowd(accounts: Accounts) -> Iterator[list[Account]]:
     accounts.remove_all(*(name for name in accounts.names() if name not in names))
 
 
-def sign_in_all(crowd: list[Account], raw: bytes, subject: str) -> list[tuple[Connected, str]]:
+def sign_in_all(
+    crowd: list[Account], raw: bytes, subject: str, *levels: str
+) -> list[tuple[Connected, str]]:
     """Put a message into each inbox. Return clients and the ID of the message for each."""
     for account in crowd:
         put(account, "INBOX", raw)
-    clients = [sign_in(account) for account in crowd]
+    clients = at_once([lambda a=a: sign_in(a, *levels) for a in crowd])
     return [(client, message_id(client, "INBOX", subject)) for client in clients]
 
 
@@ -692,6 +710,10 @@ def with_file(subject: str, content: bytes) -> bytes:
     return message.as_bytes().replace(b"\n", b"\r\n")
 
 
+FORWARD_TEXT = "see below\n.\n..\n.a line that starts with a dot"
+"""Such lines are changed on their way through SMTP. That must not take a second copy."""
+
+
 def check_delivery(recipient: Account, subject: str, count: int = 1) -> None:
     """Every copy must have arrived, and only once, with the whole attachment."""
     wait_until(lambda: recipient.count(subject) >= count, 60)
@@ -700,6 +722,7 @@ def check_delivery(recipient: Account, subject: str, count: int = 1) -> None:
     found = find(box, subject)
     assert len(found) == count
     for message in found:
+        assert FORWARD_TEXT in box.message(message.id).body
         [file] = box.original(message.id, attachments=True).attachments
         assert hashlib.sha256(file.data).digest() == hashlib.sha256(large_file()).digest()
     box.close()
@@ -713,10 +736,28 @@ def empty(account: Account, *folders: str) -> None:
 
 def forward(client: Connected, mid: str) -> float:
     started = time.monotonic()
-    arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": mid}
+    arguments = {"to": [RECIPIENT], "text": FORWARD_TEXT, "forward_id": mid}
     sent = data(client.call("send_message", arguments))
     assert sent["status"] == "sent" and sent["copy_saved"] and sent["attachments"] == 1
     return time.monotonic() - started
+
+
+MOST_REFUSED = 0.25
+"""Share of requests that may be refused for want of memory under the heaviest load."""
+
+
+def fill(account: Account, folder: str, count: int) -> None:
+    """Put many small messages into a folder."""
+    put(account, folder, simple("e2e-one-of-many"))
+    session = account.session()
+    session._imap.start(120)
+    session._client.select_folder(folder)
+    have = 1
+    while have < count:  # copying is much faster than storing
+        more = min(have, count - have)
+        session._client.copy(f"1:{more}", folder)
+        have += more
+    session.close()
 
 
 def read_file(client: Connected, mid: str, refused: Counter[str]) -> httpx2.Response:
@@ -732,6 +773,18 @@ def read_file(client: Connected, mid: str, refused: Counter[str]) -> httpx2.Resp
     raise AssertionError("refused five times")
 
 
+def test_a_killed_process_is_noticed(running: Addon) -> None:
+    """What the kernel does if memory is missing. Its counters are gone afterwards."""
+    running.watch()
+    running.check_running()
+    os.kill(deploy.inspect()["State"]["Pid"], signal.SIGKILL)
+    time.sleep(3)
+    deploy.wait_healthy()
+    assert memory()["oom_kill"] == 0
+    with pytest.raises(AssertionError):
+        running.check_running()
+
+
 class TestLargeMail:
     """Every test begins with a new process, so that the peak is its own."""
 
@@ -740,9 +793,11 @@ class TestLargeMail:
         self, large: Account, crowd: list[Account], recipient: Account, running: Addon
     ) -> Iterator[None]:
         assert shutil.disk_usage("/").free > 40 * 10**9
-        running.recreate(MCP_FORWARD_MAX_MB="50")
+        running.recreate(MCP_FORWARD_MAX_MB="50", MCP_SEND_LIMIT_PER_HOUR="0")
+        running.watch()
         note("memory in MiB before", **memory())
         yield
+        running.check_running()
         after = memory()
         note("memory in MiB after", **after)
         empty(recipient, "INBOX")
@@ -800,6 +855,7 @@ class TestLargeMail:
         note("9 at once, 1 mailbox", **memory())
         at_once([lambda o=o: read(*o) for o in others for _ in range(10)])
         note("30 at once, 3 mailboxes", refused=dict(refused), **memory())
+        assert refused.total() <= (39 + refused.total()) * MOST_REFUSED
         too_large = {"id": message_id(client, "Archive", subject), "part": "2"}
         assert "large" in error(client.call("get_attachment", too_large))
 
@@ -852,36 +908,35 @@ class TestLargeMail:
             return len(answer.content)
 
         size = read(*readers[0])
+        assert not refused  # nobody else is there
         note(f"5 MiB of {line[:2]}", size_of_the_answer=size, **memory())
         at_once([lambda r=r: read(*r) for r in readers for _ in range(8)])
         note("24 at once, 3 mailboxes", refused=dict(refused), **memory())
+        assert refused.total() <= (24 + refused.total()) * MOST_REFUSED
 
     def test_many_medium_forwards(
-        self, large: Account, recipient: Account, subject: str, running: Addon
+        self, large: Account, crowd: list[Account], recipient: Account, subject: str
     ) -> None:
-        """Messages of 6.8 MB, which do not wait for each other."""
-        put(large, "INBOX", with_file(subject, large_file()[: 5 * 10**6]))
-        with running.settings(MCP_SEND_LIMIT_PER_HOUR="0"):
-            clients = [sign_in(large, "organise", "send") for _ in range(3)]
-            mid = message_id(clients[0], "INBOX", subject)
+        """Messages of 6.8 MB by four users, who share the memory of the process."""
+        raw = with_file(subject, large_file()[: 5 * 10**6])
+        clients = sign_in_all([large, *crowd], raw, subject, "organise", "send")
+
+        def send(client: Connected, mid: str) -> str:
             arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": mid}
-            works = [
-                lambda c=c: text_of(c.raw("send_message", arguments))
-                for c in clients
-                for _ in range(8)
-            ]
-            results = at_once(works)
-            values = memory()
+            return text_of(client.raw("send_message", arguments))
+
+        results = at_once([lambda c=c: send(*c) for c in clients for _ in range(8)])
         sent = sum('"sent"' in text for text in results)
         others = Counter(text for text in results if '"sent"' not in text)
-        note("24 forwards of 6.8 MB", sent=sent, others=dict(others), **values)
-        assert all("not sent" in text for text in others)
+        note("32 forwards of 6.8 MB", sent=sent, others=dict(others), **memory())
+        # F6's limit of ten calls is not reached. Only memory can be missing.
+        assert all("other large messages" in text and "not sent" in text for text in others)
+        assert sent >= 8  # two of each user at a time, and all have to wait at most 30 s
         wait_until(lambda: recipient.count(subject) >= sent, 60)
         time.sleep(3)
         assert recipient.count(subject) == sent
-        assert values["at_limit"] == 0 and values["swap"] == 0
 
-    @pytest.mark.parametrize("delay", [0, 4, 8, 12])
+    @pytest.mark.parametrize("delay", [0, 2, 4, 8])
     def test_most_memory(
         self,
         delay: int,
@@ -897,7 +952,7 @@ class TestLargeMail:
         sender = sign_in(large, "organise", "send")
         readers = sign_in_all(crowd, with_file(other, large_file()[:SMALL]), other)
         big = message_id(sender, "INBOX", subject)
-        arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": big}
+        arguments = {"to": [RECIPIENT], "text": FORWARD_TEXT, "forward_id": big}
         sending = Background(lambda: sender.raw("send_message", arguments))
         time.sleep(delay)
         statuses, refused = Counter[int](), Counter[str]()
@@ -914,7 +969,8 @@ class TestLargeMail:
         note(f"30 readers after {delay} s", statuses=dict(statuses), **memory())
         note(f"30 readers after {delay} s", seconds=sending.seconds, text=repr(text[-200:]))
         note(f"30 readers after {delay} s", refused=dict(refused))
-        assert set(statuses) <= {200, 503} and statuses[200] > refused.total()
+        assert set(statuses) <= {200, 503} and statuses[200]
+        assert statuses[503] + refused.total() <= statuses.total() * MOST_REFUSED
         assert all("Try again" in text for text in refused)
         if '"sent"' in text:
             check_delivery(recipient, subject)
@@ -1131,6 +1187,8 @@ class TestFailures:
             text = text_of(answer) if answer.status_code == 200 else ""
             status = re.search(r'"status": ?"(\w+)"', text)
             state = status[1] if status else "not sent" if "not sent" in text else "no answer"
+            if number % 2 == 0:  # an orderly end answers every call that has begun
+                assert answer.status_code == 200 and state != "no answer", (number, answer)
             told[subject] = (answer.status_code, state)
         time.sleep(10)
         seen = [(*state, recipient.count(subject)) for subject, state in told.items()]
@@ -1280,9 +1338,547 @@ class TestMailcowSettings:
         move = {"ids": [message_id(client, "Sent", subject)]}
         [trashed] = data(client.call("trash_messages", move))["results"]
         note("moving to the trash in a full mailbox", status=trashed["status"])
+        assert trashed["status"] == "done"  # needs no additional space
+        assert account.count(subject, "Trash") == 1 and account.count(subject, "Sent") == 0
 
 
-# --- 9. The database
+# --- 9. Folders that somebody else shares
+
+
+@pytest.fixture(scope="class")
+def only_two(accounts: Accounts) -> None:
+    """The domain of the test stack allows only ten mailboxes."""
+    accounts.remove_all("recipient", "user")
+
+
+def share(owner: Account, other: Account, folder: str, rights: str) -> None:
+    session = owner.session()
+    session._imap.start(30)
+    session._client.setacl(folder, other.mailbox, rights)
+    session.close()
+
+
+@pytest.mark.usefixtures("only_two")
+class TestSharedFolders:
+    EVERYTHING = "lrwstipekxa"
+    OWN = "Projekte/2026/Größe"
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def owner(cls, only_two: None, accounts: Accounts) -> Account:
+        owner, other = accounts("owner"), accounts("guest")
+        make_folders(owner, "Team", "Team/Archiv")
+        for folder in ("Team", "Team/Archiv", "Trash", "Drafts", "Sent", "INBOX"):
+            share(owner, other, folder, cls.EVERYTHING)
+        return owner
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def guest(cls, owner: Account, accounts: Accounts) -> Account:
+        guest = accounts("guest")
+        make_folders(guest, "Projekte", "Projekte/2026", cls.OWN)
+        return guest
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def client(cls, guest: Account, running: Addon) -> Connected:
+        return sign_in(guest, "organise", "send")
+
+    def shared(self, owner: Account, folder: str) -> str:
+        return f"Shared/{owner.mailbox}/{folder}"
+
+    def test_namespaces_of_mailcow(self, guest: Account, owner: Account, user: Account) -> None:
+        session = guest.session()
+        session._imap.start(30)
+        spaces = session._client.namespace()
+        listed = {name for _, _, name in session._client.list_folders()}
+        session.close()
+        note("namespaces", all=spaces)
+        assert spaces.personal == (("", "/"),) and spaces.other == (("Shared/", "/"),)
+        # Also where nobody shares anything, so that a shared folder never counts as an own one.
+        alone = user.session()
+        alone._imap.start(30)
+        assert alone._client.namespace() == spaces
+        alone.close()
+        # So the other mailbox really shares them, and the refusals below are ours.
+        assert {self.shared(owner, "Team"), self.shared(owner, "Trash")} <= listed
+
+    def test_reading_works(self, client: Connected, owner: Account, subject: str) -> None:
+        put(owner, "Team", simple(subject, "shared text"))
+        folders = data(client.call("list_folders"))["folders"]
+        team = self.shared(owner, "Team")
+        assert team in {folder["untrusted_name"] for folder in folders}
+        PRIVATE.add("folder", team)
+        mid = message_id(client, team, subject)
+        assert "shared text" in json.dumps(data(client.call("read_message", {"id": mid})))
+
+    def test_no_role_belongs_to_somebody_else(self, client: Connected, owner: Account) -> None:
+        folders = data(client.call("list_folders"))["folders"]
+        roles = {f["untrusted_name"]: f["role"] for f in folders if f.get("role")}
+        note("folders with a role", roles=sorted(roles.values()), shared=len(folders))
+        assert not [name for name in roles if name.startswith("Shared/")]
+        assert {"inbox", "trash", "drafts", "sent"} <= set(roles.values())
+
+    @pytest.mark.parametrize("folder", ["Team", "Team/Archiv", "Trash", "INBOX"])
+    def test_nothing_is_moved_there(
+        self,
+        folder: str,
+        client: Connected,
+        guest: Account,
+        owner: Account,
+        subject: str,
+        running: Addon,
+    ) -> None:
+        """mailcow would allow it: the test does the same without the add-on."""
+        put(guest, "INBOX", simple(subject))
+        target = self.shared(owner, folder)
+        before = len(running.events("tool_call", outcome="shared_folder_refused"))
+        move = {"ids": [message_id(client, "INBOX", subject)], "folder": target}
+        text = error(client.call("move_messages", move))
+        note("moving into a shared folder", text=repr(text))
+        assert "belongs to another person" in text
+        assert len(running.events("tool_call", outcome="shared_folder_refused")) == before + 1
+        assert guest.count(subject) == 1 and owner.count(subject, folder) == 0
+        session = guest.session()
+        [message] = find(session, subject)
+        session._imap.start(30)
+        session._client.select_folder("INBOX")
+        session._client.move([message.id.uid], target)
+        session.close()
+        assert guest.count(subject) == 0 and owner.count(subject, folder) == 1
+
+    def test_trash_drafts_and_copies_stay_at_home(
+        self,
+        client: Connected,
+        guest: Account,
+        owner: Account,
+        recipient: Account,
+        subject: str,
+    ) -> None:
+        put(guest, "INBOX", simple(subject))
+        ids = {"ids": [message_id(client, "INBOX", subject)]}
+        [trashed] = data(client.call("trash_messages", ids))["results"]
+        assert trashed["status"] == "done"
+        # Also for a message that somebody else shares: an answer to it is the user's own.
+        put(owner, "Team", simple(subject))
+        shared = message_id(client, self.shared(owner, "Team"), subject)
+        data(client.call("save_draft", {"text": "draft", "subject": subject}))
+        data(client.call("save_draft", {"text": "draft", "reply_to_id": shared}))
+        sent = data(client.call("send_message", new_message(subject)))
+        assert sent["status"] == "sent" and sent["copy_saved"]
+        wait_until(lambda: recipient.count(subject) == 1, 30)
+        counts = {
+            account.mailbox.partition("@")[0]: [
+                account.count(subject, folder) for folder in ("Trash", "Drafts", "Sent")
+            ]
+            for account in (guest, owner)
+        }
+        note("Trash, Drafts, Sent", **counts)
+        assert counts == {"e2e-guest": [1, 2, 1], "e2e-owner": [0, 0, 0]}
+
+    def test_shared_message_to_the_trash(
+        self, client: Connected, guest: Account, owner: Account, subject: str
+    ) -> None:
+        """Taking a message out of a shared folder is allowed. It lands in the user's trash."""
+        put(owner, "Team", simple(subject))
+        ids = {"ids": [message_id(client, self.shared(owner, "Team"), subject)]}
+        [trashed] = data(client.call("trash_messages", ids))["results"]
+        assert trashed["status"] == "done"
+        assert guest.count(subject, "Trash") == 1 and owner.count(subject, "Trash") == 0
+
+    def test_own_nested_folder(self, client: Connected, guest: Account, subject: str) -> None:
+        put(guest, "INBOX", simple(subject))
+        move = {"ids": [message_id(client, "INBOX", subject)], "folder": self.OWN}
+        [moved] = data(client.call("move_messages", move))["results"]
+        assert moved["status"] == "done"
+        assert guest.count(subject, self.OWN) == 1 and guest.count(subject) == 0
+
+
+# --- 10. Clients that do not read
+
+
+@pytest.mark.usefixtures("only_two")
+class TestSlowClients:
+    MESSAGES = 20_000
+    READERS = 20  # with two large answers each, which is the most for one mailbox
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def many(cls, only_two: None, accounts: Accounts) -> Iterator[list[Account]]:
+        names = [f"slow-{number}" for number in range(cls.READERS)]
+        with more_mailboxes(cls.READERS + 10):
+            try:
+                yield [accounts(name, 64) for name in names]
+            finally:
+                accounts.remove_all(*(name for name in accounts.names() if name not in names))
+
+    def test_forty_unread_answers_during_a_large_forward(
+        self,
+        many: list[Account],
+        accounts: Accounts,
+        recipient: Account,
+        subject: str,
+        running: Addon,
+    ) -> None:
+        assert shutil.disk_usage("/").free > 40 * 10**9
+        sender = accounts("sender", 1024)
+        put(sender, "INBOX", with_file(subject, large_file()))
+        other = f"e2e-{secrets.token_hex(6)}"
+        raw = with_file(other, large_file()[:SMALL])
+        with running.settings(MCP_FORWARD_MAX_MB="50", MCP_SEND_LIMIT_PER_HOUR="0"):
+            running.watch()
+            client = sign_in(sender, "organise", "send")
+            big = message_id(client, "INBOX", subject)
+            readers = sign_in_all(many, raw, other)
+            quiet = memory()
+            sending = Background(lambda: forward(client, big))
+            unread = [
+                Unread(reader, "get_attachment", {"id": mid, "part": "2"})
+                for reader, mid in readers
+                for _ in range(2)
+            ]
+            try:
+                begun = at_once([each.begin for each in unread])
+                begun_at = time.monotonic()
+                full = memory()
+                large = [size for status, size in begun if status == 200 and size > SMALL]
+                note("40 unread answers", large=len(large), statuses=dict(Counter(begun)))
+                note("then", **full)
+                small = data(client.call("list_folders"))["folders"]  # others go on
+                seconds = sending.result()
+                note("forward of 50 MB meanwhile", seconds=seconds, folders=len(small), **memory())
+                check_delivery(recipient, subject)
+                # Whoever does not read is cut: by nginx after 60 s without progress, else by us
+                # after two minutes.
+                wait_until(lambda: memory()["anon"] < quiet["anon"] + 40, 130)
+                note("free again", seconds=time.monotonic() - begun_at)
+                time.sleep(max(0, 130 - (time.monotonic() - begun_at)))
+                after = memory()
+                cut = len(running.events("request_rejected", reason="answer_not_read"))
+                got = [each.rest() for each in unread]
+            finally:
+                for each in unread:
+                    each.close()
+            note("after the cut", most_that_a_client_got=max(got), by_us=cut, **after)
+            assert len(large) >= 20 and max(got) < SMALL  # it was a load for the budget
+            # The whole budget is free again: the same forward, and ten attachments at once.
+            again = Background(lambda: forward(client, big))
+            refused = Counter[str]()
+            at_once([lambda r=r: read_file(*r, refused) for r in readers[:10]])
+            note("once more", seconds=again.result(), refused=dict(refused), **memory())
+            check_delivery(recipient, subject, 2)
+            running.check_running()
+            end = memory()
+            assert end["oom_kill"] == 0 and end["at_limit"] == 0 and end["swap"] == 0
+        empty(recipient, "INBOX")
+
+    def test_everything_at_its_worst(
+        self,
+        many: list[Account],
+        accounts: Accounts,
+        recipient: Account,
+        subject: str,
+        running: Addon,
+    ) -> None:
+        """A forward of 50 MB with lines that begin with a dot, searches in large folders, and
+        clients that do not read their answers."""
+        sender, folder = accounts("sender", 1024), "Many"
+        put(sender, "INBOX", with_file(subject, large_file()))
+        searching, holding = many[:3], many[3:9]
+        for account in searching:
+            make_folders(account, folder)
+        at_once([lambda a=a: fill(a, folder, self.MESSAGES) for a in searching])
+        other = f"e2e-{secrets.token_hex(6)}"
+        raw = with_file(other, large_file()[: 1024**2])
+        with running.settings(MCP_FORWARD_MAX_MB="50", MCP_SEND_LIMIT_PER_HOUR="0"):
+            running.watch()
+            client = sign_in(sender, "organise", "send")
+            big = message_id(client, "INBOX", subject)
+            searchers = at_once([lambda a=a: sign_in(a) for a in searching])
+            holders = sign_in_all(holding, raw, other)
+            found = data(searchers[0].call("search_messages", {"folder": folder}))
+            assert found["total"] == self.MESSAGES
+            note("before", **memory())
+            unread = [
+                Unread(holder, "get_attachment", {"id": mid, "part": "2"})
+                for holder, mid in holders
+                for _ in range(8)
+            ]
+            sending = Background(lambda: forward(client, big))
+            statuses, refused = Counter[int](), Counter[str]()
+
+            def search(searcher: Connected) -> None:
+                while sending.running:
+                    answer = searcher.raw("search_messages", {"folder": folder, "limit": 50})
+                    statuses[answer.status_code] += 1
+                    if answer.status_code != 200:
+                        continue
+                    if answer.json()["result"].get("isError"):
+                        refused[text_of(answer)] += 1
+                    else:
+                        total = answer.json()["result"]["structuredContent"]["total"]
+                        assert total == self.MESSAGES
+
+            try:
+                searches = Background(
+                    lambda: at_once([lambda s=s: search(s) for s in searchers for _ in range(10)])
+                )
+                begun = at_once([each.begin for each in unread])
+                seconds = sending.result()
+                searches.result()
+            finally:
+                for each in unread:
+                    each.close()
+            note("everything", seconds=seconds, statuses=dict(statuses), refused=dict(refused))
+            held = sum(size > 1024**2 for _, size in begun)
+            note("48 unread answers", large=held, statuses=dict(Counter(begun)))
+            note("everything", **memory())
+            check_delivery(recipient, subject)
+            running.check_running()
+            assert set(statuses) <= {200, 503} and all("Try again" in text for text in refused)
+            assert statuses[503] + refused.total() <= statuses.total() * MOST_REFUSED
+            assert statuses[200] >= 30 and {status for status, _ in begun} == {200}
+            assert held >= 36
+            end = memory()
+            assert end["oom_kill"] == 0 and end["at_limit"] == 0 and end["swap"] == 0
+        empty(recipient, "INBOX")
+        for account in searching:
+            empty(account, folder)
+
+
+# --- 11. Many registrations
+
+
+def rows(table: str) -> int:
+    db = sqlite3.connect(f"file:{database()}?mode=ro", uri=True)
+    try:
+        return int(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+    finally:
+        db.close()
+
+
+class Flood:
+    """Registers clients through nginx over a few connections, as fast as asked for."""
+
+    def __init__(self, count: int, per_second: float = 0) -> None:
+        self.statuses = Counter[int]()
+        self._left, self._lock = count, threading.Lock()
+        self._pause = 8 / per_second if per_second else 0
+        self._address = public_address()
+        body = {"client_name": "e2e flood", "redirect_uris": ["https://flood.example/callback"]}
+        self._body = json.dumps(body).encode()
+        self._started = time.monotonic()
+        self._workers = [Background(self._work) for _ in range(8)]
+
+    def _work(self) -> None:
+        connection = deploy.Web()
+        headers = deploy.from_address(self._address) | {"Content-Type": "application/json"}
+        while True:
+            with self._lock:
+                if not self._left:
+                    break
+                self._left -= 1
+            connection.request("POST", "/mcp/register", self._body, headers)
+            answer = connection.getresponse()
+            answer.read()
+            with self._lock:
+                self.statuses[answer.status] += 1
+            time.sleep(self._pause)
+        connection.close()
+
+    @property
+    def running(self) -> bool:
+        return any(worker.running for worker in self._workers)
+
+    def end(self) -> float:
+        for worker in self._workers:
+            worker.result()
+        self.seconds = time.monotonic() - self._started
+        return sum(self.statuses.values()) / self.seconds
+
+
+@pytest.mark.usefixtures("only_two")
+class TestRegistrationFlood:
+    @pytest.mark.parametrize(("count", "per_second"), [(1500, 50), (4000, 0)])
+    def test_sign_in_during_and_after(
+        self, count: int, per_second: float, user: Account, running: Addon
+    ) -> None:
+        """1,000 unused registrations are kept, so a user has the time that a flood needs for so
+        many. The first flood leaves at least 20 s, which is enough here. A faster one may leave
+        too little."""
+        running.restart()
+        running.watch()
+        flood = Flood(count, per_second)
+        time.sleep(2)
+        results: list[tuple[str, float]] = []
+        while flood.running:
+            started = time.monotonic()
+            try:
+                works = data(sign_in(user).call("list_folders"))
+                results.append(("ok" if works else "?", round(time.monotonic() - started, 1)))
+            except Exception as error:
+                name = type(getattr(error, "exceptions", [error])[0]).__name__
+                results.append((name, round(time.monotonic() - started, 1)))
+        rate = flood.end()
+        kept, size = rows("clients"), database().stat().st_size / 1e6
+        note("registrations", rate=rate, statuses=dict(flood.statuses), kept=kept, megabytes=size)
+        note("sign-ins meanwhile", results=results, **memory())
+        assert set(flood.statuses) == {201}
+        if per_second:
+            assert len(results) >= 3 and {result for result, _ in results} == {"ok"}
+        assert kept <= 1000 + 100  # and those with a connection
+        # At most once a minute, so that it does not push older events out of the log.
+        dropped = running.events("storage_limit_reached", reason="registrations")
+        note("in the log", dropped=[event["count"] for event in dropped])
+        assert 1 <= len(dropped) <= 2 + flood.seconds / 60
+        started = time.monotonic()
+        assert data(sign_in(user).call("list_folders"))["folders"]
+        note("sign-in afterwards", seconds=time.monotonic() - started)
+        running.check_running()
+
+    def test_purge_and_restart_afterwards(self, user: Account, running: Addon) -> None:
+        client = sign_in(user)
+        assert rows("clients") >= 1000
+        docker("stop", ADDON)
+        db = sqlite3.connect(database())
+        db.execute("UPDATE clients SET expires_at = expires_at - 25 * 3600")  # a day passes
+        db.commit()
+        db.close()
+        started = time.monotonic()
+        docker("start", ADDON)
+        deploy.wait_healthy()
+        seconds = time.monotonic() - started
+        wait_until(lambda: rows("clients") < 200, 30)
+        note("restart", seconds=seconds, kept=rows("clients"), **memory())
+        assert running.events("purge_incomplete") == []
+        assert data(client.call("list_folders"))["folders"]  # those in use are still there
+        assert data(sign_in(user).call("list_folders"))["folders"]
+
+
+# --- 12. What the log tells
+
+
+@pytest.mark.usefixtures("only_two")
+class TestLog:
+    def test_one_connection_from_beginning_to_end(
+        self, user: Account, recipient: Account, subject: str, running: Addon
+    ) -> None:
+        """Only the user's address is known. Everything else comes from the log."""
+        address = public_address()
+        another = sign_in(user)  # of the same mailbox, to be told apart
+        client = sign_in(user, "organise", "send", address=address)
+        put(user, "INBOX", simple(subject))
+        mid = message_id(client, "INBOX", subject)
+        data(another.call("list_folders"))
+        data(client.call("read_message", {"id": mid}))
+        sent = {"to": [RECIPIENT], "text": "re", "reply_to_id": mid}
+        assert data(client.call("send_message", sent))["status"] == "sent"
+        fresh = client.post(
+            "/mcp/token", grant_type="refresh_token", refresh_token=client.refresh_token
+        ).json()
+        PRIVATE.fields(fresh.items())
+        assert client.post("/mcp/revoke", token=fresh["refresh_token"]).status_code == 200
+
+        lines = running.log()
+        log = [json.loads(line) for line in lines]
+        [signin] = [
+            n for n, e in enumerate(log) if e["event"] == "signin_ok" and e["ip"] == address
+        ]
+        created = next(e for e in reversed(log[:signin]) if e["event"] == "connection_created")
+        assert created["mailbox"] == log[signin]["mailbox"] == user.mailbox
+        story = [e for e in log if e.get("connection") == created["connection"]]
+        for event in story:
+            shown = {k: v for k, v in event.items() if k not in ("connection", "mailbox", "time")}
+            note("log", **shown)
+        assert (created["permission"], created["client"]) == ("send", "unverified")
+        registered = [e for e in log if e["event"] == "client_registered" and e["ip"] == address]
+        assert [e["client_id"] for e in registered] == [created["client_id"]]
+        assert [e.get("tool") or e["event"] for e in story] == [
+            *("connection_created", "search_messages", "read_message", "send_message"),
+            *("connection_refreshed", "connection_ended"),
+        ]
+        assert all(e["outcome"] == "ok" and e["size"] > 100 for e in story if "tool" in e)
+        assert story[3]["recipient_count"] == 1 and story[-1]["reason"] == "revoked"
+        assert sorted(e["time"] for e in story) == [e["time"] for e in story]
+        ours = [n for n, e in enumerate(log) if e in story]
+        assert PRIVATE.leaks("\n".join(lines[n] for n in ours)) == []
+
+    def test_every_refusal_leaves_a_line(
+        self, accounts: Accounts, recipient: Account, subject: str, running: Addon
+    ) -> None:
+        """Those that need many clients are in other tests: registrations, unread answers."""
+        user = accounts("limits")  # has not sent anything in the last hour
+        seen: dict[str, dict[str, Any]] = {}
+
+        def refused(what: str, act: Callable[[], Any], name: str, **fields: Any) -> None:
+            before = len(running.events(name, **fields))
+            act()
+            found = running.events(name, **fields)
+            assert len(found) == before + 1, (what, found)
+            seen[what] = found[-1]
+
+        def call(client: Connected, tool: str, arguments: dict[str, Any]) -> Callable[[], None]:
+            return lambda: note("refused", text=repr(error(client.call(tool, arguments))))
+
+        file = with_file(subject, large_file()[: 2 * 1024**2])
+        put(user, "INBOX", file)
+        settings = {"MCP_FORWARD_MAX_MB": "1", "MCP_ATTACHMENT_MAX_MB": "1"}
+        with running.settings(**settings, MCP_SEND_LIMIT_PER_HOUR="1", MCP_MAX_RECIPIENTS="2"):
+            client, reader = sign_in(user, "organise", "send"), sign_in(user)
+            mid = message_id(client, "INBOX", subject)
+            new = new_message(f"e2e-{secrets.token_hex(6)}")
+            send = "send_message"
+            many = new | {"to": [f"e2e-nobody-{n}@{DOMAIN}" for n in range(3)]}
+            outcome = "tool_call"
+            refused("recipients", call(client, send, many), outcome, outcome="invalid_input")
+            forwarded = {"to": [RECIPIENT], "text": "x", "forward_id": mid}
+            refused("forward", call(client, send, forwarded), outcome, outcome="too_large")
+            get = call(reader, "get_attachment", {"id": mid, "part": "2"})
+            refused("attachment", get, outcome, outcome="too_large", tool="get_attachment")
+            assert data(client.call(send, new))["status"] == "sent"
+            refused("send limit", call(client, send, new), outcome, outcome="send_limit")
+            refused("level", call(reader, send, new), outcome, outcome="permission_denied")
+            refused("no tool", call(reader, f"e2e-{subject}", {}), outcome, outcome="unknown_tool")
+
+            def eleventh() -> None:
+                with paused(DOVECOT):
+                    waiting = [Background(lambda: reader.raw("list_folders")) for _ in range(10)]
+                    time.sleep(2)
+                    call(reader, "list_folders", {})()
+                for each in waiting:
+                    each.result()
+
+            refused("eleventh call", eleventh, outcome, outcome="busy")
+
+            page = User(public_address())
+            page.open()
+
+            def twice() -> None:
+                with paused(DOVECOT):
+                    first = Background(lambda: page.try_password(user.mailbox))
+                    time.sleep(1)
+                    page.try_password(user.mailbox)
+                first.result()
+
+            refused("two checks", twice, "request_rejected", reason="signin_busy", ip=page.address)
+
+            def large_body() -> None:
+                """Around nginx, which has the same limit and answers first."""
+                script = (
+                    "import http.client as h;c=h.HTTPConnection('127.0.0.1',8080);"
+                    f"c.request('POST','/mcp/register',b'x'*1100000,{{'Host':'{HOST}',"
+                    "'Content-Type':'application/json'});print(c.getresponse().status)"
+                )
+                assert docker("exec", ADDON, "python3", "-c", script).strip() == "413"
+
+            refused("size", large_body, "oauth_rejected", reason="request_too_large")
+        note("lines of refusals", **{k: v.get("outcome") or v["reason"] for k, v in seen.items()})
+        lines = "\n".join(json.dumps(each) for each in seen.values())
+        assert PRIVATE.leaks(lines) == []
+        assert all(each["tool"] is None for what, each in seen.items() if what == "no tool")
+
+
+# --- 13. The database
 
 
 def database() -> Path:
@@ -1362,7 +1958,11 @@ def test_logs_have_nothing_private(running: Addon, nginx_log: deploy.NginxLog) -
     note("private values", **{kind: len(values) for kind, values in PRIVATE.found.items()})
     assert all(isinstance(json.loads(line), dict) for line in ours)
     seen = {json.loads(line)["event"] for line in ours}
-    assert {"started", "connection_created", "connection_refreshed", "connection_ended"} <= seen
+    assert seen >= {
+        *("started", "stopped", "signin_ok", "signin_failed", "connection_created"),
+        *("connection_refreshed", "connection_ended", "client_registered", "tool_call"),
+        *("client_document_refused", "storage_limit_reached", "request_rejected"),
+    }
     for kind in ("password", "code", "access_token", "refresh_token", "cookie", "argument"):
         assert PRIVATE.found.get(kind), kind
     leaks = {

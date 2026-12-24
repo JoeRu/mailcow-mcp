@@ -7,13 +7,14 @@ import json
 import re
 import runpy
 import secrets
+import socket
 import ssl
 import subprocess
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
@@ -301,6 +302,52 @@ class User(Browser):
         return "ok" if 'http-equiv="refresh"' in reply.text else str(reply.status)
 
 
+class Unread:
+    """A client that asks a tool for something and reads only the first bytes of the answer."""
+
+    def __init__(self, client: Connected, tool: str, arguments: dict[str, Any]) -> None:
+        params = {"name": tool, "arguments": arguments}
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        body = json.dumps(rpc).encode()
+        head = (
+            f"POST /mcp HTTP/1.1\r\nHost: {HOST}\r\nX-Forwarded-For: {client.site.address}\r\n"
+            "Accept: application/json, text/event-stream\r\n"
+            f"Authorization: Bearer {''.join(client.token)}\r\n"
+            "MCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        )
+        PRIVATE.leaves("argument", arguments)
+        raw = socket.socket()
+        # Before connecting, so that the kernel does not take much of the answer.
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024)
+        raw.settimeout(300)
+        raw.connect((deploy.nginx_ip(), 443))
+        context = ssl.create_default_context(cafile=str(STACK / "ca.pem"))
+        self._sock = context.wrap_socket(raw, server_hostname=HOST)
+        self._sock.sendall(head.encode() + body)
+
+    def begin(self) -> tuple[int, int]:
+        """Wait for the answer. Return its status and size."""
+        self._got = b""
+        while b"\r\n\r\n" not in self._got:
+            piece = self._sock.recv(1024)
+            assert piece, "no answer"
+            self._got += piece
+        size = re.search(rb"(?i)content-length: (\d+)", self._got)
+        return int(self._got.split()[1]), int(size[1]) if size else 0
+
+    def rest(self) -> int:
+        """Read what still comes. Return how much of the body came in all."""
+        got = len(self._got.partition(b"\r\n\r\n")[2])
+        with suppress(OSError):
+            while piece := self._sock.recv(65536):
+                got += len(piece)
+        return got
+
+    def close(self) -> None:
+        self._sock.close()
+
+
 # --- mailcow
 
 
@@ -386,13 +433,32 @@ class Accounts:
             local = mailbox.partition("@")[0]
             docker("exec", DOVECOT, "doveadm", "kick", mailbox, check=False)
             paths = (f"/var/vmail/{DOMAIN}/{local}", f"/var/vmail_index/{mailbox}")
-            docker("exec", DOVECOT, "rm", "-rf", *paths)
+            deadline = time.monotonic() + 30  # what still runs may write new files
+            while "cannot remove" in docker("exec", DOVECOT, "rm", "-rf", *paths, check=False):
+                assert time.monotonic() < deadline, "the mail could not be removed"
+                time.sleep(1)
 
     def remove_all(self, *but: str) -> None:
         keep = {f"e2e-{name}@{DOMAIN}" for name in but}
         found = {each["username"] for each in api("get/mailbox/all")}
         self.remove(*(name for name in found - keep if name.startswith("e2e-")))
         self.all = {name: account for name, account in self.all.items() if name in keep}
+
+
+@contextmanager
+def more_mailboxes(number: int) -> Iterator[None]:
+    """Let the domain of the test stack have more than ten for a while."""
+    before = api(f"get/domain/{DOMAIN}")["max_num_mboxes_for_domain"]
+
+    def allow(count: int) -> None:
+        api("edit/domain", {"items": [DOMAIN], "attr": {"mailboxes": count}})
+        assert int(api(f"get/domain/{DOMAIN}")["max_num_mboxes_for_domain"]) == count
+
+    allow(number)
+    try:
+        yield
+    finally:
+        allow(int(before))
 
 
 def dovecot_sessions(mailbox: str) -> list[str]:
@@ -498,6 +564,21 @@ class Addon:
         self._compose = compose
         self._overlay = directory / "settings.yml"
         self._old: list[str] = []
+        self._start: tuple[int, str] | None = None
+
+    @staticmethod
+    def _state() -> tuple[int, str]:
+        found = deploy.inspect()
+        return found["RestartCount"], found["State"]["StartedAt"]
+
+    def watch(self) -> None:
+        """From now on, check_running() notices if the container starts again."""
+        self._start = self._state()
+
+    def check_running(self) -> None:
+        """Docker starts a killed container again at once, with new counters of the kernel. So
+        those cannot show the kill."""
+        assert self._start and self._state() == self._start, (self._start, self._state())
 
     def log(self) -> list[str]:
         return [*self._old, *docker("logs", ADDON).splitlines()]
@@ -539,6 +620,14 @@ def accepted_by_postfix(since: float) -> Counter[str]:
     removed = set(re.findall(r"qmgr\[\d+\]: (\w+): removed", log))
     ids = re.findall(r"cleanup\[\d+\]: (\w+): message-id=(\S+)", log)
     return Counter(message for queued, message in ids if queued in ours & removed)
+
+
+def connections_to(address: str) -> int:
+    """How many TCP connections the add-on has with a container."""
+    table = Path(f"/proc/{deploy.inspect()['State']['Pid']}/net/tcp").read_text()
+    remote = bytes(reversed(ipaddress.IPv4Address(address).packed)).hex().upper()
+    rows = [line.split() for line in table.splitlines()[1:]]
+    return sum(row[2].startswith(f"{remote}:") and row[3] == "01" for row in rows)
 
 
 def cgroup(file: str) -> str:
