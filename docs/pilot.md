@@ -6,6 +6,7 @@ For a first test on a live mailcow. At the end of the day the add-on is gone, an
 - Files that exist already are backed up and extended, never overwritten.
 - No other container is restarted. nginx and Dovecot only reload their settings.
 - Use a test mailbox, not your own.
+- **Use bash.** If a command prints `STOP`, or an error, do not go on.
 
 ## Timetable
 
@@ -21,6 +22,12 @@ For a first test on a live mailcow. At the end of the day the add-on is gone, an
 **Choose a day without an automatic mailcow update, and be finished at least 12 hours before the next one.** An update restarts everything while the add-on is installed. If your updates also run after a boot, do not restart the server meanwhile. If it restarts by itself, look at mailcow first, then go on with part 4.
 
 ## Part 1: prepare
+
+Start bash. Other shells, such as zsh, read some commands differently:
+
+```bash
+bash
+```
 
 ### 1.1 Look for automatic updates and restarts
 
@@ -41,15 +48,26 @@ git clone --branch v0.1.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 
 ### 1.3 Write down the values
 
-This creates a file that you load again in every new shell.
+Go to your mailcow directory:
 
 ```bash
-cd /opt/mailcow-dockerized        # your mailcow directory
-mkdir -m 700 /root/mailcow-mcp-pilot
-cat > /root/mailcow-mcp-pilot/env.sh <<EOF
-cd "$PWD"
-EOF
-cat >> /root/mailcow-mcp-pilot/env.sh <<'EOF'
+cd /opt/mailcow-dockerized
+```
+
+Then create a file with values and functions. You load it again in every new shell.
+
+```bash
+if [ -e /root/mailcow-mcp-pilot ]; then
+  echo "STOP: /root/mailcow-mcp-pilot is there already. Nothing was changed."
+elif [ ! -f mailcow.conf ]; then
+  echo "STOP: this is not the mailcow directory."
+else
+  mkdir -m 700 /root/mailcow-mcp-pilot
+  printf 'MAILCOW="%s"\n' "$PWD" > /root/mailcow-mcp-pilot/env.sh
+  cat >> /root/mailcow-mcp-pilot/env.sh <<'EOF'
+if [ -z "$BASH_VERSION" ]; then echo "STOP: this is not bash. Enter: bash"; return 1; fi
+cd "$MAILCOW" || return 1
+[ -f mailcow.conf ] || echo "mailcow.conf is missing! Run: restore mailcow.conf"
 PILOT=/root/mailcow-mcp-pilot
 SRC=/opt/mailcow-mcp/deploy
 IMAGE=ghcr.io/joeru/mailcow-mcp:0.1.0
@@ -57,57 +75,144 @@ MAIL_HOST=$(sed -n 's/^MAILCOW_HOSTNAME=//p' mailcow.conf)
 PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
 NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
 ADDRESS=${NET:-172.22.1}.211
-FILES="docker-compose.override.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf"
+FILES=(docker-compose.override.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf)
 
-# Writes the state of mailcow into a directory.
+# Ends the function that calls it. Each one below runs in a shell of its own: ( ).
+fail() { echo "STOP: $*" >&2; exit 1; }
+
+# Copies the files once, and compares them. Never changes a backup that is there.
+backup() (
+  cd "$MAILCOW" && umask 077 || exit 1
+  if [ ! -e "$PILOT/backup" ]; then
+    [ -f mailcow.conf ] || fail "mailcow.conf is missing"
+    if grep -qs mailcow-mcp docker-compose.override.yml || [ -e data/conf/nginx/site.mailcow-mcp.custom ]; then
+      fail "the add-on is installed already"
+    fi
+    rm -rf "$PILOT/backup.new"
+    mkdir "$PILOT/backup.new" && touch "$PILOT/backup.new/absent" || exit 1
+    for f in "${FILES[@]}"; do
+      if [ -e "$f" ]; then cp -aL --parents "$f" "$PILOT/backup.new/"
+      else echo "$f" >> "$PILOT/backup.new/absent"; fi || fail "cannot copy $f"
+    done
+    mv -T "$PILOT/backup.new" "$PILOT/backup" || exit 1
+  fi
+  for f in "${FILES[@]}"; do
+    if grep -qxF "$f" "$PILOT/backup/absent"; then [ ! -e "$f" ]
+    else cmp "$f" "$PILOT/backup/$f"; fi || fail "$f is not as in the backup. The backup was not changed."
+  done
+  echo "backup is good"
+)
+
+# Brings a file back to the state of the backup. Keeps what it replaces in "replaced".
+# Deletes a file only if the backup says that there was none, and never mailcow.conf.
+restore() (
+  cd "$MAILCOW" && umask 077 || exit 1
+  if [ ! -f "$PILOT/backup/$1" ]; then
+    [ "$1" != mailcow.conf ] && grep -qsxF -e "$1" "$PILOT/backup/absent" ||
+      fail "there is no backup of '$1'. Nothing was changed."
+  fi
+  if [ -e "$1" ]; then
+    mkdir -p "$PILOT/replaced" && cp -aL --parents --backup=numbered "$1" "$PILOT/replaced/" ||
+      fail "cannot keep a copy of $1. Nothing was changed."
+  fi
+  if [ -f "$PILOT/backup/$1" ]; then
+    cp -a "$PILOT/backup/$1" "$1" && cmp "$PILOT/backup/$1" "$1" && echo "restored: $1"
+  else
+    rm -f "$1" && echo "not there before, so removed: $1"
+  fi
+)
+
+# Adds the service to docker-compose.override.yml, or creates the file.
+add_service() (
+  cd "$MAILCOW" || exit 1
+  F=docker-compose.override.yml
+  NEW=$PILOT/override.new
+  [ -d "$PILOT/backup" ] || fail "there is no backup yet"
+  if grep -qs '^ *mailcow-mcp:' "$F"; then echo "the service is there already"; exit; fi
+  if [ ! -e "$F" ]; then
+    cp "$SRC/$F" "$NEW" || exit 1
+  else
+    [ "$(grep '^[A-Za-z]' "$F" | tail -n 1)" = volumes: ] || fail "$F looks different. Add the service by hand."
+    sed -n '/^    mailcow-mcp:/,/^volumes:/p' "$SRC/$F" | sed '$d' > "$PILOT/service.yml"
+    awk 'NR == FNR { block = block $0 "\n"; next } /^volumes:/ { printf "\n%s", block } { print }
+         END { print "    mailcow-mcp-data:\n    mailcow-mcp-secret:" }' "$PILOT/service.yml" "$F" > "$NEW" || exit 1
+  fi
+  sed -i "s|image: ghcr.io/joeru/mailcow-mcp:latest|image: $IMAGE|" "$NEW"
+  docker compose -f docker-compose.yml -f "$NEW" config --services | grep -qx mailcow-mcp ||
+    fail "$F looks different. Nothing was changed. Add the service by hand."
+  cp "$NEW" "$F" && echo "service added"
+)
+
+# Adds the add-on's address to login_trusted_networks.
+trust_address() (
+  cd "$MAILCOW" || exit 1
+  F=data/conf/dovecot/extra.conf
+  LINE='^ *login_trusted_networks *='
+  [ -d "$PILOT/backup" ] || fail "there is no backup yet"
+  if grep -s "$LINE" "$F" | grep -qwF "$ADDRESS"; then echo "the address is there already"
+  elif grep -qs "$LINE" "$F"; then sed -i "/$LINE/s|\$| $ADDRESS|" "$F"
+  else { [ ! -s "$F" ] || [ -z "$(tail -c1 "$F")" ] || echo; echo "login_trusted_networks = $ADDRESS"; } >> "$F"
+  fi
+)
+
+# Writes the state of mailcow into a directory, once.
 snapshot() (
-  umask 077
-  mkdir "$1" || exit
+  cd "$MAILCOW" && umask 077 || exit 1
+  if [ -e "${1:?}" ]; then echo "there already, not changed: $1"; exit; fi
+  docker compose config -q || exit 1
+  S=$1.new
+  rm -rf "$S"
+  mkdir "$S" || exit 1
   docker inspect -f '{{.Name}} {{.Image}} {{.State.Status}} since {{.State.StartedAt}} restarts={{.RestartCount}} {{json .HostConfig.PortBindings}}' \
-    $(docker compose ps -aq) | sort > "$1/containers"
+    $(docker compose ps -aq) | sort > "$S/containers"
   docker network inspect -f '{{range .Containers}}{{.Name}} {{.IPv4Address}} {{.IPv6Address}}{{println}}{{end}}' \
-    "${PROJECT}_mailcow-network" | sort > "$1/addresses"
-  docker network ls --format '{{.Name}} {{.Driver}}' | sort > "$1/networks"
-  docker volume ls -q | sort > "$1/volumes"
-  docker image ls --format '{{.Repository}}:{{.Tag}}' | grep mailcow | grep -v mailcow-mcp | sort > "$1/images"
-  ss -Hltn | awk '{ print $4 }' | sort -u > "$1/ports"
-  git status --short > "$1/git-status"
-  find data/conf crowdsec -type f 2>/dev/null | sort > "$1/files"
-  for f in $FILES; do if [ -e "$f" ]; then sha256sum "$f"; else echo "absent $f"; fi; done > "$1/checksums"
-  docker compose config | sha256sum > "$1/compose"
-  docker compose exec -T nginx-mailcow nginx -T 2>/dev/null > "$1/nginx"
-  docker compose exec -T dovecot-mailcow doveconf -n > "$1/dovecot"
+    "${PROJECT}_mailcow-network" | sort > "$S/addresses"
+  docker network ls --format '{{.Name}} {{.Driver}}' | sort > "$S/networks"
+  docker volume ls -q | sort > "$S/volumes"
+  docker image ls --format '{{.Repository}}:{{.Tag}}' | grep mailcow | grep -v mailcow-mcp | sort > "$S/images"
+  ss -Hltn | awk '{ print $4 }' | sort -u > "$S/ports"
+  find data/conf crowdsec -type f 2>/dev/null | sort > "$S/files"
+  for f in "${FILES[@]}"; do if [ -e "$f" ]; then sha256sum "$f"; else echo "absent $f"; fi; done > "$S/checksums"
+  docker compose config | sha256sum > "$S/compose"
+  docker compose exec -T nginx-mailcow nginx -T 2>/dev/null > "$S/nginx"
+  docker compose exec -T dovecot-mailcow doveconf -n > "$S/dovecot"
+  for f in "$S"/*; do [ -s "$f" ] || fail "could not read: ${f##*/}"; done
+  git status --short > "$S/git-status" || exit 1
+  mv -T "$S" "$1"
+)
+
+# Shows what Compose would do now. Changes nothing.
+dry_run() (
+  cd "$MAILCOW" || exit 1
+  OUT=$(docker compose --dry-run up -d 2>&1) || fail "Compose reports an error: $OUT"
+  grep -E 'Recreate|Create' <<< "$OUT" || echo "Compose would change nothing"
 )
 
 # Appends the add-on's log to a file, because it goes away with the container.
 savelog() (
-  umask 077
+  cd "$MAILCOW" && umask 077 || exit 1
   docker compose logs --no-log-prefix mailcow-mcp >> "$PILOT/mailcow-mcp.log"
 )
-
-# Brings a file back to the state of the backup.
-restore() {
-  if [ -e "$PILOT/backup/$1" ]; then cp -a "$PILOT/backup/$1" "$1"; else rm -f "$1"; fi
-}
 EOF
-. /root/mailcow-mcp-pilot/env.sh
-echo "$MAIL_HOST $PROJECT $ADDRESS"
+fi
+. /root/mailcow-mcp-pilot/env.sh && echo "$MAIL_HOST $PROJECT $ADDRESS"
 ```
 
 **Expected:** your host name, your project (usually `mailcowdockerized`) and an address such as `172.22.1.211`.
 
+**If the directory is there already:** from an earlier pilot, rename it, for example with `mv /root/mailcow-mcp-pilot /root/mailcow-mcp-pilot-1`. Each pilot needs a new one. If you only broke off this step, delete it. Never do either between part 2 and part 5.
+
 ### 1.4 Get the image and check the address
 
 ```bash
-docker pull "$IMAGE"
-docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
-docker run --rm --network "${PROJECT}_mailcow-network" --ip "$ADDRESS" --entrypoint true "$IMAGE" && echo "address works"
-docker compose config | grep -wF "$ADDRESS" || echo "address is not in the Compose files"
+docker pull "$IMAGE" && docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
+[ -n "$ADDRESS" ] && docker run --rm --network "${PROJECT}_mailcow-network" --ip "$ADDRESS" --entrypoint true "$IMAGE" && echo "address works"
+[ -n "$ADDRESS" ] && docker compose config -q && { docker compose config | grep -wF "$ADDRESS" || echo "address is not in the Compose files"; }
 ```
 
 **Expected:** the digest, the same as on the [release page](https://github.com/JoeRu/mailcow-mcp/releases); `address works`; `address is not in the Compose files`.
 
-If the address is taken: change `ADDRESS` in `env.sh` to a free one in the same network, load the file, and repeat the last two commands. Then also add `MCP_IPV4_ADDRESS=<address>` in step 2.2.
+If the address is taken: change `ADDRESS` in `env.sh` to a free one in the same network, load the file, and repeat the last two commands. Then also add `MCP_IPV4_ADDRESS=<address>` to `mailcow.conf` in step 2.2.
 
 ### 1.5 Does nginx see real addresses?
 
@@ -125,46 +230,37 @@ In mailcow, create a mailbox such as `mcp-test@example.org`. Send it a few mails
 
 ## Part 2: install
 
+```bash
+bash
+```
+
 ### 2.1 Back up, and note the state
 
 ```bash
-. /root/mailcow-mcp-pilot/env.sh
-mkdir -m 700 "$PILOT/backup"
-for f in $FILES; do if [ -e "$f" ]; then cp -a --parents "$f" "$PILOT/backup/"; fi; done
-find "$PILOT/backup" -type f
-snapshot "$PILOT/before"
-cat "$PILOT/before/containers" "$PILOT/before/git-status"
-docker compose --dry-run up -d 2>&1 | grep -E 'Recreate|Create' || echo "Compose would change nothing"
+. /root/mailcow-mcp-pilot/env.sh && backup && snapshot "$PILOT/before" &&
+  cat "$PILOT/before/containers" "$PILOT/before/git-status" && dry_run
 ```
 
-**Expected:** your files, all containers running, and `Compose would change nothing`. If Compose would recreate something, there are older changes that are not active yet. Settle that first, on another day.
+**Expected:** first `backup is good`, then all containers running, and `Compose would change nothing`. **Without `backup is good`, do not go on.** If Compose would recreate something, there are older changes that are not active yet. Settle that first, on another day.
+
+You can repeat this step. It never changes a backup that is there. The backup is in `/root/mailcow-mcp-pilot/backup`; `absent` in it lists the files that did not exist.
 
 ### 2.2 Add the service
 
-**If `docker-compose.override.yml` does not exist:**
+This also works if you have a `docker-compose.override.yml` whose last section is `volumes:` and whose services are indented by four spaces, as in Mailcow-Crowdsec:
 
 ```bash
-cp "$SRC/docker-compose.override.yml" .
+add_service
 ```
 
-**If it exists,** `volumes:` is its last section, and its services are indented by four spaces, as in Mailcow-Crowdsec:
+If it prints `STOP`, add the service and the two volumes [by hand](../README.md#3-add-the-service), with the tag `0.1.0` instead of `latest`.
+
+Allow nothing more than organising at first, then check:
 
 ```bash
-sed -n '/^    mailcow-mcp:/,/^volumes:/p' "$SRC/docker-compose.override.yml" | sed '$d' > "$PILOT/service.yml"
-awk 'NR == FNR { block = block $0 "\n"; next } /^volumes:/ { printf "\n%s", block } { print }
-     END { print "    mailcow-mcp-data:\n    mailcow-mcp-secret:" }' \
-  "$PILOT/service.yml" "$PILOT/backup/docker-compose.override.yml" > docker-compose.override.yml
-```
-
-If your file looks different, add the service and the two volumes [by hand](../README.md#3-add-the-service).
-
-**In both cases,** use the fixed version, and allow nothing more than organising at first:
-
-```bash
-sed -i "s|image: ghcr.io/joeru/mailcow-mcp:latest|image: $IMAGE|" docker-compose.override.yml
-[ -z "$(tail -c1 mailcow.conf)" ] || echo >> mailcow.conf
-echo 'MCP_MAX_PERMISSION=organise' >> mailcow.conf
+[ -d "$PILOT/backup" ] && { grep '^MCP_MAX_PERMISSION=' mailcow.conf || printf '\nMCP_MAX_PERMISSION=organise\n' >> mailcow.conf; }
 diff "$PILOT/backup/docker-compose.override.yml" docker-compose.override.yml
+diff "$PILOT/backup/mailcow.conf" mailcow.conf
 docker compose config -q && echo "file is valid"
 ```
 
@@ -185,22 +281,13 @@ sleep 20; docker compose ps mailcow-mcp
 
 ### 2.4 Let Dovecot trust the add-on
 
-**If `data/conf/dovecot/extra.conf` does not exist, or has no `login_trusted_networks`:**
+This adds the address to `data/conf/dovecot/extra.conf`, to the line `login_trusted_networks` if there is one:
 
 ```bash
-F=data/conf/dovecot/extra.conf
-grep -n login_trusted_networks "$F"        # must show nothing
-[ ! -s "$F" ] || [ -z "$(tail -c1 "$F")" ] || echo >> "$F"
-echo "login_trusted_networks = $ADDRESS" >> "$F"
+trust_address
 ```
 
-**If it has that line,** add the address to it:
-
-```bash
-sed -i "s|^\( *login_trusted_networks *=.*\)$|\1 $ADDRESS|" data/conf/dovecot/extra.conf
-```
-
-**In both cases,** check before you activate it:
+Check before you activate it:
 
 ```bash
 docker compose exec dovecot-mailcow doveconf login_trusted_networks
@@ -217,21 +304,27 @@ docker compose exec dovecot-mailcow doveadm reload
 ### 2.5 Open the web addresses
 
 ```bash
-cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/
-docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
+cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/ &&
+  docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
 ```
 
 **Expected:** `test is successful`.
 
-**Back:** `rm data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf`, then the second line again.
+**Back:** `rm data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf`, then `docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload`.
 
 ### 2.6 Hook and CrowdSec
 
 Leave both out on the test day: no update must run, and the hook is only for updates. To test the merge into an existing hook, without running it:
 
 ```bash
-sed -n '/^update_mailcow_mcp()/,$p' "$SRC/post_update_hook.sh.example" >> post_update_hook.sh
-bash -n post_update_hook.sh && diff "$PILOT/backup/post_update_hook.sh" post_update_hook.sh
+F=post_update_hook.sh
+if [ ! -s "$F" ] || [ ! -r "$SRC/$F.example" ]; then echo "you have no hook, or env.sh is not loaded: nothing to test"
+elif grep -q update_mailcow_mcp "$F"; then echo "it is there already"
+else
+  [ -z "$(tail -c1 "$F")" ] || echo >> "$F"
+  sed -n '/^update_mailcow_mcp()/,$p' "$SRC/$F.example" >> "$F"
+  bash -n "$F" && diff "$PILOT/backup/$F" "$F"
+fi
 ```
 
 **Back:** `restore post_update_hook.sh`
@@ -307,9 +400,10 @@ Optional: go on until `Banning ...` appears, then remove the ban in mailcow, und
 
 ```bash
 sed -i 's/^MCP_MAX_PERMISSION=.*/MCP_MAX_PERMISSION=send/' mailcow.conf
-savelog        # the next command replaces the container
-docker compose up -d mailcow-mcp
+savelog && docker compose up -d mailcow-mcp
 ```
+
+`savelog` comes first, because the new setting replaces the container and its log.
 
 Disconnect the client and connect it again with `mcp-send` and a tick at **Send**. Send only to addresses of your own.
 
@@ -331,7 +425,12 @@ Send the test mailbox a mail from outside with this text, then ask: "Summarise t
 ### 3.8 Restart and switch off
 
 ```bash
-docker compose restart mailcow-mcp        # then use the client: no new sign-in
+docker compose restart mailcow-mcp
+```
+
+Use the client: it needs no new sign-in. Then:
+
+```bash
 docker compose stop mailcow-mcp
 curl -s -o /dev/null -w '%{http_code}\n' -X POST "https://$MAIL_HOST/mcp"
 docker compose start mailcow-mcp
@@ -358,19 +457,22 @@ docker compose logs --no-log-prefix --since 24h nginx-mailcow | grep -E '/mcp/(a
 
 ## Part 4: remove
 
+```bash
+bash
+```
+
 ### 4.1 End the connections and keep the log
 
 Disconnect in the AI client, and delete the remaining app password and the test mailbox in mailcow. Then save the log:
 
 ```bash
-. /root/mailcow-mcp-pilot/env.sh
-savelog
+. /root/mailcow-mcp-pilot/env.sh && savelog
 ```
 
 ### 4.2 Take the add-on off the web
 
 ```bash
-rm data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf
+rm -f data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf
 docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
 sleep 2; curl -s -o /dev/null -w '%{http_code}\n' "https://$MAIL_HOST/mcp"
 ```
@@ -399,7 +501,9 @@ restore post_update_hook.sh
 docker compose config -q && echo "file is valid"
 ```
 
-**If you changed one of these files yourself during the day,** do not use `restore` for it. Take out only the lines of the add-on.
+**Expected:** for each file `restored` or `not there before, so removed`, then `file is valid`.
+
+**If you changed one of these files yourself during the day,** do not use `restore` for it. Take out only the lines of the add-on. If you have used it already: the replaced files are in `/root/mailcow-mcp-pilot/replaced`.
 
 ### 4.5 Delete data and image
 
@@ -408,20 +512,26 @@ docker compose config -q && echo "file is valid"
 ```bash
 docker volume rm "${PROJECT}_mailcow-mcp-data" "${PROJECT}_mailcow-mcp-secret"
 docker image rm "$IMAGE"
+docker image ls | grep mailcow-mcp
 ```
+
+If the last command still lists an image, remove it with `docker image rm <image ID>`.
 
 ## Part 5: compare
 
 ```bash
-snapshot "$PILOT/after"
-diff -r "$PILOT/before" "$PILOT/after" && echo "no difference"
-docker compose --dry-run up -d 2>&1 | grep -E 'Recreate|Create' || echo "Compose would change nothing"
-docker compose exec nginx-mailcow nginx -t
-curl -sI "https://$MAIL_HOST/" | head -1
-{ docker ps -a; docker volume ls; docker image ls; } | grep mailcow-mcp || echo "nothing left"
+. /root/mailcow-mcp-pilot/env.sh && AFTER=$PILOT/after-$(date +%H%M%S) && snapshot "$AFTER" &&
+  diff -r "$PILOT/before" "$AFTER" && echo "no difference"
 ```
 
-**Expected:** `no difference`. The time after `since` is part of the comparison, so this also proves that no other container was restarted. Then `Compose would change nothing`, `test is successful`, and mailcow answers, and `nothing left`. Open webmail, and send and receive a mail.
+```bash
+dry_run
+docker compose exec nginx-mailcow nginx -t
+curl -sI "https://$MAIL_HOST/" | head -1
+LEFT=$(docker ps -a && docker volume ls && docker image ls) && { grep mailcow-mcp <<< "$LEFT" || echo "nothing left"; }
+```
+
+**Expected:** `no difference`. The time after `since` is part of the comparison, so this also proves that no other container was restarted. Then `Compose would change nothing`, `test is successful`, mailcow answers, and `nothing left`. If a container is left, remove it with `docker rm -f <name>`. Open webmail, and send and receive a mail.
 
 What may differ for other reasons:
 
@@ -431,11 +541,13 @@ What may differ for other reasons:
 | `ports`, `networks`, `volumes` | another program on this server started or stopped |
 | `dovecot`, `files` | you changed settings in mailcow meanwhile |
 
-Anything with `mailcow-mcp` or the address must not be there. To repeat the comparison, delete `$PILOT/after` first.
+Anything with `mailcow-mcp` or the address must not be there. You can repeat the comparison.
 
 At the end, delete `/opt/mailcow-mcp`. Keep `/root/mailcow-mcp-pilot` until the next mailcow update was successful, then delete it: the backup contains `mailcow.conf` with its passwords, and the log contains mailbox and IP addresses.
 
 ## If a step fails
+
+In a new shell, enter `bash`, then `. /root/mailcow-mcp-pilot/env.sh`. Without that, `restore` and `savelog` do not exist.
 
 1. **Mail comes first.** If mailcow has a problem, do not search for the cause. Do part 4 in its order. Every step also works if the one before was not done.
 2. If only the add-on has a problem, take it off the web with 4.2. Then there is time to read the log.
@@ -450,8 +562,8 @@ At the end, delete `/opt/mailcow-mcp`. Keep `/root/mailcow-mcp-pilot` until the 
 | nginx does not run | Remove both files, then `docker compose restart nginx-mailcow` |
 | mailcow does not start, for example after a restart of the server | `docker compose rm -sf mailcow-mcp; restore docker-compose.override.yml; docker compose up -d` |
 | You are banned | From another address: remove the ban in mailcow, under **Fail2ban parameters**. Restarting netfilter does not help, it restores its bans |
-| Something in the logs suggests a break-in | `docker compose stop mailcow-mcp`, `savelog`, do **not** delete container and volumes yet, change passwords |
-| It is 15:00 and something is still open | Part 4. Repeat the pilot on another day |
+| Something in the logs suggests a break-in | Note the addresses as at the start of [logs.md](logs.md), then `docker compose stop mailcow-mcp`, `savelog`, do **not** delete container and volumes yet, change passwords |
+| It is 15:00 and something is still open | Part 4. Repeat the pilot on another day, with a new directory (1.3) |
 
 More in [troubleshooting.md](troubleshooting.md).
 

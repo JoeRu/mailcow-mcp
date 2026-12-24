@@ -27,7 +27,7 @@ The container has no root rights, no access to Docker and no published port. It 
 
 ## Prerequisites
 
-- mailcow, installed and running, reachable by its host name. A bare IP address is not enough
+- mailcow, installed and running, reachable by its host name. A bare IP address is not enough.
 - a valid HTTPS certificate for that name
 - port 443 reachable from the internet, for AI clients that connect from their provider's servers, such as Claude and ChatGPT
 - Docker Compose v2 and root access
@@ -42,13 +42,25 @@ To try it on a live server and remove it again on the same day, follow [docs/pil
 
 ### 1. Get the files and note your values
 
-Run all commands in your mailcow directory and in the same shell, as root.
+Run all commands as root, in your mailcow directory and in the same shell. Use bash. Other shells, such as zsh, read some commands differently:
+
+```bash
+bash
+```
 
 ```bash
 git clone --branch v0.1.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+```
 
-cd /opt/mailcow-dockerized        # your mailcow directory
+Go to your mailcow directory. Change the path if yours is different:
 
+```bash
+cd /opt/mailcow-dockerized
+```
+
+Set the variables. **Repeat this in every new shell:**
+
+```bash
 SRC=/opt/mailcow-mcp/deploy
 IMAGE=ghcr.io/joeru/mailcow-mcp:latest
 MAIL_HOST=$(sed -n 's/^MAILCOW_HOSTNAME=//p' mailcow.conf)
@@ -63,13 +75,19 @@ The last line must show your host name, your project (usually `mailcowdockerized
 Back up the files that you are going to change:
 
 ```bash
-BACKUP=/root/mailcow-mcp-backup-$(date +%F-%H%M)
-mkdir -m 700 "$BACKUP"
-for f in docker-compose.override.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf; do
-  if [ -e "$f" ]; then cp -a --parents "$f" "$BACKUP/"; fi
-done
-find "$BACKUP" -type f
+BACKUP=/root/mailcow-mcp-backup-$(date +%F-%H%M%S)
+if [ -f mailcow.conf ] && mkdir -m 700 "$BACKUP"; then
+  for f in docker-compose.override.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf; do
+    if [ ! -e "$f" ]; then echo "does not exist: $f"
+    elif cp -aL --parents "$f" "$BACKUP/" && cmp "$f" "$BACKUP/$f"; then echo "saved: $f"
+    else echo "STOP, not saved: $f"; fi
+  done
+else
+  echo "STOP: no backup. Are you in the mailcow directory?"
+fi
 ```
+
+Go on only if you see `saved: mailcow.conf` and no `STOP`.
 
 ### 2. Get the image and check the address
 
@@ -77,8 +95,8 @@ Nothing in mailcow changes yet.
 
 ```bash
 docker pull "$IMAGE"
-docker run --rm --network "${PROJECT}_mailcow-network" --ip "$ADDRESS" --entrypoint true "$IMAGE" && echo "address works"
-docker compose config | grep -wF "$ADDRESS" || echo "address is not in the Compose files"
+[ -n "$ADDRESS" ] && docker run --rm --network "${PROJECT}_mailcow-network" --ip "$ADDRESS" --entrypoint true "$IMAGE" && echo "address works"
+[ -n "$ADDRESS" ] && docker compose config -q && { docker compose config | grep -wF "$ADDRESS" || echo "address is not in the Compose files"; }
 ```
 
 You must see `address works` and `address is not in the Compose files`. If not, set `ADDRESS` to another one in the same network, check again, and add `MCP_IPV4_ADDRESS=<address>` to `mailcow.conf`.
@@ -88,7 +106,8 @@ You must see `address works` and `address is not in the Compose files`. If not, 
 - **You have no `docker-compose.override.yml`:**
 
   ```bash
-  cp "$SRC/docker-compose.override.yml" .
+  if [ -e docker-compose.override.yml ]; then echo "You have one. Nothing was copied."
+  else cp "$SRC/docker-compose.override.yml" .; fi
   ```
 
 - **You have one, for example with CrowdSec:** do not overwrite it. Open both files. Copy the block `mailcow-mcp:` to the end of your `services:` section, and the lines `mailcow-mcp-data:` and `mailcow-mcp-secret:` into your `volumes:` section. Add `volumes:` at the end of the file if it is missing. The block must be indented like your other services:
@@ -109,7 +128,7 @@ You must see `address works` and `address is not in the Compose files`. If not, 
 
 **Recommended if your users do not need to send:** add this line to `mailcow.conf`. All [settings](#settings) go there.
 
-```bash
+```
 MCP_MAX_PERMISSION=organise
 ```
 
@@ -132,9 +151,14 @@ Edit `data/conf/dovecot/extra.conf`:
 
 | Your file | What to do |
 |---|---|
-| does not exist | `cp "$SRC/data/conf/dovecot/extra.conf" data/conf/dovecot/`. If your address is not `172.22.1.211`, change it in the last line |
+| does not exist | copy ours, see below. If your address is not `172.22.1.211`, change it in the last line |
 | has no `login_trusted_networks` | add the line `login_trusted_networks = 172.22.1.211` with your address |
 | has `login_trusted_networks` | add your address to that line, separated by a space. Dovecot uses only the last such line |
+
+```bash
+if [ -e data/conf/dovecot/extra.conf ]; then echo "You have one. Nothing was copied."
+else cp "$SRC/data/conf/dovecot/extra.conf" data/conf/dovecot/; fi
+```
 
 **Check first:**
 
@@ -151,8 +175,8 @@ docker compose exec dovecot-mailcow doveadm reload
 ### 6. Open the web addresses
 
 ```bash
-cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/
-docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
+cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/ &&
+  docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
 ```
 
 Both files are needed. **If `nginx -t` reports an error, remove both files again.** Otherwise nginx will not start the next time.
@@ -186,21 +210,30 @@ You must see the phone's public address. If you see one like `172.22.1.1` instea
 **After mailcow's updates**, a hook can fetch the newest version of the add-on. If you have no `post_update_hook.sh`:
 
 ```bash
-cp "$SRC/post_update_hook.sh.example" post_update_hook.sh
+if [ -e post_update_hook.sh ]; then echo "You have one. Nothing was copied."
+else cp "$SRC/post_update_hook.sh.example" post_update_hook.sh; fi
 ```
 
 If you have one, add the content without the comment at its top. If yours ends with `exit`, put it before that line:
 
 ```bash
-sed -n '/^update_mailcow_mcp()/,$p' "$SRC/post_update_hook.sh.example" >> post_update_hook.sh
-bash -n post_update_hook.sh
+F=post_update_hook.sh
+if [ ! -s "$F" ] || [ ! -r "$SRC/$F.example" ]; then echo "STOP: you have no hook, or SRC is not set. Nothing was changed."
+elif grep -q update_mailcow_mcp "$F"; then echo "It is there already. Nothing was changed."
+else
+  [ -z "$(tail -c1 "$F")" ] || echo >> "$F"
+  sed -n '/^update_mailcow_mcp()/,$p' "$SRC/$F.example" >> "$F"
+  bash -n "$F" && echo "added"
+fi
 ```
 
 **CrowdSec,** if it runs in the same Compose project, as with Mailcow-Crowdsec:
 
 ```bash
-cp -r "$SRC/crowdsec" .
+cp -rn "$SRC/crowdsec" .
 ```
+
+Because of `-n`, files that exist already are kept. Some versions of `cp` warn about this option; ignore that.
 
 Check the container name in `crowdsec/acquis.d/mailcow-mcp.yaml`, and add the mounts that this file lists to your CrowdSec service. Then:
 
@@ -290,13 +323,13 @@ Read the [changelog](CHANGELOG.md) first. If files in `deploy/` have changed, co
 
 ## Uninstalling
 
-If you are in a new shell, set the variables of [step 1](#1-get-the-files-and-note-your-values) again. If you chose another address, set `ADDRESS` to it.
+If you are in a new shell, start `bash`, go to the mailcow directory and set the variables of [step 1](#1-get-the-files-and-note-your-values) again. If you chose another address, set `ADDRESS` to it.
 
 1. Users disconnect in their AI applications and delete their app passwords in mailcow.
 2. Take the add-on off the web:
 
    ```bash
-   rm data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf
+   rm -f data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf
    docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
    ```
 
@@ -316,7 +349,7 @@ If you are in a new shell, set the variables of [step 1](#1-get-the-files-and-no
 5. Take the service and the two volumes out of `docker-compose.override.yml`, or delete the file if you copied ours. Remove the settings, and check:
 
    ```bash
-   sed -i '/^MCP_/d' mailcow.conf
+   sed -i -E '/^MCP_(MAX_PERMISSION|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
    docker compose config -q
    ```
 
@@ -342,9 +375,12 @@ If you are in a new shell, set the variables of [step 1](#1-get-the-files-and-no
    ```bash
    docker ps -a | grep mailcow-mcp
    docker volume ls | grep mailcow-mcp
+   docker image ls | grep mailcow-mcp
    grep -rlE 'mailcow-mcp|mailcow_mcp|MCP_' docker-compose.override.yml mailcow.conf post_update_hook.sh crowdsec data/conf/nginx data/conf/dovecot 2>/dev/null
-   grep -F "$ADDRESS" data/conf/dovecot/extra.conf
+   grep -F "${ADDRESS:?is not set}" data/conf/dovecot/extra.conf
    ```
+
+   If an image is left, for example because you have pinned a digest, remove it with `docker image rm <image ID>`.
 
 Then delete `/opt/mailcow-mcp` and your backup.
 
@@ -375,6 +411,7 @@ Then delete `/opt/mailcow-mcp` and your backup.
 
 - real bans by netfilter or CrowdSec. Tested: the log lines, against mailcow's own rules and in an offline CrowdSec
 - real AI applications, such as Claude and ChatGPT. Tested: the official MCP client library and three browsers
+- IPv6. The test server had only IPv4
 - the hook together with mailcow's real `update.sh`
 - the complete sign-in of a client that identifies itself with a metadata document
 - a long time in operation
@@ -395,7 +432,7 @@ An AI-assisted [security review](docs/security-review.md) lists the known weakne
 
 ## Compatibility with mailcow updates
 
-mailcow's `update.sh` merges `docker-compose.override.yml` by itself. git ignores the files of steps 3, 5 and 6, so an update does not touch them. After an update, repeat [step 7](#7-verify).
+git ignores the files of steps 3, 5 and 6, so mailcow's `update.sh` does not touch them. Docker Compose merges `docker-compose.override.yml` with mailcow's own file at every start. After an update, repeat [step 7](#7-verify).
 
 ## File overview
 

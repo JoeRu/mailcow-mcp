@@ -139,7 +139,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Say in the README and in `extra.conf` that a compromised add-on must be treated like a compromised mailcow. As a later improvement, use a separate network that contains only nginx, Dovecot and Postfix. Postfix must not trust that network.
 
-**Done:** **not solved, only documented** (`93d7e50`): in the Compose file, in `extra.conf` and in the README. The log has more events (`f9d5dd5`), and [logs.md](logs.md) shows how to compare it with Dovecot's and Postfix's logs, which the container cannot change. A network of its own is an open question in the [roadmap](roadmap.md).
+**Done:** **not solved, only documented** (`93d7e50`): in the Compose file, in `extra.conf` and in the README. The log has more events (`f9d5dd5`), and [logs.md](logs.md) shows how to compare it with Dovecot's and Postfix's logs. A line found there is an alarm, but no line proves nothing: the container can report a false address to Dovecot, and probably to some ports of Postfix. A network of its own is an open question in the [roadmap](roadmap.md).
 
 ### F6 (Low): one mailbox user can use up the threads for mail
 

@@ -6,12 +6,20 @@ The add-on writes one line of JSON for each event. Passwords, tokens, subjects, 
 {"event":"signin_failed","ip":"203.0.113.7","mailbox":"user@example.org","reason":"bad_credentials","time":"2026-12-24T10:15:02.113Z"}
 ```
 
-Run this once in your mailcow directory. All commands below use it. `jq` is there already, because mailcow needs it.
+Run this in your mailcow directory, once in every new shell. All commands below use it, and work in bash and zsh. `jq` is there already, because mailcow needs it.
 
 ```bash
-ADDRESS=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(docker compose ps -q mailcow-mcp)")
+ADDRESS=$(docker compose config --format json | jq -r '.services["mailcow-mcp"].networks["mailcow-network"].ipv4_address // empty')
+ADDRESS6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "$(docker compose ps -aq mailcow-mcp)")
 mcplog() { docker compose logs --no-log-prefix --since "${1:-24h}" mailcow-mcp | jq -cR 'fromjson?'; }
+fromaddon() {
+  if [ -z "$ADDRESS" ]; then echo "STOP: ADDRESS is empty, so nothing can be found" >&2; return 1; fi
+  grep -F -e "[$ADDRESS]" -e "rip=$ADDRESS," -e "[${ADDRESS6:-none}]" -e "rip=${ADDRESS6:-none},"
+}
+echo "IPv4: ${ADDRESS:-STOP, not found}   IPv6: ${ADDRESS6:-none, or the add-on is stopped}"
 ```
+
+The IPv4 address comes from the Compose files, so it is there while the add-on is stopped, too. If the service is not in the files any more, set it yourself: `ADDRESS=172.22.1.211`. The IPv6 address is only known while the add-on runs, and can change at each start.
 
 `mcplog` shows the last 24 hours, `mcplog 7d` is not possible: use hours, such as `mcplog 168h`. Docker keeps 30 MB of this log, and deletes it when the container is replaced, for example by an update.
 
@@ -67,7 +75,7 @@ mcplog | jq -r 'select(.event == "tool_call" and .tool == "send_message" and .re
 **6. Memory and restarts:**
 
 ```bash
-ID=$(docker compose ps -q mailcow-mcp)
+ID=$(docker compose ps -aq mailcow-mcp)
 docker stats --no-stream --format '{{.MemUsage}}' "$ID"
 docker inspect -f 'restarts={{.RestartCount}} killed_for_memory={{.State.OOMKilled}} since={{.State.StartedAt}}' "$ID"
 mcplog | jq -c 'select(.event == "started" or .event == "stopped" or .event == "internal_error")'
@@ -120,28 +128,38 @@ The outcomes of `tool_call` and all reasons are listed in section 6 of the [desi
 
 ## Compare with mailcow's own logs
 
-**If somebody took over the container, its own log would be worthless.** Dovecot and Postfix write down what the container does, and it cannot change that. Do this daily during a test, later from time to time, and whenever something is strange.
+**If somebody took over the container, its own log would be worthless.** Dovecot and Postfix keep logs of their own. Compare daily during a test, later from time to time, and whenever something is strange.
+
+**A line that you find is an alarm. No line proves nothing.** Whoever controls the container can hide its address: Dovecot logs the address that the container reports, because of `login_trusted_networks`. Some ports of Postfix (10025, 10465 and 10587) also accept a reported address, according to mailcow's configuration; this was not tried. And an IPv6 address from before the last start is not found. If you suspect a break-in, do not rely on these commands.
+
+**Run the first block of this page before you stop the add-on.** Afterwards its IPv6 address cannot be found out.
 
 **Mailboxes that the add-on opened,** according to Dovecot:
 
 ```bash
-docker compose logs --no-log-prefix --since 24h dovecot-mailcow | grep -F "rip=$ADDRESS," | grep -o 'Login: user=<[^>]*>' | sort | uniq -c
+docker compose logs --no-log-prefix --since 24h dovecot-mailcow | fromaddon | grep -o 'Login: user=<[^>]*>' | sort | uniq -c
 ```
 
-There must be no mailbox whose owner has not connected an application.
+There must be no mailbox whose owner has not connected an application. These are the sign-ins for tool calls. When a user signs in on the page, Dovecot logs the user's address instead.
 
 **Mails that the add-on sent,** according to Postfix:
 
 ```bash
-docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F "client=" | grep -F "[$ADDRESS]" | grep -o 'sasl_username=.*' | sort | uniq -c
+docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F "client=" | fromaddon | grep -o 'sasl_username=.*' | sort | uniq -c
 ```
 
 The numbers must match those of "sent mails" above.
 
-**Mails without a sign-in.** The add-on always signs in, so this must show nothing. **If it shows a line, treat mailcow as taken over:** stop the add-on, keep the logs, and change the passwords.
+**Mails without a sign-in.** The add-on always signs in, so this must show nothing. **If it shows a line, treat mailcow as taken over:** stop the add-on, keep the logs, and change the passwords. If it shows nothing, that is no proof of the opposite.
 
 ```bash
-docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F ": client=" | grep -F "[$ADDRESS]" | grep -v sasl_username=
+docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F ": client=" | fromaddon | grep -v sasl_username=
+```
+
+**If the add-on is stopped and your mailcow uses IPv6,** also look at all IPv6 addresses of mailcow's network. With mailcow's default they begin with `fd4d:6169:6c63:6f77:`. Lines of mailcow's other containers can be among them:
+
+```bash
+docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F ": client=" | grep -F "[fd4d:6169:6c63:6f77:" | grep -v sasl_username=
 ```
 
 **netfilter's view** of wrong passwords:
