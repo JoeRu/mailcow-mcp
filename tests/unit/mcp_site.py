@@ -220,6 +220,8 @@ async def issue_tokens(
 class HttpSite:
     """Talks to a server on a local port. Also used for the real process."""
 
+    url = URL
+
     def __init__(self, port: int) -> None:
         self.port = port
 
@@ -259,7 +261,7 @@ class HttpSite:
                 else {"auth": auth}
             )
             async with self.http(**options) as http:
-                transport = streamable_http_client(URL, http_client=http)
+                transport = streamable_http_client(self.url, http_client=http)
                 async with McpClient(transport, mode=mode) as client:
                     return await use(client)
 
@@ -401,7 +403,7 @@ def oauth(
         return AuthorizationCodeResult(**query(unescape(answers[-1])))
 
     return OAuthClientProvider(
-        URL,
+        site.url,
         OAuthClientMetadata(client_name="SDK", redirect_uris=[CALLBACK]),  # type: ignore[list-item]
         storage,
         browse,

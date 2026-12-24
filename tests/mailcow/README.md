@@ -57,6 +57,14 @@ uv run pytest -m deploy tests/integration/test_deploy.py
 MCPTEST_FORWARDING=1 uv run pytest -m deploy tests/integration/test_deploy.py
 ```
 
+`tests/integration/test_e2e.py` uses the same installation for complete runs: all tools through nginx, real
+browsers, bans, large messages, failures and mailcow's settings. It takes more than an hour, needs 40 GB of
+free disk space and pulls Playwright's container image. `-s` shows what was measured:
+
+```sh
+MCPTEST_FORWARDING=1 uv run pytest -m e2e -s --tb=short tests/integration/test_e2e.py
+```
+
 ## Safety rules
 
 - The network is internal. Containers cannot reach other machines, and no ports are published.

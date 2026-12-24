@@ -28,11 +28,12 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["--strict-markers", "--strict-config", "-m", "not mailcow and not docker and not deploy"]
+addopts = ["--strict-markers", "--strict-config", "-m", "not mailcow and not docker and not deploy and not e2e"]
 markers = [
     "mailcow: needs the test stack from tests/mailcow/stack.sh, started with run.sh",
     "deploy: installs the add-on in the test stack, see test_deploy.py",
     "docker: needs only Docker",
+    "e2e: the whole add-on in the test stack, see test_e2e.py",
 ]
 
 [tool.ruff]

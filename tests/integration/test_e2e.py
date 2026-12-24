@@ -1,0 +1,1314 @@
+"""The whole add-on in the test mailcow, installed as an admin would.
+
+tests/mailcow/stack.sh up && tests/mailcow/stack.sh seed
+MCPTEST_FORWARDING=1 uv run pytest -m e2e -s --tb=short tests/integration/test_e2e.py
+
+Runs on the host, as root, with the installation of test_deploy.py. Creates mailboxes called
+e2e-... and removes them. -s shows the measured values. The browsers come in a container image,
+which is pulled if it is missing. Needs 40 GB of free disk space for the large messages.
+"""
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import time
+from collections import Counter
+from collections.abc import Callable, Iterator
+from email.message import EmailMessage
+from functools import cache
+from pathlib import Path
+from statistics import median
+from typing import Any
+from urllib.parse import quote
+
+import pytest
+import test_deploy as deploy
+from e2e import (
+    MYSQL,
+    POSTFIX,
+    PRIVATE,
+    RECIPIENT,
+    RSPAMD,
+    Account,
+    Accounts,
+    Addon,
+    Background,
+    BanChannel,
+    Connected,
+    Private,
+    Site,
+    User,
+    accepted_by_postfix,
+    api,
+    at_once,
+    dovecot_sessions,
+    memory,
+    paused,
+    public_address,
+    sign_in,
+    without_forwarding,
+)
+from every_tool import SENDER, put_conversation, use_every_tool
+from helpers import ALICE, BOB, DOMAIN, Password, append, find, simple, wait_for
+from mcp_site import MODES, data, error
+from test_deploy import ADDON, ADDRESS, DOVECOT, HOST, NGINX, docker, wait_until, web
+
+from mailcow_mcp.mail.errors import CredentialsRejected
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.skipif(not deploy.FORWARDING, reason="needs MCPTEST_FORWARDING=1"),
+]
+
+files = deploy.files
+addon = deploy.addon
+
+LEVELS: dict[str, tuple[str, ...]] = {
+    "read": (),
+    "organise": ("organise",),
+    "send": ("organise", "send"),
+}
+READ = ["list_folders", "search_messages", "read_message", "read_thread", "get_attachment"]
+ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft"]
+TOOLS = {"read": READ, "organise": READ + ORGANISE, "send": [*READ, *ORGANISE, "send_message"]}
+
+
+def note(what: str, **values: Any) -> None:
+    """Show what was measured."""
+    shown = ", ".join(
+        f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}" for k, v in values.items()
+    )
+    print(f"\n[measured] {what}: {shown}", flush=True)
+
+
+@pytest.fixture(scope="module")
+def nginx_log(files: None) -> deploy.NginxLog:
+    return deploy.NginxLog()
+
+
+@pytest.fixture(scope="module")
+def running(
+    addon: Callable[..., str],
+    nginx_log: deploy.NginxLog,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[Addon]:
+    """The add-on. Its log and nginx's stay in pytest's temporary directory."""
+    directory = tmp_path_factory.mktemp("e2e")
+    running = Addon(addon, directory)
+    running.since = time.time()
+    yield running
+    for name, lines in zip(
+        ("addon", "access", "error"), (running.log(), *nginx_log.read()), strict=True
+    ):
+        (directory / f"{name}.log").write_text("\n".join(lines))
+
+
+def postfix_is_ready(account: Account) -> None:
+    """After a reload of Dovecot, Postfix loses its connection to it with the next login."""
+
+    def ok() -> bool:
+        page = User()
+        page.open()
+        return page.try_password(account.mailbox, account.password, "send") == "ok"
+
+    wait_until(ok, 60)
+
+
+@pytest.fixture(scope="module")
+def accounts(running: Addon) -> Iterator[Accounts]:
+    accounts = Accounts()
+    accounts.remove_all()  # what an interrupted run left
+    try:
+        accounts("recipient", 2048)
+        PRIVATE.add("recipient", RECIPIENT)
+        postfix_is_ready(accounts("user"))
+        yield accounts
+    finally:
+        accounts.remove_all()
+
+
+@pytest.fixture(scope="module")
+def user(accounts: Accounts) -> Account:
+    return accounts("user")
+
+
+@pytest.fixture(scope="module")
+def recipient(accounts: Accounts) -> Account:
+    return accounts("recipient")
+
+
+@pytest.fixture
+def subject() -> str:
+    subject = f"e2e-{secrets.token_hex(6)} Größe"
+    PRIVATE.add("subject", subject, subject.split()[0])
+    return subject
+
+
+@pytest.fixture
+def channel(files: None) -> Iterator[BanChannel]:
+    channel = BanChannel()
+    yield channel
+    channel.close()
+
+
+def make_folders(account: Account, *names: str) -> None:
+    session = account.session()
+    for name in names:
+        session._imap.start(30)
+        session._client.create_folder(name)
+    PRIVATE.add("folder", *names)
+    session.close()
+
+
+def put(account: Account, folder: str, *messages: bytes) -> None:
+    session = account.session()
+    append(session, folder, *messages)
+    session.close()
+
+
+def message_id(client: Connected, folder: str, subject: str) -> str:
+    query = {"folder": folder, "subject": subject.split()[0]}
+    [message] = data(client.call("search_messages", query))["messages"]
+    return str(message["id"])
+
+
+def new_message(subject: str) -> dict[str, Any]:
+    return {"to": [RECIPIENT], "subject": subject, "text": f"body {secrets.token_hex(8)}"}
+
+
+# --- 1. The whole flow
+
+
+class TestFlow:
+    def test_discovery(self, accounts: Accounts) -> None:
+        """What a client finds out, beginning with nothing but the address of the server."""
+        answer = Site().rpc(None, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        assert answer.status_code == 401
+        [link] = re.findall(r'resource_metadata="([^"]+)"', answer.headers["www-authenticate"])
+        resource = web("GET", link.removeprefix(f"https://{HOST}")).json
+        assert resource["resource"] == deploy.URL
+        assert resource["authorization_servers"] == [deploy.URL]
+        assert resource["scopes_supported"] == ["mail:read", "mail:organise", "mail:send"]
+        server = web("GET", "/.well-known/oauth-authorization-server/mcp").json
+        assert server["issuer"] == deploy.URL
+        assert server["code_challenge_methods_supported"] == ["S256"]
+        assert server["client_id_metadata_document_supported"] is True
+        for name in ("authorization", "token", "registration", "revocation"):
+            url = server[f"{name}_endpoint"]
+            assert web("GET", url.removeprefix(f"https://{HOST}")).status in (400, 405), name
+
+    @pytest.mark.parametrize("level", LEVELS)
+    @pytest.mark.parametrize("mode", MODES)
+    def test_sign_in_with_each_level(self, mode: str, level: str, user: Account) -> None:
+        started = time.monotonic()
+        client = sign_in(user, *LEVELS[level], mode=mode)
+        note(f"registration and sign-in, {level}, {mode}", seconds=time.monotonic() - started)
+        assert client.tools(mode) == TOOLS[level]
+        assert client.storage.tokens
+        scopes = ["mail:read", "mail:organise", "mail:send"][: list(LEVELS).index(level) + 1]
+        assert (client.storage.tokens.scope or "").split() == scopes
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_every_tool(self, mode: str, user: Account, recipient: Account, subject: str) -> None:
+        folder, target = (f"e2e {secrets.token_hex(4)} Prüfung & mehr" for _ in range(2))
+        make_folders(user, folder, target)
+        session = user.session()
+        put_conversation(session, folder, subject)
+        session.close()
+        client = sign_in(user, "organise", "send", mode=mode)
+        used: list[str] = []
+
+        def call(tool: str, arguments: dict[str, Any], mode: str) -> Any:
+            used.append(tool)
+            return client.call(tool, arguments, mode)
+
+        mid = use_every_tool(call, folder, target, subject, RECIPIENT, mode)
+        [trashed] = data(call("trash_messages", {"ids": [mid]}, mode))["results"]
+        assert trashed["status"] == "done"
+        assert set(used) == set(TOOLS["send"])
+
+        box = recipient.session()
+        arrived = wait_for(box, subject, user.mailbox)
+        assert len(box.message(arrived.id).attachments) == 2
+        box.close()
+        assert recipient.count(subject) == 1
+        assert [user.count(subject, folder) for folder in ("Sent", "Trash", "Drafts")] == [1, 1, 1]
+
+    def test_refresh(self, user: Account, running: Addon) -> None:
+        """The SDK's client renews its tokens. Using an old refresh token later ends all."""
+        client = sign_in(user)
+        access, refresh = client.token, client.refresh_token
+
+        async def later(mcp: Any) -> Any:
+            await mcp.list_tools()
+            client.auth.context.token_expiry_time = 1  # an hour has passed
+            return await mcp.call_tool("list_folders", {})
+
+        assert not client.site.client(later, MODES[0], client.auth).is_error
+        assert access != client.token and refresh != client.refresh_token
+        data(client.call("list_folders"))
+
+        def use_again() -> str:
+            answer = client.post("/mcp/token", grant_type="refresh_token", refresh_token=refresh)
+            assert answer.status_code == 400
+            return str(answer.json()["error"])
+
+        assert use_again() == "invalid_grant"
+        data(client.call("list_folders"))  # a repeated request is only refused
+        time.sleep(31)
+        assert use_again() == "invalid_grant"
+        assert client.raw("list_folders").status_code == 401
+        [ended] = running.events("connection_ended", reason="refresh_reused")
+        assert ended["connection"]
+
+    def test_two_clients_and_revocation(self, user: Account, running: Addon) -> None:
+        """Two clients of one user work at the same time. Ending one leaves the other alone."""
+        first, second = at_once([lambda: sign_in(user, "organise"), lambda: sign_in(user)])
+        assert first.token != second.token and first.client_id != second.client_id
+        results = at_once([lambda c=c: c.call("list_folders") for c in (first, second) * 5])
+        assert all(data(result)["folders"] for result in results)
+
+        before = len(running.events("connection_ended", reason="revoked"))
+        assert first.post("/mcp/revoke", token=second.refresh_token).status_code == 400
+        assert first.post("/mcp/revoke", token=first.refresh_token).status_code == 200
+        assert first.raw("list_folders").status_code == 401
+        refresh = {"grant_type": "refresh_token", "refresh_token": first.refresh_token}
+        assert first.post("/mcp/token", **refresh).status_code == 400
+        assert len(running.events("connection_ended", reason="revoked")) == before + 1
+        data(second.call("list_folders"))
+
+    @pytest.mark.parametrize(
+        ("host", "reason"),
+        [
+            ("client.example", "client_unreachable"),  # no such name
+            (HOST, "client_address_refused"),  # the address of a container
+            ("10.249.77.250", "client_url_refused"),
+        ],
+    )
+    @pytest.mark.usefixtures("accounts")
+    def test_client_metadata_document(self, host: str, reason: str, running: Addon) -> None:
+        """Without a public address in the test network, only the refusals can be tested."""
+        browser = User()
+        query = (
+            f"client_id=https%3A%2F%2F{host}%2Fclient.json&response_type=code&state=e2e-state-1"
+            "&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&code_challenge_method=S256"
+            f"&code_challenge={'a' * 43}"
+        )
+        reply = browser.send("GET", f"/mcp/authorize?{query}")
+        assert reply.status == 400 and not reply.all("Location")
+        note(f"client document at {host}", seconds=browser.seconds)
+        assert browser.seconds < 7
+        [event] = running.events("oauth_rejected", ip=browser.address)
+        assert event["reason"] == reason
+
+
+PLAYWRIGHT = "1.66.1"
+BROWSERS = f"mcr.microsoft.com/playwright/python:v{PLAYWRIGHT}-noble"
+
+
+@pytest.fixture(scope="module")
+def playwright(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The Python package. The image has only the browsers, and the network no internet access."""
+    target = tmp_path_factory.mktemp("playwright")
+    version = docker("run", "--rm", "--network=none", BROWSERS, "python3", "--version").split()[1]
+    deploy.run(
+        *("uv", "pip", "install", "--quiet", "--target", str(target), "--only-binary", ":all:"),
+        *("--python-version", version, "--python-platform", f"{os.uname().machine}-manylinux_2_39"),
+        f"playwright=={PLAYWRIGHT}",
+    )
+    return target
+
+
+@pytest.mark.parametrize("engine", ["chromium", "firefox", "webkit"])
+def test_browser(engine: str, user: Account, playwright: Path, running: Addon) -> None:
+    """The sign-in page in a real browser: wrong password, right password, cancelling."""
+    task = {
+        "engine": engine,
+        "host": HOST,
+        "address": deploy.new_address(),
+        "mailbox": user.mailbox,
+        "password": user.password,
+        "wrong": secrets.token_hex(12),
+    }
+    PRIVATE.add("password", task["wrong"])
+    PRIVATE.public.add(user.mailbox)
+    script = Path(__file__).with_name("browser.py")
+    output = docker(
+        *("run", "--rm", "--name", f"mcptest-browser-{engine}", "--init"),
+        *("--network", "mcptest_mailcow-network", "--add-host", f"{HOST}:{deploy.nginx_ip()}"),
+        *("--shm-size=512m", "--memory=2g", "-v", f"{script}:/browser.py:ro"),
+        *("-v", f"{playwright}:/site:ro", "-e", "PYTHONPATH=/site"),
+        *("-e", f"TASK={json.dumps(task)}", BROWSERS, "python3", "/browser.py"),
+    )
+    [result] = [line for line in output.splitlines() if line.startswith("{")]
+    found = json.loads(result)
+    note(f"browser {engine}", **found["measured"])
+    PRIVATE.add("browser", *found["private"])
+    assert found["steps"] == ["wrong password", "loopback", "https", "cancelled"]
+    assert found["complaints"] == []
+    failed = running.events("signin_failed", ip=task["address"])
+    assert [each["reason"] for each in failed] == ["bad_credentials"]
+    assert len(running.events("signin_ok", ip=task["address"])) == 2
+
+
+# --- 2. Permissions
+
+
+ARGUMENTS: dict[str, Callable[[str], dict[str, Any]]] = {
+    "set_flags": lambda mid: {"ids": [mid], "flagged": True},
+    "move_messages": lambda mid: {"ids": [mid], "folder": "Archive"},
+    "trash_messages": lambda mid: {"ids": [mid]},
+    "save_draft": lambda mid: {"text": "a forbidden draft", "reply_to_id": mid},
+    "send_message": lambda mid: {"to": [RECIPIENT], "text": "a forbidden mail", "forward_id": mid},
+}
+
+
+class TestPermissions:
+    def refuse(self, client: Connected, account: Account, subject: str, tools: list[str]) -> None:
+        """Call tools by name that the connection may not use, and look at the mailbox."""
+        put(account, "INBOX", simple(subject))
+        mid = message_id(client, "INBOX", subject)
+        for tool in tools:
+            for mode in MODES:
+                assert "permission" in error(client.call(tool, ARGUMENTS[tool](mid), mode))
+        search = {"folder": "INBOX", "subject": subject.split()[0]}
+        [message] = data(client.call("search_messages", search))["messages"]
+        assert message["id"] == mid and not message["flagged"]
+        for folder in ("Archive", "Trash", "Drafts", "Sent"):
+            assert account.count(subject, folder) == 0
+
+    @pytest.mark.parametrize("level", ["read", "organise"])
+    def test_hidden_tools(
+        self, level: str, user: Account, recipient: Account, subject: str, running: Addon
+    ) -> None:
+        hidden = [tool for tool in TOOLS["send"] if tool not in TOOLS[level]]
+        before = len(running.events("tool_call", outcome="permission_denied"))
+        self.refuse(sign_in(user, *LEVELS[level]), user, subject, hidden)
+        events = running.events("tool_call", outcome="permission_denied")
+        assert len(events) - before == len(hidden) * len(MODES)
+        time.sleep(3)
+        assert recipient.count(subject) == 0
+
+    def test_maximum(self, user: Account, recipient: Account, subject: str, running: Addon) -> None:
+        """MCP_MAX_PERMISSION=read also applies to those who may send already."""
+        client = sign_in(user, "organise", "send")
+        waiting = User()
+        waiting.open()
+        assert client.tools() == TOOLS["send"]
+        with running.settings(MCP_MAX_PERMISSION="read"):
+            assert client.tools() == TOOLS["read"]
+            self.refuse(client, user, subject, [*ORGANISE, "send_message"])
+            page = waiting.send("GET", waiting.page).text
+            assert 'value="send"' not in page and 'value="organise"' not in page
+            # A form that the page did not offer, or offered before the change
+            for level in ("organise", "send"):
+                assert waiting.try_password(user.mailbox, user.password, level) == "400"
+            refresh = {"grant_type": "refresh_token", "refresh_token": client.refresh_token}
+            tokens = client.post("/mcp/token", **refresh).json()
+            assert tokens["scope"] == "mail:read"
+            answer = client.site.call(Password(tokens["access_token"]), "set_flags", {})
+            assert "permission" in error(answer)
+            time.sleep(3)
+            assert recipient.count(subject) == 0
+        assert client.tools() == TOOLS["send"]  # the grant itself is unchanged
+
+
+# --- 4. Bans
+
+
+class Watch:
+    """Another user, who signs in again and again from other addresses."""
+
+    def __init__(self, account: Account) -> None:
+        self._times: list[float] = []
+        self._account = account
+        self._stop = False
+        self._background = Background(self._run)
+
+    def _run(self) -> None:
+        while not self._stop:
+            other = User(public_address())
+            other.open()
+            result = other.try_password(self._account.mailbox, self._account.password, "send")
+            assert result == "ok"
+            self._times.append(other.seconds)
+            time.sleep(2)
+
+    def end(self) -> list[float]:
+        self._stop = True
+        self._background.result(120)
+        return self._times
+
+
+def attack(address: str, mailbox: str) -> tuple[str, float]:
+    attacker = User(address)
+    attacker.open()
+    return attacker.try_password(mailbox), round(attacker.seconds, 1)
+
+
+@pytest.fixture
+def victim(accounts: Accounts) -> str:
+    """A mailbox that nobody else signs in to, so that its lines can be told apart."""
+    return accounts("victim").mailbox
+
+
+class TestBans:
+    """The requirement was that another user signs in within 2 s meanwhile. Nobody can: every
+    good sign-in contains a login that Dovecot has to refuse, which takes it more than 2 s. So
+    these tests compare with a sign-in without an attack. Without extra.conf, it takes 20 s."""
+
+    quiet = 0.0  # the usual time of a sign-in
+
+    @pytest.mark.parametrize("level", ["read", "send"])
+    def test_quiet(self, level: str, user: Account, channel: BanChannel) -> None:
+        """What a sign-in takes when nobody attacks, to compare with."""
+        seconds = []
+        for _ in range(8):
+            page = User(public_address())
+            page.open()
+            assert page.try_password(user.mailbox, user.password, *LEVELS[level]) == "ok"
+            seconds.append(round(page.seconds, 2))
+        time.sleep(3)
+        lines = channel.counted(user.mailbox)
+        note(f"quiet sign-in, {level}", seconds=seconds, ban_lines=len(lines))
+        assert lines == []  # the refusal must not count against the user
+        TestBans.quiet = median(seconds)
+
+    def test_ten_in_a_row(
+        self, victim: str, user: Account, channel: BanChannel, running: Addon
+    ) -> None:
+        """Dovecot delays them more and more."""
+        address = public_address()
+        watch = Watch(user)
+        attacker = User(address)
+        attacker.open()
+        results = [(attacker.try_password(victim), attacker.seconds) for _ in range(10)]
+        others = watch.end()
+        lines = channel.wait(victim, 10)
+        reasons = Counter(e["reason"] for e in running.events("signin_failed", ip=address))
+        note("ten in a row", lines=lines.total(), reasons=dict(reasons))
+        note("ten in a row", seconds=[round(seconds, 1) for _, seconds in results])
+        note("others meanwhile", count=len(others), slowest=max(others))
+        assert lines == {address: 10}
+        assert reasons == {"bad_credentials": 10} and {result for result, _ in results} == {"403"}
+        assert self.quiet and median(others) < self.quiet + 2 and len(others) >= 3
+
+    def test_ten_at_once(
+        self, victim: str, user: Account, channel: BanChannel, running: Addon
+    ) -> None:
+        address = public_address()
+
+        def another() -> float:
+            other = User(public_address())
+            other.open()
+            assert other.try_password(user.mailbox, user.password) == "ok"
+            return other.seconds
+
+        works: list[Callable[[], Any]] = [lambda: attack(address, victim)] * 10
+        *results, one, two, three = at_once([*works, another, another, another])
+        others = [one, two, three]
+        lines = channel.wait(victim, 10)
+        reasons = Counter(e["reason"] for e in running.events("signin_failed", ip=address))
+        note("ten at once", lines=lines.total(), reasons=dict(reasons))
+        note("ten at once", seconds=sorted(seconds for _, seconds in results))
+        note("others meanwhile", count=len(others), slowest=max(others))
+        assert lines == {address: 10}
+        assert max(others) < 12  # they queue in mailcow, but are not delayed as attackers
+
+    def test_all_threads_busy(
+        self, victim: str, user: Account, channel: BanChannel, running: Addon
+    ) -> None:
+        """One address keeps all 64 threads for logins busy. Then others try passwords, too."""
+        address = public_address()
+        crowd = [Background(lambda: attack(address, victim)) for _ in range(100)]
+        time.sleep(3)
+        late = [public_address() for _ in range(10)]
+        good = User(public_address())
+        good.open()
+        works: list[Callable[[], Any]] = [lambda a=a: attack(a, victim) for a in late]
+        works.append(lambda: good.try_password(user.mailbox, user.password))
+        *results, good_result = at_once(works)
+        slowest = max(each.result()[1] for each in crowd)
+        lines = channel.wait(victim, 110, 60)
+        events = running.events("signin_failed", mailbox=victim)
+        reasons = Counter(e["reason"] for e in events if e["ip"] == address)
+        late_reasons = Counter(e["reason"] for e in events if e["ip"] in late)
+        late_lines = sum(lines[each] for each in late)
+        note("100 from one address", lines=lines[address], reasons=dict(reasons), slowest=slowest)
+        note("10 from others", lines=late_lines, reasons=dict(late_reasons))
+        note("10 from others", seconds=sorted(seconds for _, seconds in results))
+        note("another user then", result=good_result, seconds=good.seconds)
+        assert set(lines) <= {address, *late}  # never the container
+        assert reasons.total() == 100 and late_reasons.total() == 10
+        # Whoever learned that a password is wrong is counted.
+        assert lines[address] >= reasons["bad_credentials"]
+        assert late_lines >= late_reasons["bad_credentials"]
+
+    def test_without_forwarding(
+        self, victim: str, user: Account, channel: BanChannel, running: Addon
+    ) -> None:
+        """The difference that extra.conf makes. netfilter ignores the container's address."""
+        address = public_address()
+        with without_forwarding():
+            running.restart()
+            assert running.events("forwarding_inactive", reason="not_trusted")
+            results = [attack(address, victim) for _ in range(10)]
+            other = User(public_address())
+            other.open()
+            result = other.try_password(user.mailbox, user.password)
+            lines = channel.wait(victim, 10)
+        running.restart()
+        postfix_is_ready(user)
+        note("without extra.conf", lines=dict(lines), seconds=[s for _, s in results])
+        note("another user then", result=result, seconds=other.seconds)
+        assert set(lines) == {ADDRESS}
+        # Our own log still has the address, for CrowdSec.
+        assert len(running.events("signin_failed", ip=address)) == 10
+
+
+# --- 3. The app password is deleted in mailcow
+
+
+def test_deleted_app_password(
+    accounts: Accounts, recipient: Account, subject: str, channel: BanChannel, running: Addon
+) -> None:
+    """Three connections of one mailbox. "busy" is used all the time. "late" is used again just
+    before Dovecot forgets the password, so its session lives longest. "idle" waits."""
+    account = accounts("revoked")
+    provider = {name: public_address() for name in ("busy", "late", "idle")}
+    busy, late, idle = (sign_in(account, "organise", "send", address=a) for a in provider.values())
+    for client in (busy, late, idle):
+        data(client.call("list_folders"))
+    signed_in = time.monotonic()
+    account.delete_passwords()
+    deleted = time.monotonic()
+
+    def usable(client: Connected) -> bool:
+        answer = client.raw("list_folders")
+        if answer.status_code == 401:
+            return False
+        result = answer.json()["result"]
+        if result.get("isError"):
+            assert "sign in again" in result["content"][0]["text"], result
+            return False
+        return True
+
+    def direct_login() -> bool:
+        try:
+            account.session().close()
+        except CredentialsRejected:
+            return False
+        return True
+
+    end: dict[str, float] = {}
+    while "sessions" not in end:
+        now = time.monotonic() - deleted
+        assert now < 660, end
+        if "login" not in end and not direct_login():
+            end["login"] = now
+        if "busy" not in end and not usable(busy):
+            end["busy"] = now
+        if now > 270 and "late" not in end and not usable(late):
+            end["late"] = now
+        if {"busy", "late"} <= end.keys() and not dovecot_sessions(account.mailbox):
+            end["sessions"] = now
+        time.sleep(3)
+    text = error(idle.call("send_message", new_message(subject)))
+    assert "not sent" in text and "sign in again" in text
+    note("seconds from the deletion to the end", **end, signed_in_before=deleted - signed_in)
+    assert end["login"] < 310 and max(end.values()) < 610
+
+    for client in (busy, late, idle):
+        assert client.raw("list_folders").status_code == 401
+        refresh = {"grant_type": "refresh_token", "refresh_token": client.refresh_token}
+        assert client.post("/mcp/token", **refresh).json()["error"] == "invalid_grant"
+    assert dovecot_sessions(account.mailbox) == []
+    assert recipient.count(subject) == 0
+    calls = running.events("tool_call", mailbox=account.mailbox, outcome="signed_out")
+    gone = {call["connection"] for call in calls}
+    ended = running.events("connection_ended", reason="credentials_rejected")
+    assert len(gone) == 3 and gone <= {each["connection"] for each in ended}
+    # A rejected password of a tool call must not get the AI provider banned.
+    lines = channel.wait(account.mailbox, 1)
+    note("ban lines of the tool calls", lines=dict(lines))
+    assert set(lines) <= {ADDRESS, "10.249.77.1"}  # the latter is this test's own login
+
+
+# --- 6. Large mail
+
+SMALL = 5 * 1024**2  # the largest attachment that get_attachment returns
+
+
+@cache
+def large_file() -> bytes:
+    return secrets.token_bytes(75_000_000)  # 102.6 MB in base64. Postfix accepts 104.9 MB.
+
+
+@pytest.fixture(scope="class")
+def large(accounts: Accounts) -> Account:
+    return accounts("large", 2048)
+
+
+def with_file(subject: str, content: bytes) -> bytes:
+    message = EmailMessage()
+    message["From"], message["To"], message["Subject"] = SENDER, ALICE, subject
+    message.set_content("a large message")
+    message.add_attachment(content, "application", "octet-stream", filename="e2e-large-file.bin")
+    PRIVATE.add("file name", "e2e-large-file.bin")
+    PRIVATE.add("subject", subject)
+    return message.as_bytes().replace(b"\n", b"\r\n")
+
+
+def check_delivery(recipient: Account, subject: str, count: int = 1) -> None:
+    """Every copy must have arrived, and only once, with the whole attachment."""
+    wait_until(lambda: recipient.count(subject) >= count, 60)
+    time.sleep(3)
+    box = recipient.session()
+    found = find(box, subject)
+    assert len(found) == count
+    for message in found:
+        [file] = box.original(message.id, attachments=True).attachments
+        assert hashlib.sha256(file.data).digest() == hashlib.sha256(large_file()).digest()
+    box.close()
+
+
+def empty(account: Account, *folders: str) -> None:
+    for folder in folders:
+        expunge = ("doveadm", "expunge", "-u", account.mailbox, "mailbox", folder, "all")
+        docker("exec", DOVECOT, *expunge)
+
+
+def forward(client: Connected, mid: str) -> float:
+    started = time.monotonic()
+    arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": mid}
+    sent = data(client.call("send_message", arguments))
+    assert sent["status"] == "sent" and sent["copy_saved"] and sent["attachments"] == 1
+    return time.monotonic() - started
+
+
+class TestLargeMail:
+    """Every test begins with a new process, so that the peak is its own."""
+
+    @pytest.fixture(autouse=True)
+    def fresh(self, large: Account, recipient: Account, running: Addon) -> Iterator[None]:
+        assert shutil.disk_usage("/").free > 40 * 10**9
+        running.restart()
+        note("memory in MiB before", **memory())
+        yield
+        after = memory()
+        note("memory in MiB after", **after)
+        empty(recipient, "INBOX")
+        empty(large, "INBOX", "Sent", "Archive")
+        assert after["oom_kill"] == 0
+        # With swap, the kernel does not have to kill it. Not every host has swap.
+        assert after["at_limit"] == 0 and after["swap"] == 0
+
+    def test_forward(self, large: Account, recipient: Account, subject: str) -> None:
+        put(large, "INBOX", with_file(subject, large_file()))
+        client = sign_in(large, "organise", "send")
+        seconds = forward(client, message_id(client, "INBOX", subject))
+        note("forward of 100 MB", seconds=seconds, **memory())
+        check_delivery(recipient, subject)
+
+    def test_attachments(self, large: Account, subject: str) -> None:
+        """The largest that is allowed, by one user and by many, and one that is not."""
+        put(large, "INBOX", with_file(subject, large_file()[:SMALL]))
+        put(large, "Archive", with_file(subject, large_file()))
+        clients = [sign_in(large) for _ in range(11)]
+        mid = message_id(clients[0], "INBOX", subject)
+
+        def read(client: Connected) -> int:
+            answer = client.raw("get_attachment", {"id": mid, "part": "2"})
+            assert answer.status_code == 200, answer.text[:200]
+            result = answer.json()["result"]
+            assert not result.get("isError"), result
+            assert result["structuredContent"]["size"] == SMALL
+            return len(answer.content)
+
+        size = read(clients[0])
+        note("one attachment of 5 MiB", size_of_the_answer=size, **memory())
+        at_once([lambda: read(clients[0])] * 9)
+        note("9 at once, 1 connection", **memory())
+        at_once([lambda c=c: read(c) for c in clients for _ in range(3)])
+        note("33 at once, 11 connections", **memory())
+        too_large = {"id": message_id(clients[0], "Archive", subject), "part": "2"}
+        assert "large" in error(clients[0].call("get_attachment", too_large))
+
+    def test_all_together(self, large: Account, recipient: Account, subject: str) -> None:
+        other = f"e2e-{secrets.token_hex(6)}"
+        put(
+            large, "INBOX", with_file(other, large_file()[:SMALL]), with_file(subject, large_file())
+        )
+        put(large, "INBOX", *[simple(f"other {n}", "word " * 500) for n in range(200)])
+        sender, reader, searcher = (sign_in(large, "organise", "send") for _ in range(3))
+        mid, big = message_id(sender, "INBOX", other), message_id(sender, "INBOX", subject)
+        sending = Background(lambda: forward(sender, big))
+        counts = Counter[str]()
+
+        def repeat(client: Connected, tool: str, arguments: dict[str, Any]) -> None:
+            while sending.running:
+                assert not client.call(tool, arguments).is_error
+                counts[tool] += 1
+
+        words = {"folder": "INBOX", "body": "word", "since": "2026-01-01", "limit": 50}
+        file = {"id": mid, "part": "2"}
+        others: list[Callable[[], None]] = [lambda: repeat(reader, "get_attachment", file)] * 3
+        others += [lambda: repeat(searcher, "search_messages", words)] * 6
+        at_once(others)
+        note("all together", seconds=sending.result(), calls=dict(counts), **memory())
+        assert counts["get_attachment"] and counts["search_messages"]
+        check_delivery(recipient, subject)
+
+    @pytest.mark.parametrize(
+        ("line", "kind"),
+        [('"' * 70, "binary"), ("x" * 70, "text"), ("🙂" + "x" * 66, "text")],
+        ids=["quotes", "plain", "emoji"],
+    )
+    def test_text_files(self, line: str, kind: str, large: Account, subject: str) -> None:
+        """The largest answers. JSON escapes quotation marks, in one place even twice, and
+        Python needs four bytes for every character of a text with an emoji."""
+        content = (f"{line}\r\n" * (5 * 1024**2 // len(f"{line}\r\n".encode()))).encode()
+        message = EmailMessage()
+        message["From"], message["To"], message["Subject"] = SENDER, ALICE, subject
+        message.set_content("a text file")
+        message.add_attachment(content, "text", "plain", filename="text.txt")
+        put(large, "INBOX", message.as_bytes().replace(b"\n", b"\r\n"))
+        clients = [sign_in(large) for _ in range(3)]
+        arguments = {"id": message_id(clients[0], "INBOX", subject), "part": "2"}
+
+        def read(client: Connected) -> int:
+            answer = client.raw("get_attachment", arguments)
+            assert answer.status_code == 200
+            assert answer.json()["result"]["structuredContent"]["kind"] == kind
+            return len(answer.content)
+
+        size = read(clients[0])
+        note(f"5 MiB of {line[:2]}", size_of_the_answer=size, **memory())
+        at_once([lambda c=c: read(c) for c in clients for _ in range(8)])
+        note("24 at once, 3 connections", **memory())
+
+    def test_many_medium_forwards(
+        self, large: Account, recipient: Account, subject: str, running: Addon
+    ) -> None:
+        """Messages of 6.8 MB, which do not wait for each other."""
+        put(large, "INBOX", with_file(subject, large_file()[: 5 * 10**6]))
+        with running.settings(MCP_SEND_LIMIT_PER_HOUR="0"):
+            clients = [sign_in(large, "organise", "send") for _ in range(3)]
+            mid = message_id(clients[0], "INBOX", subject)
+            arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": mid}
+            works = [
+                lambda c=c: text_of(c.raw("send_message", arguments))
+                for c in clients
+                for _ in range(8)
+            ]
+            results = at_once(works)
+            values = memory()
+        sent = sum('"sent"' in text for text in results)
+        others = Counter(text for text in results if '"sent"' not in text)
+        note("24 forwards of 6.8 MB", sent=sent, others=dict(others), **values)
+        assert all("not sent" in text for text in others)
+        wait_until(lambda: recipient.count(subject) >= sent, 60)
+        time.sleep(3)
+        assert recipient.count(subject) == sent
+        assert values["at_limit"] == 0 and values["swap"] == 0
+
+    @pytest.mark.parametrize("delay", [0, 4, 8, 12])
+    def test_most_memory(
+        self, delay: int, large: Account, recipient: Account, subject: str
+    ) -> None:
+        """Attachments keep all threads for mail busy, from different moments of a large
+        forward on. The forward may fail then, but it has to say so."""
+        other = f"e2e-{secrets.token_hex(6)}"
+        put(
+            large, "INBOX", with_file(other, large_file()[:SMALL]), with_file(subject, large_file())
+        )
+        sender = sign_in(large, "organise", "send")
+        readers = [sign_in(large) for _ in range(11)]
+        mid, big = message_id(sender, "INBOX", other), message_id(sender, "INBOX", subject)
+        arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": big}
+        sending = Background(lambda: sender.raw("send_message", arguments))
+        time.sleep(delay)
+        statuses = Counter[int]()
+
+        def read(client: Connected) -> None:
+            while sending.running:
+                answer = client.raw("get_attachment", {"id": mid, "part": "2"})
+                statuses[answer.status_code] += 1
+
+        at_once([lambda c=c: read(c) for c in readers for _ in range(3)])
+        text = text_of(sending.result())
+        note(f"33 readers after {delay} s", statuses=dict(statuses), **memory())
+        note(f"33 readers after {delay} s", seconds=sending.seconds, text=repr(text[-200:]))
+        assert set(statuses) <= {200}
+        if '"sent"' in text:
+            check_delivery(recipient, subject)
+        else:
+            assert "not sent" in text
+            time.sleep(20)
+            assert recipient.count(subject) == 0
+
+    def test_five_in_a_row(self, large: Account, recipient: Account, subject: str) -> None:
+        put(large, "INBOX", with_file(subject, large_file()))
+        client = sign_in(large, "organise", "send")
+        mid = message_id(client, "INBOX", subject)
+        for number in range(5):
+            seconds = forward(client, mid)
+            note(f"forward {number + 1}", seconds=seconds, **memory())
+        time.sleep(20)
+        note("20 s later", **memory())
+        check_delivery(recipient, subject, 5)
+
+
+# --- 7. Failures
+
+
+def text_of(answer: Any) -> str:
+    """Return the text of a tool's result, from the answer to a plain request."""
+    assert answer.status_code == 200, answer.status_code
+    return str(answer.json()["result"]["content"][0]["text"])
+
+
+def can_send(client: Connected) -> bool:
+    return not client.call("send_message", new_message("e2e-is-it-back")).is_error
+
+
+def works(client: Connected, recipient: Account) -> None:
+    """Whether everything is back without help."""
+    data(client.call("list_folders"))
+    subject = f"e2e-{secrets.token_hex(6)}"
+    sent = data(client.call("send_message", new_message(subject)))
+    assert sent["status"] == "sent" and sent["copy_saved"]
+    wait_until(lambda: recipient.count(subject) == 1, 30)
+
+
+@pytest.fixture(scope="class")
+def failures(accounts: Accounts) -> Account:
+    return accounts("failures", 1024)
+
+
+@pytest.fixture(scope="class")
+def client(failures: Account, running: Addon) -> Iterator[Connected]:
+    """These tests send more than 20 messages."""
+    with running.settings(MCP_SEND_LIMIT_PER_HOUR="0"):
+        yield sign_in(failures, "organise", "send")
+
+
+class TestFailures:
+    def test_dovecot_hangs(self, client: Connected, recipient: Account) -> None:
+        with paused(DOVECOT):
+            call = Background(lambda: client.raw("list_folders"))
+            time.sleep(5)
+        assert "INBOX" in text_of(call.result())
+        with paused(DOVECOT):
+            call = Background(lambda: client.raw("list_folders"))
+            text = text_of(call.result(90))
+        note("Dovecot hangs", seconds=call.seconds, text=repr(text))
+        assert '"folders"' not in text and call.seconds < 40
+        wait_until(lambda: not client.call("list_folders").is_error, 60)
+        works(client, recipient)
+
+    def test_dovecot_stops(
+        self,
+        client: Connected,
+        failures: Account,
+        recipient: Account,
+        subject: str,
+        running: Addon,
+    ) -> None:
+        page = User()
+        page.open()
+        docker("stop", DOVECOT)
+        try:
+            assert client.call("list_folders").is_error
+            text = error(client.call("send_message", new_message(subject)))
+            assert "not sent" in text
+            assert page.try_password(failures.mailbox, failures.password) == "200"
+            [failed] = running.events("signin_failed", ip=page.address)
+            assert failed["reason"] == "temporary"
+        finally:
+            started = time.monotonic()
+            docker("start", DOVECOT)
+        wait_until(lambda: not client.call("list_folders").is_error, 90)
+        wait_until(lambda: can_send(client), 90)
+        note("Dovecot is back", seconds=time.monotonic() - started, text_before=repr(text))
+        assert page.try_password(failures.mailbox, failures.password) == "ok"
+        works(client, recipient)
+        assert recipient.count(subject) == 0
+
+    def test_postfix_stops(self, client: Connected, recipient: Account, subject: str) -> None:
+        docker("stop", POSTFIX)
+        try:
+            started = time.monotonic()
+            text = error(client.call("send_message", new_message(subject)))
+            note("Postfix is down", seconds=time.monotonic() - started, text=repr(text))
+            assert "not sent" in text
+            data(client.call("list_folders"))
+        finally:
+            docker("start", POSTFIX)
+        wait_until(lambda: can_send(client), 90)
+        works(client, recipient)
+        assert recipient.count(subject) == 0
+
+    def test_add_on_hangs_during_a_send(
+        self, client: Connected, recipient: Account, subject: str
+    ) -> None:
+        call = Background(lambda: client.raw("send_message", new_message(subject)))
+        time.sleep(0.3)
+        with paused(ADDON):
+            time.sleep(8)
+        assert json.loads(text_of(call.result()))["status"] == "sent"
+        time.sleep(3)
+        assert recipient.count(subject) == 1
+
+    def test_add_on_stops(self, client: Connected, recipient: Account) -> None:
+        docker("stop", ADDON)
+        try:
+            answer = client.raw("list_folders")
+            assert answer.status_code == 503 and answer.headers["retry-after"] == "60"
+        finally:
+            docker("start", ADDON)
+        deploy.wait_healthy()
+        works(client, recipient)
+
+    def test_restart_during_a_sign_in(
+        self, client: Connected, failures: Account, recipient: Account
+    ) -> None:
+        page = User()
+        page.open()
+        with paused(DOVECOT):
+            call = Background(lambda: page.try_password(failures.mailbox, failures.password))
+            time.sleep(1)
+            stop = Background(lambda: docker("restart", "-t", "45", ADDON))
+            time.sleep(4)
+        stop.result()
+        result = call.result()
+        note("sign-in during a restart", result=result, restart=stop.seconds)
+        deploy.wait_healthy()
+        if result != "ok":  # the user tries again, on the same page
+            assert page.try_password(failures.mailbox, failures.password) == "ok"
+        works(client, recipient)
+
+    def test_restart_during_a_read(self, client: Connected, recipient: Account) -> None:
+        with paused(DOVECOT):
+            call = Background(lambda: client.raw("list_folders"))
+            time.sleep(1)
+            stop = Background(lambda: docker("restart", "-t", "45", ADDON))
+            text = text_of(call.result())
+            note("read during a restart", seconds=call.seconds, text=repr(text))
+            assert '"folders"' not in text
+            stop.result()
+        deploy.wait_healthy()
+        wait_until(lambda: not client.call("list_folders").is_error, 60)
+        wait_until(lambda: can_send(client), 90)
+        works(client, recipient)
+
+    @pytest.mark.parametrize("crash", [False, True])
+    def test_restart_while_postfix_decides(
+        self,
+        crash: bool,
+        client: Connected,
+        failures: Account,
+        recipient: Account,
+        subject: str,
+    ) -> None:
+        """Postfix has the whole message and waits for Rspamd when the add-on ends."""
+        put(failures, "INBOX", with_file(subject, large_file()))
+        mid = message_id(client, "INBOX", subject)
+        since = f"{time.time():.3f}"
+        accepted = re.compile(rf"smtpd\[\d+\]: \w+: client=\S*\[{re.escape(ADDRESS)}\]")
+        arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": mid}
+        call = Background(lambda: client.raw("send_message", arguments))
+        # Without Rspamd, Postfix refuses connections. So it has to stop during the transfer.
+        wait_until(lambda: accepted.search(docker("logs", "--since", since, POSTFIX)), 60)
+        with paused(RSPAMD):
+            time.sleep(12)
+            assert call.running
+            docker(*(["kill", ADDON] if crash else ["stop", "-t", "45", ADDON]))
+            answer = call.result()
+        docker("start", ADDON)
+        deploy.wait_healthy()
+        time.sleep(10)
+        delivered = recipient.count(subject)
+        note("crash" if crash else "stop", status=answer.status_code, delivered=delivered)
+        if crash:
+            assert answer.status_code == 504 and "retry-after" not in answer.headers
+        else:
+            note("stop", seconds=call.seconds, text=repr(text_of(answer)))
+            assert json.loads(text_of(answer))["status"] == "uncertain"
+        assert delivered <= 1
+        works(client, recipient)
+        assert recipient.count(subject) == delivered
+        empty(failures, "INBOX")
+        empty(recipient, "INBOX")
+
+    def test_restarts_during_sends(self, client: Connected, recipient: Account) -> None:
+        """Whatever a client is told must be true. Ends the add-on at 12 different moments."""
+        told: dict[str, tuple[int, str]] = {}
+        for number in range(12):
+            subject = f"e2e-{secrets.token_hex(6)}"
+            call = Background(lambda s=subject: client.raw("send_message", new_message(s)))
+            time.sleep(number * 0.06)
+            docker("kill" if number % 2 else "stop", ADDON)
+            answer = call.result()
+            docker("start", ADDON)
+            deploy.wait_healthy()
+            text = text_of(answer) if answer.status_code == 200 else ""
+            status = re.search(r'"status": ?"(\w+)"', text)
+            state = status[1] if status else "not sent" if "not sent" in text else "no answer"
+            told[subject] = (answer.status_code, state)
+        time.sleep(10)
+        seen = [(*state, recipient.count(subject)) for subject, state in told.items()]
+        note("status, what was said, delivered", all=seen)
+        for code, state, count in seen:
+            allowed = {"sent": {1}, "not sent": {0}}.get(state, {0, 1})
+            assert count in ({0} if code == 503 else allowed)
+        works(client, recipient)
+
+
+# --- 8. mailcow's settings
+
+
+def outcome(running: Addon, mailbox: str, password: str, *levels: str) -> str:
+    """Sign in and return "ok" or the reason in our log."""
+    page = User(public_address())
+    page.open()
+    if page.try_password(mailbox, password, *levels) == "ok":
+        return "ok"
+    [event] = running.events("signin_failed", ip=page.address)
+    return str(event["reason"])
+
+
+class TestMailcowSettings:
+    @pytest.fixture(autouse=True)
+    def few(self, accounts: Accounts) -> None:
+        """The domain of the test stack allows only ten mailboxes."""
+        accounts.remove_all("recipient", "user")
+
+    def test_second_factor(self, accounts: Accounts, running: Addon, channel: BanChannel) -> None:
+        account = accounts("tfa")
+
+        def sql(statement: str) -> None:
+            script = 'mysql -umailcow -p"$MYSQL_PASSWORD" mailcow -e "$1"'
+            docker("exec", MYSQL, "sh", "-c", script, "sh", statement)
+
+        sql(
+            "INSERT INTO tfa (key_id, username, authmech, secret, active) VALUES "
+            f"('e2e', '{account.mailbox}', 'totp', 'JBSWY3DPEHPK3PXP', 1)"
+        )
+        try:
+            app = outcome(running, account.mailbox, account.password, "send")
+            main = outcome(running, account.mailbox, account.main)
+            time.sleep(3)
+            denied = channel.counted(account.mailbox)
+            assert outcome(running, account.mailbox, "wrong password") == "bad_credentials"
+            wrong = channel.wait(account.mailbox, 1)
+        finally:
+            sql(f"DELETE FROM tfa WHERE username = '{account.mailbox}'")
+        note("second factor", app_password=app, main_password=main, lines=len(denied))
+        note("second factor, wrong password", lines=wrong.total())
+        assert (app, main) == ("ok", "bad_credentials")
+        assert denied == [] and wrong.total() == 1
+
+    def test_disabled_mailbox(
+        self, accounts: Accounts, running: Addon, channel: BanChannel
+    ) -> None:
+        account = accounts("disabled")
+        account.edit(active=0)
+        found = outcome(running, account.mailbox, account.password)
+        time.sleep(3)
+        denied = channel.counted(account.mailbox)
+        assert outcome(running, account.mailbox, "wrong password") == "bad_credentials"
+        wrong = channel.wait(account.mailbox, 1)
+        note("disabled mailbox", outcome=found, lines=len(denied), lines_if_wrong=wrong.total())
+        assert found == "bad_credentials" and denied == [] and wrong.total() == 1
+
+    def test_without_imap(self, accounts: Accounts, running: Addon, channel: BanChannel) -> None:
+        """In mailcow, app passwords have protocols of their own. Those of the mailbox only
+        count for the main password."""
+        account = accounts("noimap")
+        account.edit(imap_access=0)
+        assert outcome(running, account.mailbox, account.password) == "ok"
+        assert outcome(running, account.mailbox, account.main) == "bad_credentials"
+        only_smtp = account.add_password("smtp_access")
+        assert outcome(running, account.mailbox, only_smtp) == "bad_credentials"
+        only_imap = account.add_password("imap_access")
+        assert outcome(running, account.mailbox, only_imap, "send") == "smtp_not_allowed"
+        time.sleep(3)
+        assert channel.counted(account.mailbox) == []
+        assert outcome(running, account.mailbox, "wrong password") == "bad_credentials"
+        assert channel.wait(account.mailbox, 1).total() == 1
+
+    def test_without_sieve(self, accounts: Accounts, user: Account, running: Addon) -> None:
+        """The known gap: here the add-on cannot tell a main password from an app password."""
+        account = accounts("nosieve")
+        account.edit(sieve_access=0)
+        assert outcome(running, account.mailbox, account.password) == "ok"
+        assert outcome(running, user.mailbox, user.main) == "main_password"
+        assert outcome(running, account.mailbox, account.main) == "ok"
+
+    def test_senders(
+        self, accounts: Accounts, recipient: Account, subject: str, running: Addon
+    ) -> None:
+        account = accounts("sender")
+        alias = f"e2e-alias@{DOMAIN}"
+        new = {"address": alias, "goto": account.mailbox, "active": 1, "sender_allowed": 1}
+        api("add/alias", new)
+        try:
+            client = sign_in(account, "organise", "send")
+            sent = data(client.call("send_message", new_message(subject) | {"sender": alias}))
+            assert sent["status"] == "sent"
+            box = recipient.session()
+            assert wait_for(box, subject, alias)
+            box.close()
+            for foreign in (BOB, "somebody@example.org"):
+                other = f"e2e-{secrets.token_hex(6)}"
+                text = error(client.call("send_message", new_message(other) | {"sender": foreign}))
+                assert "not sent" in text
+                time.sleep(2)
+                assert recipient.count(other) == 0 and account.count(other, "Sent") == 0
+            calls = running.events("tool_call", mailbox=account.mailbox)
+            assert [each["outcome"] for each in calls] == ["ok", "sender_refused", "sender_refused"]
+        finally:
+            found = [each["id"] for each in api("get/alias/all") if each["address"] == alias]
+            api("delete/alias", found)
+
+    def test_folder_names(self, user: Account, subject: str) -> None:
+        names = ["Rechnungen 2026 Müller & Söhne", "Prüfung/Größe über 100 %", "日本 e2e"]
+        names.append('a "b" \\c')
+        make_folders(user, *names)
+        client = sign_in(user, "organise")
+        put(user, "INBOX", simple(subject))
+        listed = {f["untrusted_name"] for f in data(client.call("list_folders"))["folders"]}
+        assert set(names) <= listed
+        source = "INBOX"
+        for target in (*names, "INBOX"):
+            move = {"ids": [message_id(client, source, subject)], "folder": target}
+            [moved] = data(client.call("move_messages", move))["results"]
+            assert moved["status"] == "done"
+            source = target
+        assert user.count(subject) == 1
+
+    def test_full_mailbox(self, accounts: Accounts, recipient: Account, subject: str) -> None:
+        account = accounts("full", quota=1)
+        client = sign_in(account, "organise", "send")
+        long = {"text": "0123456789\n" * 40_000}
+        first = data(client.call("send_message", new_message(subject) | long))
+        assert first["copy_saved"]
+        put(account, "INBOX", simple("e2e-fill", "0123456789\n" * 30_000))
+        other = f"e2e-{secrets.token_hex(6)}"
+        sent = data(client.call("send_message", new_message(other) | long))
+        note("full mailbox", copy_saved=sent["copy_saved"], notes=sent["notes"])
+        assert sent["status"] == "sent" and not sent["copy_saved"]
+        assert "full" in error(client.call("save_draft", {"text": long["text"]}))
+        wait_until(lambda: recipient.count(other) == 1, 30)
+        move = {"ids": [message_id(client, "Sent", subject)]}
+        [trashed] = data(client.call("trash_messages", move))["results"]
+        note("moving to the trash in a full mailbox", status=trashed["status"])
+
+
+# --- 9. The database
+
+
+def database() -> Path:
+    mount = docker("volume", "inspect", "-f", "{{.Mountpoint}}", deploy.VOLUMES[0]).strip()
+    return Path(mount) / "mailcow-mcp.db"
+
+
+def key_material() -> set[bytes]:
+    """The middle of every wrapped key and sealed password, so that remains are found, too."""
+    db = sqlite3.connect(f"file:{database()}?mode=ro", uri=True)
+    try:
+        rows = db.execute(
+            "SELECT wrapped_key FROM secrets UNION SELECT sealed_password FROM connections"
+        ).fetchall()
+    finally:
+        db.close()
+    return {value[len(value) // 2 - 12 :][:24] for (value,) in rows if value}
+
+
+def bytes_on_disk() -> bytes:
+    return b"".join(file.read_bytes() for file in sorted(database().parent.iterdir()))
+
+
+def test_purge(user: Account, running: Addon) -> None:
+    """At the end of the run, when many connections, codes and tokens have come and gone."""
+    active = [sign_in(user) for _ in range(10)]
+    material = key_material()
+    before = bytes_on_disk()
+    assert len(material) >= 30 and all(item in before for item in material)
+    docker("stop", ADDON)
+    db = sqlite3.connect(database())
+    tables = ("connections", "secrets", "pending", "clients", "sends")
+    rows = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in tables}
+    for name in ("secrets", "pending", "sends"):  # 91 days pass
+        db.execute(f"UPDATE {name} SET expires_at = expires_at - 91 * 86400")
+    db.commit()
+    db.close()
+    docker("start", ADDON)
+    deploy.wait_healthy()
+    time.sleep(3)  # the first purge
+    after = bytes_on_disk()
+    note("purge", rows=rows, items=len(material), bytes_before=len(before), bytes_after=len(after))
+    assert [item for item in material if item in after] == []
+    assert key_material() == set() and user.mailbox.encode() not in after
+    assert running.events("purge_incomplete") == []
+    assert running.events("connection_ended", reason="expired")
+    assert {client.raw("list_folders").status_code for client in active} == {401}
+
+
+# --- The whole run. Last, so that it contains everything.
+
+
+def test_nothing_was_sent_twice(accounts: Accounts, running: Addon) -> None:
+    """After all restarts, failures and refusals above. The mailboxes cannot tell."""
+    client = sign_in(accounts("user"), "organise", "send")
+    assert can_send(client)
+    time.sleep(5)
+    sent = accepted_by_postfix(running.since)
+    claimed = running.events("tool_call", tool="send_message", outcome="ok")
+    note("messages that Postfix took over", different=len(sent), most=max(sent.values()))
+    note("sends that the log calls ok", count=len(claimed))
+    assert set(sent.values()) == {1}
+    assert len(sent) >= len(claimed) >= 1
+
+
+# --- 5. The logs. Last, so that they contain everything.
+
+
+@pytest.mark.usefixtures("accounts")
+def test_logs_have_nothing_private(running: Addon, nginx_log: deploy.NginxLog) -> None:
+    ours = running.log()
+    access, errors = nginx_log.read()
+    inside = docker("exec", NGINX, "ls", "-l", "/var/log/nginx")
+    assert "access.log -> /dev/stdout" in inside and "error.log -> /dev/stderr" in inside
+    lines = {"lines_of_ours": len(ours), "nginx_access": len(access), "nginx_error": len(errors)}
+    note("logs searched", **lines)
+    note("private values", **{kind: len(values) for kind, values in PRIVATE.found.items()})
+    assert all(isinstance(json.loads(line), dict) for line in ours)
+    for kind in ("password", "code", "access_token", "refresh_token", "cookie", "argument"):
+        assert PRIVATE.found.get(kind), kind
+    leaks = {
+        name: PRIVATE.leaks("\n".join(text))
+        for name, text in (("ours", ours), ("access", access), ("error", errors))
+    }
+    assert leaks == {"ours": [], "access": [], "error": []}, "see the lines"
+    assert running.events("internal_error") == []
+
+
+@pytest.mark.usefixtures("accounts")
+def test_the_search_can_fail() -> None:
+    """A private value in an address that nginx logs. The search has to find it."""
+    log, private = deploy.NginxLog(), Private()
+    secret = f"e2e-Größe {secrets.token_hex(8)}"
+    private.add("password", secret)
+    address = deploy.new_address()
+    web("GET", f"/mcp/token?password={quote(secret)}", None, deploy.from_address(address))
+    [line] = log.requests(address, 1)
+    [(kind, masked)] = private.leaks(line)
+    assert kind == "password" and "?password=<private> " in masked
+    assert private.leaks(json.dumps({"mailbox": secret})) and private.leaks(f"x{secret}y")
+    assert not private.leaks("e2e-Größe 0123")
