@@ -252,13 +252,16 @@ def test_merged_into_an_existing_file(tmp_path: Path) -> None:
 START = "mcptest-start"
 NETWORK, FREE = f"{START}_mailcow-network", "10.249.78.211"
 UNREACHABLE = "127.0.0.1:24999/mcptest/mailcow-mcp:latest"  # nothing listens there
+SERVICE = "mcptest/service:local"  # exists only here, so that no test pulls it
 Compose = Callable[..., tuple[int, str]]
 
 
 @pytest.fixture
 def project(image: str, tmp_path: Path) -> Iterator[Compose]:
     """mailcow's network and one service. The add-on's image is there, its registry is not."""
-    sleep = "image: python:3.13-alpine\n      init: true\n      command: sleep 600"
+    sleep = (
+        f"image: {SERVICE}\n      pull_policy: never\n      init: true\n      command: sleep 600"
+    )
     base = BASE.replace("image: example.org/nginx", sleep)
     (tmp_path / "docker-compose.yml").write_text(base)
     (tmp_path / ".env").write_text(CONF + "IPV4_NETWORK=10.249.78\n")
@@ -270,13 +273,14 @@ def project(image: str, tmp_path: Path) -> Iterator[Compose]:
         return done.returncode, done.stdout + done.stderr
 
     docker("tag", image, UNREACHABLE)
+    docker("tag", "python:3.13-alpine", SERVICE)
     try:
         assert compose("up", "-d")[0] == 0
         yield compose
     finally:
         docker("rm", "-f", f"{START}-other", check=False)
         compose("down", "-v")
-        docker("rmi", UNREACHABLE)
+        docker("rmi", UNREACHABLE, SERVICE)
 
 
 def add(directory: Path, image: str = UNREACHABLE) -> None:
@@ -297,6 +301,7 @@ def test_update_while_the_registry_is_unreachable(project: Compose, tmp_path: Pa
     project("down")
     status, output = project("pull")
     assert status != 0 and UNREACHABLE in output
+    assert "Pulled" not in output  # nothing came from a real registry
     status, output = project("up", "-d", "--remove-orphans")
     assert status == 0, output
     assert running(project) == {"nginx-mailcow", "mailcow-mcp"}
@@ -310,6 +315,22 @@ def test_way_back(project: Compose, tmp_path: Path) -> None:
     assert project("up", "-d")[0] != 0 and running(project) == set()
     (tmp_path / "docker-compose.override.yml").unlink()
     assert project("up", "-d")[0] == 0 and running(project) == {"nginx-mailcow"}
+
+
+def test_way_back_leaves_no_container(project: Compose, tmp_path: Path) -> None:
+    """It would start again with Docker, at the address that Dovecot trusts."""
+    header = OVERRIDE.read_text().partition("\nservices:\n")[0]
+    text = " ".join(line.removeprefix("#").strip() for line in header.splitlines())
+    _, _, way_back = text.partition("If step 4 fails")
+    remove, file, up = map(way_back.find, ("docker compose rm -sf mailcow-mcp", "remove", "up -d"))
+    assert 0 < remove < up and file < up
+    ours = ("ps", "-aq", "--filter", f"name={START}-mailcow-mcp")
+    add(tmp_path)
+    assert project("up", "-d", "mailcow-mcp")[0] == 0 and docker(*ours)
+    assert project("rm", "-sf", "mailcow-mcp")[0] == 0
+    (tmp_path / "docker-compose.override.yml").unlink()
+    assert project("up", "-d")[0] == 0 and running(project) == {"nginx-mailcow"}
+    assert docker(*ours) == ""
 
 
 def test_checks_before_the_installation(project: Compose, tmp_path: Path) -> None:
@@ -336,7 +357,7 @@ def test_checks_before_the_installation(project: Compose, tmp_path: Path) -> Non
     assert check(FREE) == (True, True)
     assert check("10.250.1.1") == (False, True)  # not in mailcow's network
     other = ("run", "-d", "--init", "--name", f"{START}-other", "--network", NETWORK)
-    docker(*other, "--ip", FREE, "python:3.13-alpine", "sleep", "600")
+    docker(*other, "--ip", FREE, SERVICE, "sleep", "600")
     assert check(FREE) == (False, True)
     docker("rm", "-f", f"{START}-other")
 

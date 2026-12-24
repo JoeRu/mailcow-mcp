@@ -74,9 +74,9 @@ nginx forwards only these paths, without rewriting them:
 - `/.well-known/oauth-protected-resource/mcp`
 - `/.well-known/oauth-authorization-server/mcp`
 
-The upstream is a variable resolved through Docker DNS (`127.0.0.11`), so nginx starts and reloads when the container is absent **(verify)**. In that case these paths return 503, which the snippet must set itself (`error_page 502 =503`); mailcow's default would be a 502 page. If the add-on was reached but does not answer in time, nginx returns 504 without `Retry-After`, because the request may have been carried out.
+The upstream is a variable resolved through Docker DNS (`127.0.0.11`), so nginx starts and reloads when the container is absent **(verify)**. In that case these paths return 503, with `Retry-After`, which the snippet must set itself; mailcow's default would be a 502 page. As soon as there was a connection to the add-on, every missing or broken answer becomes 504 without `Retry-After`, because the request may have been carried out.
 
-`/mcp/authorize` and `/mcp/signin` go through an inner nginx server on a loopback port, which logs them without the query. mailcow's sites cannot use a log format of our own.
+`/mcp/authorize` and `/mcp/signin` go through an inner nginx server on a loopback port, which logs them without the query. Similar addresses, such as `/mcp/signin/`, go there too and get 404. mailcow's sites cannot use a log format of our own.
 
 nginx overwrites `X-Real-IP` with its own `$remote_addr`. The application uses only that header for the client address. The application rejects any `Host` other than the public one, because the nginx hook also applies to other site names.
 

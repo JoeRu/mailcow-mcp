@@ -39,13 +39,13 @@ location ~ ^/(mcp(/(token|register|revoke))?|\.well-known/oauth-(protected-resou
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
 
-    error_page 502 =503 @mailcow_mcp_down;
-    error_page 504 @mailcow_mcp_timeout;
+    error_page 502 504 @mailcow_mcp_down;
 }
 
 # The addresses of these pages contain data of the sign-in, which must not get into the logs.
-# So they take a detour through the server in mailcow-mcp.conf, which logs them without it.
-location ~ ^/mcp/(authorize|signin)$ {
+# So they take a detour through the server in mailcow-mcp.conf, which logs them without it. This
+# includes mistyped addresses like /mcp/signin/, which that server refuses.
+location ~* ^/mcp/(authorize|signin) {
     access_log off;
     error_log /var/log/nginx/error.log crit;  # lower levels would log the whole address
 
@@ -76,26 +76,18 @@ location ~ ^/mcp/(authorize|signin)$ {
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
 
-    error_page 502 =503 @mailcow_mcp_down;
-    error_page 504 @mailcow_mcp_timeout;
+    error_page 502 504 @mailcow_mcp_down;
 }
 
 # The container is not running, or mailcow-mcp.conf is missing. The rest of mailcow goes on.
 location @mailcow_mcp_down {
+    # There was a connection, but no complete answer: too slow, or the add-on crashed. It may
+    # have sent a message already, so clients must not be invited to repeat the request.
+    if ($upstream_connect_time ~ [0-9]) {
+        add_header Cache-Control no-store always;
+        return 504;
+    }
     add_header Retry-After 60 always;
     add_header Cache-Control no-store always;
     return 503;
-}
-
-# No answer in time. The add-on may have done what it was asked for, so this must not invite
-# clients to repeat the request.
-location @mailcow_mcp_timeout {
-    add_header Cache-Control no-store always;
-    # "-": there was no connection, so the add-on got nothing.
-    if ($upstream_connect_time = "-") {
-        add_header Retry-After 60 always;
-        add_header Cache-Control no-store always;
-        return 503;
-    }
-    return 504;
 }

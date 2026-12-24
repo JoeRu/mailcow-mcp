@@ -22,7 +22,7 @@ from mailcow_mcp.mail.errors import (
     MailError,
     TemporaryFailure,
 )
-from mailcow_mcp.mail.imap import Original
+from mailcow_mcp.mail.imap import ImapSession, Original
 from mailcow_mcp.mail.smtp import SendResult
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.access import SIGN_IN_AGAIN, Call, ConnectionEnded, Tool, ToolError
@@ -119,10 +119,14 @@ def _last_checks(call: Call) -> None:
 
 async def _save_copy(call: Call, message: bytes, on_login: Callable[[], None]) -> str | None:
     """Return what went wrong. Whatever it is, the message has been sent."""
+
+    def save(session: ImapSession) -> str | None:
+        if session.append("sent", message) is None:
+            return None
+        return _COPY_UNKNOWN if session.broken else _NO_COPY
+
     try:
-        warning = await call.services.mailboxes.run_apart(
-            call.credentials, lambda session: session.append("sent", message), on_login
-        )
+        return await call.services.mailboxes.run_apart(call.credentials, save, on_login)
     except CredentialsRejected:
         # The connection does not end here but with the next call. Otherwise a client that
         # goes on to list the tools gets an error and loses the result.
@@ -133,8 +137,7 @@ async def _save_copy(call: Call, message: bytes, on_login: Callable[[], None]) -
         return _NO_COPY
     except Exception as error:
         log_internal_error(error)
-        return _NO_COPY
-    return _NO_COPY if warning else None
+        return _COPY_UNKNOWN
 
 
 async def send_message(call: Call, arguments: SendMessage) -> Answer:

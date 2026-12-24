@@ -268,7 +268,7 @@ def files() -> Iterator[None]:
             assert reload_dovecot() == f"login_trusted_networks = {ADDRESS}"
         yield
     finally:
-        docker("rm", "-fv", ADDON, ECHO, check=False)
+        docker("rm", "-fv", ADDON, ECHO, f"{ECHO}-2", check=False)
         docker("volume", "rm", *VOLUMES, check=False)
         for path in (SITE, SERVER):
             path.unlink(missing_ok=True)
@@ -340,7 +340,7 @@ def test_second_file_missing() -> None:
 # --- nginx with a server that returns what it gets
 
 ECHO_CODE = r"""
-import hashlib, json, time
+import hashlib, json, socket, struct, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class Handler(BaseHTTPRequestHandler):
@@ -358,6 +358,15 @@ class Handler(BaseHTTPRequestHandler):
         data = self.body()
         if "slow" in self.path:
             time.sleep(3)
+        if "break=" in self.path:
+            self.close_connection = True
+            if "half" in self.path:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Ty")
+            if "reset" in self.path:
+                option = struct.pack("ii", 1, 0)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, option)
+                socket.close(self.connection.detach())
+            return
         self.send_response(200)
         if "stream" in self.path:
             self.send_header("Content-Type", "text/event-stream")
@@ -538,6 +547,45 @@ class TestNginx:
         assert reply.status == 504
         assert reply.all("Retry-After") == [] and reply.all("Cache-Control") == ["no-store"]
 
+    @pytest.mark.parametrize("path", [*PAGES, *OTHERS])
+    @pytest.mark.parametrize("how", ["close", "reset", "half"])
+    def test_connection_breaks(self, path: str, how: str) -> None:
+        """The add-on got the request, so it may have sent a message before it crashed."""
+        for body in (None, b"x" * 100):
+            reply = web("POST" if body else "GET", f"{path}?break={how}", body)
+            assert reply.status == 504 and reply.all("Retry-After") == []
+            assert reply.all("Cache-Control") == ["no-store"]
+
+    def test_several_addresses(self) -> None:
+        """nginx goes on to the next address after a refusal, but not after a request."""
+        second = f"{ECHO}-2"
+        docker(
+            *("run", "-d", "--init", "--name", second, "--network", "mcptest_mailcow-network"),
+            *("--network-alias", "mailcow-mcp", "--label", "com.docker.compose.project=mcptest"),
+            *("--cap-drop=ALL", "python:3.13-alpine", "sleep", "600"),
+        )
+        try:
+            reload_nginx()
+            time.sleep(1)
+            for path in ("/mcp", "/mcp/signin"):
+                for _ in range(6):
+                    assert web("POST", path, b"x").status == 200
+                    reply = web("POST", f"{path}?break=close", b"x")
+                    assert reply.status == 504 and reply.all("Retry-After") == []
+        finally:
+            docker("rm", "-f", second)
+            reload_nginx()
+            time.sleep(1)
+
+    @pytest.mark.parametrize("miss", ["signin/", "authorize/", "signin/x", "signinx", "SignIn"])
+    def test_near_misses_of_the_pages(self, miss: str) -> None:
+        log, address, token = NginxLog(), new_address(), secrets.token_hex(8)
+        reply = web("GET", f"/mcp/{miss}?id={token}", headers=from_address(address))
+        assert reply.status == 404 and "X-Real-IP" not in reply.text
+        [line] = log.requests(address, 1)
+        assert f'"GET /mcp/{miss} HTTP/1.1" 404 ' in line
+        assert token not in "\n".join(sum(log.read(), []))
+
     def test_plain_http(self, no_redirect: None) -> None:
         """With HTTP_REDIRECT=n, mailcow's sites answer there, too."""
         for path in [*PAGES, *OTHERS]:
@@ -574,6 +622,26 @@ def test_no_connection_in_time(path: str) -> None:
         assert reply.status == 503 and reply.all("Retry-After") == ["60"]
         if path == "/mcp":
             assert "timed out" in "\n".join(log.read()[1])
+    finally:
+        install()
+        reload_nginx()
+        time.sleep(1)
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/signin"])
+def test_connection_refused(path: str) -> None:
+    """While the add-on starts, for example. Here with a container that has no such port."""
+    form = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"
+    other = docker("inspect", "-f", form, DOVECOT).strip()
+    install(lambda text: text.replace("//mailcow-mcp:8080", f"//{other}:8080"))
+    try:
+        reload_nginx()
+        time.sleep(1)
+        log = NginxLog()
+        reply = web("POST", path, b"x")
+        assert reply.status == 503 and reply.all("Retry-After") == ["60"]
+        if path == "/mcp":
+            assert "refused" in "\n".join(log.read()[1])
     finally:
         install()
         reload_nginx()

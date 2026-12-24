@@ -215,6 +215,24 @@ def test_copy_that_fails(failure: Any, mcp: McpSite, server: Smtp, token: str, c
     assert last(capsys) == (1, "sent_copy_failed") and mcp.alive(token)
 
 
+@pytest.mark.parametrize("failure", ["broken", "error"])
+def test_copy_that_may_have_been_saved(
+    failure: str, mcp: McpSite, server: Smtp, token: str, capsys: Any
+) -> None:
+    def append(session: Any, *_: Any) -> str:
+        if failure == "error":
+            raise RuntimeError("secret")
+        session.broken = True  # as after a lost connection
+        return "It is not known whether a copy was saved to the Sent folder."
+
+    mcp.mailbox.answers["append"] = append
+    result = data(mcp.call(token, "send_message", NEW))
+    assert result["status"] == "sent" and result["copy_saved"] is False
+    (note,) = result["notes"]
+    assert "not known whether a copy was saved" in note and "Do not resend" in note
+    assert last(capsys) == (1, "sent_copy_failed")
+
+
 @pytest.mark.parametrize("rejected", [True, False])
 @pytest.mark.parametrize("mode", MODES)
 def test_login_for_the_copy_fails(

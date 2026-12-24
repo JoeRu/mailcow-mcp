@@ -117,14 +117,13 @@ jobs:
           ARCH: ${{ matrix.arch }}
           DIGEST: ${{ steps.build.outputs.digest }}
 
-  # Gives the scanned images their name. Nothing is built here.
+  # Gives the scanned images their name. Nothing is built here. Several versions can be published at
+  # the same time: each run reads the list of versions here, minutes after its own tag was pushed.
+  # (A concurrency group would drop runs, because GitHub keeps only one waiting.)
   publish:
     needs: release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    concurrency:
-      group: publish
-      cancel-in-progress: false
     permissions:
       contents: read
       packages: write

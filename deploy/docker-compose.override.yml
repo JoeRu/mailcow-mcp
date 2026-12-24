@@ -16,8 +16,9 @@
 # 3. docker compose config -q
 # 4. docker compose up -d mailcow-mcp
 #
-# If step 4 fails, or if mailcow does not start: remove the service and the two volumes from the
-# file again, then run: docker compose up -d
+# If step 4 fails, or if mailcow does not start:
+#      docker compose rm -sf mailcow-mcp
+#    Then remove the service and the two volumes from the file again, and run: docker compose up -d
 
 services:
 
