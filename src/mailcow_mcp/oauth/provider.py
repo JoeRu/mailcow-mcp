@@ -423,7 +423,8 @@ class Provider:
             age <= _SAME_MOMENT_SECONDS
             or (age <= _REPEAT_SECONDS and not self._store.successor_used(token_hash(token)))
         ):
-            raise Rejected("refresh_repeated")
+            # The only trace if it was a thief after all.
+            raise Rejected("refresh_repeated", connection=row.connection_id)
         reason: EndReason = "refresh_reused" if row.kind == "refresh" else "code_reused"
         self._end(row.connection_id, reason)
         raise Rejected(reason)

@@ -245,9 +245,14 @@ class Room:
         try:
             yield
         finally:
-            self.leave()
+            self._release()
 
     def leave(self) -> None:
+        """The request itself has ended. What still uses the memory needs all of it."""
+        self._later = None
+        self._release()
+
+    def _release(self) -> None:
         self._users -= 1
         self._correct()
         if self._users:

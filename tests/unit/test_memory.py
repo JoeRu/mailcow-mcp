@@ -192,6 +192,13 @@ def test_amount_is_corrected_only_when_nobody_else_uses_it() -> None:
         assert shared.budget.large == 1000  # the answer is not read yet
         room.leave()
 
+        room = shared.room()
+        await room.enough(LARGEST, "a")
+        with room.used():
+            room.now(1000)
+            room.leave()  # the answer is read before the copy is saved
+            assert shared.budget.large == LARGEST
+
     scenario(run)
 
 

@@ -35,7 +35,8 @@ _CODE_VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 
 
 def _log(request: Request, error: Rejected) -> None:
-    log_event("oauth_rejected", ip=client_ip(request), reason=error.reason)
+    known = {} if error.connection is None else {"connection": error.connection}
+    log_event("oauth_rejected", ip=client_ip(request), reason=error.reason, **known)
 
 
 def _public_client_id(request: Request, form: Parameters) -> str:

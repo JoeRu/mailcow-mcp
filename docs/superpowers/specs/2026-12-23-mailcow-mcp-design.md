@@ -261,7 +261,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `client_document_fetched` | A client's metadata document was fetched. Field `client`: its host | not logged |
 | `client_document_refused` | It could not be used. Fields: `client`, and `reason` as in `oauth_rejected`, which follows | not logged |
 | `storage_limit_reached` | An unused registration or sign-in gave way to a new one. At most once a minute for each reason, and what is left with the next hourly cleanup. Fields: `reason`, and `count`: how many since the last such event | none |
-| `oauth_rejected` | Invalid client, redirect URI, code, refresh token or registration | the user's or the AI provider's |
+| `oauth_rejected` | Invalid client, redirect URI, code, refresh token or registration. For `refresh_repeated` also `connection` | the user's or the AI provider's |
 | `token_rejected` | A request to `/mcp` carried an invalid or expired token | the AI provider's |
 | `request_rejected` | Wrong `Host`, `Origin`, method or size, failed CSRF check, or a limit of the server was reached | either; none if there are too many connections. After the token was checked also `connection` |
 | `tool_call` | A tool ran | not logged |

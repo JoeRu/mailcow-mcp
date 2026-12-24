@@ -709,6 +709,13 @@ def test_reused_code_ends_the_connection(server: OAuthServer, capsys: Capture) -
     ]
 
 
+def repeated(server: OAuthServer, tokens: dict[str, Any]) -> list[dict[str, Any]]:
+    """The event names the connection, so that one can look for a stolen token."""
+    [event] = rejected("refresh_repeated")
+    connection = server.provider.credentials(tokens["access_token"]).connection_id
+    return [event | {"connection": connection}]
+
+
 def test_old_refresh_token_is_only_refused_for_30_seconds(
     server: OAuthServer, capsys: Capture
 ) -> None:
@@ -716,7 +723,7 @@ def test_old_refresh_token_is_only_refused_for_30_seconds(
     new = server.refresh(old["refresh_token"]).json()
     server.clock.now += 30
     assert server.refresh(old["refresh_token"]).json()["error"] == "invalid_grant"
-    assert events(capsys) == rejected("refresh_repeated")
+    assert events(capsys) == repeated(server, old)
     assert server.alive(new)
 
     server.clock.now += 1
@@ -744,7 +751,7 @@ def test_processes_of_one_client_refresh_at_the_same_time(
     for seconds in (0, 10):
         server.clock.now += seconds
         assert server.refresh(old["refresh_token"]).json()["error"] == "invalid_grant"
-        assert events(capsys) == rejected("refresh_repeated")
+        assert events(capsys) == repeated(server, old)
         assert server.alive(new)
     assert server.refresh(new["refresh_token"]).status_code == 200
 
@@ -760,7 +767,7 @@ def test_repeated_refresh_after_its_tokens_were_used(
     for _ in range(2):  # neither the old access token nor a repetition counts as such a use
         assert server.alive(old)
         assert server.refresh(old["refresh_token"]).status_code == 400
-        assert events(capsys) == rejected("refresh_repeated")
+        assert events(capsys) == repeated(server, old)
     if used == "access":
         assert server.alive(new)
         newest = new
@@ -888,7 +895,8 @@ def test_refreshes_that_read_the_same_state(
         meet(server, patch)
         answers = parallel(2, lambda: server.refresh(old))
     assert sorted(answer.status_code for answer in answers) == [200, 400]
-    assert events(capsys) == rejected("refresh_repeated")
+    [event] = events(capsys)
+    assert event["reason"] == "refresh_repeated" and len(event["connection"]) == 32
     assert server.alive(next(a.json() for a in answers if a.status_code == 200))
 
 

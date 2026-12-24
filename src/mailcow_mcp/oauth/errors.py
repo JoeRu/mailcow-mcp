@@ -57,9 +57,10 @@ REASONS: Final = {
 
 
 class Rejected(Exception):
-    """A refused request."""
+    """A refused request. connection is only for the log."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, connection: str | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.connection = connection
         self.error, self.description = REASONS[reason]
