@@ -11,7 +11,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from mcp_types import CallToolResult, ContentBlock, TextContent
+from mcp_types import (
+    CallToolResult,
+    ContentBlock,
+    EmbeddedResource,
+    ImageContent,
+    TextContent,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mailcow_mcp.logging import Outcome
@@ -223,12 +229,27 @@ class Sent(Result):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Answer:
-    """What a tool gives back. `count` and `outcome` are for the log."""
+    """What a tool gives back. `count`, `outcome` and `size` are for the log."""
 
     result: Result = field(repr=False)
     count: int
     outcome: Outcome = "ok"
     content: tuple[ContentBlock, ...] = field(default=(), repr=False)
+    size: int | None = None
+    """Bytes of the message that was sent. None for the size of the answer."""
+
+
+def size_of(result: CallToolResult) -> int:
+    """Return about how many bytes an answer has, without the structured form of its text."""
+    size = 0
+    for block in result.content:
+        if isinstance(block, TextContent):
+            size += len(block.text)
+        elif isinstance(block, ImageContent):
+            size += len(block.data)
+        elif isinstance(block, EmbeddedResource):
+            size += len(getattr(block.resource, "blob", ""))
+    return size
 
 
 def text_of(result: Result) -> str:

@@ -7,6 +7,7 @@ import sys
 import threading
 from typing import Any
 
+from mailcow_mcp import __version__
 from mailcow_mcp.app import HttpServer, create_app
 from mailcow_mcp.config import ConfigError, Settings
 from mailcow_mcp.logging import log_event, replace_library_logs
@@ -71,7 +72,22 @@ def main() -> int:
         timer.start()
 
     server = HttpServer(app, settings, on_shutdown=limit)
-    server.run([sock])
+    log_event(
+        "started",
+        version=__version__,
+        max_permission=settings.max_permission.name.lower(),
+        require_app_password=settings.require_app_password,
+        allow_dcr=settings.allow_dcr,
+        send_limit_per_hour=settings.send_limit_per_hour,
+        max_recipients=settings.max_recipients,
+        attachment_max_mb=settings.attachment_max_bytes // 1024**2,
+        forward_max_mb=settings.forward_max_bytes // 1024**2,
+        refresh_token_days=settings.refresh_token_days,
+    )
+    try:
+        server.run([sock])
+    finally:  # uvicorn repeats the signal, which ends the process
+        log_event("stopped")
     return 0 if server.started else 1
 
 

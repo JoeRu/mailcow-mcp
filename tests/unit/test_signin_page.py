@@ -163,6 +163,7 @@ def test_failed_attempt_can_be_repeated(
     reason: Reason, status: int, text: str, site: Site, capsys: Capture
 ) -> None:
     path, token, verifier = site.open()
+    capsys.readouterr()  # the client's document was fetched
     site.method.reason = reason
     answer = site.submit(path, token, mailbox=" User@example.org", permission=["send"])
     assert answer.status_code == status
@@ -444,8 +445,10 @@ def test_nothing_secret_is_logged_or_shown(site: Site, capsys: Capture) -> None:
     output = capsys.readouterr()
     for value in (PASSWORD, secret, token, path.partition("=")[2]):
         assert value and value not in output.out + output.err
-    for line in output.out.splitlines():
-        assert list(json.loads(line))[:3] == ["event", "ip", "mailbox"]
+    lines = [json.loads(line) for line in output.out.splitlines()]
+    signins = [line for line in lines if line["event"].startswith("signin_")]
+    assert len(signins) == 3
+    assert all(list(line)[:3] == ["event", "ip", "mailbox"] for line in signins)
 
 
 def test_page_does_not_answer_other_browsers_after_a_failed_attempt(site: Site) -> None:
@@ -487,6 +490,7 @@ def test_the_way_back(uri: str, named: str, language: str, site: Site) -> None:
 
 def test_unexpected_errors(site: Site, capsys: Capture) -> None:
     path, token, _ = site.open()
+    capsys.readouterr()  # the client's document was fetched
 
     def fail() -> None:
         raise RuntimeError(f"secret {PASSWORD}")

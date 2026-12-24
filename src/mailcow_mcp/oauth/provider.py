@@ -25,7 +25,7 @@ from mcp.server.auth.provider import AccessToken
 from starlette.concurrency import run_in_threadpool
 
 from mailcow_mcp.config import Permission, Settings
-from mailcow_mcp.logging import EndReason, log_event
+from mailcow_mcp.logging import EndReason, StorageReason, log_event
 from mailcow_mcp.oauth.browser import PENDING_SECONDS
 from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, is_client_url
 from mailcow_mcp.oauth.clients import Client, is_loopback, redirect_host
@@ -99,6 +99,10 @@ def _response_url(redirect_uri: str, **params: str | None) -> str:
     return f"{redirect_uri}{'&' if '?' in redirect_uri else '?'}{query}"
 
 
+def _log_dropped(reason: StorageReason) -> None:
+    log_event("storage_limit_reached", reason=reason)
+
+
 def _is_unicode(text: str) -> bool:
     try:
         text.encode()
@@ -155,7 +159,13 @@ class Provider:
             return Client.from_json(client_id, data)
         if not is_client_url(client_id):
             raise Rejected("client_unknown")
-        client, lifetime = await self._fetcher.fetch(client_id)
+        host = client_url_host(client_id)
+        try:
+            client, lifetime = await self._fetcher.fetch(client_id)
+        except Rejected as error:
+            log_event("client_document_refused", client=host, reason=error.reason)
+            raise
+        log_event("client_document_fetched", client=host)
         expires_at = self._clock() + lifetime
         await self._run(
             lambda: self._store.put_client(client_id, "cimd", client.to_json(), expires_at)
@@ -166,9 +176,10 @@ class Provider:
         """Store a client from parse_registration and return the time of registration."""
         now = self._clock()
         expires_at = now + _UNUSED_CLIENT_SECONDS
-        await self._run(
+        if await self._run(
             lambda: self._store.put_client(client.id, "dcr", client.to_json(), expires_at)
-        )
+        ):
+            _log_dropped("registrations")
         return int(now)
 
     # Sign-ins
@@ -199,7 +210,8 @@ class Provider:
             # user has signed in, because anyone can open this URL.
             if is_client_url(client.id):
                 self._store.mark_client_used(client.id)
-            self._store.put_pending(pending_id, data, self._clock() + PENDING_SECONDS)
+            if self._store.put_pending(pending_id, data, self._clock() + PENDING_SECONDS):
+                _log_dropped("signins")
 
         await self._run(start)
         return StartedSignIn(f"{self._url}/signin?id={pending_id}", pending_id, secret)
@@ -298,6 +310,13 @@ class Provider:
             bound = {name: values[name] for name in ("redirect_uri", "code_challenge")}
             name, row = self._new_secret("code", code, connection_id, key, _CODE_SECONDS, bound)
             self._store.create_connection(connection, name, row)
+            log_event(
+                "connection_created",
+                connection=connection_id,
+                mailbox=mailbox,
+                permission=permission.name.lower(),
+                client=client_url_host(client_id) if is_client_url(client_id) else "unverified",
+            )
             return values
 
         values = await self._run(finish)
@@ -420,6 +439,8 @@ class Provider:
             if found and found[0].used_at is not None:
                 self._refuse_used(token, found[0])
             raise Rejected(f"{kind}_unknown")
+        if kind == "refresh":
+            log_event("connection_refreshed", connection=connection.id)
         return {
             "access_token": access,
             "token_type": "Bearer",

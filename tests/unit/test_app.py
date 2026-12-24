@@ -98,7 +98,8 @@ def test_log_of_a_session_contains_nothing_private(mcp: McpSite, capsys: Capture
     assert "private" not in output.out.lower()
     names = {json.loads(line)["event"] for line in output.out.splitlines()}
     assert names == {
-        *("signin_ok", "tool_call", "token_rejected", "request_rejected", "connection_ended")
+        *("signin_ok", "tool_call", "token_rejected", "request_rejected", "connection_ended"),
+        *("connection_created", "client_document_fetched"),
     }
 
 
@@ -530,6 +531,7 @@ def test_libraries_cannot_write_to_the_log(capsys: Capture) -> None:
         ("connection_ended", get_args(event_log.EndReason)),
         ("forwarding_inactive", get_args(event_log.ForwardingReason)),
         ("purge_incomplete", get_args(event_log.PurgeReason)),
+        ("storage_limit_reached", get_args(event_log.StorageReason)),
         ("tool_call", get_args(event_log.Outcome)),
     ],
 )

@@ -27,6 +27,7 @@ RequestReason = Literal[
 ]
 TokenReason = Literal["token_invalid"]
 EndReason = Literal["credentials_rejected", "revoked", "code_reused", "refresh_reused", "expired"]
+StorageReason = Literal["registrations", "signins"]
 PurgeReason = Literal["blocked", "failed"]
 ForwardingReason = Literal["not_trusted", "certificate", "check_failed"]
 Outcome = Literal[
@@ -70,8 +71,22 @@ _FIELDS = frozenset(
         "duration_ms",
         "version",
         "detail",
+        "permission",
+        "client",
+        "size",
+        "recipient_count",
+        # Settings
+        "max_permission",
+        "require_app_password",
+        "allow_dcr",
+        "send_limit_per_hour",
+        "max_recipients",
+        "attachment_max_mb",
+        "forward_max_mb",
+        "refresh_token_days",
     }
 )
+_MAX_VALUE = 300  # characters. Addresses, host names and IDs are shorter.
 
 
 def log_event(event: str, /, **fields: str | int | float | bool | None) -> None:
@@ -84,8 +99,12 @@ def log_event(event: str, /, **fields: str | int | float | bool | None) -> None:
     unknown = fields.keys() - _FIELDS
     if unknown:
         raise ValueError(f"field not allowed in the log: {', '.join(sorted(unknown))}")
+    values = {
+        name: value[:_MAX_VALUE] if isinstance(value, str) else value
+        for name, value in fields.items()
+    }
     time = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    record = {"event": event, **fields, "time": time}
+    record = {"event": event, **values, "time": time}
     # ensure_ascii (the default) also escapes U+2028 and other Unicode line breaks.
     line = json.dumps(record, separators=(",", ":"), allow_nan=False)
     sys.stdout.write(line + "\n")

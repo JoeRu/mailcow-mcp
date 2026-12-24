@@ -234,24 +234,26 @@ class Store:
             self._db.close()
 
     @staticmethod
-    def _drop_oldest(db: sqlite3.Connection, table: str, rows: str) -> None:
-        """Delete the oldest of these rows until their number is allowed.
+    def _drop_oldest(db: sqlite3.Connection, table: str, rows: str) -> bool:
+        """Delete the oldest of these rows until their number is allowed. Return if any was.
 
         By rowid, which grows with every insert, because it can be read without the data.
         """
-        db.execute(
+        dropped = db.execute(
             f"DELETE FROM {table} WHERE {rows} AND rowid <= (SELECT rowid FROM {table} "
             f"WHERE {rows} ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
             (_MAX_UNUSED,),
         )
+        return dropped.rowcount > 0
 
     # Clients: registered by DCR, or cached client ID documents
 
     def put_client(
         self, client_id: str, source: Literal["dcr", "cimd"], data: str, expires_at: float | None
-    ) -> None:
+    ) -> bool:
         """Store a client. Too many cached documents push out the least recently used, and
-        too many registrations the oldest that no user has signed in with."""
+        too many registrations the oldest that no user has signed in with. Return True if
+        that happened to a registration."""
         with self._transaction() as db:
             db.execute(
                 "INSERT OR REPLACE INTO clients (id, source, data, expires_at, last_used_at) "
@@ -270,7 +272,8 @@ class Store:
                     "source = 'dcr' AND expires_at IS NOT NULL "
                     "AND id NOT IN (SELECT client_id FROM connections)"
                 )
-                self._drop_oldest(db, "clients", unused)
+                return self._drop_oldest(db, "clients", unused)
+            return False
 
     def get_client(self, client_id: str) -> str | None:
         """Return the client's data, or None if unknown or expired."""
@@ -299,14 +302,14 @@ class Store:
 
     # Sign-ins in progress
 
-    def put_pending(self, pending_id: str, data: str, expires_at: float) -> None:
-        """Store a sign-in. Too many push out the oldest."""
+    def put_pending(self, pending_id: str, data: str, expires_at: float) -> bool:
+        """Store a sign-in. Too many push out the oldest; then return True."""
         with self._transaction() as db:
             db.execute(
                 "INSERT OR REPLACE INTO pending (id, data, expires_at) VALUES (?, ?, ?)",
                 (pending_id, data, expires_at),
             )
-            self._drop_oldest(db, "pending", "TRUE")
+            return self._drop_oldest(db, "pending", "TRUE")
 
     def get_pending(self, pending_id: str) -> str | None:
         row = self._row(

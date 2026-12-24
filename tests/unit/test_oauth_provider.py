@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import replace
@@ -275,4 +276,6 @@ def test_nothing_secret_is_stored_or_logged(
         assert secret.encode() not in files
         assert secret not in logged
     assert pending not in logged
-    assert MAILBOX not in logged
+    # The mailbox is named once, like in signin_ok.
+    named = [json.loads(line)["event"] for line in logged.splitlines() if MAILBOX in line]
+    assert named == ["connection_created"]

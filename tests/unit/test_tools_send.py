@@ -71,6 +71,16 @@ def last(capsys: pytest.CaptureFixture[str]) -> tuple[Any, ...]:
     return event["count"], event["outcome"]
 
 
+def test_log_has_the_size_and_the_number_of_recipients(
+    mcp: McpSite, server: Smtp, token: str, capsys: Any
+) -> None:
+    data(mcp.call(token, "send_message", NEW | {"cc": ["c@x.example"], "bcc": ["d@x.example"]}))
+    mcp.call(token, "send_message", NEW | {"to": []})
+    sent, refused = [event for event in events(capsys) if event["event"] == "tool_call"]
+    assert (sent["size"], sent["recipient_count"]) == (len(server.sent[0][2]), 3)
+    assert refused["size"] == 0 and "recipient_count" not in refused
+
+
 @pytest.mark.parametrize("mode", MODES)
 def test_new_message(mode: str, mcp: McpSite, server: Smtp, token: str, capsys: Any) -> None:
     arguments = NEW | {"cc": ["c@x.example"], "bcc": ["d@x.example"], "sender_name": "Jörg"}

@@ -51,8 +51,9 @@ def tool_calls(capsys: Capture) -> list[dict[str, Any]]:
     found = [event for event in events(capsys) if event["event"] == "tool_call"]
     for event in found:
         assert set(event) == {
-            *("event", "connection", "mailbox", "tool", "count", "outcome", "duration_ms")
+            *("event", "connection", "mailbox", "tool", "count", "outcome", "duration_ms", "size")
         }
+        assert event["size"] >= 0
         assert event["duration_ms"] >= 0 and event["outcome"] in get_args(Outcome)
     return found
 
@@ -330,7 +331,9 @@ def test_store_that_fails(mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys:
 @pytest.mark.parametrize("mode", MODES)
 def test_unexpected_error(mode: str, mcp: McpSite, capsys: Capture) -> None:
     mcp.mailbox.answers["folders"] = RuntimeError(f"secret {PASSWORD}")
-    text = error(mcp.call(mcp.token(), "list_folders", mode=mode))
+    token = mcp.token()
+    capsys.readouterr()  # the connection was created
+    text = error(mcp.call(token, "list_folders", mode=mode))
     output = capsys.readouterr()
     assert "secret" not in text + output.out + output.err
     detail, call = (json.loads(line) for line in output.out.splitlines())

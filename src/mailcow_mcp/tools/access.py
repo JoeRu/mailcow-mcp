@@ -478,6 +478,10 @@ def _describe(error: Exception, tool: Tool[Any] | None) -> tuple[Outcome, str]:
     )
 
 
+def _recipients(answer: Answer) -> int | None:
+    return answer.result.recipients if isinstance(answer.result, results.Sent) else None
+
+
 async def call_tool(
     services: Services,
     tools: dict[str, Tool[Any]],
@@ -519,7 +523,8 @@ async def call_tool(
             raise ToolError(outcome, f"{text} {tool.not_done}".strip()) from None
 
     async def finish() -> CallToolResult:
-        count = 0
+        count = size = 0
+        recipients: int | None = None
         outcome: Outcome = "cancelled"
         try:
             try:
@@ -529,12 +534,15 @@ async def call_tool(
                     raise
                 answer = known.answer
             result = results.success(answer)
-            count, outcome = answer.count, answer.outcome
+            count, outcome, recipients = answer.count, answer.outcome, _recipients(answer)
+            size = results.size_of(result) if answer.size is None else answer.size
             return result
         except asyncio.CancelledError as error:
             forget(error)
             if known.answer:
-                count, outcome = known.answer.count, known.answer.outcome
+                answer = known.answer
+                count, outcome, recipients = answer.count, answer.outcome, _recipients(answer)
+                size = answer.size or 0
             raise
         except Exception as error:
             outcome, text = _describe(error, tool)
@@ -549,6 +557,8 @@ async def call_tool(
                 count=count,
                 outcome=outcome,
                 duration_ms=round((time.monotonic() - started) * 1000),
+                size=size,
+                **({} if recipients is None else {"recipient_count": recipients}),
             )
 
     if tool is None or tool.permission is Permission.READ:

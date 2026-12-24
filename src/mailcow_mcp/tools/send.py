@@ -181,7 +181,7 @@ async def _send(call: Call, arguments: SendMessage) -> Answer:
             copy_saved=outcome == "ok",
             notes=list(notes),
         )
-        return Answer(result=result, count=1, outcome=outcome)
+        return Answer(result=result, count=1, outcome=outcome, size=len(message))
 
     uncertain = call.known.answer = answer("uncertain", "uncertain", _UNCERTAIN)
     sent = await smtp.send(

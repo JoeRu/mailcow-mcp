@@ -70,3 +70,9 @@ def test_non_finite_numbers_are_refused(capsys: pytest.CaptureFixture[str]) -> N
     with pytest.raises(ValueError):
         log_event("tool_call", duration_ms=float("nan"))
     assert capsys.readouterr().out == ""
+
+
+def test_long_values_are_cut(capsys: pytest.CaptureFixture[str]) -> None:
+    log_event("client_document_refused", client="a" * 5000, reason="b" * 300)
+    record = json.loads(capsys.readouterr().out)
+    assert record["client"] == "a" * 300 and record["reason"] == "b" * 300

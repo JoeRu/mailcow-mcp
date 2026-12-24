@@ -1016,3 +1016,66 @@ def test_error_page_in_german(server: OAuthServer) -> None:
     assert answer.headers["content-language"] == "de"
     assert answer.headers["vary"] == "Accept-Language"
     assert "viewport" in answer.text and "Only the type code is supported" in answer.text
+
+
+# Log
+
+
+def test_log_follows_a_connection(server: OAuthServer, capsys: Capture) -> None:
+    tokens = server.tokens(Permission.ORGANISE)
+    server.refresh(tokens["refresh_token"])
+    form = {"client_id": CLIENT_URL, "token": tokens["refresh_token"]}
+    server.http.post("/mcp/revoke", data=form)
+    fetched, created, refreshed, ended = events(capsys, routine=True)
+    assert fetched == {"event": "client_document_fetched", "client": "app.example.com"}
+    connection = created["connection"]
+    assert created == {
+        "event": "connection_created",
+        "connection": connection,
+        "mailbox": MAILBOX,
+        "permission": "organise",
+        "client": "app.example.com",
+    }
+    assert refreshed == {"event": "connection_refreshed", "connection": connection}
+    assert (ended["event"], ended["connection"]) == ("connection_ended", connection)
+    # The ID is of no use to anybody who reads the log.
+    assert all(connection not in value for value in tokens.values() if isinstance(value, str))
+    assert server.call(server.provider.verify_token, connection) is None
+
+
+def test_log_calls_registered_clients_unverified(server: OAuthServer, capsys: Capture) -> None:
+    client_id = server.register(client_name="Known\nCompany").json()["client_id"]
+    server.sign_in(client_id=client_id)
+    output = capsys.readouterr().out
+    assert '"client":"unverified"' in output and "Known" not in output
+
+
+def test_log_of_documents_that_cannot_be_used(server: OAuthServer, capsys: Capture) -> None:
+    server.authorize("v", client_id="https://down.example.com/client.json?PRIVATE")
+    server.authorize("v", client_id="https://down.example.com/PRIVATE.json")
+    logged = events(capsys, routine=True)
+    refused = [event for event in logged if event["event"] == "client_document_refused"]
+    assert refused[-1] == {
+        "event": "client_document_refused",
+        "client": "down.example.com",
+        "reason": "client_unreachable",
+    }
+    assert "PRIVATE" not in str(logged)
+
+
+def test_log_says_when_something_gave_way(
+    server: OAuthServer, capsys: Capture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.store._MAX_UNUSED", 1)
+
+    def reasons() -> list[str]:
+        logged = events(capsys)
+        return [e["reason"] for e in logged if e["event"] == "storage_limit_reached"]
+
+    server.register()
+    server.start()
+    assert reasons() == []
+    server.register()
+    assert reasons() == ["registrations"]
+    server.start()
+    assert reasons() == ["signins"]

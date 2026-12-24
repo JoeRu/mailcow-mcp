@@ -41,6 +41,7 @@ def test_list_folders(mode: str, mcp: McpSite, token: str, capsys: Any) -> None:
     ]
     event = logged(capsys)
     assert (event["tool"], event["count"], event["outcome"]) == ("list_folders", 2, "ok")
+    assert event["size"] > 100 and "recipient_count" not in event
 
 
 def test_too_many_folders_are_cut(mcp: McpSite, token: str) -> None:

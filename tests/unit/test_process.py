@@ -22,7 +22,7 @@ from mcp_site import (
 )
 from oauth_server import PASSWORD, Documents
 
-from mailcow_mcp import __main__, app
+from mailcow_mcp import __main__, __version__, app
 from mailcow_mcp.config import Permission
 from mailcow_mcp.oauth.provider import Provider
 from mailcow_mcp.store import Store
@@ -68,7 +68,22 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         out, err = process.communicate(timeout=30)
     assert process.returncode == 0 and err == ""
     lines = [json.loads(line) for line in out.splitlines()]
-    assert [line["event"] for line in lines] == ["forwarding_inactive", "tool_call", "tool_call"]
+    names = [line["event"] for line in lines]
+    assert names == ["started", "forwarding_inactive", "tool_call", "tool_call", "stopped"]
+    del lines[0]["time"], lines[-1]["time"]
+    assert lines[-1] == {"event": "stopped"}
+    assert lines[0] == {
+        "event": "started",
+        "version": __version__,
+        "max_permission": "send",
+        "require_app_password": True,
+        "allow_dcr": True,
+        "send_limit_per_hour": 20,
+        "max_recipients": 20,
+        "attachment_max_mb": 5,
+        "forward_max_mb": 25,
+        "refresh_token_days": 90,
+    }
     assert PASSWORD not in out and token not in out
 
 

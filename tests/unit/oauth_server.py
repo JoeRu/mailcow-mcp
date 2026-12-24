@@ -220,10 +220,24 @@ def return_link(answer: Any) -> str:
     return unescape(links[0])
 
 
-def events(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
-    """Return the events logged since the last call, without their time."""
+ROUTINE = {
+    *("connection_created", "connection_refreshed"),
+    *("client_document_fetched", "client_document_refused"),
+}
+"""Events that go with others. test_app.py and test_oauth_routes.py check them."""
+
+
+def events(capsys: pytest.CaptureFixture[str], routine: bool = False) -> list[dict[str, Any]]:
+    """Return the events logged since the last call, without their time.
+
+    Those in ROUTINE are left out unless asked for.
+    """
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    return [{k: v for k, v in line.items() if k != "time"} for line in lines]
+    return [
+        {k: v for k, v in line.items() if k != "time"}
+        for line in lines
+        if routine or line["event"] not in ROUTINE
+    ]
 
 
 def rejected(reason: str) -> list[dict[str, Any]]:

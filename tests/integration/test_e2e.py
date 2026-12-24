@@ -1309,6 +1309,8 @@ def test_logs_have_nothing_private(running: Addon, nginx_log: deploy.NginxLog) -
     note("logs searched", **lines)
     note("private values", **{kind: len(values) for kind, values in PRIVATE.found.items()})
     assert all(isinstance(json.loads(line), dict) for line in ours)
+    seen = {json.loads(line)["event"] for line in ours}
+    assert {"started", "connection_created", "connection_refreshed", "connection_ended"} <= seen
     for kind in ("password", "code", "access_token", "refresh_token", "cookie", "argument"):
         assert PRIVATE.found.get(kind), kind
     leaks = {

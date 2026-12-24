@@ -251,9 +251,16 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 
 | Event | When | Address is |
 |---|---|---|
+| `started` | The service starts. Fields: version and settings | none |
+| `stopped` | The service ended in good order. Otherwise `internal_error` with `shutdown_timeout`, or nothing if it was killed | none |
 | `signin_failed` | A sign-in was refused | the user's |
 | `signin_ok` | A connection was created | the user's |
+| `connection_created` | The same. Fields: `connection`, `mailbox`, `permission`, and `client`: the host that published the client's metadata document, or `unverified` | not logged |
+| `connection_refreshed` | A client exchanged a refresh token | not logged |
 | `client_registered` | A client registered itself (DCR). Field `client_id` | the user's or the AI provider's |
+| `client_document_fetched` | A client's metadata document was fetched. Field `client`: its host | not logged |
+| `client_document_refused` | It could not be used. Fields: `client`, and `reason` as in `oauth_rejected`, which follows | not logged |
+| `storage_limit_reached` | An unused registration or sign-in gave way to a new one. Field `reason` | none |
 | `oauth_rejected` | Invalid client, redirect URI, code, refresh token or registration | the user's or the AI provider's |
 | `token_rejected` | A request to `/mcp` carried an invalid or expired token | the AI provider's |
 | `request_rejected` | Wrong `Host`, `Origin`, method or size, or failed CSRF check | either |
@@ -279,13 +286,15 @@ Reasons of `connection_ended`: `credentials_rejected`, `revoked`, `code_reused`,
 
 Reasons of `forwarding_inactive`: `not_trusted`, `certificate`, `check_failed`.
 
+Reasons of `storage_limit_reached`: `registrations`, `signins`.
+
 Reasons of `purge_incomplete`: `blocked`, `failed`.
 
 Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `shared_folder_refused`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `certificate`, `storage_unavailable`, `internal_error`.
 
 Events that may carry an AI provider's address must not lead to bans by default; the README says so.
 
-Tool calls record connection ID, mailbox, tool, result count, outcome and duration. Passwords, tokens, subjects, recipients, search terms and message content are never logged.
+Each tool call records connection ID, mailbox, tool, number of messages, outcome, duration and size: of the message for `send_message`, which also records the number of recipients, otherwise of the answer. Our own limits show as outcomes (`busy`, `too_large`, `send_limit`) or reasons. The connection ID is random and follows a connection from sign-in to end; it gives no access. Passwords, tokens, codes, subjects, addresses of senders and recipients, folder and file names, search terms and message content are never logged. Values are escaped and cut after 300 characters.
 
 ## 7. Code structure
 

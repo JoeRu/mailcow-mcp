@@ -474,6 +474,15 @@ def test_crowdsec() -> None:
         event("signin_ok", 1, ip=USER, mailbox="user@example.org"),
         event("tool_call", 2, connection="x", mailbox="user@example.org", outcome="ok"),
         event("forwarding_inactive", 3, reason="not_trusted"),
+        event("started", 4, version="0.1.0", max_permission="send"),
+        event("stopped", 5),
+        *[
+            event("connection_created", n, connection="x", mailbox="user@example.org")
+            for n in range(6, 46)
+        ],
+        *[event("connection_refreshed", n, connection="x") for n in range(6, 46)],
+        *[event("client_document_refused", n, client="a.example") for n in range(6, 46)],
+        *[event("storage_limit_reached", n, reason="signins") for n in range(6, 46)],
     ]
     provider = [
         *[event("token_rejected", n, ip=PROVIDER, reason="token_invalid") for n in range(40)],
