@@ -1,9 +1,13 @@
 """The real process, `python -m mailcow_mcp`, without a mail server."""
 
+import asyncio
 import json
 import os
 import signal
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from mcp_site import (
@@ -18,9 +22,11 @@ from mcp_site import (
 )
 from oauth_server import PASSWORD, Documents
 
+from mailcow_mcp import __main__, app
 from mailcow_mcp.config import Permission
 from mailcow_mcp.oauth.provider import Provider
 from mailcow_mcp.store import Store
+from mailcow_mcp.tools import access
 from mailcow_mcp.vault import load_server_secret
 
 
@@ -52,8 +58,6 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         settings = make_settings(tmp_path)
         store = Store(settings.data_dir / "mailcow-mcp.db")
         provider = Provider(settings, store, load_server_secret(settings.secret_dir), Documents())
-        import asyncio
-
         token = asyncio.run(issue_tokens(provider, Permission.READ))["access_token"]
         store.close()
         for mode in MODES:
@@ -92,3 +96,54 @@ def test_port_in_use(tmp_path: Path) -> None:
         process = start(environment(tmp_path, sock.getsockname()[1]))
         _, err = process.communicate(timeout=30)
     assert process.returncode == 1 and len(err.splitlines()) == 1 and "MCP_LISTEN_PORT" in err
+
+
+@pytest.mark.parametrize(
+    ("finish", "numbers", "kind"),
+    [
+        ("0.5", [signal.SIGTERM], "task"),
+        ("50", [signal.SIGTERM, signal.SIGTERM], "task"),
+        ("50", [signal.SIGINT, signal.SIGINT], "task"),
+        ("0.5", [signal.SIGTERM], "thread"),
+    ],
+)
+def test_stopped_during_a_send(
+    finish: str, numbers: list[signal.Signals], kind: str, tmp_path: Path
+) -> None:
+    """With a thread that hangs, only the limit for the whole shutdown ends the process."""
+    port = free_port()
+    script = str(Path(__file__).with_name("slow_process.py"))
+    with running(environment(tmp_path, port), script, finish, "8", kind) as process:
+        settings = make_settings(tmp_path)
+        store = Store(settings.data_dir / "mailcow-mcp.db")
+        provider = Provider(settings, store, load_server_secret(settings.secret_dir), Documents())
+        token = asyncio.run(issue_tokens(provider, Permission.SEND))["access_token"]
+        store.close()
+        message = {"to": ["b@x.example"], "subject": "s", "text": "t"}
+        params = {"name": "send_message", "arguments": message}
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        answers: list[Any] = []
+        thread = threading.Thread(target=lambda: answers.append(HttpSite(port).rpc(token, body)))
+        thread.start()
+        assert process.stdout
+        lines = []
+        while "smtp_started" not in "".join(lines):
+            lines.append(process.stdout.readline())
+        started = time.monotonic()
+        for number in numbers:
+            process.send_signal(number)
+            time.sleep(0.5)
+        out, err = process.communicate(timeout=30)
+        assert time.monotonic() - started < 12
+        thread.join(10)
+    assert (process.returncode, err) == (0, "")
+    (answer,) = answers
+    assert answer.status_code == 200
+    assert answer.json()["result"]["structuredContent"]["status"] == "uncertain"
+    (event,) = [json.loads(line) for line in out.splitlines() if "tool_call" in line]
+    assert (event["outcome"], event["count"]) == ("uncertain", 1)
+
+
+def test_times_of_the_shutdown_fit_together() -> None:
+    answered = app.FINISH_SECONDS + access.ABORT_SECONDS
+    assert answered < app.GRACE_SECONDS < __main__.STOP_SECONDS < 40

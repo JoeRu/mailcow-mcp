@@ -2,7 +2,7 @@
 
 import math
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from anyio import to_thread
 from mcp_types import ToolAnnotations
@@ -22,7 +22,17 @@ from mailcow_mcp.tools.access import SIGN_IN_AGAIN, Call, ConnectionEnded, Tool,
 from mailcow_mcp.tools.organise import AddressList, Sender, SenderName, Text
 from mailcow_mcp.tools.results import Answer, Arguments, MessageRef
 
+_SOON = "If the next call fails, too, the user needs to sign in again."
 _NO_COPY = "The message was sent, but no copy could be saved in the Sent folder. Do not resend it."
+
+
+_UNCERTAIN = (
+    "The connection ended at the last moment, so the message may have been sent. Do not send it "
+    "again on your own. Tell the user, who can ask a recipient. No copy was saved in the Sent "
+    "folder."
+)
+_TEXT_ROOM = 3 * 1024 * 1024
+"""Bytes that the text and the quoted original can add to a message."""
 
 
 class SendMessage(Arguments):
@@ -73,7 +83,10 @@ def _outgoing(call: Call, arguments: SendMessage) -> Outgoing:
     )
 
 
-def _count(call: Call) -> None:
+def _last_checks(call: Call) -> None:
+    """Refuse an ended connection, then count the message."""
+    if not call.services.provider.is_connected(call.credentials.connection_id):
+        raise ConnectionEnded
     try:
         call.services.limits.take_send(call.credentials.mailbox)
     except Limited as error:
@@ -89,10 +102,13 @@ def _count(call: Call) -> None:
 async def _save_copy(call: Call, message: bytes) -> str | None:
     """Return what went wrong. Whatever it is, the message has been sent."""
     try:
-        warning = await call.mailbox(lambda session: session.append("sent", message))
+        warning = await call.services.mailboxes.run_apart(
+            call.credentials, lambda session: session.append("sent", message)
+        )
     except CredentialsRejected:
-        _, text = await call.services.end(call.credentials)
-        return f"{_NO_COPY} {text}"
+        # The connection does not end here but with the next login. Otherwise a client that
+        # goes on to list the tools gets an error and loses the result.
+        return f"{_NO_COPY} The mail server rejected the app password. {_SOON}"
     except ConnectionEnded:
         return f"{_NO_COPY} {SIGN_IN_AGAIN}"
     except MailError:
@@ -117,7 +133,7 @@ async def send_message(call: Call, arguments: SendMessage) -> Answer:
             size = None
 
     # Only one large message at a time, from fetching the original to saving the copy.
-    async with large.exclusive(size):
+    async with large.exclusive(None if size is None else size + _TEXT_ROOM):
         original: Original | None = None
         if mid:
             original = await call.mailbox(
@@ -128,34 +144,33 @@ async def send_message(call: Call, arguments: SendMessage) -> Answer:
         left_out = len(original.message.attachments) if original and not with_files else 0
         original = None  # frees the attachments
         # The place is not given back if sending fails: the limit counts attempts, so that
-        # a client cannot go on trying without end.
-        await run_in_threadpool(_count, call)
+        # a client cannot go on trying without end. If the user ends the connection only
+        # after this check, during the login to the SMTP server, the message is still sent.
+        await run_in_threadpool(_last_checks, call)
+
+        def answer(status: Literal["sent", "uncertain"], outcome: Outcome, *notes: str) -> Answer:
+            if left_out and out.forward:
+                plural = "attachment was" if left_out == 1 else "attachments were"
+                notes = (*notes, f"{left_out} {plural} not included.")
+            result = results.Sent(
+                status=status,
+                recipients=len(recipients),
+                attachments=attached,
+                copy_saved=outcome == "ok",
+                notes=list(notes),
+            )
+            return Answer(result=result, count=1, outcome=outcome)
+
+        uncertain = call.known.answer = answer("uncertain", "uncertain", _UNCERTAIN)
         sent = await smtp.send(
             call.settings, call.credentials.mailbox, call.credentials.password, message, recipients
         )
-        notes = []
-        outcome: Outcome = "ok"
         if sent is SendResult.UNCERTAIN:
-            outcome = "uncertain"
-            notes.append(
-                "The connection failed at the last moment, so the message may have been sent. "
-                "Do not send it again on your own. Tell the user, who can ask a recipient. No "
-                "copy was saved in the Sent folder."
-            )
-        elif problem := await _save_copy(call, message):
-            outcome = "sent_copy_failed"
-            notes.append(problem)
-    if left_out and out.forward:
-        plural = "attachment was" if left_out == 1 else "attachments were"
-        notes.append(f"{left_out} {plural} not included.")
-    result = results.Sent(
-        status="uncertain" if sent is SendResult.UNCERTAIN else "sent",
-        recipients=len(recipients),
-        attachments=attached,
-        copy_saved=outcome == "ok",
-        notes=notes,
-    )
-    return Answer(result=result, count=1, outcome=outcome)
+            return uncertain
+        call.known.answer = answer("sent", "sent_copy_failed", _NO_COPY)
+        if problem := await _save_copy(call, message):
+            return answer("sent", "sent_copy_failed", problem)
+        return answer("sent", "ok")
 
 
 TOOLS: list[Tool[Any]] = [

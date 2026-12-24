@@ -203,7 +203,7 @@ class Changes(Result):
 
 
 class Draft(Result):
-    status: Literal["saved"] = "saved"
+    status: Literal["saved", "uncertain"] = "saved"
 
 
 class Sent(Result):

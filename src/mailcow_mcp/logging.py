@@ -15,6 +15,7 @@ RequestReason = Literal[
     "origin_refused",
     "method_refused",
     "request_too_large",
+    "server_busy",
     # The sign-in page
     "request_malformed",
     "csrf_failed",
@@ -25,12 +26,13 @@ RequestReason = Literal[
 ]
 TokenReason = Literal["token_invalid"]
 EndReason = Literal["credentials_rejected", "revoked", "code_reused", "refresh_reused", "expired"]
+PurgeReason = Literal["blocked", "failed"]
 ForwardingReason = Literal["not_trusted", "certificate", "check_failed"]
 Outcome = Literal[
     "ok",
     "partial",  # some messages could not be changed
     "sent_copy_failed",
-    "uncertain",  # the message may have been sent
+    "uncertain",  # a message may have been sent, or a change made
     "cancelled",
     "unknown_tool",
     "permission_denied",

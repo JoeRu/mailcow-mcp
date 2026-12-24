@@ -3,10 +3,22 @@
 import asyncio
 import threading
 from email import message_from_bytes, policy
+from pathlib import Path
 from typing import Any
 
 import pytest
-from mcp_site import MODES, McpSite, data, error, message, summary, wait_until
+from mcp_site import (
+    MODES,
+    McpSite,
+    data,
+    error,
+    make_settings,
+    message,
+    stopped_during_a_call,
+    structured,
+    summary,
+    wait_until,
+)
 from oauth_server import MAILBOX, events
 
 from mailcow_mcp.config import Permission
@@ -134,3 +146,46 @@ def test_original_quoted_from_a_long_message(mcp: McpSite, token: str) -> None:
     )
     data(mcp.call(token, "save_draft", {"text": "x", "reply_to_id": IDS[0]}))
     assert b"shortened" in mcp.mailbox.called("append")[0][0][1]
+
+
+@pytest.mark.parametrize("in_time", [True, False])
+def test_stopped_during_a_change(
+    in_time: bool, tmp_path: Path, mailbox: Any, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 20 if in_time else 0.3)
+    gate = threading.Event()
+
+    def trash(session: Any, found: list[MessageId]) -> list[ItemResult]:
+        while not gate.wait(0.01):
+            if session.interrupted.is_set():
+                raise errors.TemporaryFailure
+        return [ItemResult(each, True) for each in found]
+
+    mailbox.answers["trash"] = trash
+    site = McpSite(make_settings(tmp_path), mailbox)
+    begun = lambda: mailbox.called("trash")  # noqa: E731
+    with stopped_during_a_call(site, "trash_messages", {"ids": IDS}, begun) as answers:
+        if in_time:
+            wait_until(lambda: site.services.stopping.begun)
+            gate.set()
+    items = structured(answers)["structuredContent"]["results"]
+    assert [item["status"] for item in items] == ["done" if in_time else "unknown"] * 2
+    assert last(capsys) == ("trash_messages", *((2, "ok") if in_time else (0, "uncertain")))
+
+
+def test_time_runs_out_during_a_draft(
+    tmp_path: Path, mailbox: Any, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 0.3)
+
+    def append(session: Any, *_: Any) -> None:
+        assert session.interrupted.wait(10)
+        raise errors.TemporaryFailure
+
+    mailbox.answers["append"] = append
+    site = McpSite(make_settings(tmp_path), mailbox)
+    begun = lambda: mailbox.called("append")  # noqa: E731
+    with stopped_during_a_call(site, "save_draft", {"text": "x"}, begun) as answers:
+        pass
+    assert structured(answers)["structuredContent"]["status"] == "uncertain"
+    assert last(capsys) == ("save_draft", 0, "uncertain")

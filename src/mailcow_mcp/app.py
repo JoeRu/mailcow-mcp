@@ -1,11 +1,13 @@
 """Puts everything together: one HTTP application, its background jobs and its shutdown."""
 
 import asyncio
+import socket
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from types import FrameType
 from typing import Any
 
 import uvicorn
@@ -21,7 +23,7 @@ from starlette.routing import Route
 from mailcow_mcp.config import ConfigError, Settings
 from mailcow_mcp.endpoint import MAX_BODY, MAX_HEADERS, MCP_PATH, Front, McpEndpoint
 from mailcow_mcp.limits import Limits
-from mailcow_mcp.logging import log_event, log_internal_error
+from mailcow_mcp.logging import PurgeReason, log_event, log_internal_error
 from mailcow_mcp.mail.imap import ImapPool
 from mailcow_mcp.mail.tls import make_context
 from mailcow_mcp.oauth.cimd import MetadataFetcher
@@ -38,14 +40,17 @@ from mailcow_mcp.vault import VaultError, load_server_secret
 DATABASE = "mailcow-mcp.db"
 FIRST_CHECK_SECONDS = 5.0
 """How long the first check of the address forwarding may delay the start."""
-FINISH_SECONDS = 20.0
-"""How long the shutdown waits for messages that are being sent."""
+FINISH_SECONDS = 25.0
+"""How long calls may go on after the signal to stop. Then clients are told what is known."""
+GRACE_SECONDS = 30
+"""When uvicorn cancels what is still open. By then, all calls have been answered."""
 
 
 @dataclass(frozen=True, slots=True)
 class Services(access.Services):
     store: Store
     pool: ImapPool
+    copies: ImapPool
     forwarding: Forwarding
 
 
@@ -86,9 +91,11 @@ class Jobs:
             try:
                 complete = await run_in_threadpool(self._services.provider.purge)
                 if not complete:  # deleted, but traces are still in the file
-                    log_event("purge_incomplete", reason="blocked")
+                    blocked: PurgeReason = "blocked"
+                    log_event("purge_incomplete", reason=blocked)
             except sqlite3.Error:
-                log_event("purge_incomplete", reason="failed")
+                failed: PurgeReason = "failed"
+                log_event("purge_incomplete", reason=failed)
             except Exception as error:
                 log_internal_error(error)
             await self._sleep(3600 if complete else 60)
@@ -108,9 +115,12 @@ async def _running(services: Services) -> AsyncIterator[None]:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await services.unfinished.wait(FINISH_SECONDS)
+        services.stopping.begin(FINISH_SECONDS)  # if another server than HttpServer runs this
+        await services.unfinished.wait(FINISH_SECONDS + access.ABORT_SECONDS + 1)
         await run_in_threadpool(services.pool.close_all)
+        await run_in_threadpool(services.copies.close_all)
         await run_in_threadpool(services.store.close)
+        services.stopping.finished = True
 
 
 def _open_store(settings: Settings, clock: Callable[[], float]) -> Store:
@@ -146,15 +156,24 @@ def create_app(
     store = _open_store(settings, clock)
 
     pool = ImapPool()
-    provider = Provider(settings, store, secret, fetcher, clock, on_end=pool.close)
+    # For copies of sent messages: no session waits for another one or is kept.
+    copies = ImapPool(max_sessions=access.COPY_THREADS, max_idle=0)
+
+    def close_sessions(connection_id: str) -> None:
+        pool.close(connection_id)
+        copies.close(connection_id)
+
+    provider = Provider(settings, store, secret, fetcher, clock, on_end=close_sessions)
     services = Services(
         settings=settings,
         provider=provider,
         limits=Limits(store, settings),
-        mailboxes=access.Mailboxes(settings, provider, pool),
+        mailboxes=access.Mailboxes(settings, provider, pool, copies),
         unfinished=access.Unfinished(),
+        stopping=access.Stopping(),
         store=store,
         pool=pool,
+        copies=copies,
         forwarding=Forwarding(settings),
     )
     manager = StreamableHTTPSessionManager(
@@ -188,6 +207,35 @@ def create_app(
     return app
 
 
+class HttpServer(uvicorn.Server):
+    """uvicorn that tells the application when it begins to stop.
+
+    uvicorn itself does so only after it has cancelled the open requests. A second signal
+    does not cancel them either, but ends the waiting time, so that clients get an answer.
+    """
+
+    def __init__(
+        self,
+        app: Starlette,
+        settings: Settings,
+        on_shutdown: Callable[[], None] = lambda: None,
+    ) -> None:
+        super().__init__(server_config(app, settings))
+        self._stopping: access.Stopping = app.state.services.stopping
+        self._on_shutdown = on_shutdown
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        self._on_shutdown()
+        self._stopping.begin(FINISH_SECONDS)
+        await super().shutdown(sockets)
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        if self.should_exit:
+            self._stopping.hurry()
+        else:
+            super().handle_exit(sig, frame)
+
+
 def server_config(app: Starlette, settings: Settings) -> uvicorn.Config:
     """Return the settings of the HTTP server, which nginx protects from slow clients."""
     return uvicorn.Config(
@@ -198,9 +246,9 @@ def server_config(app: Starlette, settings: Settings) -> uvicorn.Config:
         h11_max_incomplete_event_size=MAX_HEADERS,
         ws="none",
         lifespan="on",
-        limit_concurrency=256,
+        limit_concurrency=1024,  # connections; Front limits requests, but not /healthz
         timeout_keep_alive=30,
-        timeout_graceful_shutdown=10,
+        timeout_graceful_shutdown=GRACE_SECONDS,
         proxy_headers=False,  # client_ip() decides whom to believe
         server_header=False,
         access_log=False,

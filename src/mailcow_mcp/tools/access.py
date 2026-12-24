@@ -24,6 +24,10 @@ from mailcow_mcp.tools.results import Answer, Arguments, Result
 
 THREADS = 32
 """For mail. Token checks and the sign-in page use others."""
+COPY_THREADS = 8
+"""For saving copies of sent messages, so that nothing else can hold them up."""
+ABORT_SECONDS = 3.0
+"""How long a call may take to end after it was cancelled, before it is answered."""
 MAX_CALLS = 10
 """At the same time for one connection, so that it cannot use up the threads."""
 
@@ -106,6 +110,11 @@ def require(permission: Permission, granted: Permission | None, maximum: Permiss
 # --- Work that goes on without its client
 
 
+def _look_at(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()  # else asyncio reports that nobody did
+
+
 class Unfinished:
     """Keeps tasks that must not end with the request that started them."""
 
@@ -121,12 +130,62 @@ class Unfinished:
 
     def _done(self, task: asyncio.Task[Any]) -> None:
         self.tasks.discard(task)
-        if not task.cancelled():
-            task.exception()  # else asyncio reports that nobody looked at it
+        _look_at(task)
 
     async def wait(self, seconds: float) -> None:
         if self.tasks:
             await asyncio.wait(self.tasks, timeout=seconds)
+
+
+class Stopped(Exception):
+    """The server stops, and there was no time left for the call."""
+
+
+class Stopping:
+    """Ends all calls some time after the server was told to stop.
+
+    They end here and not when uvicorn cancels the requests, because then every client gets
+    an answer that says what is known. With an error 500, it could send a message twice.
+    """
+
+    def __init__(self) -> None:
+        self.begun = False
+        self.finished = False
+        """Set when everything is closed. The process can then be killed without harm."""
+        self._now = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._hurried = False
+
+    def begin(self, seconds: float) -> None:
+        """End all calls in some seconds. Only the first time counts."""
+        if self.begun:
+            return
+        self.begun = True
+        self._loop = asyncio.get_running_loop()
+        self._loop.call_later(0 if self._hurried else seconds, self._now.set)
+
+    def hurry(self) -> None:
+        """Do not wait any longer. Can be called from other threads and signal handlers."""
+        self._hurried = True
+        if self._loop:
+            self._loop.call_soon_threadsafe(self._now.set)
+
+    async def guard[T](self, work: Coroutine[Any, Any, T]) -> T:
+        """Wait for work. Raise Stopped if it is not done when time runs out."""
+        task = asyncio.create_task(work)
+        stop = asyncio.create_task(self._now.wait())
+        try:
+            await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=ABORT_SECONDS)
+            if not task.done() or task.cancelled():
+                raise Stopped
+            return task.result()
+        finally:
+            stop.cancel()
+            task.cancel()
+            task.add_done_callback(_look_at)
 
 
 # --- Mailboxes
@@ -156,11 +215,15 @@ class _Lent:
 class Mailboxes:
     """Runs blocking work with an IMAP session in threads of its own."""
 
-    def __init__(self, settings: Settings, provider: Provider, pool: ImapPool) -> None:
+    def __init__(
+        self, settings: Settings, provider: Provider, pool: ImapPool, copies: ImapPool
+    ) -> None:
         self._settings = settings
         self._provider = provider
         self._pool = pool
+        self._copies = copies
         self._threads = CapacityLimiter(THREADS)
+        self._copy_threads = CapacityLimiter(COPY_THREADS)
         self._calls = Unfinished()
         self.running: dict[str, int] = {}
         """Number of calls by connection, also of those that nobody waits for."""
@@ -186,31 +249,54 @@ class Mailboxes:
             raise errors.TemporaryFailure(
                 "Too many requests for this mailbox are running. Try again shortly."
             )
-        lent = _Lent()
 
+        async def counted() -> T:
+            try:
+                return await self._run(credentials, use, self._pool, self._threads, lent)
+            finally:
+                self.running[connection_id] -= 1
+                if not self.running[connection_id]:
+                    del self.running[connection_id]
+
+        lent = _Lent()
+        self.running[connection_id] = self.running.get(connection_id, 0) + 1
+        return await self._watched(counted(), lent)
+
+    async def run_apart[T](self, credentials: Credentials, use: Callable[[ImapSession], T]) -> T:
+        """Like run(), but with a new session that is closed afterwards.
+
+        Neither the limit of calls nor other calls of the connection can get in the way.
+        """
+        lent = _Lent()
+        work = self._run(credentials, use, self._copies, self._copy_threads, lent)
+        return await self._watched(work, lent)
+
+    async def _watched[T](self, work: Coroutine[Any, Any, T], lent: _Lent) -> T:
+        try:
+            return await self._calls.run(work)
+        except asyncio.CancelledError:
+            lent.abandon()
+            raise
+
+    async def _run[T](
+        self,
+        credentials: Credentials,
+        use: Callable[[ImapSession], T],
+        pool: ImapPool,
+        threads: CapacityLimiter,
+        lent: _Lent,
+    ) -> T:
         def work() -> T:
             lent.use(None)
-            with self._pool.session(connection_id, lambda: self._login(credentials)) as session:
+            login = lambda: self._login(credentials)  # noqa: E731
+            with pool.session(credentials.connection_id, login) as session:
                 lent.use(session)
                 try:
                     return use(session)
                 finally:
                     lent.use(None)
 
-        async def in_thread() -> T:
-            try:
-                return await to_thread.run_sync(work, limiter=self._threads)
-            finally:
-                self.running[connection_id] -= 1
-                if not self.running[connection_id]:
-                    del self.running[connection_id]
-
-        self.running[connection_id] = self.running.get(connection_id, 0) + 1
-        try:
-            return await self._calls.run(in_thread())
-        except asyncio.CancelledError:
-            lent.abandon()
-            raise
+        return await to_thread.run_sync(work, limiter=threads)
 
 
 # --- Calls
@@ -223,6 +309,7 @@ class Services:
     limits: Limits
     mailboxes: Mailboxes
     unfinished: Unfinished
+    stopping: Stopping
 
     async def end(self, credentials: Credentials) -> tuple[Outcome, str]:
         """End a connection whose password was rejected. Return outcome and explanation.
@@ -237,12 +324,23 @@ class Services:
         return "signed_out", SIGN_IN_AGAIN
 
 
+@dataclass(slots=True)
+class Known:
+    """What to answer and log if a call is cut off now.
+
+    None as long as it is certain that nothing has happened.
+    """
+
+    answer: Answer | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class Call:
     """What a tool can use."""
 
     services: Services
     credentials: Credentials = field(repr=False)
+    known: Known = field(default_factory=Known, repr=False)
 
     @property
     def settings(self) -> Settings:
@@ -279,6 +377,8 @@ def _describe(error: Exception, tool: Tool[Any] | None) -> tuple[Outcome, str]:
             if tool and tool.permission is Permission.SEND and "not sent" not in text:
                 text = f"{text} {not_done}"
             return outcome_of(error), text
+        case Stopped():
+            return "cancelled", f"The server is being restarted. Try again. {not_done}".strip()
         case ConnectionEnded():
             return "signed_out", f"{SIGN_IN_AGAIN} {not_done}".strip()
         case sqlite3.Error():
@@ -305,6 +405,7 @@ async def call_tool(
     started = time.monotonic()
     tool = tools.get(name)
     connection: str | None = None
+    known = Known()
 
     async def run() -> Answer:
         nonlocal connection
@@ -318,7 +419,7 @@ async def call_tool(
         require(tool.permission, granted, services.settings.max_permission)
         parsed = results.parse_arguments(tool.arguments, arguments)
         try:
-            return await tool.run(Call(services, credentials), parsed)
+            return await tool.run(Call(services, credentials, known), parsed)
         except errors.CredentialsRejected:
             outcome, text = await services.end(credentials)
             raise ToolError(outcome, f"{text} {tool.not_done}".strip()) from None
@@ -327,10 +428,19 @@ async def call_tool(
         count = 0
         outcome: Outcome = "cancelled"
         try:
-            answer = await run()
+            try:
+                answer = await services.stopping.guard(run())
+            except Stopped:
+                if known.answer is None:
+                    raise
+                answer = known.answer
             result = results.success(answer)
             count, outcome = answer.count, answer.outcome
             return result
+        except asyncio.CancelledError:
+            if known.answer:
+                count, outcome = known.answer.count, known.answer.outcome
+            raise
         except Exception as error:
             outcome, text = _describe(error, tool)
             return results.failure(text)

@@ -27,6 +27,8 @@ from mailcow_mcp.signin.address import client_ip
 
 MAX_BODY = 1024 * 1024
 MAX_HEADERS = 32 * 1024
+MAX_REQUESTS = 256
+"""At the same time, without /healthz."""
 HEALTH_PATH = "/healthz"
 MCP_PATH = "/mcp"
 _SIGNIN_PATH = "/mcp/signin"  # logs its own refusals
@@ -44,10 +46,11 @@ def _error(status: int, text: str, headers: dict[str, str] | None = None) -> Res
 
 
 class Front:
-    """Goes around the whole application: checks Host, answers /healthz, logs wrong methods."""
+    """Goes around the whole application: limits requests, checks Host, answers /healthz."""
 
     def __init__(self, app: ASGIApp, settings: Settings) -> None:
         self._app = app
+        self._requests = 0
         url = urlsplit(settings.public_url)
         self._hosts = {url.netloc.lower()}
         if url.port is None:
@@ -62,10 +65,22 @@ class Front:
             _reject(scope, "request_too_large")
             await _error(431, "The request headers are too large.")(scope, receive, send)
             return
-        path = scope["path"]
-        if path == HEALTH_PATH:
+        if scope["path"] == HEALTH_PATH:
             await self._health(scope)(scope, receive, send)
             return
+        if self._requests >= MAX_REQUESTS:
+            _reject(scope, "server_busy")
+            response = _error(503, "The server is busy. Try again soon.", {"Retry-After": "5"})
+            await response(scope, receive, send)
+            return
+        self._requests += 1
+        try:
+            await self._forward(scope, receive, send)
+        finally:
+            self._requests -= 1
+
+    async def _forward(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope["path"]
         hosts = Headers(scope=scope).getlist("host")
         if len(hosts) != 1 or hosts[0].lower() not in self._hosts:
             _reject(scope, "host_refused")

@@ -8,6 +8,7 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 
 from mailcow_mcp.config import Permission
+from mailcow_mcp.logging import Outcome
 from mailcow_mcp.mail import compose, ids
 from mailcow_mcp.mail.compose import Outgoing
 from mailcow_mcp.mail.errors import InvalidInput
@@ -18,6 +19,7 @@ from mailcow_mcp.tools.access import Call, Tool
 from mailcow_mcp.tools.results import Answer, Arguments, MessageRef, MessageRefs
 
 _NOTHING = "Nothing was changed."
+_CUT = "The server was stopped before the mail server confirmed the change."
 _STATUS: dict[bool | None, Any] = {True: "done", False: "failed", None: "unknown"}
 
 
@@ -32,12 +34,18 @@ async def _change(
         mids = [ids.decode(text) for text in texts]
     except InvalidInput as error:
         raise InvalidInput(f"{error.user_message} {_NOTHING}") from None
+    call.known.answer = _changes([ItemResult(mid, None, _CUT) for mid in mids], moves, "uncertain")
     items = await call.mailbox(lambda session: change(session, mids))
+    done = all(item.success for item in items)
+    return _changes(items, moves, "ok" if done else "partial")
+
+
+def _changes(items: list[ItemResult], moves: bool, outcome: Outcome) -> Answer:
     notes = []
     if any(item.success is None for item in items):
         notes.append(
-            "unknown: the connection failed at the wrong moment. Look at the messages before "
-            "trying again."
+            "unknown: the connection ended before the result was known. Look at the messages "
+            "before trying again."
         )
     if moves and any(item.success and not item.new_id for item in items):
         notes.append("Moved messages have new IDs. Search in the target folder to get them.")
@@ -54,7 +62,7 @@ async def _change(
         notes=notes,
     )
     done = sum(item.success is True for item in items)
-    return Answer(result=result, count=done, outcome="ok" if done == len(items) else "partial")
+    return Answer(result=result, count=done, outcome=outcome)
 
 
 class SetFlags(Arguments):
@@ -151,6 +159,10 @@ async def save_draft(call: Call, arguments: SaveDraft) -> Answer:
         in_reply_to=mid,
     )
     now = datetime.now(UTC)
+
+    note = "The server was stopped while saving. The draft may be in the Drafts folder. Look there."
+    unknown = results.Draft(status="uncertain", notes=[note])
+    call.known.answer = Answer(result=unknown, count=0, outcome="uncertain")
 
     def save(session: ImapSession) -> None:
         original = session.original(mid, attachments=False) if mid else None

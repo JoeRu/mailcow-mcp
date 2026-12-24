@@ -4,8 +4,9 @@ import asyncio
 import json
 import logging
 import re
+import socket
 import sqlite3
-import warnings
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, get_args
@@ -233,10 +234,48 @@ def test_large_bodies(mcp: McpSite, capsys: Capture) -> None:
     assert mcp.request("POST", "/mcp", headers=headers, content=fits + b" ").status_code == 401
 
 
-def test_large_headers(mcp: McpSite) -> None:
-    for path in ("/mcp", "/healthz"):
-        answer = mcp.request("GET", path, headers={"X-Filler": "x" * 33_000})
-        assert answer.status_code in (400, 431)  # by h11, or by us if they come at once
+@pytest.mark.parametrize("path", ["/mcp", "/healthz", "/mcp/signin"])
+def test_large_headers(path: str, mcp: McpSite, capsys: Capture) -> None:
+    """Without h11, which refuses only headers that arrive in several pieces."""
+
+    async def get(size: int) -> int:
+        transport = httpx2.ASGITransport(app=mcp.app, client=("10.1.2.3", 1))
+        async with httpx2.AsyncClient(transport=transport, base_url=ORIGIN) as http:
+            headers = {"X-Real-IP": IP, "X-Filler": "x" * size}
+            return int((await http.get(path, headers=headers)).status_code)
+
+    assert asyncio.run(get(33_000)) == 431
+    assert events(capsys) == rejected("request_too_large")
+    assert asyncio.run(get(31_000)) != 431
+
+
+def test_h11_refuses_large_headers_without_an_event(mcp: McpSite, capsys: Capture) -> None:
+    with socket.create_connection(("127.0.0.1", mcp.port), 10) as sock:
+        sock.sendall(b"GET /mcp HTTP/1.1\r\nHost: mail.example.org\r\nX-Filler: " + b"x" * 33_000)
+        assert sock.recv(100).startswith(b"HTTP/1.1 400 ")
+    assert events(capsys) == []
+
+
+def test_too_many_requests(mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture) -> None:
+    monkeypatch.setattr("mailcow_mcp.endpoint.MAX_REQUESTS", 2)
+    gate = threading.Event()
+    mcp.mailbox.answers["folders"] = lambda session: gate.wait(30) and []
+    token = mcp.token()
+    threads = [
+        threading.Thread(target=mcp.call, args=(token, "list_folders"), daemon=True)
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    wait_until(lambda: len(mcp.mailbox.called("folders")) == 2)
+    answer = mcp.rpc(token, LIST)
+    assert answer.status_code == 503 and answer.headers["retry-after"]
+    assert events(capsys) == rejected("server_busy")
+    assert mcp.request("GET", "/healthz", {}).status_code == 200
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+    assert mcp.rpc(token, LIST).status_code == 200
 
 
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28", None])
@@ -459,6 +498,7 @@ def test_libraries_cannot_write_to_the_log(capsys: Capture) -> None:
         ("request_rejected", get_args(event_log.RequestReason)),
         ("connection_ended", get_args(event_log.EndReason)),
         ("forwarding_inactive", get_args(event_log.ForwardingReason)),
+        ("purge_incomplete", get_args(event_log.PurgeReason)),
         ("tool_call", get_args(event_log.Outcome)),
     ],
 )
@@ -471,8 +511,20 @@ def test_reasons_are_those_of_the_spec(event: str, used: Any) -> None:
 
 
 def test_permissions_of_the_files(mcp: McpSite) -> None:
-    warnings.simplefilter("error")
     assert mcp.token(Permission.READ)
-    for path in Path(mcp.settings.data_dir).iterdir():
-        assert path.stat().st_mode & 0o077 == 0
-    wait_until(lambda: True)
+    files = [
+        path
+        for directory in (mcp.settings.data_dir, mcp.settings.secret_dir)
+        for path in directory.iterdir()
+    ]
+    assert len(files) >= 2
+    assert all(path.stat().st_mode & 0o077 == 0 for path in files)
+
+
+def test_all_events_are_in_the_table_of_the_spec() -> None:
+    root = Path(__file__).parents[2]
+    text = (root / "docs/superpowers/specs/2026-12-23-mailcow-mcp-design.md").read_text()
+    table = text.partition("**Log format.**")[2].partition("```json")[0]
+    listed = set(re.findall(r"^\| `(\w+)` \|", table, re.M))
+    code = "".join(path.read_text() for path in (root / "src").rglob("*.py"))
+    assert listed == set(re.findall(r'log_event\(\s*"(\w+)"', code))

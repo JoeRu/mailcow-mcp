@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx2
-import uvicorn
 from mcp.client import Client as McpClient
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
@@ -32,7 +31,7 @@ from mcp_types import CallToolResult
 from oauth_server import CALLBACK, CLIENT_URL, MAILBOX, PASSWORD, URL, Clock, Documents, query
 from signin_site import Method, returned, token_in
 
-from mailcow_mcp.app import create_app, server_config
+from mailcow_mcp.app import HttpServer, create_app
 from mailcow_mcp.config import Permission, Settings
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import (
@@ -298,11 +297,17 @@ class McpSite(HttpSite):
     def alive(self, token: str) -> bool:
         return asyncio.run(self.provider.verify_token(token)) is not None
 
+    def post_call(self, token: str, tool: str, arguments: dict[str, Any]) -> httpx2.Response:
+        """Call a tool with one request and no SDK, which would hide the status."""
+        params = {"name": tool, "arguments": arguments}
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        return self.rpc(token, body)
+
     @contextmanager
     def serve(self) -> Iterator[None]:
         with free_socket() as sock:
             super().__init__(sock.getsockname()[1])
-            server = uvicorn.Server(server_config(self.app, self.settings))
+            self.server = server = HttpServer(self.app, self.settings)
             thread = threading.Thread(target=server.run, args=([sock],))
             thread.start()
             try:
@@ -405,15 +410,15 @@ def oauth(
     )
 
 
-def start(env: dict[str, str]) -> subprocess.Popen[str]:
-    command = [sys.executable, "-m", "mailcow_mcp"]
+def start(env: dict[str, str], *command: str) -> subprocess.Popen[str]:
+    command = (sys.executable, *(command or ("-m", "mailcow_mcp")))
     pipe = subprocess.PIPE
     return subprocess.Popen(command, env=env, stdout=pipe, stderr=pipe, text=True)
 
 
 @contextmanager
-def running(env: dict[str, str]) -> Iterator[subprocess.Popen[str]]:
-    process = start(env)
+def running(env: dict[str, str], *command: str) -> Iterator[subprocess.Popen[str]]:
+    process = start(env, *command)
     try:
         wait_until(lambda: process.poll() is not None or accepts(int(env["MCP_LISTEN_PORT"])), 30)
         assert process.poll() is None, process.communicate()
@@ -426,3 +431,28 @@ def running(env: dict[str, str]) -> Iterator[subprocess.Popen[str]]:
 def accepts(port: int) -> bool:
     with socket.socket() as sock:
         return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+@contextmanager
+def stopped_during_a_call(
+    site: McpSite, tool: str, arguments: dict[str, Any], begun: Callable[[], object]
+) -> Iterator[list[Any]]:
+    """Stop the server while a client waits for a call. Afterwards, the list has the answer."""
+    answers: list[Any] = []
+    with site.serve():
+        token = site.token()
+        thread = threading.Thread(
+            target=lambda: answers.append(site.post_call(token, tool, arguments))
+        )
+        thread.start()
+        wait_until(begun)
+        site.server.should_exit = True
+        yield answers
+        thread.join(30)
+    assert not thread.is_alive()
+
+
+def structured(answers: list[Any]) -> Any:
+    (answer,) = answers
+    assert answer.status_code == 200, answer.text
+    return answer.json()["result"]

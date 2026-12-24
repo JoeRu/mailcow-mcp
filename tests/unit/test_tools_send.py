@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+import time
 from collections.abc import Iterator
 from email import message_from_bytes, policy
 from pathlib import Path
@@ -17,13 +18,16 @@ from mcp_site import (
     error,
     make_settings,
     message,
+    stopped_during_a_call,
+    structured,
     wait_until,
 )
 from oauth_server import MAILBOX, PASSWORD, events
 
-from mailcow_mcp.mail import errors, ids, large, smtp
+from mailcow_mcp.mail import compose, errors, ids, large, smtp
 from mailcow_mcp.mail.imap import AttachmentInfo, Original
 from mailcow_mcp.mail.smtp import SendResult
+from mailcow_mcp.tools import access
 
 ID = ids.encode(MID)
 NEW = {"to": ["bob@x.example"], "subject": "Hi", "text": "Grüße"}
@@ -210,24 +214,81 @@ def test_copy_that_fails(failure: Any, mcp: McpSite, server: Smtp, token: str, c
     assert last(capsys) == (1, "sent_copy_failed") and mcp.alive(token)
 
 
-@pytest.mark.parametrize("ending", [True, False])
+@pytest.mark.parametrize("rejected", [True, False])
+@pytest.mark.parametrize("mode", MODES)
 def test_login_for_the_copy_fails(
-    ending: bool, mcp: McpSite, server: Smtp, token: str, capsys: Any
+    mode: str, rejected: bool, mcp: McpSite, server: Smtp, token: str, capsys: Any
 ) -> None:
     def fail() -> None:
-        raise errors.CredentialsRejected if ending else errors.TemporaryFailure
+        raise errors.CredentialsRejected if rejected else errors.TemporaryFailure
 
     mcp.mailbox.on_login = fail
-
-    async def use(client: Any) -> Any:
-        await client.list_tools()  # else the client does it later, with a token that has ended
-        return await client.call_tool("send_message", NEW)
-
-    result = data(mcp.client(use, MODES[0], token))
+    # This client lists the tools only after the call. If the connection had ended, it would
+    # lose the result.
+    result = data(mcp.call(token, "send_message", NEW, mode))
     assert result["status"] == "sent" and result["copy_saved"] is False
-    assert any("sign in again" in note.lower() for note in result["notes"]) == ending
-    assert last(capsys) == (1, "sent_copy_failed")
-    assert mcp.alive(token) is not ending
+    assert any("password" in note for note in result["notes"]) == rejected
+    assert last(capsys) == (1, "sent_copy_failed") and mcp.alive(token)
+    if rejected:  # the next call that logs in ends the connection
+        assert "sign in again" in error(mcp.call(token, "list_folders"))
+        assert not mcp.alive(token)
+
+
+@pytest.mark.parametrize("reads", [3, access.MAX_CALLS])
+def test_copy_does_not_wait_for_other_calls(
+    reads: int, mcp: McpSite, server: Smtp, token: str
+) -> None:
+    gate = threading.Event()
+    mcp.mailbox.answers["folders"] = lambda session: gate.wait(30) and []
+    threads = [
+        threading.Thread(target=mcp.call, args=(token, "list_folders"), daemon=True)
+        for _ in range(reads)
+    ]
+    for thread in threads:
+        thread.start()
+    running = mcp.services.mailboxes.running
+    wait_until(lambda: sum(running.values()) == reads and len(mcp.mailbox.sessions) == 3)
+    started = time.monotonic()
+    result = data(mcp.call(token, "send_message", NEW))
+    assert result["copy_saved"] and time.monotonic() - started < 5
+    assert mcp.mailbox.sessions[3].closed  # it is not kept
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+
+
+def test_session_for_the_copy_closes_with_the_connection(
+    mcp: McpSite, server: Smtp, token: str
+) -> None:
+    connection = mcp.connection(token)
+    interrupted = []
+
+    def append(session: Any, *_: Any) -> None:
+        mcp.provider.drop_connection(connection)
+        interrupted.append(session.interrupted.is_set())
+        raise errors.TemporaryFailure
+
+    mcp.mailbox.answers["append"] = append
+    answer = mcp.post_call(token, "send_message", NEW).json()["result"]["structuredContent"]
+    assert answer["status"] == "sent" and answer["copy_saved"] is False
+    assert interrupted == [True]
+
+
+def test_ended_connection_does_not_send(
+    mcp: McpSite, server: Smtp, token: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    connection, build = mcp.connection(token), compose.build
+
+    def then_end(*args: Any) -> bytes:
+        mcp.provider.drop_connection(connection)
+        return build(*args)
+
+    monkeypatch.setattr(compose, "build", then_end)
+    text = error(mcp.call(token, "send_message", NEW))
+    assert "sign in again" in text and "not sent" in text
+    assert server.sent == [] and last(capsys) == (0, "signed_out")
+    for _ in range(20):  # no place in the hourly limit was used
+        mcp.services.limits.take_send(MAILBOX)
 
 
 def test_sending_goes_on_after_the_client_left(
@@ -286,3 +347,79 @@ def test_shutdown_waits_for_a_message(
         threading.Timer(0.5, server.gate.set).start()
     assert len(mailbox.called("append")) == 1 and last(capsys) == (1, "ok")
     assert all(session.closed for session in mailbox.sessions)
+
+
+def test_client_gets_the_result_of_a_send_during_the_shutdown(
+    tmp_path: Path, mailbox: Any, server: Smtp, capsys: Any
+) -> None:
+    server.gate = threading.Event()
+    site = McpSite(make_settings(tmp_path), mailbox)
+    with stopped_during_a_call(site, "send_message", NEW, lambda: server.sent) as answers:
+        wait_until(lambda: site.services.stopping.begun)
+        server.gate.set()
+    result = structured(answers)["structuredContent"]
+    assert result["status"] == "sent" and result["copy_saved"]
+    assert last(capsys) == (1, "ok")
+
+
+@pytest.mark.parametrize("hurry", [False, True])
+def test_time_runs_out_during_a_send(
+    hurry: bool,
+    tmp_path: Path,
+    mailbox: Any,
+    server: Smtp,
+    capsys: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 100 if hurry else 0.3)
+    server.gate = threading.Event()
+    site = McpSite(make_settings(tmp_path), mailbox)
+    with stopped_during_a_call(site, "send_message", NEW, lambda: server.sent) as answers:
+        wait_until(lambda: site.services.stopping.begun)
+        if hurry:  # a second signal
+            site.services.stopping.hurry()
+        wait_until(lambda: answers)
+        server.gate.set()
+    result = structured(answers)["structuredContent"]
+    assert result["status"] == "uncertain" and result["copy_saved"] is False
+    assert any("Do not send it again" in note for note in result["notes"])
+    assert last(capsys) == (1, "uncertain")
+
+
+def test_time_runs_out_during_the_copy(
+    tmp_path: Path, mailbox: Any, server: Smtp, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 0.3)
+
+    def append(session: Any, *_: Any) -> None:
+        assert session.interrupted.wait(10)
+        raise errors.TemporaryFailure
+
+    mailbox.answers["append"] = append
+    site = McpSite(make_settings(tmp_path), mailbox)
+    begun = lambda: mailbox.called("append")  # noqa: E731
+    with stopped_during_a_call(site, "send_message", NEW, begun) as answers:
+        pass
+    result = structured(answers)["structuredContent"]
+    assert result["status"] == "sent" and result["copy_saved"] is False
+    assert last(capsys) == (1, "sent_copy_failed")
+
+
+def test_time_runs_out_before_smtp(
+    tmp_path: Path, mailbox: Any, server: Smtp, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 0.3)
+
+    def original(session: Any, *_: Any, **__: Any) -> None:
+        assert session.interrupted.wait(10)
+        raise errors.TemporaryFailure
+
+    mailbox.answers["original"] = original
+    site = McpSite(make_settings(tmp_path), mailbox)
+    arguments = {"to": ["bob@x.example"], "text": "x", "reply_to_id": ID}
+    begun = lambda: mailbox.called("original")  # noqa: E731
+    with stopped_during_a_call(site, "send_message", arguments, begun) as answers:
+        pass
+    result = structured(answers)
+    assert result["isError"] and "not sent" in result["content"][0]["text"]
+    assert server.sent == [] and last(capsys) == (0, "cancelled")

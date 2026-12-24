@@ -250,6 +250,8 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `tool_call` | A tool ran | not logged |
 | `connection_ended` | A connection was deleted, with the reason | not logged |
 | `forwarding_inactive` | See above | none |
+| `purge_incomplete` | Expired data could not be removed completely; tried again after a minute. Field `reason` | none |
+| `internal_error` | Something unexpected happened. Field `detail`: kind and place of the error, or the library that reported one, never its text | none |
 
 ```json
 {"event":"signin_failed","ip":"203.0.113.7","mailbox":"user@example.org","reason":"bad_credentials"}
@@ -261,11 +263,13 @@ Reasons of `oauth_rejected`: `request_malformed`, `request_too_large`, `resource
 
 Reasons of `token_rejected`: `token_invalid`.
 
-Reasons of `request_rejected`: `host_refused`, `origin_refused`, `method_refused`, `request_too_large`, `request_malformed`, `csrf_failed`, `permission_refused`, `signin_unknown`, `signin_expired`, `signin_busy`.
+Reasons of `request_rejected`: `host_refused`, `origin_refused`, `method_refused`, `request_too_large`, `server_busy`, `request_malformed`, `csrf_failed`, `permission_refused`, `signin_unknown`, `signin_expired`, `signin_busy`. Requests that are not valid HTTP, or whose headers are too large and arrive in several pieces, are refused by the HTTP server without an event.
 
 Reasons of `connection_ended`: `credentials_rejected`, `revoked`, `code_reused`, `refresh_reused`, `expired`.
 
 Reasons of `forwarding_inactive`: `not_trusted`, `certificate`, `check_failed`.
+
+Reasons of `purge_incomplete`: `blocked`, `failed`.
 
 Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `certificate`, `storage_unavailable`, `internal_error`.
 
