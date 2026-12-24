@@ -7,6 +7,7 @@ import re
 import socket
 import ssl
 import threading
+import time
 import traceback
 import tracemalloc
 from collections.abc import Iterator
@@ -18,7 +19,7 @@ import pytest
 from aiosmtplib import SMTPResponse
 
 from mailcow_mcp.config import Settings
-from mailcow_mcp.mail import smtp
+from mailcow_mcp.mail import sieve, smtp
 from mailcow_mcp.mail.compose import Outgoing, build
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
@@ -35,6 +36,7 @@ from mailcow_mcp.mail.smtp import SendResult, check_login, send
 
 MAILBOX = "user@example.org"
 PASSWORD = "pässword"
+IP = "203.0.113.7"
 A, B = "a@example.net", "b@example.net"
 
 
@@ -342,6 +344,33 @@ def test_silence_before_the_message_is_an_error(
     with pytest.raises(TemporaryFailure, match="not sent"):
         run(settings)
     assert server.connections == 1
+
+
+def test_slow_sieve_logins_do_not_delay_sending(
+    server: Server, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Many sign-ins at once, while ManageSieve does not answer."""
+    sign_ins = 100  # more than threads in either pool
+    settings = replace(settings, imap_host="127.0.0.1")
+
+    async def main() -> float:
+        waiting = [
+            asyncio.create_task(sieve.login_refused(settings, MAILBOX, PASSWORD, IP, timeout=3))
+            for _ in range(sign_ins)
+        ]
+        await asyncio.sleep(0.5)
+        start = time.monotonic()
+        await send(settings, MAILBOX, PASSWORD, message(settings), (A,))
+        taken = time.monotonic() - start
+        assert not any(task.done() for task in waiting)
+        results = await asyncio.gather(*waiting, return_exceptions=True)
+        assert {type(result) for result in results} == {TemporaryFailure}
+        return taken
+
+    with socket.create_server(("127.0.0.1", 0), backlog=sign_ins) as silent:
+        monkeypatch.setattr(sieve, "SIEVE_PORT", silent.getsockname()[1])
+        assert asyncio.run(main()) < 1.5
+    assert len(server.messages) == 1
 
 
 @pytest.mark.parametrize("answer", [b"", b"500 what", b"silence"])

@@ -10,6 +10,7 @@ import re
 import ssl
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Self
 
 from mailcow_mcp.config import ConfigError, Settings
@@ -20,6 +21,10 @@ from mailcow_mcp.mail.imap import check_credentials, client_address
 SIEVE_PORT = 4190
 LOGIN_TIMEOUT = 20.0  # connecting, TLS and login together; Dovecot delays some logins
 PROBE_TIMEOUT = 10.0
+# One user can start many logins, and each may take long. They must not use up asyncio's own
+# threads, which sending needs. Threads start when needed. When the process ends, Python waits
+# for logins that are running (__main__.py limits that), and those still waiting are cancelled.
+_threads = ThreadPoolExecutor(64, "sieve")
 
 _PROBE_ADDRESS = "192.0.2.1"  # reserved for documentation, so nobody can be banned
 _MAX_RESPONSE = 16 * 1024
@@ -149,18 +154,28 @@ class _Connection:
         return self.command(b'AUTHENTICATE "PLAIN" "' + credentials + b'"')
 
 
-async def _run(settings: Settings, timeout: float, action: Callable[[_Connection], bool]) -> bool:
+async def _run(
+    settings: Settings,
+    timeout: float,
+    action: Callable[[_Connection], bool],
+    threads: ThreadPoolExecutor | None = None,
+) -> bool:
     """Connect and run action in a thread. Only MailError and ConfigError get out."""
+    deadline = time.monotonic() + timeout
 
     def connected() -> bool:
-        with _Connection(settings, timeout) as connection:
+        # The time spent waiting for a thread counts, too.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        with _Connection(settings, remaining) as connection:
             return action(connection)
 
     failure = TemporaryFailure()
     try:
         # The thread has the same deadline, except for the name lookup.
         async with asyncio.timeout(timeout):
-            return await asyncio.to_thread(connected)
+            return await asyncio.get_running_loop().run_in_executor(threads, connected)
     except (MailError, ConfigError):
         raise
     except ssl.SSLCertVerificationError:
@@ -197,4 +212,4 @@ async def login_refused(
         server.forward(address)  # if it is not trusted, the login still works (3.5)
         return not server.login(mailbox, password)
 
-    return await _run(settings, timeout, action)
+    return await _run(settings, timeout, action, _threads)
