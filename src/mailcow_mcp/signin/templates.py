@@ -49,6 +49,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "loopback": "<strong>an application on this computer</strong> ({host})",
         "warning": "<strong>It is not known who runs this application.</strong> Continue only "
         "if you have just started this connection yourself.",
+        "warning_published": "This server knows only that <strong>{publisher}</strong> describes "
+        "this application, not who runs it. Continue only if you know this address and have just "
+        "started this connection yourself.",
+        "warning_elsewhere": "<strong>Access is sent to {target}, not to {publisher}.</strong>",
         "mailbox": "Mailbox address",
         "password": "App password",
         "password_help": "Do not use your main password. Create an app password for this "
@@ -123,6 +127,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "loopback": "<strong>eine Anwendung auf diesem Computer</strong> ({host})",
         "warning": "<strong>Es ist nicht bekannt, wer diese Anwendung betreibt.</strong> Fahren "
         "Sie nur fort, wenn Sie diese Verbindung gerade selbst gestartet haben.",
+        "warning_published": "Dieser Server weiß nur, dass <strong>{publisher}</strong> diese "
+        "Anwendung beschreibt, aber nicht, wer sie betreibt. Fahren Sie nur fort, wenn Sie diese "
+        "Adresse kennen und diese Verbindung gerade selbst gestartet haben.",
+        "warning_elsewhere": "<strong>Der Zugriff geht an {target}, nicht an {publisher}.</strong>",
         "mailbox": "E-Mail-Adresse des Postfachs",
         "password": "App-Passwort",
         "password_help": "Verwenden Sie nicht Ihr Hauptpasswort. Erstellen Sie in mailcow ein "
@@ -356,6 +364,15 @@ def return_page(request: Request, url: str, host: str, loopback: bool) -> Respon
     return _response(language, text["done_title"], body, 200, refresh=refresh)
 
 
+def _same_site(one: str, other: str) -> bool:
+    """Whether the hosts are equal or one is a subdomain of the other.
+
+    Whether two subdomains belong together cannot be known without a list of all suffixes.
+    """
+    one, other = f".{one.lower()}", f".{other.lower()}"
+    return one.endswith(other) or other.endswith(one)
+
+
 _NOT_ABOUT_FIELDS = ("temporary", "busy")
 
 
@@ -435,7 +452,16 @@ class SignInPage:
             rows.append((text["publisher"], escape(self.client_id_host)))
         rows.append((text["target"], target))
         listed = "".join(f"<dt>{term}</dt>\n<dd>{value}</dd>\n" for term, value in rows)
-        warning = f'<p class="warning">{text["warning"]}</p>\n' if not self.client_id_host else ""
+        warning = text["warning"]
+        if self.client_id_host:
+            hosts = {
+                "publisher": escape(self.client_id_host),
+                "target": escape(self.redirect_host),
+            }
+            warning = text["warning_published"].format(**hosts)
+            if not self.loopback and not _same_site(self.client_id_host, self.redirect_host):
+                warning = f"{text['warning_elsewhere'].format(**hosts)} {warning}"
+        warning = f'<p class="warning">{warning}</p>\n'
         return f"<h2>{text['who']}</h2>\n<dl>\n{listed}</dl>\n{warning}"
 
     def _fields(self, text: dict[str, str]) -> str:

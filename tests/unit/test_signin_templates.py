@@ -164,6 +164,29 @@ def test_who_gets_access() -> None:
     assert "<strong>an application on this computer</strong> (127.0.0.1)" in html
 
 
+@pytest.mark.parametrize("language", ["en", "de"])
+@pytest.mark.parametrize(
+    ("publisher", "target", "loopback", "elsewhere"),
+    [
+        ("app.example.com", "app.example.com", False, False),
+        ("app.example.com", "example.com", False, False),
+        ("example.com", "cb.Example.com", False, False),
+        ("example.com", "badexample.com", False, True),
+        ("example.com", "example.com.evil.example", False, True),
+        ("example.com", "localhost", True, False),
+    ],
+)
+def test_published_client_is_not_verified_either(
+    publisher: str, target: str, loopback: bool, elsewhere: bool, language: str
+) -> None:
+    html, _ = render(language, client_id_host=publisher, redirect_host=target, loopback=loopback)
+    [warning] = re.findall(r'<p class="warning">(.*)</p>', html)
+    assert f"<strong>{publisher}</strong>" in warning
+    assert {"en": "not who runs it", "de": "nicht, wer sie betreibt"}[language] in warning
+    marked = {"en": f"sent to {target}, not to", "de": f"geht an {target}, nicht an"}[language]
+    assert (marked in warning) == elsewhere
+
+
 def test_permissions() -> None:
     boxes = Outline(render()[0])
     [read] = boxes.find("input", id="read")

@@ -83,7 +83,8 @@ def test_defaults_and_what_is_shown(site: Site) -> None:
     assert re.search(r'id="read" checked disabled', answer.text)
     assert "<strong>app.example.com</strong>" in answer.text
     assert "form-action 'self';" in answer.headers["content-security-policy"]
-    assert "just started this connection yourself" not in answer.text
+    # The other warning is for clients that registered themselves.
+    assert "It is not known who runs" not in answer.text and "not who runs it" in answer.text
 
 
 def test_get_changes_nothing(site: Site, capsys: Capture) -> None:
