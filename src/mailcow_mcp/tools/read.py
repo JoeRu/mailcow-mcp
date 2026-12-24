@@ -99,8 +99,8 @@ async def search_messages(call: Call, arguments: Search) -> Answer:
     if not filters:
         raise InvalidInput("Give at least one filter or a folder.")
     query = SearchQuery(**filters)
-    page = await call.mailbox(
-        lambda session: session.search(query, arguments.cursor, arguments.limit)
+    page = await call.roomy(
+        lambda session, room: session.search(query, arguments.cursor, arguments.limit, room=room)
     )
 
     def make(**fields: Any) -> results.Messages:
@@ -160,7 +160,7 @@ class ReadThread(Arguments):
 
 async def read_thread(call: Call, arguments: ReadThread) -> Answer:
     mid = ids.decode(arguments.id)
-    thread = await call.mailbox(lambda session: session.thread(mid))
+    thread = await call.roomy(lambda session, room: session.thread(mid, room=room))
 
     def make(**fields: Any) -> results.Conversation:
         return results.Conversation(truncated=thread.truncated, **fields)

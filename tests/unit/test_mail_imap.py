@@ -30,7 +30,8 @@ from mailcow_mcp.mail.errors import (
     TooLarge,
 )
 from mailcow_mcp.mail.ids import MessageId
-from mailcow_mcp.mail.imap import ImapSession, SearchQuery
+from mailcow_mcp.mail.imap import ImapSession, NeedsRoom, SearchQuery
+from mailcow_mcp.memory import MIB, ORDINARY
 
 HOSTNAME = "mail.example.org"
 MAILBOX = "user@example.org"
@@ -523,9 +524,78 @@ def test_size_limit_starts_again_with_each_command(server: Server, session: Imap
 
 def test_large_folder_is_not_cut(server: Server, session: ImapSession) -> None:
     uids = b" ".join(b"%d" % uid for uid in range(4_000_000, 3_700_000, -1))
+    large_folder(server, 300_000, 4_000_001)
     server.on(b"UID SORT", b"* SORT " + uids + b"\r\n")
-    server.on(b"UID FETCH", lambda c: summary_row(int(c.split(b" ")[2])))
     assert session.search(SearchQuery(), None, 1).total == 300_000
+
+
+def large_folder(server: Server, count: int, uid_next: int) -> None:
+    server.on(
+        b"EXAMINE",
+        b"* %d EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n* OK [UIDNEXT %d] next\r\n"
+        % (count, uid_next),
+    )
+    server.on(b"UID FETCH", lambda c: b"".join(map(summary_row, numbers(c.split(b" ")[2]))))
+
+
+def numbers(uids: bytes) -> list[int]:
+    return [int(uid) for uid in uids.split(b",")]
+
+
+@pytest.mark.parametrize("command", ["SORT", "THREAD", "one thread"])
+def test_memory_for_a_large_folder(server: Server, session: ImapSession, command: str) -> None:
+    """The call says how much it needs before it asks the server for the list."""
+    count, last = 300_000, 4_000_000
+    large_folder(server, count, last + 1)
+    first = last - count + 1
+    uids = [b"%d" % uid for uid in range(first, last + 1)]
+    if command == "SORT":
+        server.on(b"UID SORT", b"* SORT " + b" ".join(uids) + b"\r\n")
+    elif command == "THREAD":
+        server.on(b"UID THREAD", b"* THREAD (" + b")(".join(uids) + b")\r\n")
+    else:
+        server.on(b"UID THREAD", b"* THREAD (" + b" ".join(uids) + b")\r\n")
+
+    def call(room: int | None) -> object:
+        if command == "SORT":
+            return session.search(SearchQuery(), None, 1, room=room)
+        return session.thread(MessageId("INBOX", 77, last), room=room)
+
+    with pytest.raises(NeedsRoom) as caught:
+        call(ORDINARY)
+    assert not any(b"SORT" in sent or b"THREAD" in sent for sent in server.commands)
+    call(caught.value.size)  # so that everything is loaded that is needed only once
+    tracemalloc.start()
+    try:
+        call(caught.value.size)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # The scripted server is in the same process, but had its answer before.
+    assert peak < caught.value.size < 24 * MIB
+
+
+def test_ordinary_folders_need_no_more_memory(server: Server, session: ImapSession) -> None:
+    large_folder(server, 8_000, 1_000_000)
+    server.on(b"UID SORT", b"* SORT 5\r\n")
+    server.on(b"UID THREAD", b"* THREAD (5)\r\n")
+    assert session.search(SearchQuery(), None, 1, room=ORDINARY).total == 1
+    assert len(session.thread(MID, room=ORDINARY).messages) == 1
+
+
+@pytest.mark.parametrize("command", ["SORT", "THREAD"])
+def test_folder_with_too_many_messages(server: Server, session: ImapSession, command: str) -> None:
+    """The error says so. The list is neither empty nor cut."""
+    large_folder(server, 5_000_000, 9_000_000)
+    too_many = b" ".join([b"1234567"] * (imap.MAX_UID_LIST_BYTES // 8 + 20_000))
+    server.on(b"UID " + command.encode(), b"* %b (%b)\r\n" % (command.encode(), too_many))
+    with pytest.raises(TooLarge, match="too many messages") as caught:
+        if command == "SORT":
+            session.search(SearchQuery(), None, 1)
+        else:
+            session.thread(MID)
+    assert ("filter" in caught.value.user_message) == (command == "SORT")
+    assert session.broken
 
 
 def test_page_of_messages_with_full_headers(server: Server, session: ImapSession) -> None:
@@ -1086,6 +1156,7 @@ def test_long_thread_is_cut_but_contains_the_message(server: Server, session: Im
 
 
 def test_deeply_nested_thread(server: Server, session: ImapSession) -> None:
+    large_folder(server, 19_999, 20_000)
     nested = b"".join(b"(%d " % i for i in range(1, 20_000)) + b")" * 19_999
     server.on(b"UID THREAD", b"* THREAD " + nested + b"\r\n")
     Mailbox(server, dict.fromkeys(range(1, 20_000), 1))

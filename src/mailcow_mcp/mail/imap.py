@@ -6,6 +6,7 @@ one thread at a time, which ImapPool ensures.
 
 import functools
 import hashlib
+import heapq
 import io
 import ipaddress
 import logging
@@ -16,6 +17,7 @@ import ssl
 import struct
 import sys
 import time
+from array import array
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import astuple, dataclass, field, replace
@@ -26,7 +28,7 @@ from typing import Any, Concatenate, Literal, Self
 
 from imapclient import IMAPClient, imap_utf7
 from imapclient.exceptions import IMAPClientError
-from imapclient.imapclient import literal
+from imapclient.imapclient import _normalise_search_criteria, literal
 from imapclient.tls import IMAP4_TLS
 from imapclient.util import to_bytes
 
@@ -64,6 +66,7 @@ MAX_BODY_BYTES = 2 * 1024 * 1024  # encoded, all text parts of a message togethe
 # Limits for everything the server sends in answer to one command.
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_UID_LIST_BYTES = 8 * 1024 * 1024  # SORT and THREAD: about a million messages
+MAX_FOUND_BYTES = 64 * 1024  # SEARCH for one conversation
 MAX_FOLDER_LIST_BYTES = 4 * 1024 * 1024
 
 # Memory that a call takes at most until its result is dropped, as a multiple of the bytes on
@@ -74,6 +77,7 @@ _MAX_HTML_ROOM = 72 * 1024 * 1024  # because the number of elements is limited
 _FILE_ROOM = 4
 _TEXT_FILE_ROOM = 8  # for one byte per character, see room_for_text()
 _FORWARD_ROOM = 4  # until it is sent and the copy is saved
+_UID_LIST_ROOM = 5  # the answer is copied while it is received, and then read into an array
 _MESSAGE_ROOM = 2 * 1024 * 1024  # headers, structure and the text of the caller
 _MAX_TERM = 1000
 _CHUNK = 1024 * 1024
@@ -362,6 +366,8 @@ _TIMEOUT_TEXT = (
     "for example with a shorter date range."
 )
 _TOO_LARGE_TEXT = "The message or the list of results is too large to be processed."
+_TOO_MANY_TEXT = "There are too many messages in this folder to put them in order."
+_NARROW_TEXT = f"{_TOO_MANY_TEXT} Use more filters, for example a date range."
 _UNKNOWN_TEXT = (
     "It is not known whether this message was changed, because the mail server did not "
     "confirm it. Check before trying again."
@@ -452,6 +458,11 @@ def room_for_text(data: bytes, text: str) -> int:
     A single emoji makes Python use four bytes for every character, also in the copies.
     """
     return _MESSAGE_ROOM + 3 * len(data) + 4 * sys.getsizeof(text)
+
+
+def _read_uids(data: bytes) -> array[int]:
+    """Return the numbers in a list. As objects, a million of them would take 200 MiB."""
+    return array("I", (int(found[0]) for found in re.finditer(rb"[^ ]+", data)))
 
 
 def _check_room(needed: int, room: int | None) -> None:
@@ -605,6 +616,7 @@ class ImapSession:
         self._attachment_max_bytes = settings.attachment_max_bytes
         self._forward_max_bytes = settings.forward_max_bytes
         self._namespaces: list[tuple[str, str | None, bool]] | None = None
+        self._opened: dict[bytes, Any] = {}  # what the server said about the open folder
         self.broken = False
 
     @classmethod
@@ -664,11 +676,34 @@ class ImapSession:
     def _examine(self, folder: str) -> int:
         """Open a folder read-only and return its UIDVALIDITY."""
         folder_bytes(folder)
-        return int(self._client.select_folder(folder, readonly=True)[b"UIDVALIDITY"])
+        self._opened = self._client.select_folder(folder, readonly=True)
+        return int(self._opened[b"UIDVALIDITY"])
 
     def _open(self, mid: MessageId) -> None:
         if self._examine(mid.folder) != mid.uidvalidity:
             raise StaleId
+
+    def _uid_list(
+        self, command: str, arguments: list[bytes], room: int | None, too_many: str
+    ) -> bytes:
+        """Send a command that lists messages of the open folder. Return the list as it came.
+
+        How long it can get follows from the number of messages.
+        """
+        digits = len(str(self._opened.get(b"UIDNEXT") or 2**32))
+        # With a space each, or for THREAD with up to two pairs of brackets instead.
+        size = self._opened[b"EXISTS"] * (digits + (4 if command == "THREAD" else 1))
+        size = min(size, MAX_UID_LIST_BYTES)
+        _check_room(_MESSAGE_ROOM + size * _UID_LIST_ROOM, room)
+        self._imap.allow(size + MAX_FOUND_BYTES)  # new messages may have arrived
+        try:
+            data = self._client._raw_command_untagged(command.encode(), arguments)
+        except _ResponseTooLarge:
+            pass
+        else:
+            return data[0] if len(data) == 1 else b"".join(data)
+        self.broken = True  # the rest of the list was not read
+        raise TooLarge(too_many)
 
     def _fetch(
         self, uids: Sequence[int], items: str, limit: int = MAX_RESPONSE_BYTES
@@ -837,7 +872,7 @@ class ImapSession:
             if uid in rows
         ]
 
-    def _position_after(self, uids: list[int], arrival: int, uid: int) -> int:
+    def _position_after(self, uids: array[int], arrival: int, uid: int) -> int:
         """Return where a page starts that follows the given message.
 
         The message may be gone or no longer match, for example after it was read. Its
@@ -864,8 +899,13 @@ class ImapSession:
         return low
 
     @_guarded
-    def search(self, query: SearchQuery, cursor: str | None, limit: int) -> SearchPage:
-        """Return one page, newest arrival first. Pass next_cursor for the following page."""
+    def search(
+        self, query: SearchQuery, cursor: str | None, limit: int, *, room: int | None = None
+    ) -> SearchPage:
+        """Return one page, newest arrival first. Pass next_cursor for the following page.
+
+        Raises NeedsRoom if that can take more than room bytes of memory. Same below.
+        """
         if not 1 <= limit <= MAX_PAGE:
             raise InvalidInput(f"The page size must be between 1 and {MAX_PAGE}.")
         folder_bytes(query.folder)
@@ -885,8 +925,12 @@ class ImapSession:
         uidvalidity = self._examine(query.folder)
         if position and position[0] != uidvalidity:
             raise StaleId
-        self._imap.allow(MAX_UID_LIST_BYTES)
-        uids = self._client.sort("REVERSE ARRIVAL", criteria, "UTF-8")
+        arguments = [
+            b"(REVERSE ARRIVAL)",
+            b"UTF-8",
+            *_normalise_search_criteria(criteria, "UTF-8"),
+        ]
+        uids = _read_uids(self._uid_list("SORT", arguments, room, _NARROW_TEXT))
         total = len(uids)
         start = self._position_after(uids, position[1], position[2]) if position else 0
         messages: list[MessageSummary] = []
@@ -955,10 +999,7 @@ class ImapSession:
 
     @_guarded
     def message(self, mid: MessageId, body_offset: int = 0, *, room: int | None = None) -> Message:
-        """Return headers, attachment list and up to 50,000 characters of the text.
-
-        Raises NeedsRoom if that can take more than room bytes of memory. Same below.
-        """
+        """Return headers, attachment list and up to 50,000 characters of the text."""
         self._open(mid)
         limit = parse.MAX_HEADER_BYTES
         row = self._fetch_one(mid.uid, f"BODYSTRUCTURE {_summary_items(_MESSAGE_FIELDS, limit)}")
@@ -1093,16 +1134,14 @@ class ImapSession:
 
     # Threads
 
-    def _thread_uids(self, mid: MessageId, row: _Row) -> list[int]:
-        self._imap.allow(MAX_UID_LIST_BYTES)
+    def _thread_uids(self, mid: MessageId, row: _Row, room: int | None) -> Sequence[int]:
         if self._client.has_capability("THREAD=REFERENCES"):
-            typ, data = self._imap.uid("THREAD", "REFERENCES", "UTF-8", "ALL")
-            self._client._checkok("THREAD", typ, data)
+            data = self._uid_list("THREAD", [b"REFERENCES", b"UTF-8", b"ALL"], room, _TOO_MANY_TEXT)
             depth = 0
-            group: list[int] = []
-            for token in re.finditer(rb"[()]|\d+", b"".join(data)):
+            group = array("I")
+            for token in re.finditer(rb"[()]|\d+", data):
                 if token[0] == b"(":
-                    group = group if depth else []
+                    group = group if depth else array("I")
                     depth += 1
                 elif token[0] == b")":
                     depth -= 1
@@ -1126,20 +1165,20 @@ class ImapSession:
         criteria: list[Any] = []
         for term in terms[:-1]:
             criteria += ["OR", *term]
+        self._imap.allow(MAX_FOUND_BYTES)
         found = self._client.search([*criteria, *terms[-1]])
         return [*{mid.uid, *found}]
 
     @_guarded
-    def thread(self, mid: MessageId) -> Thread:
+    def thread(self, mid: MessageId, *, room: int | None = None) -> Thread:
         """Return the conversation around a message, as far as it is in the same folder."""
         self._open(mid)
         row = self._fetch_one(mid.uid, _header_item(_THREAD_FIELDS, _SUMMARY_HEADER_BYTES))
-        uids = sorted(self._thread_uids(mid, row))
-        truncated = len(uids) > MAX_THREAD
-        if truncated:
-            uids = uids[-MAX_THREAD:]
-            if mid.uid not in uids:
-                uids[0] = mid.uid
+        found = self._thread_uids(mid, row, room)
+        truncated = len(found) > MAX_THREAD
+        uids = sorted(heapq.nlargest(MAX_THREAD, found))
+        if mid.uid not in uids:
+            uids[0] = mid.uid
         messages = self._summaries(mid.folder, mid.uidvalidity, uids)
         messages.sort(key=lambda message: (message.received, message.id.uid))
         return Thread(tuple(messages), truncated)
