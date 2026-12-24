@@ -88,6 +88,7 @@ def test_kinds_of_release(tmp_path: Path) -> None:
 def test_version_is_the_same_everywhere() -> None:
     version = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
     assert f"\n## {version} - " in (REPO / "CHANGELOG.md").read_text()
-    for name in ("README.md", "deploy/docker-compose.override.yml"):
-        named = re.findall(r"ghcr\.io/joeru/mailcow-mcp:(\d[\w.]*)", (REPO / name).read_text())
+    for name in ("README.md", "docs/pilot.md", "deploy/docker-compose.override.yml"):
+        text = (REPO / name).read_text()
+        named = re.findall(r"(?:ghcr\.io/joeru/mailcow-mcp:|--branch v)(\d[\w.]*)", text)
         assert set(named) == {version}, name
