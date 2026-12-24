@@ -1,16 +1,32 @@
 # mailcow-mcp: lets AI clients read, organise and send mail after a sign-in with an app password.
 #
-# Copy this file into the mailcow directory. If a docker-compose.override.yml exists there,
-# add the service and the two volumes below to its "services:" and "volumes:" sections instead.
+# Keep to this order. Docker Compose starts all of mailcow or, if a service in this file cannot
+# start, perhaps nothing. That would also happen during mailcow's next update.
 #
-# Settings go into mailcow.conf, for example MCP_MAX_PERMISSION=read. Then: docker compose up -d
-# A setting that is missing or empty has the default shown here.
+# 1. In the mailcow directory, before you add the service. The first two commands must succeed,
+#    the third must print nothing: then the address is free. If IPV4_NETWORK in mailcow.conf is not
+#    172.22.1, change the address in both.
+#      docker pull ghcr.io/joeru/mailcow-mcp:latest
+#      docker run --rm --network mailcowdockerized_mailcow-network --ip 172.22.1.211 --entrypoint true ghcr.io/joeru/mailcow-mcp:latest
+#      docker compose config | grep -wF 172.22.1.211
+# 2. Copy this file into the mailcow directory. If a docker-compose.override.yml exists there, add
+#    the service and the two volumes below to its "services:" and "volumes:" sections instead.
+#    Settings go into mailcow.conf, for example MCP_MAX_PERMISSION=read. A setting that is missing
+#    or empty has the default shown here.
+# 3. docker compose config -q
+# 4. docker compose up -d mailcow-mcp
+#
+# If step 4 fails, or if mailcow does not start: remove the service and the two volumes from the
+# file again, then run: docker compose up -d
 
 services:
 
     mailcow-mcp:
       # Another tag than "latest" pins a version, for example ghcr.io/joeru/mailcow-mcp:1.0.0
       image: ghcr.io/joeru/mailcow-mcp:latest
+      # Start with the image that is there, even if the registry cannot be reached. To update:
+      # docker compose pull mailcow-mcp && docker compose up -d mailcow-mcp
+      pull_policy: missing
       restart: always
       # The service finishes running calls before it stops, which takes up to 38 seconds.
       stop_grace_period: 45s
@@ -45,6 +61,7 @@ services:
       networks:
         mailcow-network:
           # Dovecot trusts this address, see data/conf/dovecot/extra.conf. Change both together.
+          # Must be free and inside mailcow's network: check a new one as in step 1.
           ipv4_address: ${MCP_IPV4_ADDRESS:-${IPV4_NETWORK:-172.22.1}.211}
           aliases:
             - mailcow-mcp

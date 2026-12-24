@@ -1,17 +1,35 @@
-# Reads nginx's log. AI providers connect for all of their users from a few addresses, and some
-# refusals are part of the normal course: a token expires, or a client looks for a document
-# that does not exist. CrowdSec's own scenarios would ban a provider for that, for example
-# http-generic-401-bf after six expired tokens, and lock out all of its users.
+# Optional. Install this file if CrowdSec bans the servers of AI providers, or to prevent that.
 #
-# Nothing is lost: tokens cannot be guessed. The sign-in pages are not listed here.
+# A provider connects for all of its users from a few addresses, and some refusals are part of
+# the normal course: a token expires, or a client looks for a document that does not exist.
+# CrowdSec's own scenarios count these. http-generic-401-bf, for example, bans an address after
+# six expired tokens, and all users of that provider are locked out.
+#
+# The price: CrowdSec no longer sees who tries out tokens, or who sends attacks in the part after
+# the "?" of these addresses, as long as the answer is one of those listed here. Tokens are too
+# long to be guessed, but the requests do cost some computing time.
+#
+# The rule applies to every site whose nginx log CrowdSec reads, not only to mailcow.
 name: local/mailcow-mcp-ai-providers
 description: "Do not count normal refusals of AI clients on the paths of mailcow-mcp"
 filter: "evt.Meta.log_type == 'http_access-log'"
 whitelist:
   reason: "normal refusal of an AI client by mailcow-mcp"
   expression:
-    - evt.Meta.http_path == '/mcp' && evt.Meta.http_status == '401'
-    - evt.Meta.http_path == '/mcp/token' && evt.Meta.http_status in ['400', '401']
-    - evt.Meta.http_path startsWith '/.well-known/oauth-' && evt.Meta.http_status == '404'
-    - evt.Meta.http_path startsWith '/.well-known/openid-configuration' && evt.Meta.http_status == '404'
-    - evt.Meta.http_path startsWith '/mcp/.well-known/' && evt.Meta.http_status == '404'
+    - >-
+      evt.Meta.http_status == '401' && evt.Meta.http_verb in ['GET', 'POST']
+      && Split(evt.Meta.http_path, '?')[0] == '/mcp'
+    - >-
+      evt.Meta.http_status in ['400', '401'] && evt.Meta.http_verb == 'POST'
+      && Split(evt.Meta.http_path, '?')[0] == '/mcp/token'
+    - >-
+      evt.Meta.http_status == '404' && evt.Meta.http_verb == 'GET'
+      && Split(evt.Meta.http_path, '?')[0] in [
+        '/.well-known/oauth-protected-resource',
+        '/.well-known/oauth-authorization-server',
+        '/.well-known/openid-configuration',
+        '/.well-known/openid-configuration/mcp',
+        '/mcp/.well-known/oauth-protected-resource',
+        '/mcp/.well-known/oauth-authorization-server',
+        '/mcp/.well-known/openid-configuration'
+      ]

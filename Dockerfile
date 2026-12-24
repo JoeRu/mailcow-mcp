@@ -1,7 +1,7 @@
 # mailcow-mcp. Build: docker build --build-arg VERSION=1.2.3 .
 
-# Tag 3.13.18-slim-trixie. The digest makes builds repeatable; change both together.
-FROM python:3.13.18-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS base
+# Tag 3.13.18-alpine3.25. Change tag and digest together.
+FROM python:3.13.18-alpine3.25@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e AS base
 
 
 FROM base AS build
@@ -26,6 +26,8 @@ LABEL org.opencontainers.image.title="mailcow-mcp" \
       org.opencontainers.image.source="https://github.com/JoeRu/mailcow-mcp" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="$VERSION"
+# Security updates that are newer than the base image. So builds differ from day to day.
+RUN apk upgrade --no-cache
 # No pip, and no program that gives more rights to whoever starts it.
 # New volumes take owner and mode of /data and /secret.
 RUN rm -rf /usr/local/lib/python3.13/site-packages/* /usr/local/lib/python3.13/ensurepip \

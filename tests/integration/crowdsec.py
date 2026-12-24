@@ -82,7 +82,7 @@ def replay(logs: dict[str, list[str]], ours: bool = True) -> dict[str, Replay]:
             check=True,
             stdout=subprocess.PIPE,
             text=True,
-            timeout=300,
+            timeout=600,
         ).stdout
     parts = dict(re.findall(r"^@@@ (.+)\n((?:(?!@@@ ).*\n?)*)", output, re.M))
     results = {}

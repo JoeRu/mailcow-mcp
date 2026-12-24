@@ -1,7 +1,11 @@
-# mailcow-mcp: the routes of the add-on. mailcow includes this file in its HTTPS sites.
-# Needs mailcow-mcp.conf in the same directory. Test and activate:
+# mailcow-mcp: the routes of the add-on. Needs mailcow-mcp.conf in the same directory.
+# Test and activate:
 #   docker compose exec nginx-mailcow nginx -t
 #   docker compose exec nginx-mailcow nginx -s reload
+#
+# mailcow includes this file in its sites. With HTTP_REDIRECT=n in mailcow.conf, they also answer
+# without TLS, and so does the add-on. Use that only behind a proxy that adds TLS: over plain
+# HTTP, others can read passwords, and browsers refuse the cookie of the sign-in page.
 
 location ~ ^/(mcp(/(token|register|revoke))?|\.well-known/oauth-(protected-resource|authorization-server)/mcp)$ {
     # Through a variable, nginx looks up the name for each request. With a fixed name, nginx
@@ -35,7 +39,8 @@ location ~ ^/(mcp(/(token|register|revoke))?|\.well-known/oauth-(protected-resou
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
 
-    error_page 502 504 =503 @mailcow_mcp_down;
+    error_page 502 =503 @mailcow_mcp_down;
+    error_page 504 @mailcow_mcp_timeout;
 }
 
 # The addresses of these pages contain data of the sign-in, which must not get into the logs.
@@ -56,7 +61,12 @@ location ~ ^/mcp/(authorize|signin)$ {
     client_max_body_size 0;
     proxy_request_buffering off;
 
-    proxy_set_header Host $http_host;
+    # HTTP/1.0 allows requests without a host. The other server refuses this name and logs that.
+    set $mailcow_mcp_host $http_host;
+    if ($mailcow_mcp_host = "") {
+        set $mailcow_mcp_host missing.invalid;
+    }
+    proxy_set_header Host $mailcow_mcp_host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For "";
     proxy_set_header Forwarded "";
@@ -66,7 +76,8 @@ location ~ ^/mcp/(authorize|signin)$ {
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
 
-    error_page 502 504 =503 @mailcow_mcp_down;
+    error_page 502 =503 @mailcow_mcp_down;
+    error_page 504 @mailcow_mcp_timeout;
 }
 
 # The container is not running, or mailcow-mcp.conf is missing. The rest of mailcow goes on.
@@ -74,4 +85,17 @@ location @mailcow_mcp_down {
     add_header Retry-After 60 always;
     add_header Cache-Control no-store always;
     return 503;
+}
+
+# No answer in time. The add-on may have done what it was asked for, so this must not invite
+# clients to repeat the request.
+location @mailcow_mcp_timeout {
+    add_header Cache-Control no-store always;
+    # "-": there was no connection, so the add-on got nothing.
+    if ($upstream_connect_time = "-") {
+        add_header Retry-After 60 always;
+        add_header Cache-Control no-store always;
+        return 503;
+    }
+    return 504;
 }

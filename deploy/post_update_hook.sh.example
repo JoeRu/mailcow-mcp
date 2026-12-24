@@ -10,7 +10,8 @@ update_mailcow_mcp() (
   compose="docker compose"
   timeout 10 $compose version >/dev/null 2>&1 || compose="docker-compose"
 
-  # Do not start it if you stopped it, or after "update.sh --skip-start".
+  # update.sh has started all services before. If this one is not running, you used --skip-start,
+  # took it out of the file, or it cannot start. Then a new image is not what is needed.
   running=$(timeout 30 $compose ps -q mailcow-mcp 2>/dev/null </dev/null) || running=
   if [ -z "$running" ]; then
     echo "mailcow-mcp is not running, so it was not updated."
@@ -20,6 +21,7 @@ update_mailcow_mcp() (
   # --no-deps: no other container is touched.
   if ! { timeout -k 10 300 $compose pull mailcow-mcp &&
     timeout -k 10 120 $compose up -d --no-deps mailcow-mcp; } </dev/null; then
+    # The old image is still there and stays in use.
     echo "mailcow-mcp was not updated. mailcow itself is not affected." >&2
   fi
 )

@@ -179,6 +179,7 @@ def test_service(tmp_path: Path) -> None:
     config = merged(tmp_path, OVERRIDE.read_text())
     service = config["services"]["mailcow-mcp"]
     assert service["image"] == "ghcr.io/joeru/mailcow-mcp:latest"
+    assert service["pull_policy"] == "missing"  # what is there is enough to start
     assert service["restart"] == "always" and service["stop_grace_period"] == "45s"
     assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
     assert service["security_opt"] == ["no-new-privileges:true"]
@@ -246,6 +247,104 @@ def test_merged_into_an_existing_file(tmp_path: Path) -> None:
     assert crowdsec["ipv4_address"] == "172.22.1.210"
 
 
+# --- a small project instead of mailcow
+
+START = "mcptest-start"
+NETWORK, FREE = f"{START}_mailcow-network", "10.249.78.211"
+UNREACHABLE = "127.0.0.1:24999/mcptest/mailcow-mcp:latest"  # nothing listens there
+Compose = Callable[..., tuple[int, str]]
+
+
+@pytest.fixture
+def project(image: str, tmp_path: Path) -> Iterator[Compose]:
+    """mailcow's network and one service. The add-on's image is there, its registry is not."""
+    sleep = "image: python:3.13-alpine\n      init: true\n      command: sleep 600"
+    base = BASE.replace("image: example.org/nginx", sleep)
+    (tmp_path / "docker-compose.yml").write_text(base)
+    (tmp_path / ".env").write_text(CONF + "IPV4_NETWORK=10.249.78\n")
+    clean = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+
+    def compose(*args: str) -> tuple[int, str]:
+        command = ["docker", "compose", "-p", START, *args]
+        done = subprocess.run(command, cwd=tmp_path, env=clean, capture_output=True, text=True)
+        return done.returncode, done.stdout + done.stderr
+
+    docker("tag", image, UNREACHABLE)
+    try:
+        assert compose("up", "-d")[0] == 0
+        yield compose
+    finally:
+        docker("rm", "-f", f"{START}-other", check=False)
+        compose("down", "-v")
+        docker("rmi", UNREACHABLE)
+
+
+def add(directory: Path, image: str = UNREACHABLE) -> None:
+    text = OVERRIDE.read_text().replace(
+        "image: ghcr.io/joeru/mailcow-mcp:latest", f"image: {image}"
+    )
+    (directory / "docker-compose.override.yml").write_text(text)
+
+
+def running(compose: Compose) -> set[str]:
+    return set(compose("ps", "--services", "--status", "running")[1].split())
+
+
+def test_update_while_the_registry_is_unreachable(project: Compose, tmp_path: Path) -> None:
+    """The steps of mailcow's update.sh. mailcow must start again."""
+    add(tmp_path)
+    assert project("up", "-d", "mailcow-mcp")[0] == 0
+    project("down")
+    status, output = project("pull")
+    assert status != 0 and UNREACHABLE in output
+    status, output = project("up", "-d", "--remove-orphans")
+    assert status == 0, output
+    assert running(project) == {"nginx-mailcow", "mailcow-mcp"}
+
+
+def test_way_back(project: Compose, tmp_path: Path) -> None:
+    """If the add-on cannot start, all of mailcow may stay down. Taking it out is enough."""
+    add(tmp_path, UNREACHABLE.replace("latest", "missing"))
+    project("down")
+    assert project("config", "-q") == (0, "")  # does not notice it
+    assert project("up", "-d")[0] != 0 and running(project) == set()
+    (tmp_path / "docker-compose.override.yml").unlink()
+    assert project("up", "-d")[0] == 0 and running(project) == {"nginx-mailcow"}
+
+
+def test_checks_before_the_installation(project: Compose, tmp_path: Path) -> None:
+    """The commands in the header of the Compose file."""
+    header = OVERRIDE.read_text().partition("\nservices:\n")[0]
+    [start] = re.findall(r"^# +(docker run .*)$", header, re.M)
+    [search] = re.findall(r"^# +(docker compose config \| .*)$", header, re.M)
+    names = {
+        "mailcowdockerized_mailcow-network": NETWORK,
+        "ghcr.io/joeru/mailcow-mcp:latest": UNREACHABLE,
+        "docker compose": f"docker compose -p {START}",
+    }
+
+    def shell(command: str, address: str) -> subprocess.CompletedProcess[str]:
+        assert "172.22.1.211" in command
+        for old, new in (names | {"172.22.1.211": address}).items():
+            command = command.replace(old, new)
+        return subprocess.run(["sh", "-c", command], cwd=tmp_path, capture_output=True, text=True)
+
+    def check(address: str) -> tuple[bool, bool]:
+        """Whether each of the two commands says that the address is free."""
+        return shell(start, address).returncode == 0, shell(search, address).stdout == ""
+
+    assert check(FREE) == (True, True)
+    assert check("10.250.1.1") == (False, True)  # not in mailcow's network
+    other = ("run", "-d", "--init", "--name", f"{START}-other", "--network", NETWORK)
+    docker(*other, "--ip", FREE, "python:3.13-alpine", "sleep", "600")
+    assert check(FREE) == (False, True)
+    docker("rm", "-f", f"{START}-other")
+
+    # Docker does not reserve the address of a stopped container, but it will be needed again.
+    (tmp_path / "docker-compose.override.yml").write_text(EXISTING)
+    assert check("10.249.78.210") == (True, False)
+
+
 # --- nginx. The routes themselves are tested with a real mailcow in test_deploy.py.
 
 NGINX_CONF = r"""
@@ -309,12 +408,40 @@ def request(second: int, line: str, status: int, address: str = PROVIDER) -> str
     return f'{address} - - [{time}] "{line}" {status} 87 "-" "Example/1.0"'
 
 
+# What must not hide behind the exemption for AI providers: request and status
+SCANS = {
+    "traversal": ("GET /.well-known/oauth-/../../{n}.php", 404),
+    "traversal-2": ("GET /.well-known/oauth-protected-resource/../../{n}.php", 404),
+    "encoded": ("GET /.well-known/oauth-protected-resource%2f..%2f..%2f{n}.php", 404),
+    "slashes": ("GET /.well-known/oauth-protected-resource//{n}", 404),
+    "suffix": ("GET /mcp/.well-known/{n}", 404),
+    "issuer": ("GET /.well-known/openid-configuration/{n}", 404),
+    "query-and-path": ("GET /{n}?/.well-known/openid-configuration", 404),
+    "method-discovery": ("POST /.well-known/oauth-protected-resource", 404),
+    "method-token": ("GET /mcp/token", 400),
+    "status-discovery": ("GET /.well-known/oauth-protected-resource", 403),
+    "status-mcp": ("GET /mcp", 404),
+    "status-token": ("POST /mcp/token", 403),
+    "sign-in": ("POST /mcp/signin", 403),
+}
+
+
 def test_crowdsec() -> None:
     discovery = [
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
         "/.well-known/openid-configuration/mcp",
+        "/mcp/.well-known/oauth-protected-resource",
+        "/mcp/.well-known/oauth-authorization-server",
         "/mcp/.well-known/openid-configuration",
+        "/.well-known/oauth-protected-resource?a=b",
+    ]
+    addresses = {f"192.0.2.{number}": name for number, name in enumerate(SCANS, 1)}
+    scans = [
+        request(n, f"{SCANS[name][0].format(n=n)} HTTP/2.0", SCANS[name][1], address)
+        for address, name in addresses.items()
+        for n in range(40)
     ]
     others = [
         event("signin_ok", 1, ip=USER, mailbox="user@example.org"),
@@ -328,8 +455,9 @@ def test_crowdsec() -> None:
     ]
     normal = [
         *[request(n, "POST /mcp HTTP/2.0", 401) for n in range(40)],
+        *[request(n, "GET /mcp HTTP/2.0", 401) for n in range(40)],
         *[request(n, "POST /mcp/token HTTP/2.0", 400) for n in range(40, 80)],
-        *[request(n, f"GET {discovery[n % 4]} HTTP/2.0", 404) for n in range(80, 120)],
+        *[request(n, f"GET {discovery[n % 8]} HTTP/2.0", 404) for n in range(80, 120)],
     ]
     signin = [
         request(1, "GET /mcp/authorize HTTP/1.1", 302, USER),
@@ -346,12 +474,15 @@ def test_crowdsec() -> None:
             "normal.nginx": normal,
             "signin.nginx": signin,
             "scan.nginx": [request(n, f"GET /{n}.php HTTP/1.1", 404, USER) for n in range(40)],
+            "scans.nginx": scans,
         }
     )
     assert [error for result in results.values() for error in result.errors] == []
     alerts = {name.partition(".")[0]: result.alerts for name, result in results.items()}
     assert alerts.pop("eleven") == [("local/mailcow-mcp-bf", USER)]
     assert ("crowdsecurity/http-probing", USER) in alerts.pop("scan")  # others still work
+    noticed = {addresses[address] for _, address in alerts.pop("scans")}
+    assert SCANS.keys() - noticed == set()
     assert alerts == dict.fromkeys(alerts, [])
 
     first = failures(1)[0]

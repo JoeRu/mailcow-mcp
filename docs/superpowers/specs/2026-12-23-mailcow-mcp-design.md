@@ -10,7 +10,7 @@ A community add-on for [mailcow: dockerized](https://github.com/mailcow/mailcow-
 
 **Success criteria**
 
-1. An admin installs it by copying files and running `docker compose up -d`. No DNS record, certificate, mailcow API key or OAuth client is needed.
+1. An admin installs it by copying files, running `docker compose up -d` and reloading nginx and Dovecot once. No DNS record, certificate, mailcow API key or OAuth client is needed.
 2. A user adds `https://<MAILCOW_HOSTNAME>/mcp` to an MCP client, signs in with mailbox address and app password, and can read and organise mail.
 3. Sending is impossible unless the user ticked it.
 4. Deleting the app password in mailcow ends access.
@@ -49,9 +49,11 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 |---|---|
 | `docker-compose.override.yml` | Service definition, to copy, or to merge into an existing file |
 | `data/conf/nginx/site.mailcow-mcp.custom` | nginx routes |
+| `data/conf/nginx/mailcow-mcp.conf` | Inner nginx server for the sign-in pages (3.3) |
 | `data/conf/dovecot/extra.conf` | One line to add (3.5); mailcow ignores this file in git |
 | `post_update_hook.sh` | Optional: pulls and restarts the service after `update.sh`; to copy or merge |
 | `crowdsec/...` | Optional parser, scenario and acquisition snippet |
+| `crowdsec/parsers/s02-enrich/mailcow-mcp-ai-providers.yaml` | Optional: keeps CrowdSec from banning AI providers for normal refusals |
 
 ### 3.2 Container
 
@@ -72,7 +74,9 @@ nginx forwards only these paths, without rewriting them:
 - `/.well-known/oauth-protected-resource/mcp`
 - `/.well-known/oauth-authorization-server/mcp`
 
-The upstream is a variable resolved through Docker DNS (`127.0.0.11`), so nginx starts and reloads when the container is absent **(verify)**. In that case these paths return 503, which the snippet must set itself (`error_page 502 504 =503`); mailcow's default would be a 502 page.
+The upstream is a variable resolved through Docker DNS (`127.0.0.11`), so nginx starts and reloads when the container is absent **(verify)**. In that case these paths return 503, which the snippet must set itself (`error_page 502 =503`); mailcow's default would be a 502 page. If the add-on was reached but does not answer in time, nginx returns 504 without `Retry-After`, because the request may have been carried out.
+
+`/mcp/authorize` and `/mcp/signin` go through an inner nginx server on a loopback port, which logs them without the query. mailcow's sites cannot use a log format of our own.
 
 nginx overwrites `X-Real-IP` with its own `$remote_addr`. The application uses only that header for the client address. The application rejects any `Host` other than the public one, because the nginx hook also applies to other site names.
 

@@ -9,6 +9,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/joeru/mailcow-mcp
+  GRYPE: anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
 
 jobs:
   check:
@@ -51,41 +52,41 @@ jobs:
           mkdir scan
           docker save mcptest/mailcow-mcp:test -o scan/image.tar
           docker run --rm -v "$PWD/scan:/scan:ro" "$GRYPE" /scan/image.tar --only-fixed --fail-on high
-        env:
-          GRYPE: anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
 
-  publish:
+  # For version tags. Pushes the image of each architecture without a tag, then scans exactly
+  # what was pushed. If this fails, nobody gets the image: it has no name yet.
+  release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [check, image]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    outputs:
+      amd64: ${{ steps.passed.outputs.amd64 }}
+      arm64: ${{ steps.passed.outputs.arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Choose the tags
-        id: tags
+      - name: Compare the tag with the version in pyproject.toml
+        id: version
         run: |
-          version=${GITHUB_REF_NAME#v}
-          if [ "$version" != "$(uv version --short)" ]; then
-            echo "The tag $GITHUB_REF_NAME does not match the version in pyproject.toml" >&2
+          version=$(uv version --short)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag $GITHUB_REF_NAME does not match the version $version" >&2
             exit 1
           fi
-          {
-            echo "version=$version"
-            echo "tags<<EOF"
-            echo "$IMAGE:$version"
-            # Not for previews like 1.0.0rc1
-            if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$IMAGE:latest"; fi
-            echo "EOF"
-          } >>"$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
+          echo "version=$version" >>"$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -93,11 +94,63 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.tags.outputs.tags }}
-          build-args: VERSION=${{ steps.tags.outputs.version }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: VERSION=${{ steps.version.outputs.version }}
           provenance: mode=max
           sbom: true
+      - name: Scan what was pushed
+        run: |
+          mkdir scan
+          docker pull "$IMAGE@$DIGEST"
+          docker tag "$IMAGE@$DIGEST" scan:local
+          docker save scan:local -o scan/image.tar
+          docker run --rm -v "$PWD/scan:/scan:ro" "$GRYPE" /scan/image.tar --only-fixed --fail-on high
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+      - name: Pass the digest on
+        id: passed
+        run: echo "$ARCH=$DIGEST" >>"$GITHUB_OUTPUT"
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+
+  # Gives the scanned images their name. Nothing is built here.
+  publish:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # with all tags
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create the tags
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          test -n "$AMD64"
+          test -n "$ARM64"
+          tags=(-t "$IMAGE:$version")
+          # A tag whose release failed counts, too. Delete it if it keeps "latest" from moving.
+          git tag >"$RUNNER_TEMP/tags"
+          if sh .github/is-latest.sh "$version" <"$RUNNER_TEMP/tags"; then
+            tags+=(-t "$IMAGE:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE@$AMD64" "$IMAGE@$ARM64"
+        env:
+          AMD64: ${{ needs.release.outputs.amd64 }}
+          ARM64: ${{ needs.release.outputs.arm64 }}

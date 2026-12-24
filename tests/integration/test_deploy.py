@@ -121,6 +121,15 @@ def web(
         connection.close()
 
 
+def raw(request: str) -> str:
+    """Send a request that a proper client would not send."""
+    connection = Web()
+    connection.connect()
+    with connection.sock as sock:
+        sock.sendall(request.encode())
+        return b"".join(iter(lambda: sock.recv(65536), b"")).decode()
+
+
 def curl(*args: str) -> list[str]:
     return [
         *("curl", "-sS", "--noproxy", "*", "--max-time", "60", "--cacert", str(STACK / "ca.pem")),
@@ -156,16 +165,16 @@ class NginxLog:
         )
         return done.stdout.splitlines(), done.stderr.splitlines()
 
+    def of(self, address: str) -> list[str]:
+        return [line for line in self.read()[0] if line.startswith(f"{address} ")]
+
     def requests(self, address: str, count: int) -> list[str]:
         """Wait for the lines of an address, and a bit longer in case there are too many."""
-        wait_until(lambda: len(self._of(address)) >= count, 10)
+        wait_until(lambda: len(self.of(address)) >= count, 10)
         time.sleep(0.3)
-        lines = self._of(address)
+        lines = self.of(address)
         assert len(lines) == count, lines
         return lines
-
-    def _of(self, address: str) -> list[str]:
-        return [line for line in self.read()[0] if line.startswith(f"{address} ")]
 
 
 # --- Installation
@@ -174,6 +183,53 @@ class NginxLog:
 def reload_nginx() -> None:
     docker("exec", NGINX, "nginx", "-t")
     docker("exec", NGINX, "nginx", "-s", "reload")
+
+
+def install(change: Callable[[str], str] = lambda text: text) -> None:
+    for path in (SITE, SERVER):
+        path.write_text(change((DEPLOY / "data/conf/nginx" / path.name).read_text()))
+
+
+@pytest.fixture
+def short_limits(files: None) -> Iterator[None]:
+    """The time limits of nginx, but only a second long."""
+    install(lambda text: re.sub(r"(proxy_read_timeout) \d+s", r"\1 1s", text))
+    # The outer server has to wait longer than the inner one.
+    before, inner, after = SITE.read_text().rpartition("proxy_read_timeout 1s")
+    assert inner
+    SITE.write_text(f"{before}proxy_read_timeout 2s{after}")
+    reload_nginx()
+    time.sleep(1)
+    yield
+    install()
+    reload_nginx()
+    time.sleep(1)
+
+
+@pytest.fixture
+def no_redirect(files: None) -> Iterator[None]:
+    """mailcow's configuration for HTTP_REDIRECT=n, made by its own script."""
+
+    # As in the entry point of mailcow's image
+    hosts = (
+        'export PHPFPMHOST=php-fpm-mailcow RSPAMDHOST=rspamd-mailcow SOGOHOST="$IPV4_NETWORK.248"'
+    )
+
+    def render(value: str) -> None:
+        script = f"{hosts} HTTP_REDIRECT={value}; python3 /bootstrap.py"
+        docker("exec", NGINX, "sh", "-c", script)
+        reload_nginx()
+        time.sleep(1)
+
+    files = ["/etc/nginx/nginx.conf", "/etc/nginx/includes/sites-default.conf"]
+    before = docker("exec", NGINX, "cat", *files)
+    try:
+        render("n")
+        assert "return 301" not in docker("exec", NGINX, "cat", files[0])
+        yield
+    finally:
+        render("y")
+        assert docker("exec", NGINX, "cat", *files) == before
 
 
 def reload_dovecot() -> str:
@@ -204,8 +260,7 @@ def files() -> Iterator[None]:
         assert not path.exists(), f"{path} exists"
     assert not docker("ps", "-aq", "--filter", f"name=^{ADDON}$").strip()
     try:
-        SITE.write_text((DEPLOY / "data/conf/nginx" / SITE.name).read_text())
-        SERVER.write_text((DEPLOY / "data/conf/nginx" / SERVER.name).read_text())
+        install()
         reload_nginx()
         if FORWARDING:
             text = (DEPLOY / "data/conf/dovecot/extra.conf").read_text()
@@ -278,7 +333,7 @@ def test_second_file_missing() -> None:
         wait_until(lambda: web("GET", "/mcp/signin?id=x").status == 503)
         assert web("GET", "/").status == 200
     finally:
-        SERVER.write_text((DEPLOY / "data/conf/nginx" / SERVER.name).read_text())
+        install()
         reload_nginx()
 
 
@@ -378,6 +433,9 @@ class TestNginx:
             ("MCSESSID=x; ours=1", "ours=1"),
             ("ours=1; MCSESSID=x", "ours=1; "),
             ("ours=1; OTHERMCSESSID=x; two=2", "ours=1; OTHERMCSESSID=x; two=2"),
+            ("MCSESSID=x; ours=1; MCSESSID=y; two=2", "ours=1; two=2"),
+            ("MCSESSID=x; MCSESSID=y", None),
+            ("MCSESSID=x; ours=1; MCSESSID=y; MCSESSID=z", None),  # rather none than one of them
         ],
     )
     def test_mailcows_session_stays_with_mailcow(self, sent: str, expected: str | None) -> None:
@@ -455,6 +513,71 @@ class TestNginx:
         run(*command, f"https://{HOST}/mcp/signin?slow", check=False)
         [line] = log.requests(address, 1)
         assert '"GET /mcp/signin HTTP/1.1" 499 ' in line
+
+    @pytest.mark.parametrize("path", PAGES)
+    def test_request_without_host(self, path: str) -> None:
+        """Possible only with HTTP/1.0. Refused, but the log has the real address."""
+        log, address, token = NginxLog(), new_address(), secrets.token_hex(8)
+        reply = raw(f"POST {path}?state={token} HTTP/1.0\r\nX-Forwarded-For: {address}\r\n\r\n")
+        assert reply.startswith("HTTP/1.1 400 ") and "X-Real-IP" not in reply
+        [line] = log.requests(address, 1)
+        assert f'"POST {path} HTTP/1.1" 400 ' in line
+        assert token not in "\n".join(sum(log.read(), []))
+        assert not log.of("127.0.0.1")
+
+    def test_other_request_without_host(self) -> None:
+        log, address = NginxLog(), new_address()
+        reply = raw(f"GET /mcp HTTP/1.0\r\nX-Forwarded-For: {address}\r\n\r\n")
+        assert '"Host"' not in reply  # the add-on itself refuses that, see TestAddon
+        assert len(log.requests(address, 1)) == 1
+
+    @pytest.mark.parametrize("path", ["/mcp", "/mcp/signin"])
+    def test_time_limit(self, path: str, short_limits: None) -> None:
+        """Not 503 with Retry-After: a client could send a message twice."""
+        reply = web("POST", f"{path}?slow", b"x")
+        assert reply.status == 504
+        assert reply.all("Retry-After") == [] and reply.all("Cache-Control") == ["no-store"]
+
+    def test_plain_http(self, no_redirect: None) -> None:
+        """With HTTP_REDIRECT=n, mailcow's sites answer there, too."""
+        for path in [*PAGES, *OTHERS]:
+            log, address, token = NginxLog(), new_address(), secrets.token_hex(8)
+            url = f"http://{HOST}{path}?state={token}"
+            got = json.loads(
+                run(
+                    *("curl", "-sS", "--noproxy", "*", "--resolve", f"{HOST}:80:{nginx_ip()}"),
+                    *("-H", f"X-Forwarded-For: {address}", url),
+                )
+            )
+            assert dict(got["headers"])["X-Real-IP"] == address
+            [line] = log.requests(address, 1)
+            if path in PAGES:
+                assert f'"GET {path} HTTP/1.1" 200 ' in line
+                assert token not in "\n".join(sum(log.read(), []))
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/signin"])
+def test_no_connection_in_time(path: str) -> None:
+    """The request did not reach the add-on, so the client can repeat it."""
+
+    def change(text: str) -> str:
+        # Nobody has this address. The kernel takes 3 seconds to find that out.
+        text = text.replace("//mailcow-mcp:8080", "//10.249.77.222:8080")
+        return text.replace("proxy_connect_timeout 10s", "proxy_connect_timeout 1s")
+
+    install(change)
+    try:
+        reload_nginx()
+        time.sleep(1)
+        log = NginxLog()
+        reply = web("GET", path)
+        assert reply.status == 503 and reply.all("Retry-After") == ["60"]
+        if path == "/mcp":
+            assert "timed out" in "\n".join(log.read()[1])
+    finally:
+        install()
+        reload_nginx()
+        time.sleep(1)
 
 
 # --- The real container
@@ -640,6 +763,10 @@ class TestAddon:
     def test_other_names_are_refused(self) -> None:
         for path in ("/mcp", "/mcp/signin?id=x"):
             assert web("GET", path, headers={"Host": "autoconfig.x.example"}).status == 421
+
+    def test_request_without_host_is_refused(self) -> None:
+        for path in ("/mcp", "/mcp/token", "/mcp/signin?id=x"):
+            assert re.match(r"HTTP/1\.1 4\d\d ", raw(f"GET {path} HTTP/1.0\r\n\r\n")), path
 
     def test_headers_do_not_contradict_each_other(self, credentials: dict[str, str]) -> None:
         browser = Browser()
