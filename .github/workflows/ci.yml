@@ -127,6 +127,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.tags.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,6 +141,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Create the tags
+        id: tags
         run: |
           version=${GITHUB_REF_NAME#v}
           test -n "$AMD64"
@@ -150,6 +153,25 @@ jobs:
             tags+=(-t "$IMAGE:latest")
           fi
           docker buildx imagetools create "${tags[@]}" "$IMAGE@$AMD64" "$IMAGE@$ARM64"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$version" --format '{{.Manifest.Digest}}')
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
         env:
           AMD64: ${{ needs.release.outputs.amd64 }}
           ARM64: ${{ needs.release.outputs.arm64 }}
+
+  # The page on GitHub, last: it names an image that exists. Versions before 1.0.0 are pre-releases.
+  github-release:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sh .github/create-release.sh "${GITHUB_REF_NAME#v}" "$IMAGE@$DIGEST"
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

@@ -1,6 +1,8 @@
 """The scripts of the CI."""
 
+import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -33,3 +35,59 @@ def test_tests_run_with_the_python_of_the_image() -> None:
     """The standard library's IMAP client behaves differently even between patch versions."""
     version = (REPO / ".python-version").read_text().strip()
     assert f"FROM python:{version}-alpine" in (REPO / "Dockerfile").read_text()
+
+
+def create_release(version: str, directory: Path) -> tuple[int, str]:
+    """Run the script with a gh that only shows what it gets. Return exit code and output."""
+    gh = directory / "gh"
+    gh.write_text('#!/bin/sh\necho "$@"\ncat\n')
+    gh.chmod(0o755)
+    done = subprocess.run(
+        ["sh", str(REPO / ".github/create-release.sh"), version, "ghcr.io/x/y@sha256:1"],
+        env={"PATH": f"{directory}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+    return done.returncode, done.stdout
+
+
+def test_early_version_becomes_a_pre_release(tmp_path: Path) -> None:
+    code, output = create_release("0.1.0", tmp_path)
+    assert code == 0
+    command, *notes = output.splitlines()
+    assert command.startswith("release create v0.1.0 --verify-tag --prerelease --title ")
+    assert any("Not production ready" in line for line in notes)
+    assert not any(line.startswith("## ") for line in notes)
+    assert notes[-1] == "Image: `ghcr.io/x/y@sha256:1`"
+
+
+def test_kinds_of_release(tmp_path: Path) -> None:
+    scripts = tmp_path / ".github"
+    scripts.mkdir()
+    script = scripts / "create-release.sh"
+    script.write_text((REPO / ".github/create-release.sh").read_text())
+    (tmp_path / "CHANGELOG.md").write_text(
+        "## 1.0.0 - x\n\nA\n\n## 1.0.0rc1\n\nB\n\n## 0.10.0\n\nC\n"
+    )
+    gh = tmp_path / "gh"
+    gh.write_text('#!/bin/sh\necho "$5"\ncat\n')
+    gh.chmod(0o755)
+
+    def lines(version: str) -> list[str]:
+        command = ["sh", str(script), version, "image"]
+        env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+        done = subprocess.run(command, env=env, capture_output=True, text=True)
+        return [line for line in done.stdout.splitlines() if line]
+
+    assert lines("1.0.0") == ["--prerelease=false", "A", "Image: `image`"]
+    assert lines("1.0.0rc1") == ["--prerelease", "B", "Image: `image`"]
+    assert lines("0.10.0") == ["--prerelease", "C", "Image: `image`"]
+    assert lines("0.1.0") == []  # no section: no release
+
+
+def test_version_is_the_same_everywhere() -> None:
+    version = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
+    assert f"\n## {version} - " in (REPO / "CHANGELOG.md").read_text()
+    for name in ("README.md", "deploy/docker-compose.override.yml"):
+        named = re.findall(r"ghcr\.io/joeru/mailcow-mcp:(\d[\w.]*)", (REPO / name).read_text())
+        assert set(named) == {version}, name

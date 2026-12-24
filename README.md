@@ -1,0 +1,429 @@
+# mailcow-mcp
+
+Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-dockerized) server connect their own AI client to their mailbox, over the Model Context Protocol (MCP). It is one more container, added through `docker-compose.override.yml`. No file that mailcow tracks is changed.
+
+> **Early version 0.1, not production ready.** Test it with a separate mailbox first, and read [what has not been tested](#not-tested-yet).
+
+> **What the AI reads leaves your server.** The text and attachments of every mail that an AI client opens go to the provider of that AI. Tell your users.
+
+## What this does
+
+- **Read:** list folders, search and read mail, show conversations, get attachments
+- **Organise:** mark, move, move to the trash, save drafts
+- **Send:** send, reply and forward. Off unless the user ticks it, and admins can forbid it
+- **App passwords only:** users sign in on a page of your own server with an [app password](#create-an-app-password). Main passwords are refused
+- **No new open port, no DNS record, no API key:** everything goes through mailcow's nginx, at `https://<your mailcow>/mcp`
+- **Works with mailcow's protection:** netfilter can ban whoever guesses passwords. Files for CrowdSec are included
+
+## Architecture
+
+```
+AI client ──HTTPS──> mailcow's nginx ──> mailcow-mcp ──TLS──> Dovecot (IMAP), Postfix (SMTP)
+                          ▲
+Your browser ─────────────┘  signs in once, with an app password
+```
+
+The container has no root rights, no access to Docker and no published port. It keeps its connections in one volume and the secret for them in another.
+
+## Prerequisites
+
+- mailcow, installed and running, reachable by its host name. A bare IP address is not enough
+- a valid HTTPS certificate for that name
+- port 443 reachable from the internet, for AI clients that connect from their provider's servers, such as Claude and ChatGPT
+- Docker Compose v2 and root access
+- memory: about 70 MB when idle, at most 768 MB
+- a local disk for Docker's volumes, not NFS or SMB
+
+## Installation
+
+To try it on a live server and remove it again on the same day, follow [docs/pilot.md](docs/pilot.md) instead.
+
+**Keep to this order.** If a service in the Compose file cannot start, Compose may not start the rest of mailcow either, also at the next update.
+
+### 1. Get the files and note your values
+
+Run all commands in your mailcow directory and in the same shell, as root.
+
+```bash
+git clone --branch v0.1.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+
+cd /opt/mailcow-dockerized        # your mailcow directory
+
+SRC=/opt/mailcow-mcp/deploy
+IMAGE=ghcr.io/joeru/mailcow-mcp:latest
+MAIL_HOST=$(sed -n 's/^MAILCOW_HOSTNAME=//p' mailcow.conf)
+PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
+NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
+ADDRESS=${NET:-172.22.1}.211
+echo "$MAIL_HOST $PROJECT $ADDRESS"
+```
+
+The last line must show your host name, your project (usually `mailcowdockerized`) and an address such as `172.22.1.211`.
+
+Back up the files that you are going to change:
+
+```bash
+BACKUP=/root/mailcow-mcp-backup-$(date +%F-%H%M)
+mkdir -m 700 "$BACKUP"
+for f in docker-compose.override.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf; do
+  if [ -e "$f" ]; then cp -a --parents "$f" "$BACKUP/"; fi
+done
+find "$BACKUP" -type f
+```
+
+### 2. Get the image and check the address
+
+Nothing in mailcow changes yet.
+
+```bash
+docker pull "$IMAGE"
+docker run --rm --network "${PROJECT}_mailcow-network" --ip "$ADDRESS" --entrypoint true "$IMAGE" && echo "address works"
+docker compose config | grep -wF "$ADDRESS" || echo "address is not in the Compose files"
+```
+
+You must see `address works` and `address is not in the Compose files`. If not, set `ADDRESS` to another one in the same network, check again, and add `MCP_IPV4_ADDRESS=<address>` to `mailcow.conf`.
+
+### 3. Add the service
+
+- **You have no `docker-compose.override.yml`:**
+
+  ```bash
+  cp "$SRC/docker-compose.override.yml" .
+  ```
+
+- **You have one, for example with CrowdSec:** do not overwrite it. Open both files. Copy the block `mailcow-mcp:` to the end of your `services:` section, and the lines `mailcow-mcp-data:` and `mailcow-mcp-secret:` into your `volumes:` section. Add `volumes:` at the end of the file if it is missing. The block must be indented like your other services:
+
+  ```yaml
+  services:
+      crowdsec:
+        # ... stays as it is
+      mailcow-mcp:
+        image: ghcr.io/joeru/mailcow-mcp:latest
+        # ... the rest of the block
+
+  volumes:
+      crowdsec-db:
+      mailcow-mcp-data:
+      mailcow-mcp-secret:
+  ```
+
+**Recommended if your users do not need to send:** add this line to `mailcow.conf`. All [settings](#settings) go there.
+
+```bash
+MCP_MAX_PERMISSION=organise
+```
+
+### 4. Start only the add-on
+
+```bash
+docker compose config -q && docker compose up -d mailcow-mcp
+docker compose ps mailcow-mcp
+```
+
+After a few seconds, the status must be `healthy`.
+
+**If it fails:** run `docker compose rm -sf mailcow-mcp`, then take the service and the two volumes out of the file again. See [troubleshooting](docs/troubleshooting.md).
+
+### 5. Let Dovecot trust the add-on
+
+This passes the real address of whoever signs in to Dovecot. **Without it, nobody who guesses passwords is banned, and one attacker makes all others wait about 20 seconds to sign in.**
+
+Edit `data/conf/dovecot/extra.conf`:
+
+| Your file | What to do |
+|---|---|
+| does not exist | `cp "$SRC/data/conf/dovecot/extra.conf" data/conf/dovecot/`. If your address is not `172.22.1.211`, change it in the last line |
+| has no `login_trusted_networks` | add the line `login_trusted_networks = 172.22.1.211` with your address |
+| has `login_trusted_networks` | add your address to that line, separated by a space. Dovecot uses only the last such line |
+
+**Check first:**
+
+```bash
+docker compose exec dovecot-mailcow doveconf login_trusted_networks
+```
+
+It must show your address. **If it reports an error, undo the change at once.** Dovecot goes on running, but would not start again, and the reload does not tell you. Then activate it:
+
+```bash
+docker compose exec dovecot-mailcow doveadm reload
+```
+
+### 6. Open the web addresses
+
+```bash
+cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/
+docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
+```
+
+Both files are needed. **If `nginx -t` reports an error, remove both files again.** Otherwise nginx will not start the next time.
+
+### 7. Verify
+
+```bash
+docker compose ps mailcow-mcp
+curl -s "https://$MAIL_HOST/.well-known/oauth-protected-resource/mcp"; echo
+curl -si -X POST "https://$MAIL_HOST/mcp" | grep -iE '^HTTP|^www-authenticate'
+```
+
+You must see `healthy`, then JSON with `https://<your mailcow>/mcp`, then status 401 and a line `www-authenticate`.
+
+One line `forwarding_inactive` from the first start is normal. **Wait 6 minutes** after the reload of Dovecot, then this must show nothing:
+
+```bash
+docker compose logs --no-log-prefix --since 5m mailcow-mcp | grep forwarding_inactive
+```
+
+**Does nginx see real addresses?** Open `https://<your mailcow>/` on a phone without Wi-Fi, then:
+
+```bash
+docker compose logs --no-log-prefix --since 2m nginx-mailcow | tail
+```
+
+You must see the phone's public address. If you see one like `172.22.1.1` instead, Docker hides the addresses of the clients. Then netfilter cannot ban anybody, and an attacker can invent the address that gets banned. This is a matter of Docker and mailcow, and affects mailcow's own pages, too. It can also happen with IPv6 only, so test both.
+
+### 8. Optional: updates and CrowdSec
+
+**After mailcow's updates**, a hook can fetch the newest version of the add-on. If you have no `post_update_hook.sh`:
+
+```bash
+cp "$SRC/post_update_hook.sh.example" post_update_hook.sh
+```
+
+If you have one, add the content without the comment at its top. If yours ends with `exit`, put it before that line:
+
+```bash
+sed -n '/^update_mailcow_mcp()/,$p' "$SRC/post_update_hook.sh.example" >> post_update_hook.sh
+bash -n post_update_hook.sh
+```
+
+**CrowdSec,** if it runs in the same Compose project, as with Mailcow-Crowdsec:
+
+```bash
+cp -r "$SRC/crowdsec" .
+```
+
+Check the container name in `crowdsec/acquis.d/mailcow-mcp.yaml`, and add the mounts that this file lists to your CrowdSec service. Then:
+
+```bash
+docker compose config -q && docker compose up -d crowdsec
+```
+
+The file `mailcow-mcp-ai-providers.yaml` is optional, but recommended if CrowdSec reads nginx's log. It [prevents bans of AI providers](docs/logs.md#which-lines-are-for-crowdsec-and-netfilter); its header explains the price.
+
+## Create an app password
+
+For each user:
+
+1. Sign in to mailcow with the mailbox and open **App passwords**.
+2. Create one, for example with the name `Claude`. Under **Allowed protocols**, choose only **IMAP**, or **IMAP** and **SMTP** if the AI may send.
+3. Copy the password. mailcow shows it only once.
+
+Do not add other protocols: an app password that also allows Sieve is refused.
+
+## Connect an AI client
+
+The address is always `https://<your mailcow>/mcp`.
+
+**Claude** (web and desktop, all plans, [Anthropic's guide](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)): on the page for connectors, choose **Add**, then **Add custom connector**. Enter the address, keep OAuth as the sign-in method, and connect. In Team and Enterprise plans, an owner adds it first.
+
+**Claude Code:**
+
+```bash
+claude mcp add --transport http --scope user mailcow https://mail.example.org/mcp
+```
+
+Then enter `/mcp` in Claude Code and sign in.
+
+**ChatGPT** (on the web, for some plans, [OpenAI's guide](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt)): in **Plugins**, choose the plus button, then **Add custom MCP server**.
+
+**On the sign-in page:**
+
+1. Check **Who gets access** and **Access is sent to**. Continue only if you have just started this yourself.
+2. Enter the mailbox and the app password.
+3. Choose what the application may do:
+
+| Permission | Allows | Default |
+|---|---|---|
+| Read | everything that changes nothing. Mail stays unread | always on |
+| Organise | mark, move, trash, drafts | on |
+| Send | send, reply, forward. Includes Organise | **off** |
+
+The check takes 3 to 5 seconds, longer during an attack. The page is valid for 10 minutes and only in the browser that opened it. To change the permission later, disconnect and connect again.
+
+**To end access:** disconnect in the AI application, and delete the app password in mailcow. See [ending access](#ending-access).
+
+## Settings
+
+Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing or empty means the default. If one is wrong, the add-on does not start, and its log names it.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MCP_MAX_PERMISSION` | `send` | The most that users can allow: `read`, `organise` or `send`. Also limits existing connections |
+| `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
+| `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
+| `MCP_ATTACHMENT_MAX_MB` | `5` | Largest attachment that an AI client gets, at most 20 |
+| `MCP_FORWARD_MAX_MB` | `25` | All attachments of one forwarded message together, at most 50 |
+| `MCP_REFRESH_TOKEN_DAYS` | `90` | A connection ends after this many days without use |
+| `MCP_REQUIRE_APP_PASSWORD` | `true` | Refuse main passwords |
+| `MCP_ALLOW_DCR` | `true` | Let clients register themselves. Some need it |
+| `MCP_IPV4_ADDRESS` | `<IPV4_NETWORK>.211` | Address of the container. Change `extra.conf` with it |
+| `MCP_PUBLIC_URL` | `https://<MAILCOW_HOSTNAME>/mcp` | Only if HTTPS has another port: `https://<MAILCOW_HOSTNAME>:<port>/mcp`. Claude's servers accept only 443 |
+| `MCP_TLS_CA_FILE` | not set | Only for a certificate of a private CA: `/ca.pem`. Also needs the line for `/ca.pem` in the Compose file |
+
+## Updating
+
+```bash
+docker compose pull mailcow-mcp && docker compose up -d mailcow-mcp
+```
+
+Read the [changelog](CHANGELOG.md) first. If files in `deploy/` have changed, copy them again as above.
+
+- mailcow's `update.sh` also fetches the image that your Compose file names.
+- **`latest` installs whatever the project publishes, unchecked.** To decide yourself, name a version or, safest, the digest of the image that you have tested. Then updates happen only when you change the line:
+
+  ```bash
+  docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
+  ```
+
+  Put the result after `image:` in `docker-compose.override.yml`, then run `docker compose up -d mailcow-mcp`.
+- Do not delete the image while mailcow is stopped, for example with `docker system prune -a`. If the registry cannot be reached then, mailcow does not start.
+
+## Uninstalling
+
+If you are in a new shell, set the variables of [step 1](#1-get-the-files-and-note-your-values) again. If you chose another address, set `ADDRESS` to it.
+
+1. Users disconnect in their AI applications and delete their app passwords in mailcow.
+2. Take the add-on off the web:
+
+   ```bash
+   rm data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf
+   docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
+   ```
+
+3. Take its address out of `data/conf/dovecot/extra.conf`, or delete the file if you copied ours. **Do not skip this:** Dovecot would trust the next container that gets this address. The first command must no longer show it:
+
+   ```bash
+   docker compose exec dovecot-mailcow doveconf login_trusted_networks
+   docker compose exec dovecot-mailcow doveadm reload
+   ```
+
+4. Remove the container **before** you change the Compose file:
+
+   ```bash
+   docker compose rm -sf mailcow-mcp
+   ```
+
+5. Take the service and the two volumes out of `docker-compose.override.yml`, or delete the file if you copied ours. Remove the settings, and check:
+
+   ```bash
+   sed -i '/^MCP_/d' mailcow.conf
+   docker compose config -q
+   ```
+
+6. If you installed them, take our part out of `post_update_hook.sh`, and the mounts out of your CrowdSec service. Run `docker compose up -d crowdsec`, then remove the files:
+
+   ```bash
+   rm -f crowdsec/acquis.d/mailcow-mcp.yaml crowdsec/parsers/s01-parse/mailcow-mcp.yaml \
+     crowdsec/parsers/s02-enrich/mailcow-mcp-ai-providers.yaml crowdsec/scenarios/mailcow-mcp-bf.yaml
+   rmdir crowdsec/acquis.d crowdsec/parsers/s01-parse crowdsec/parsers/s02-enrich crowdsec/parsers crowdsec/scenarios crowdsec 2>/dev/null
+   ```
+
+   `rmdir` removes only directories that are empty.
+
+7. Delete the data and the image. **This cannot be undone:**
+
+   ```bash
+   docker volume rm "${PROJECT}_mailcow-mcp-data" "${PROJECT}_mailcow-mcp-secret"
+   docker image rm "$IMAGE"
+   ```
+
+8. Nothing must be left:
+
+   ```bash
+   docker ps -a | grep mailcow-mcp
+   docker volume ls | grep mailcow-mcp
+   grep -rlE 'mailcow-mcp|mailcow_mcp|MCP_' docker-compose.override.yml mailcow.conf post_update_hook.sh crowdsec data/conf/nginx data/conf/dovecot 2>/dev/null
+   grep -F "$ADDRESS" data/conf/dovecot/extra.conf
+   ```
+
+Then delete `/opt/mailcow-mcp` and your backup.
+
+**If mailcow does not start and you have no time:** `docker compose rm -sf mailcow-mcp`, take the service out of the file, `docker compose up -d`.
+
+## Good to know
+
+### Ending access
+
+- **Disconnecting** in the AI application ends access at once if the application tells the server. The log then shows `connection_ended` with `revoked`.
+- **Deleting the app password** always works, but it can be accepted for up to about 10 minutes more.
+- **To be sure at once,** stop the add-on: `docker compose stop mailcow-mcp`. This cuts off everybody.
+- Taking IMAP away from a mailbox does **not** stop its app passwords. mailcow treats them separately.
+
+### Limits
+
+- Moving mail works only within a user's own folders. Shared folders can be read.
+- Conversations are searched in one folder, among the 1,000 messages nearest to the given one. Messages with only the same subject are not joined.
+- Searching by sender or subject in a very large folder can take longer than the limit of 30 seconds. This is an estimate. A shorter date range helps, and so does a second attempt.
+- About ten slow requests at once over one connection can get "Too many requests for this mailbox are running". Nothing is lost; try again.
+- Drafts do not keep Bcc recipients.
+- If the connection breaks while a mail is being sent, the answer is that it may have been sent. Look into **Sent** before you repeat it. The add-on never repeats a send by itself.
+- After `doveadm reload`, the first sign-in with **Send** may fail once.
+- Clients need MCP 2026-07-28 or 2025-11-25. The version 2025-03-26 is not supported.
+- No calendar, contacts or filter rules yet. See the [roadmap](docs/roadmap.md).
+
+### Not tested yet
+
+- real bans by netfilter or CrowdSec. Tested: the log lines, against mailcow's own rules and in an offline CrowdSec
+- real AI applications, such as Claude and ChatGPT. Tested: the official MCP client library and three browsers
+- the hook together with mailcow's real `update.sh`
+- the complete sign-in of a client that identifies itself with a metadata document
+- a long time in operation
+
+## Security notes
+
+- **A mail can contain instructions for the AI.** The add-on marks mail content as untrusted and removes much hidden text, but the AI decides. With **Send**, a hostile mail could make it forward mail to strangers. Use `MCP_MAX_PERMISSION=organise` where nobody needs to send, and let the AI application ask before each change.
+- **If somebody takes over the add-on, treat all of mailcow as taken over.** The container is in mailcow's network, where dockerapi, PHP-FPM and Postfix ask for no password. It can also capture app passwords while they are used, and get wrong addresses banned. A network of its own is an [open question](docs/roadmap.md). Until then, [watch the logs](docs/logs.md), and [pin the image](#updating).
+- **The sign-in page is one more place to try passwords**, also if you have closed the IMAP port to the internet. So step 5 and real client addresses matter.
+- **If Sieve is disabled for a mailbox, its main password is accepted.** The add-on recognises main passwords by trying Sieve.
+- **Do not ban the servers of AI providers.** One address stands for all users of that provider. Normal refusals, such as expired tokens, come from there.
+- **Floods of requests are the job of CrowdSec, netfilter or a web application firewall.** The add-on limits its own memory and storage, but a flood can push out sign-ins that are not finished, and fills the log.
+- nginx disconnects clients that do not read an answer for 60 seconds.
+- **Backups:** keep the volume `mailcow-mcp-secret` apart from `mailcow-mcp-data`. App passwords are encrypted in the database. Opening them needs both volumes and a token that only the AI application has.
+- **`HTTP_REDIRECT=n` in `mailcow.conf`:** the add-on then answers without TLS, too. Use that only behind a proxy that adds TLS.
+
+An AI-assisted [security review](docs/security-review.md) lists the known weaknesses. To report one, see [SECURITY.md](SECURITY.md).
+
+## Compatibility with mailcow updates
+
+mailcow's `update.sh` merges `docker-compose.override.yml` by itself. git ignores the files of steps 3, 5 and 6, so an update does not touch them. After an update, repeat [step 7](#7-verify).
+
+## File overview
+
+```
+deploy/
+  docker-compose.override.yml                 ← the service, to copy or merge
+  post_update_hook.sh.example                 ← optional: updates the add-on after mailcow
+  data/conf/nginx/
+    site.mailcow-mcp.custom                   ← the web addresses
+    mailcow-mcp.conf                          ← keeps sign-in data out of nginx's log
+  data/conf/dovecot/
+    extra.conf                                ← one line to add
+  crowdsec/                                   ← optional
+    acquis.d/mailcow-mcp.yaml                 ← which log to read, and the mounts
+    parsers/s01-parse/mailcow-mcp.yaml        ← reads the log
+    parsers/s02-enrich/mailcow-mcp-ai-providers.yaml  ← no bans for AI providers
+    scenarios/mailcow-mcp-bf.yaml             ← bans after more than 10 wrong passwords
+```
+
+## More documentation
+
+- [Pilot](docs/pilot.md): install, test and remove on one day
+- [Reading the logs](docs/logs.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [Security review](docs/security-review.md)
+- [Roadmap](docs/roadmap.md) and [changelog](CHANGELOG.md)
+- [mailcow's documentation](https://docs.mailcow.email/)
+
+## Licence
+
+[MIT](LICENSE)
