@@ -1020,8 +1020,8 @@ def failures(accounts: Accounts) -> Account:
 
 @pytest.fixture(scope="class")
 def client(failures: Account, running: Addon) -> Iterator[Connected]:
-    """These tests send more than 20 messages."""
-    with running.settings(MCP_SEND_LIMIT_PER_HOUR="0"):
+    """These tests send more than 20 messages, and one of 50 MB."""
+    with running.settings(MCP_FORWARD_MAX_MB="50", MCP_SEND_LIMIT_PER_HOUR="0"):
         yield sign_in(failures, "organise", "send")
 
 
@@ -1697,6 +1697,19 @@ class Flood:
         return sum(self.statuses.values()) / self.seconds
 
 
+def unused_registrations() -> int:
+    """Those that count for the limit. Others belong to a connection."""
+    db = sqlite3.connect(f"file:{database()}?mode=ro", uri=True)
+    try:
+        [[count]] = db.execute(
+            "SELECT count(*) FROM clients WHERE source = 'dcr' AND expires_at IS NOT NULL "
+            "AND id NOT IN (SELECT client_id FROM connections)"
+        )
+    finally:
+        db.close()
+    return int(count)
+
+
 @pytest.mark.usefixtures("only_two")
 class TestRegistrationFlood:
     @pytest.mark.parametrize(("count", "per_second"), [(1500, 50), (4000, 0)])
@@ -1720,13 +1733,14 @@ class TestRegistrationFlood:
                 name = type(getattr(error, "exceptions", [error])[0]).__name__
                 results.append((name, round(time.monotonic() - started, 1)))
         rate = flood.end()
-        kept, size = rows("clients"), database().stat().st_size / 1e6
+        unused, size = unused_registrations(), database().stat().st_size / 1e6
+        kept = {"unused": unused, "all": rows("clients")}
         note("registrations", rate=rate, statuses=dict(flood.statuses), kept=kept, megabytes=size)
         note("sign-ins meanwhile", results=results, **memory())
         assert set(flood.statuses) == {201}
         if per_second:
             assert len(results) >= 3 and {result for result, _ in results} == {"ok"}
-        assert kept <= 1000 + 100  # and those with a connection
+        assert 990 <= unused <= 1000  # the last sign-ins used some that nobody replaced
         # At most once a minute, so that it does not push older events out of the log.
         dropped = running.events("storage_limit_reached", reason="registrations")
         note("in the log", dropped=[event["count"] for event in dropped])
@@ -1738,7 +1752,7 @@ class TestRegistrationFlood:
 
     def test_purge_and_restart_afterwards(self, user: Account, running: Addon) -> None:
         client = sign_in(user)
-        assert rows("clients") >= 1000
+        assert unused_registrations() >= 980
         docker("stop", ADDON)
         db = sqlite3.connect(database())
         db.execute("UPDATE clients SET expires_at = expires_at - 25 * 3600")  # a day passes
@@ -1748,7 +1762,7 @@ class TestRegistrationFlood:
         docker("start", ADDON)
         deploy.wait_healthy()
         seconds = time.monotonic() - started
-        wait_until(lambda: rows("clients") < 200, 30)
+        wait_until(lambda: unused_registrations() == 0, 30)
         note("restart", seconds=seconds, kept=rows("clients"), **memory())
         assert running.events("purge_incomplete") == []
         assert data(client.call("list_folders"))["folders"]  # those in use are still there
