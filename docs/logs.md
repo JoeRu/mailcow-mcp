@@ -130,7 +130,7 @@ The outcomes of `tool_call` and all reasons are listed in section 6 of the [desi
 
 **If somebody took over the container, its own log would be worthless.** Dovecot and Postfix keep logs of their own. Compare daily during a test, later from time to time, and whenever something is strange.
 
-**A line that you find is an alarm. No line proves nothing.** Whoever controls the container can hide its address: Dovecot logs the address that the container reports, because of `login_trusted_networks`. Some ports of Postfix (10025, 10465 and 10587) also accept a reported address, according to mailcow's configuration; this was not tried. And an IPv6 address from before the last start is not found. If you suspect a break-in, do not rely on these commands.
+**An unexpected line is an alarm. But if there is none, that does not prove that all is well.** Whoever controls the container can hide its address: Dovecot logs the address that the container reports, because of `login_trusted_networks`. Some ports of Postfix (10025, 10465 and 10587) also accept a reported address, according to mailcow's configuration; this was not tried. And an IPv6 address from before the last start is not found. If you suspect a break-in, do not rely on these commands.
 
 **Run the first block of this page before you stop the add-on.** Afterwards its IPv6 address cannot be found out.
 

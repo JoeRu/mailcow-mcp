@@ -348,11 +348,11 @@ fi
 
 ## Part 3: test
 
-Leave a second window open during all tests, with the log:
+Leave a second window open during all tests, with the log. In it, enter `bash` first:
 
 ```bash
-. /root/mailcow-mcp-pilot/env.sh
-docker compose logs -f --no-log-prefix --since 1m mailcow-mcp
+. /root/mailcow-mcp-pilot/env.sh &&
+  docker compose logs -f --no-log-prefix --since 1m mailcow-mcp
 ```
 
 ### 3.1 Is everything reachable?
