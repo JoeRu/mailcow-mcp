@@ -65,7 +65,11 @@ def _json_error(request: Request, error: Rejected) -> Response:
 
 def _page_error(request: Request, error: Rejected, host: str = "", url: str = "") -> Response:
     """Return the error page, with a link to url on host if there is one."""
-    status = {"request_too_large": 413, "storage_unavailable": 503}.get(error.reason, 400)
+    status = {
+        "request_too_large": 413,
+        "storage_unavailable": 503,
+        "client_fetches_busy": 503,
+    }.get(error.reason, 400)
     problem = Problem.UNAVAILABLE if status == 503 else Problem.REFUSED
     return problem_page(request, problem, status, detail=error.description, host=host, url=url)
 

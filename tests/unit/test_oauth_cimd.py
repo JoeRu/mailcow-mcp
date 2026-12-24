@@ -490,6 +490,33 @@ def test_a_slow_host_does_not_delay_others(network: Network) -> None:
     asyncio.run(run())
 
 
+def test_too_many_fetches_are_refused_at_once(network: Network) -> None:
+    async def run() -> None:
+        opened = asyncio.Event()
+
+        async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
+            await opened.wait()
+            raise ConnectionRefusedError
+
+        fetcher = MetadataFetcher(network.resolve, connect, 30)
+        waiting = [asyncio.create_task(fetcher.fetch(url)) for url in urls(64)]
+        await asyncio.sleep(0)
+        with pytest.raises(Rejected) as caught:
+            await fetcher.fetch(URL)
+        assert caught.value.reason == "client_fetches_busy"
+        shared = asyncio.create_task(fetcher.fetch(urls(1)[0]))  # needs no further place
+        await asyncio.sleep(0)
+        assert not shared.done() and not any(task.done() for task in waiting)
+        opened.set()
+        results = await asyncio.gather(shared, *waiting, return_exceptions=True)
+        assert {getattr(result, "reason", None) for result in results} == {"client_unreachable"}
+        with pytest.raises(Rejected) as caught:
+            await fetcher.fetch(URL)
+        assert caught.value.reason == "client_unreachable"
+
+    asyncio.run(run())
+
+
 def test_requests_for_the_same_url_share_a_fetch(web: WebServer, network: Network) -> None:
     async def run() -> None:
         fetcher = MetadataFetcher(network.resolve, network.connect, 5)

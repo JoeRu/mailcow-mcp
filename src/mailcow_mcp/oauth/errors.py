@@ -23,6 +23,7 @@ REASONS: Final = {
     "client_url_refused": ("invalid_client", _CLIENT_DOCUMENT),
     "client_address_refused": ("invalid_client", _CLIENT_DOCUMENT),
     "client_unreachable": ("invalid_client", _CLIENT_DOCUMENT),
+    "client_fetches_busy": ("temporarily_unavailable", "Too many sign-ins at once; try again"),
     "client_response_refused": ("invalid_client", _CLIENT_DOCUMENT),
     "client_document_invalid": ("invalid_client", _CLIENT_DOCUMENT),
     # Registration

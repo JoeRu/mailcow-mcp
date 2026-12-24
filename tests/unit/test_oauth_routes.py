@@ -345,6 +345,18 @@ def test_very_long_state_is_refused(server: OAuthServer, capsys: Capture) -> Non
     assert events(capsys) == rejected("request_malformed")
 
 
+def test_too_many_documents_at_once_is_no_mistake_of_the_client(
+    server: OAuthServer, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    async def fetch(url: str) -> None:
+        raise Rejected("client_fetches_busy")
+
+    monkeypatch.setattr(server.provider._fetcher, "fetch", fetch)
+    answer = server.authorize("v")
+    assert answer.status_code == 503 and "try again" in answer.text.lower()
+    assert events(capsys) == rejected("client_fetches_busy")
+
+
 def test_undecodable_and_oversized_requests_are_refused(
     server: OAuthServer, capsys: Capture
 ) -> None:

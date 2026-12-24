@@ -31,7 +31,7 @@ from mailcow_mcp.signin.address import client_ip
 MAX_BODY = 1024 * 1024
 MAX_HEADERS = 32 * 1024
 MAX_REQUESTS = 256
-"""At the same time, without /healthz."""
+"""At the same time for each of the two kinds of paths, see Front."""
 ANSWER_SECONDS = 120.0
 """How long a client may take to read an answer of /mcp. Until then, the memory is reserved."""
 ABORT = "abort"
@@ -39,6 +39,7 @@ ABORT = "abort"
 _PIECE = 64 * 1024
 HEALTH_PATH = "/healthz"
 MCP_PATH = "/mcp"
+_CONNECTED_PATHS = (MCP_PATH, "/mcp/token")
 _SIGNIN_PATH = "/mcp/signin"  # logs its own refusals
 _DEFAULT_PORTS = {"https": ":443", "http": ":80"}
 
@@ -62,7 +63,7 @@ class Front:
 
     def __init__(self, app: ASGIApp, settings: Settings) -> None:
         self._app = app
-        self._requests = 0
+        self._requests = {True: 0, False: 0}
         url = urlsplit(settings.public_url)
         self._hosts = {url.netloc.lower()}
         if url.port is None:
@@ -80,15 +81,18 @@ class Front:
         if scope["path"] == HEALTH_PATH:
             await self._health(scope)(scope, receive, send)
             return
-        if self._requests >= MAX_REQUESTS:
+        # Mail and tokens have places of their own, so that sign-ins and clients that wait for
+        # something else, such as a slow metadata document, cannot take them.
+        kind = scope["path"] in _CONNECTED_PATHS
+        if self._requests[kind] >= MAX_REQUESTS:
             _reject(scope, "server_busy")
             await _busy()(scope, receive, send)
             return
-        self._requests += 1
+        self._requests[kind] += 1
         try:
             await self._forward(scope, receive, send)
         finally:
-            self._requests -= 1
+            self._requests[kind] -= 1
 
     async def _forward(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope["path"]

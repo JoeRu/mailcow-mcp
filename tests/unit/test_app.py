@@ -279,6 +279,36 @@ def test_too_many_requests(mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys
     assert mcp.rpc(token, LIST).status_code == 200
 
 
+def test_sign_ins_cannot_take_the_places_of_mail(
+    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.endpoint.MAX_REQUESTS", 2)
+    gate = threading.Event()
+    waiting: list[None] = []
+
+    async def fetch(url: str) -> Any:
+        waiting.append(None)
+        while not gate.is_set():
+            await asyncio.sleep(0.01)
+        raise Rejected("client_unreachable")
+
+    monkeypatch.setattr(mcp.provider._fetcher, "fetch", fetch)
+    path = "/mcp/authorize?client_id=https://slow.example/c"
+    threads = [
+        threading.Thread(target=mcp.request, args=("GET", path), daemon=True) for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    wait_until(lambda: len(waiting) == 2)
+    assert mcp.request("GET", path).status_code == 503
+    assert events(capsys) == rejected("server_busy")
+    assert mcp.rpc(mcp.token(), LIST).status_code == 200
+    assert mcp.request("POST", "/mcp/token").status_code == 400
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+
+
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28", None])
 def test_batches_are_refused(version: str | None, mcp: McpSite) -> None:
     answer = mcp.rpc(mcp.token(), [PING, LIST], version)

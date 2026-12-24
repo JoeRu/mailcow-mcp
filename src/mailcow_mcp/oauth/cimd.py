@@ -39,6 +39,7 @@ _MAX_BODY = 10 * 1024
 _MAX_HEAD = 16 * 1024
 _MAX_FETCHES = 16
 _MAX_FETCHES_PER_HOST = 2
+_MAX_WAITING = 48  # for one of these places
 _MIN_LIFETIME = 5 * 60
 _MAX_LIFETIME = 24 * 3600
 
@@ -244,6 +245,8 @@ class MetadataFetcher:
         host, target = _split(url)
         task = self._running.get(url)
         if task is None:
+            if len(self._running) >= _MAX_FETCHES + _MAX_WAITING:
+                raise Rejected("client_fetches_busy")
             task = asyncio.create_task(self._fetch(url, host, target))
             self._running[url] = task
             task.add_done_callback(lambda done: self._finished(url, done))
