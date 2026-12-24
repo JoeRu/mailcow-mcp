@@ -59,7 +59,7 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 
 - Image `ghcr.io/joeru/mailcow-mcp`, for amd64 and arm64, tagged by version and `latest`.
 - Joins `mailcow-network` with alias `mailcow-mcp`; fixed address `${IPV4_NETWORK}.211`, changeable through `MCP_IPV4_ADDRESS`; no published ports.
-- Memory limit 512 MB. The process divides about 300 MB of it itself: a request reserves what it may need, from the sizes the server announces, before it fetches anything, and gives it back when its answer was read or its client is gone. Who gets no memory within 30 seconds receives "try again"; nothing was done or sent then. A part is kept for small requests, so that a large forward and small requests do not block each other. At most two memory-heavy requests per mailbox run at a time. A client that needs more than 2 minutes to read an answer is disconnected.
+- Memory limit 768 MB. The process divides about 300 MB of it itself (the rest is for the process and a reserve): a request reserves what it may need, from the sizes the server announces, before it fetches anything, and gives it back when its answer was read or its client is gone. Who gets no memory within 30 seconds receives "try again"; nothing was done or sent then. A part is kept for small requests, so that a large forward and small requests do not block each other. At most ten calls per mailbox run at a time, and two of them may be memory-heavy; a call lasts until its answer is sent. A folder whose sorted list is larger than 8 MB, about a million messages, is refused with an error that says so. A client that needs more than 2 minutes to read an answer is disconnected.
 - At most 512 processes and threads; it needs about 200 at most. No limit for processor time.
 - A container that somebody took over must be treated like a mailcow that was taken over: on `mailcow-network`, dockerapi, PHP-FPM and Postfix ask for no password. A network of its own is a later improvement.
 - Runs as non-root with a read-only root filesystem, `cap_drop: ALL`, `no-new-privileges` and a tmpfs `/tmp`. The temporary file of a database cleanup is in the data volume instead, because a tmpfs is memory.
@@ -207,7 +207,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 - Organise tools accept at most 50 messages per call and report results per message.
 - Failures and timeouts are always reported as errors, never as an empty result.
 - Folder roles come from IMAP special-use flags, with mailcow's default names as fallback.
-- Shared folders can be read. Messages, drafts and copies are put only into folders of the user's personal namespace (`NAMESPACE`), because the owner of a shared folder would get them. Drafts, Sent and Trash are never a shared folder.
+- Shared folders can be read. Messages, drafts and copies are put only into folders of the user's personal namespace (`NAMESPACE`), because the owner of a shared folder would get them. Drafts, Sent and Trash are never a shared folder. mailcow always announces its namespace `Shared/`, also to users with whom nobody shares anything. A server that listed shared folders without announcing a namespace for them would be misconfigured: IMAP has no other reliable sign of who owns a folder, so its shared folders would count as the user's own.
 - Characters that a reader does not see are removed, and HTML text that is hidden with common means: display, size, colour, position, also through simple class rules. This cannot be complete.
 - HTML is converted to text. Remote content is never fetched. HTML with more than 100,000 elements is cut, and marked as cut. Bodies are truncated at 50,000 characters, with a marker and a way to read on.
 - Sender-controlled content is returned in clearly delimited fields labelled as untrusted. This reduces prompt injection risk but cannot remove it.
@@ -255,15 +255,15 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `stopped` | The service ended in good order. Otherwise `internal_error` with `shutdown_timeout`, or nothing if it was killed | none |
 | `signin_failed` | A sign-in was refused | the user's |
 | `signin_ok` | A connection was created | the user's |
-| `connection_created` | The same. Fields: `connection`, `mailbox`, `permission`, and `client`: the host that published the client's metadata document, or `unverified` | not logged |
+| `connection_created` | The same. Fields: `connection`, `mailbox`, `permission`, and `client`: the host that published the client's metadata document, or `unverified` for a client that registered itself; then also `client_id` as in `client_registered` | not logged |
 | `connection_refreshed` | A client exchanged a refresh token | not logged |
 | `client_registered` | A client registered itself (DCR). Field `client_id` | the user's or the AI provider's |
 | `client_document_fetched` | A client's metadata document was fetched. Field `client`: its host | not logged |
 | `client_document_refused` | It could not be used. Fields: `client`, and `reason` as in `oauth_rejected`, which follows | not logged |
-| `storage_limit_reached` | An unused registration or sign-in gave way to a new one. Field `reason` | none |
+| `storage_limit_reached` | An unused registration or sign-in gave way to a new one. At most once a minute for each reason, and what is left with the next hourly cleanup. Fields: `reason`, and `count`: how many since the last such event | none |
 | `oauth_rejected` | Invalid client, redirect URI, code, refresh token or registration | the user's or the AI provider's |
 | `token_rejected` | A request to `/mcp` carried an invalid or expired token | the AI provider's |
-| `request_rejected` | Wrong `Host`, `Origin`, method or size, failed CSRF check, or a limit of the server was reached | either; none if there are too many connections |
+| `request_rejected` | Wrong `Host`, `Origin`, method or size, failed CSRF check, or a limit of the server was reached | either; none if there are too many connections. After the token was checked also `connection` |
 | `tool_call` | A tool ran | not logged |
 | `connection_ended` | A connection was deleted, with the reason | not logged |
 | `forwarding_inactive` | See above | none |

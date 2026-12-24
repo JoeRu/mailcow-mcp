@@ -183,7 +183,7 @@ def test_service(tmp_path: Path) -> None:
     assert service["restart"] == "always" and service["stop_grace_period"] == "45s"
     assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
     assert service["security_opt"] == ["no-new-privileges:true"]
-    assert int(service["mem_limit"]) == 512 * 1024**2
+    assert int(service["mem_limit"]) == 768 * 1024**2
     assert service["pids_limit"] == 512
     assert service["tmpfs"][0].startswith("/tmp:")
     assert service["logging"]["options"] == {"max-size": "10m", "max-file": "3"}

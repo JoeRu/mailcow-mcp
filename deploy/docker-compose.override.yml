@@ -85,7 +85,7 @@ services:
         - ALL
       security_opt:
         - no-new-privileges:true
-      mem_limit: 512m
+      mem_limit: 768m
       # Threads count, too. The service has at most about 200.
       pids_limit: 512
       # mailcow leaves the log to Docker, whose default has no limit. CrowdSec can read this one.
