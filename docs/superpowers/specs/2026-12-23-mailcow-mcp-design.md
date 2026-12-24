@@ -60,7 +60,7 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 - Image `ghcr.io/joeru/mailcow-mcp`, for amd64 and arm64, tagged by version and `latest`.
 - Joins `mailcow-network` with alias `mailcow-mcp`; fixed address `${IPV4_NETWORK}.211`, changeable through `MCP_IPV4_ADDRESS`; no published ports.
 - Memory limit 512 MB. The process divides about 300 MB of it itself: a request reserves what it may need, from the sizes the server announces, before it fetches anything, and gives it back when its answer was read or its client is gone. Who gets no memory within 30 seconds receives "try again"; nothing was done or sent then. A part is kept for small requests, so that a large forward and small requests do not block each other. At most two memory-heavy requests per mailbox run at a time. A client that needs more than 2 minutes to read an answer is disconnected.
-- Runs as non-root with a read-only root filesystem, `cap_drop: ALL`, `no-new-privileges` and a tmpfs `/tmp`.
+- Runs as non-root with a read-only root filesystem, `cap_drop: ALL`, `no-new-privileges` and a tmpfs `/tmp`. The temporary file of a database cleanup is in the data volume instead, because a tmpfs is memory.
 - Two volumes: `mailcow-mcp-data` (SQLite) and `mailcow-mcp-secret` (server secret, generated on first start with mode 0600). They are separate so a database backup does not contain the secret.
 - Gets no Docker socket, mailcow database, Redis or API credentials.
 - `GET /healthz` serves the container health check and is not routed by nginx.
@@ -160,7 +160,7 @@ This step sits behind a `SignInMethod` interface that returns a verified mailbox
 ### 4.4 Client registration
 
 - **CIMD:** HTTPS on port 443 only; no redirects, credentials in URLs or IP literals. The host must resolve only to public addresses, and the connection goes to the address that was checked. 5-second total timeout and 10 KB limit. The document's `client_id` must equal its URL. Cached for at most 24 hours, and at most 1,000 documents. A client that supports several authentication methods is accepted if `none` is among them (ChatGPT lists them this way).
-- **DCR (deprecated fallback):** size limits apply. Unused registrations are deleted after 24 hours.
+- **DCR (deprecated fallback):** size limits apply. Unused registrations are deleted after 24 hours. At most 1,000 of them, each of a few kilobytes, are kept; then the oldest gives way, but never one with a connection or that a user has signed in with. The same limits apply to sign-ins in progress. Each registration is logged. There is no rate limit.
 - **Redirect URIs:** HTTPS, or HTTP on loopback, where the port may vary. Other schemes are refused.
 
 ### 4.5 Tokens and stored credentials
@@ -249,6 +249,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 |---|---|---|
 | `signin_failed` | A sign-in was refused | the user's |
 | `signin_ok` | A connection was created | the user's |
+| `client_registered` | A client registered itself (DCR). Field `client_id` | the user's or the AI provider's |
 | `oauth_rejected` | Invalid client, redirect URI, code, refresh token or registration | the user's or the AI provider's |
 | `token_rejected` | A request to `/mcp` carried an invalid or expired token | the AI provider's |
 | `request_rejected` | Wrong `Host`, `Origin`, method or size, or failed CSRF check | either |

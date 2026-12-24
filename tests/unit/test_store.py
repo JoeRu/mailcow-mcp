@@ -1,6 +1,8 @@
 import json
 import sqlite3
 import stat
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -340,7 +342,75 @@ def test_exactly_one_concurrent_take_pending_wins(stores: list[Store]) -> None:
         assert sorted(results, key=str) == [None] * 15 + ["data"]
 
 
+# --- what anybody can store has a limit
+
+
+def stored(store: Store, table: str) -> list[str]:
+    return [row[0] for row in store._db.execute(f"SELECT id FROM {table} ORDER BY rowid")]
+
+
+def test_oldest_unused_registration_gives_way(
+    store: Store, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.store._MAX_UNUSED", 3)
+    data = "x" * 100
+    store.put_client("connected", "dcr", data, NOW + 10)
+    store.create_connection(
+        replace(connection(), client_id="connected"), token_hash("one"), secret("refresh")
+    )
+    store.put_client("used", "dcr", data, NOW + 10)
+    store.mark_client_used("used")
+    store.put_client("https://x.example/c", "cimd", data, NOW + 10)
+    for number in range(6):
+        clock.now += 1
+        store.put_client(f"new {number}", "dcr", data, NOW + 100)
+    kept = ["connected", "used", "https://x.example/c"]
+    assert sorted(stored(store, "clients")) == sorted([*kept, "new 3", "new 4", "new 5"])
+
+
+def test_oldest_sign_in_gives_way(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mailcow_mcp.store._MAX_UNUSED", 3)
+    for number in range(6):
+        store.put_pending(str(number), "x" * 100, NOW + 100 + number // 2)
+    assert stored(store, "pending") == ["3", "4", "5"]
+
+
 # --- purge
+
+
+def test_purge_needs_no_memory_for_the_whole_database(tmp_path: Path) -> None:
+    """VACUUM copies it, and in the container a full /tmp would count as memory as well."""
+    script = """if True:
+        import os, resource, sys
+        from pathlib import Path
+        from mailcow_mcp.store import Store
+        store = Store(Path(sys.argv[1]) / "data" / "test.db")
+        with store._transaction() as db:
+            for number in range(80):
+                db.execute(
+                    "INSERT INTO clients VALUES (?, 'dcr', ?, NULL, 9e9)", (number, "x" * 10**6)
+                )
+        store._truncate_wal()
+        names, before = set(), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        def look(*_):  # is called for every statement, also for those of VACUUM
+            for number in os.listdir("/proc/self/fd"):
+                try:
+                    names.add(os.readlink(f"/proc/self/fd/{number}"))
+                except OSError:
+                    pass
+            return 0
+        store._db.set_authorizer(look)
+        assert store.purge(1e9)
+        print((resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) // 1024)
+        print(any(name.endswith("(deleted)") and sys.argv[1] in name for name in names))
+        print([entry.name for entry in Path(sys.argv[1], "data").iterdir()])
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, check=True
+    )
+    grown, beside, files = done.stdout.splitlines()
+    assert int(grown) < 20  # MiB
+    assert beside == "True" and "etilqs" not in files
 
 
 def test_purge(store: Store, clock: Clock) -> None:

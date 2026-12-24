@@ -194,6 +194,7 @@ def test_bad_registrations_are_refused(body: bytes) -> None:
         ["http://example.com/"],
         ["https://a.example/", "cursor://callback"],
         ["https://a.example/"] * 21,
+        ["https://a.example/" + "a" * 2000] * 3,
     ],
 )
 def test_registrations_with_a_bad_redirect_uri_are_refused(uris: object) -> None:

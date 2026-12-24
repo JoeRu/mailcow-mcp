@@ -337,6 +337,14 @@ def test_authorization_request_can_be_posted(server: OAuthServer) -> None:
     assert answer.headers["location"].startswith(f"{URL}/signin?id=")
 
 
+def test_very_long_state_is_refused(server: OAuthServer, capsys: Capture) -> None:
+    """It would be stored for ten minutes."""
+    assert query(server.authorize("v", state="x" * 4096).headers["location"])["id"]
+    refused = server.authorize("v", state="x" * 4097)
+    assert refused.status_code == 400 and "state" not in query(return_link(refused))
+    assert events(capsys) == rejected("request_malformed")
+
+
 def test_undecodable_and_oversized_requests_are_refused(
     server: OAuthServer, capsys: Capture
 ) -> None:
@@ -475,6 +483,25 @@ def test_registers_public_clients(server: OAuthServer) -> None:
     }
     code, verifier = server.sign_in(client_id=body["client_id"])
     assert server.redeem(code, verifier, client_id=body["client_id"]).status_code == 200
+
+
+def test_what_anybody_can_store_is_small(server: OAuthServer) -> None:
+    """The number of rows has a limit, so their size must have one, too."""
+    uri = "https://a.example/" + "a" * 2000
+    client_id = server.register(redirect_uris=[uri] * 2, client_name="\U0001f600" * 200).json()[
+        "client_id"
+    ]
+    for state in ("\U0001f600" * 1100, "\u20ac" * 1400, '"' * 4096):
+        assert server.authorize("v", client_id=client_id, redirect_uri=uri, state=state).url
+    for table, most in (("clients", 5000), ("pending", 12_000)):
+        sizes = server.store._row(f"SELECT max(octet_length(data)), count(*) FROM {table}")
+        assert sizes[1] and sizes[0] < most
+
+
+def test_registration_is_logged(server: OAuthServer, capsys: Capture) -> None:
+    client_id = server.register(client_name="a private name").json()["client_id"]
+    (event,) = events(capsys)
+    assert event == {"event": "client_registered", "ip": event["ip"], "client_id": client_id}
 
 
 @pytest.mark.parametrize(

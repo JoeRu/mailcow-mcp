@@ -28,6 +28,10 @@ Kind = Literal["code", "access", "refresh"]
 _SCHEMA_VERSION = 1
 _BUSY_SECONDS = 10
 _MAX_CACHED_DOCUMENTS = 1000
+# Anyone can register clients and open sign-ins. The oldest give way, so that neither the
+# database nor the time for a purge grows without end. One of them takes a few kilobytes at
+# most (see oauth/clients.py and routes.py), so this also limits their total size.
+_MAX_UNUSED = 1000
 # For cleanup, which can be repeated later, so that callers do not wait long.
 _CLEANUP_BUSY_SECONDS = 0.1
 
@@ -131,7 +135,11 @@ class Store:
         try:
             self._db.execute("PRAGMA foreign_keys = ON")
             self._db.execute("PRAGMA secure_delete = ON")
-            self._db.execute("PRAGMA temp_store = MEMORY")  # VACUUM copies all rows
+            # VACUUM copies all rows into a temporary file. It must be next to the database:
+            # /tmp of the container is memory. SQLite deletes its name as soon as it is open.
+            self._db.execute("PRAGMA temp_store = FILE")
+            directory = str(path.parent.resolve()).replace("'", "''")
+            self._db.execute(f"PRAGMA temp_store_directory = '{directory}'")
             self._enable_wal()
             self._db.execute("PRAGMA synchronous = FULL")
             self._create_schema()
@@ -225,12 +233,25 @@ class Store:
         with self._lock:
             self._db.close()
 
+    @staticmethod
+    def _drop_oldest(db: sqlite3.Connection, table: str, rows: str) -> None:
+        """Delete the oldest of these rows until their number is allowed.
+
+        By rowid, which grows with every insert, because it can be read without the data.
+        """
+        db.execute(
+            f"DELETE FROM {table} WHERE {rows} AND rowid <= (SELECT rowid FROM {table} "
+            f"WHERE {rows} ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
+            (_MAX_UNUSED,),
+        )
+
     # Clients: registered by DCR, or cached client ID documents
 
     def put_client(
         self, client_id: str, source: Literal["dcr", "cimd"], data: str, expires_at: float | None
     ) -> None:
-        """Store a client. Too many cached documents push out the least recently used."""
+        """Store a client. Too many cached documents push out the least recently used, and
+        too many registrations the oldest that no user has signed in with."""
         with self._transaction() as db:
             db.execute(
                 "INSERT OR REPLACE INTO clients (id, source, data, expires_at, last_used_at) "
@@ -244,6 +265,12 @@ class Store:
                     "LIMIT -1 OFFSET ?)",
                     (_MAX_CACHED_DOCUMENTS,),
                 )
+            elif expires_at is not None:
+                unused = (
+                    "source = 'dcr' AND expires_at IS NOT NULL "
+                    "AND id NOT IN (SELECT client_id FROM connections)"
+                )
+                self._drop_oldest(db, "clients", unused)
 
     def get_client(self, client_id: str) -> str | None:
         """Return the client's data, or None if unknown or expired."""
@@ -273,11 +300,13 @@ class Store:
     # Sign-ins in progress
 
     def put_pending(self, pending_id: str, data: str, expires_at: float) -> None:
+        """Store a sign-in. Too many push out the oldest."""
         with self._transaction() as db:
             db.execute(
                 "INSERT OR REPLACE INTO pending (id, data, expires_at) VALUES (?, ?, ?)",
                 (pending_id, data, expires_at),
             )
+            self._drop_oldest(db, "pending", "TRUE")
 
     def get_pending(self, pending_id: str) -> str | None:
         row = self._row(

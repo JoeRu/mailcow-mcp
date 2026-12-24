@@ -236,6 +236,7 @@ def test_signin_that_ends_during_the_checks(site: Site, capsys: Capture) -> None
 def test_registration_that_ends_during_the_checks(site: Site, capsys: Capture) -> None:
     client_id = site.register().json()["client_id"]
     path, token, _ = site.open(client_id=client_id)
+    events(capsys)  # the registration
 
     def later() -> None:
         with sqlite3.connect(site.path) as db:

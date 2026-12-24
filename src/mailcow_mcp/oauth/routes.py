@@ -29,6 +29,7 @@ _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 _REDIRECT_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _STATUS = {"invalid_client": 401, "server_error": 503}
 
+_MAX_STATE = 4096  # characters, because it is stored
 _CODE_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")  # a SHA-256 hash in base64url
 _CODE_VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 
@@ -119,6 +120,9 @@ def oauth_routes(provider: Provider, settings: Settings) -> list[Route]:
         state = None
         try:
             state = params.get("state")
+            if state is not None and len(state) > _MAX_STATE:
+                state = None  # not sent back either
+                raise Rejected("request_malformed")
             params.check_unique()
             if params.require("response_type") != "code":
                 raise Rejected("response_type_unsupported")
@@ -164,6 +168,7 @@ def oauth_routes(provider: Provider, settings: Settings) -> list[Route]:
     async def register(request: Request) -> Response:
         client = parse_registration(await read_body(request))
         issued_at = await provider.register(client)
+        log_event("client_registered", ip=client_ip(request), client_id=client.id)
         # The server may replace what the client asked for (RFC 7591 section 3.2.1). All
         # clients are public, so there is no secret.
         registered: dict[str, object] = {

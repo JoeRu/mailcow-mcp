@@ -62,7 +62,8 @@ def test_from_discovery_to_tool_calls(
     auth = oauth(mcp, storage, client_url, MAILBOX, PASSWORD, "organise")
     assert data(mcp.client(use, mode, auth))["folders"]
     assert storage.tokens and storage.tokens.scope == "mail:read mail:organise"
-    assert [event["event"] for event in events(capsys)] == ["signin_ok", "tool_call"]
+    registered = [] if client_url else ["client_registered"]
+    assert [event["event"] for event in events(capsys)] == [*registered, "signin_ok", "tool_call"]
 
 
 def test_log_of_a_session_contains_nothing_private(mcp: McpSite, capsys: Capture) -> None:

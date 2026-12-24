@@ -13,6 +13,7 @@ from mailcow_mcp.oauth.errors import Rejected
 _MAX_NAME = 100
 _MAX_URI = 2048
 _MAX_REDIRECT_URIS = 20
+_MAX_REGISTERED = 4096  # characters of all redirect URIs that one client registers
 
 # Characters that a URI may contain after the host (RFC 3986), without "#".
 URI_CHARS = r"[A-Za-z0-9\-._~:/?\[\]@!$&'()*+,;=%]"
@@ -83,7 +84,8 @@ class Client:
 
     def to_json(self) -> str:
         """Return what is stored under the client's ID."""
-        return json.dumps({"name": self.name, "redirect_uris": self.redirect_uris})
+        values = {"name": self.name, "redirect_uris": self.redirect_uris}
+        return json.dumps(values, ensure_ascii=False, separators=(",", ":"))
 
     @classmethod
     def from_json(cls, client_id: str, data: str) -> Self:
@@ -139,6 +141,7 @@ def parse_registration(body: bytes) -> Client:
         not isinstance(uris, list)
         or not 1 <= len(uris) <= _MAX_REDIRECT_URIS
         or not all(isinstance(uri, str) and is_redirect_uri(uri) for uri in uris)
+        or sum(map(len, uris)) > _MAX_REGISTERED
     ):
         raise Rejected("registration_redirect_uri_refused")
     return Client(secrets.token_urlsafe(24), clean_name(metadata.get("client_name")), tuple(uris))

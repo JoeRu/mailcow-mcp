@@ -190,7 +190,8 @@ class Provider:
                 "code_challenge": code_challenge,
                 "expires_at": self._clock() + PENDING_SECONDS,
                 "browser": token_hash(secret),
-            }
+            },
+            ensure_ascii=False,  # up to six times smaller
         )
 
         def start() -> None:
