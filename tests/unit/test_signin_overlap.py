@@ -216,6 +216,7 @@ def test_many_passwords_at_once(clicks: Clicks, site: Site, capsys: Capture) -> 
 
     def refused() -> None:
         wait_until(lambda: bool(seen.extend(events(capsys))) or len(seen) == 199)
+        time.sleep(0.5)  # events are logged before the answers reach the clients
 
     answers = many(site, [(clicks, f"guess {n}") for n in range(200)], refused)
     assert [answer.status_code for answer in answers] == [409] * 199

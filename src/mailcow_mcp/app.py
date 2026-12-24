@@ -159,16 +159,18 @@ def create_app(
     # For copies of sent messages: no session waits for another one or is kept.
     copies = ImapPool(max_sessions=access.COPY_THREADS, max_idle=0)
 
-    def close_sessions(connection_id: str) -> None:
+    def on_end(connection_id: str) -> None:
+        mailboxes.rejected.discard(connection_id)
         pool.close(connection_id)
         copies.close(connection_id)
 
-    provider = Provider(settings, store, secret, fetcher, clock, on_end=close_sessions)
+    provider = Provider(settings, store, secret, fetcher, clock, on_end=on_end)
+    mailboxes = access.Mailboxes(settings, provider, pool, copies)
     services = Services(
         settings=settings,
         provider=provider,
         limits=Limits(store, settings),
-        mailboxes=access.Mailboxes(settings, provider, pool, copies),
+        mailboxes=mailboxes,
         unfinished=access.Unfinished(),
         stopping=access.Stopping(),
         store=store,

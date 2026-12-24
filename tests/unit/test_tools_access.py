@@ -1,6 +1,7 @@
 """What applies to all tools: permissions, arguments, credentials, errors and the log."""
 
 import asyncio
+import dataclasses
 import json
 import re
 import sqlite3
@@ -9,13 +10,23 @@ from pathlib import Path
 from typing import Any, get_args
 
 import pytest
-from mcp_site import MODES, McpSite, Session, data, error, make_settings, wait_until
+from mcp_site import (
+    MODES,
+    McpSite,
+    Session,
+    data,
+    error,
+    issue_tokens,
+    make_settings,
+    wait_until,
+)
 from oauth_server import MAILBOX, PASSWORD, events
 
 from mailcow_mcp.config import Permission
 from mailcow_mcp.logging import Outcome
 from mailcow_mcp.mail import errors
-from mailcow_mcp.tools import access
+from mailcow_mcp.tools import access, send
+from mailcow_mcp.tools.results import Answer, Result
 
 type Capture = pytest.CaptureFixture[str]
 
@@ -447,3 +458,41 @@ def test_disconnecting_cancels_a_read(version: str, mcp: McpSite, capsys: Captur
     (event,) = [json.loads(line) for line in "".join(output).splitlines() if "tool_call" in line]
     assert event["outcome"] == "cancelled"
     assert mcp.pool._connections == {} and mcp.alive(token)
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_task_of_a_call_is_cancelled(
+    known: bool, tmp_path: Path, mailbox: Any, capsys: Capture
+) -> None:
+    """The event loop ends while the call still runs. The log says what is known."""
+    site = McpSite(make_settings(tmp_path), mailbox)
+    sending = send.TOOLS[0]
+    begun = asyncio.Event()
+
+    async def run(call: access.Call, _: Any) -> Any:
+        if known:
+            call.known.answer = Answer(result=Result(), count=1, outcome="uncertain")
+        begun.set()
+        await asyncio.Event().wait()
+
+    tool = dataclasses.replace(sending, run=run)
+    arguments = {"to": ["bob@x.example"], "subject": "Hi", "text": "x"}
+
+    async def cancel() -> None:
+        tokens = await issue_tokens(site.provider, Permission.SEND)
+        call = access.call_tool(
+            *(site.services, {tool.name: tool}, tool.name, arguments, tokens["access_token"]),
+            *(MAILBOX, Permission.SEND),
+        )
+        waiting = asyncio.create_task(call)
+        await asyncio.wait_for(begun.wait(), 10)
+        (task,) = site.services.unfinished.tasks
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+    asyncio.run(cancel())
+    site.store.close()
+    (event,) = tool_calls(capsys)
+    expected = (1, "uncertain") if known else (0, "cancelled")
+    assert (event["count"], event["outcome"]) == expected

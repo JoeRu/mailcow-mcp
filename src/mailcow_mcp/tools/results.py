@@ -213,7 +213,9 @@ class Sent(Result):
     ]
     recipients: int
     attachments: int
-    copy_saved: Annotated[bool, Field(description="Whether a copy is in the Sent folder.")]
+    copy_saved: Annotated[
+        bool, Field(description="Whether a copy is in the Sent folder. If false, see notes.")
+    ]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

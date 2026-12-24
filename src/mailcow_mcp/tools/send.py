@@ -1,6 +1,7 @@
 """The tool that sends mail."""
 
 import math
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -22,10 +23,15 @@ from mailcow_mcp.tools.access import SIGN_IN_AGAIN, Call, ConnectionEnded, Tool,
 from mailcow_mcp.tools.organise import AddressList, Sender, SenderName, Text
 from mailcow_mcp.tools.results import Answer, Arguments, MessageRef
 
-_SOON = "If the next call fails, too, the user needs to sign in again."
+_REJECTED = (
+    "The mail server rejected the app password, so the next call will end this connection. "
+    "The user needs to sign in again."
+)
 _NO_COPY = "The message was sent, but no copy could be saved in the Sent folder. Do not resend it."
-
-
+_COPY_UNKNOWN = (
+    "The message was sent. The server is being restarted, and it is not known whether a copy "
+    "was saved in the Sent folder. Do not resend it."
+)
 _UNCERTAIN = (
     "The connection ended at the last moment, so the message may have been sent. Do not send it "
     "again on your own. Tell the user, who can ask a recipient. No copy was saved in the Sent "
@@ -99,16 +105,16 @@ def _last_checks(call: Call) -> None:
         raise ToolError("send_limit", text) from None
 
 
-async def _save_copy(call: Call, message: bytes) -> str | None:
+async def _save_copy(call: Call, message: bytes, on_login: Callable[[], None]) -> str | None:
     """Return what went wrong. Whatever it is, the message has been sent."""
     try:
         warning = await call.services.mailboxes.run_apart(
-            call.credentials, lambda session: session.append("sent", message)
+            call.credentials, lambda session: session.append("sent", message), on_login
         )
     except CredentialsRejected:
-        # The connection does not end here but with the next login. Otherwise a client that
+        # The connection does not end here but with the next call. Otherwise a client that
         # goes on to list the tools gets an error and loses the result.
-        return f"{_NO_COPY} The mail server rejected the app password. {_SOON}"
+        return f"{_NO_COPY} {_REJECTED}"
     except ConnectionEnded:
         return f"{_NO_COPY} {SIGN_IN_AGAIN}"
     except MailError:
@@ -168,7 +174,11 @@ async def send_message(call: Call, arguments: SendMessage) -> Answer:
         if sent is SendResult.UNCERTAIN:
             return uncertain
         call.known.answer = answer("sent", "sent_copy_failed", _NO_COPY)
-        if problem := await _save_copy(call, message):
+
+        def copy_begins() -> None:
+            call.known.answer = answer("sent", "sent_copy_failed", _COPY_UNKNOWN)
+
+        if problem := await _save_copy(call, message, copy_begins):
             return answer("sent", "sent_copy_failed", problem)
         return answer("sent", "ok")
 

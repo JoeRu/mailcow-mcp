@@ -26,6 +26,8 @@ THREADS = 32
 """For mail. Token checks and the sign-in page use others."""
 COPY_THREADS = 8
 """For saving copies of sent messages, so that nothing else can hold them up."""
+COPIES_PER_CONNECTION = 2
+"""How many of these threads one connection can use. Its other copies wait."""
 ABORT_SECONDS = 3.0
 """How long a call may take to end after it was cancelled, before it is answered."""
 MAX_CALLS = 10
@@ -212,6 +214,14 @@ class _Lent:
                 self._session.interrupt()
 
 
+class _Queue:
+    """Lets the copies of one connection wait for each other."""
+
+    def __init__(self) -> None:
+        self.places = asyncio.Semaphore(COPIES_PER_CONNECTION)
+        self.users = 0
+
+
 class Mailboxes:
     """Runs blocking work with an IMAP session in threads of its own."""
 
@@ -227,6 +237,10 @@ class Mailboxes:
         self._calls = Unfinished()
         self.running: dict[str, int] = {}
         """Number of calls by connection, also of those that nobody waits for."""
+        self.copying: dict[str, _Queue] = {}
+        """By connection, only while it has copies to save."""
+        self.rejected: set[str] = set()
+        """Connections whose password was rejected for a copy. Their next call ends them."""
 
     def _login(self, credentials: Credentials) -> ImapSession:
         def check() -> None:
@@ -252,7 +266,8 @@ class Mailboxes:
 
         async def counted() -> T:
             try:
-                return await self._run(credentials, use, self._pool, self._threads, lent)
+                login = lambda: self._login(credentials)  # noqa: E731
+                return await self._run(credentials, use, self._pool, self._threads, lent, login)
             finally:
                 self.running[connection_id] -= 1
                 if not self.running[connection_id]:
@@ -262,14 +277,53 @@ class Mailboxes:
         self.running[connection_id] = self.running.get(connection_id, 0) + 1
         return await self._watched(counted(), lent)
 
-    async def run_apart[T](self, credentials: Credentials, use: Callable[[ImapSession], T]) -> T:
+    async def run_apart[T](
+        self,
+        credentials: Credentials,
+        use: Callable[[ImapSession], T],
+        on_login: Callable[[], None] = lambda: None,
+    ) -> T:
         """Like run(), but with a new session that is closed afterwards.
 
         Neither the limit of calls nor other calls of the connection can get in the way.
+        Only a few of these run at the same time for one connection; the others wait here,
+        without a thread. on_login is called in a thread when the login begins.
         """
+        connection_id = credentials.connection_id
+
+        def login() -> ImapSession:
+            on_login()
+            try:
+                return self._login(credentials)
+            except errors.CredentialsRejected:
+                self._remember_rejected(connection_id)
+                raise
+
+        async def in_turn() -> T:
+            queue = self.copying.setdefault(connection_id, _Queue())
+            queue.users += 1
+            try:
+                async with queue.places:
+                    return await self._run(
+                        credentials, use, self._copies, self._copy_threads, lent, login
+                    )
+            finally:
+                queue.users -= 1
+                if not queue.users:
+                    del self.copying[connection_id]
+
         lent = _Lent()
-        work = self._run(credentials, use, self._copies, self._copy_threads, lent)
-        return await self._watched(work, lent)
+        return await self._watched(in_turn(), lent)
+
+    def _remember_rejected(self, connection_id: str) -> None:
+        """Let the next call end the connection. Forgotten when the connection ends."""
+        self.rejected.add(connection_id)
+        connected = False
+        try:
+            connected = self._provider.is_connected(connection_id)
+        finally:
+            if not connected:  # it ended before, so nothing else would remove the entry
+                self.rejected.discard(connection_id)
 
     async def _watched[T](self, work: Coroutine[Any, Any, T], lent: _Lent) -> T:
         try:
@@ -285,10 +339,10 @@ class Mailboxes:
         pool: ImapPool,
         threads: CapacityLimiter,
         lent: _Lent,
+        login: Callable[[], ImapSession],
     ) -> T:
         def work() -> T:
             lent.use(None)
-            login = lambda: self._login(credentials)  # noqa: E731
             with pool.session(credentials.connection_id, login) as session:
                 lent.use(session)
                 try:
@@ -414,6 +468,9 @@ async def call_tool(
         except InvalidToken:
             raise ConnectionEnded from None
         connection = credentials.connection_id
+        if connection in services.mailboxes.rejected:
+            outcome, text = await services.end(credentials)
+            raise ToolError(outcome, f"{text} {tool.not_done if tool else ''}".strip())
         if tool is None:
             raise ToolError("unknown_tool", "There is no tool with this name.")
         require(tool.permission, granted, services.settings.max_permission)

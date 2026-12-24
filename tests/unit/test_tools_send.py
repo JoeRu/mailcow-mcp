@@ -229,7 +229,7 @@ def test_login_for_the_copy_fails(
     assert result["status"] == "sent" and result["copy_saved"] is False
     assert any("password" in note for note in result["notes"]) == rejected
     assert last(capsys) == (1, "sent_copy_failed") and mcp.alive(token)
-    if rejected:  # the next call that logs in ends the connection
+    if rejected:  # the next call ends the connection
         assert "sign in again" in error(mcp.call(token, "list_folders"))
         assert not mcp.alive(token)
 
@@ -255,6 +255,89 @@ def test_copy_does_not_wait_for_other_calls(
     gate.set()
     for thread in threads:
         thread.join(30)
+
+
+def test_call_after_a_rejected_copy_sends_nothing(
+    mcp: McpSite, server: Smtp, token: str, capsys: Any
+) -> None:
+    def fail() -> None:
+        raise errors.CredentialsRejected
+
+    mcp.mailbox.on_login = fail
+    result = data(mcp.call(token, "send_message", NEW))
+    assert result["status"] == "sent" and mcp.alive(token)
+    mcp.mailbox.on_login = lambda: None  # so only the memory can end the connection
+    logins = len(mcp.mailbox.logins)
+    text = error(mcp.call(token, "send_message", NEW))
+    assert "sign in again" in text and "not sent" in text
+    assert len(server.sent) == 1 and len(mcp.mailbox.logins) == logins
+    assert not mcp.alive(token) and mcp.services.mailboxes.rejected == set()
+    logged = events(capsys)
+    (ended,) = [event for event in logged if event["event"] == "connection_ended"]
+    assert ended["reason"] == "credentials_rejected"
+    assert logged[-1]["outcome"] == "signed_out"
+
+
+def test_rejected_copy_of_an_ended_connection_is_forgotten(
+    mcp: McpSite, server: Smtp, token: str
+) -> None:
+    connection = mcp.connection(token)
+
+    def fail() -> None:
+        mcp.provider.drop_connection(connection)
+        raise errors.CredentialsRejected
+
+    mcp.mailbox.on_login = fail
+    answer = mcp.post_call(token, "send_message", NEW).json()["result"]["structuredContent"]
+    assert answer["status"] == "sent" and mcp.services.mailboxes.rejected == set()
+
+
+def test_one_connection_cannot_use_all_threads_for_copies(
+    mcp: McpSite, server: Smtp, token: str
+) -> None:
+    gate = threading.Event()
+    busy, most = 0, 0
+    lock = threading.Lock()
+    slow = mcp.connection(token)
+
+    def append(session: Any, folder: str, raw: bytes) -> None:
+        nonlocal busy, most
+        if b"Subject: slow" not in raw:
+            return
+        with lock:
+            busy += 1
+            most = max(most, busy)
+        gate.wait(30)
+        with lock:
+            busy -= 1
+
+    mcp.mailbox.answers["append"] = append
+    mcp.services.copies._wait = 0.2  # waiting there would fail
+    answers: list[Any] = []
+    message = NEW | {"subject": "slow"}
+    count = access.COPY_THREADS + 2
+    threads = [
+        threading.Thread(
+            target=lambda: answers.append(mcp.post_call(token, "send_message", message)),
+            daemon=True,
+        )
+        for _ in range(count)
+    ]
+    for thread in threads:
+        thread.start()
+    wait_until(lambda: len(server.sent) == count and busy == 2)
+    started = time.monotonic()
+    assert data(mcp.call(mcp.token(), "send_message", NEW))["copy_saved"]
+    assert time.monotonic() - started < 5
+    time.sleep(0.5)
+    assert slow in mcp.services.mailboxes.copying
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+    assert most == access.COPIES_PER_CONNECTION == 2
+    results = [answer.json()["result"]["structuredContent"] for answer in answers]
+    assert [result["copy_saved"] for result in results] == [True] * count
+    wait_until(lambda: mcp.services.mailboxes.copying == {})
 
 
 def test_session_for_the_copy_closes_with_the_connection(
@@ -402,6 +485,29 @@ def test_time_runs_out_during_the_copy(
         pass
     result = structured(answers)["structuredContent"]
     assert result["status"] == "sent" and result["copy_saved"] is False
+    (note,) = result["notes"]
+    assert "not known whether a copy was saved" in note and "Do not resend" in note
+    assert last(capsys) == (1, "sent_copy_failed")
+
+
+def test_time_runs_out_before_the_copy(
+    tmp_path: Path, mailbox: Any, server: Smtp, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 0.3)
+    gate = threading.Event()
+    waiting = threading.Event()
+
+    async def queued(*_: Any) -> None:  # all places for copies are taken
+        waiting.set()
+        await asyncio.to_thread(gate.wait, 10)
+
+    site = McpSite(make_settings(tmp_path), mailbox)
+    monkeypatch.setattr(site.services.mailboxes, "run_apart", queued)
+    with stopped_during_a_call(site, "send_message", NEW, waiting.is_set) as answers:
+        wait_until(lambda: answers)
+        gate.set()
+    (note,) = structured(answers)["structuredContent"]["notes"]
+    assert "no copy could be saved" in note
     assert last(capsys) == (1, "sent_copy_failed")
 
 
