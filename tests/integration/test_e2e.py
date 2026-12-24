@@ -1659,8 +1659,14 @@ class TestSlowClients:
         subject: str,
         running: Addon,
     ) -> None:
-        """A forward of 50 MB with lines that begin with a dot, searches in large folders, and
-        clients that do not read their answers."""
+        """A forward of 50 MB with lines that begin with a dot, 30 clients that search and read
+        conversations in large folders, and clients that do not read their answers.
+
+        Ten calls at a time for each of three mailboxes, over four connections each. With one
+        connection, they would wait for its three IMAP sessions and be refused after 10 s: a
+        limit of its own, and fewer calls would run at the same time. Each folder is read once
+        before, because Dovecot needs seconds for the first conversation in it.
+        """
         sender, folder = accounts("sender", 1024), "Many"
         put(sender, "INBOX", with_file(subject, large_file()))
         searching, holding = many[:3], many[3:9]
@@ -1673,14 +1679,15 @@ class TestSlowClients:
             running.watch()
             client = sign_in(sender, "organise", "send")
             big = message_id(client, "INBOX", subject)
-            searchers = at_once([lambda a=a: sign_in(a) for a in searching])
+            searchers = at_once([lambda a=a: sign_in(a) for a in searching for _ in range(4)])
             holders = sign_in_all(holding, raw, other)
-            found = data(searchers[0].call("search_messages", {"folder": folder}))
-            assert found["total"] == self.MESSAGES
-            thread = {"id": found["messages"][0]["id"]}
-            started = time.monotonic()
-            assert data(searchers[0].call("read_thread", thread))["incomplete"]
-            note("first conversation", seconds=time.monotonic() - started)
+            for searcher in searchers[::4]:
+                found = data(searcher.call("search_messages", {"folder": folder}))
+                assert found["total"] == self.MESSAGES
+                thread = {"id": found["messages"][0]["id"]}
+                started = time.monotonic()
+                assert data(searcher.call("read_thread", thread))["incomplete"]
+                note("first conversation", seconds=time.monotonic() - started)
             note("before", **memory())
             unread = [
                 Unread(holder, "get_attachment", {"id": mid, "part": "2"})
@@ -1714,9 +1721,10 @@ class TestSlowClients:
                     assert thread is None or [each["id"] for each in thread["messages"]] == [mid]
 
             try:
-                searches = Background(
-                    lambda: at_once([lambda s=s: search(s) for s in searchers for _ in range(10)])
-                )
+                # Of each four connections, two have three workers and two have two.
+                workers = [s for n, s in enumerate(searchers) for _ in range(3 - n % 4 // 2)]
+                assert len(workers) == 30
+                searches = Background(lambda: at_once([lambda s=s: search(s) for s in workers]))
                 begun = at_once([each.begin for each in unread])
                 seconds = sending.result()
                 searches.result()
@@ -1725,6 +1733,12 @@ class TestSlowClients:
                     each.close()
             note("everything", seconds=seconds, statuses=dict(statuses), refused=dict(refused))
             note("everything", calls=dict(calls))
+            busy = [
+                (event["tool"], event["duration_ms"], event["time"][11:19])
+                for event in running.events("tool_call", outcome="busy")
+            ]
+            slowest = sorted(event["duration_ms"] for event in running.events("tool_call"))[-12:]
+            note("refused", calls=busy, slowest=slowest)
             held = sum(size > 1024**2 for _, size in begun)
             note("48 unread answers", large=held, statuses=dict(Counter(begun)))
             note("everything", **memory())
