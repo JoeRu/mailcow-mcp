@@ -41,6 +41,7 @@ from mailcow_mcp.mail.imap import (
     ItemResult,
     Message,
     MessageSummary,
+    NeedsRoom,
     Original,
     SearchPage,
     Thread,
@@ -116,7 +117,10 @@ class Session:
         if name not in self.mailbox.answers:
             raise AttributeError(name)
 
-        def method(*args: Any, **kwargs: Any) -> Any:
+        def method(*args: Any, room: int | None = None, **kwargs: Any) -> Any:
+            needed = self.mailbox.needs.get(name, 0)
+            if room is not None and room < needed:
+                raise NeedsRoom(needed)
             self.mailbox.calls.append((name, args, kwargs))
             answer = self.mailbox.answers[name]
             if callable(answer):
@@ -133,6 +137,8 @@ class Mailbox:
         self.logins: list[tuple[str, str, str | None]] = []
         self.sessions: list[Session] = []
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.needs: dict[str, int] = {}
+        """Bytes of memory by method."""
         self.on_login: Callable[[], None] = lambda: None
         self.answers: dict[str, Any] = {
             "folders": [Folder("INBOX", "inbox", 3, 1), Folder("Entwürfe", "drafts", 0, 0)],
@@ -285,11 +291,13 @@ class McpSite(HttpSite):
         self.store = self.services.store
         self.pool = self.services.pool
 
-    def tokens(self, permission: Permission = Permission.SEND) -> dict[str, Any]:
-        return asyncio.run(issue_tokens(self.provider, permission))
+    def tokens(
+        self, permission: Permission = Permission.SEND, mailbox: str = MAILBOX
+    ) -> dict[str, Any]:
+        return asyncio.run(issue_tokens(self.provider, permission, mailbox))
 
-    def token(self, permission: Permission = Permission.SEND) -> str:
-        access: str = self.tokens(permission)["access_token"]
+    def token(self, permission: Permission = Permission.SEND, mailbox: str = MAILBOX) -> str:
+        access: str = self.tokens(permission, mailbox)["access_token"]
         return access
 
     def connection(self, token: str) -> str:

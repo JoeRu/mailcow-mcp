@@ -643,9 +643,12 @@ def test_deleted_app_password(
 SMALL = 5 * 1024**2  # the largest attachment that get_attachment returns
 
 
+LARGE = 50 * 1024**2  # the most that can be allowed for a forward
+
+
 @cache
 def large_file() -> bytes:
-    return secrets.token_bytes(75_000_000)  # 102.6 MB in base64. Postfix accepts 104.9 MB.
+    return secrets.token_bytes(LARGE)  # 71.7 MB in base64
 
 
 @pytest.fixture(scope="class")
@@ -696,13 +699,14 @@ class TestLargeMail:
     @pytest.fixture(autouse=True)
     def fresh(self, large: Account, recipient: Account, running: Addon) -> Iterator[None]:
         assert shutil.disk_usage("/").free > 40 * 10**9
-        running.restart()
+        running.recreate(MCP_FORWARD_MAX_MB="50")
         note("memory in MiB before", **memory())
         yield
         after = memory()
         note("memory in MiB after", **after)
         empty(recipient, "INBOX")
         empty(large, "INBOX", "Sent", "Archive")
+        running.recreate()
         assert after["oom_kill"] == 0
         # With swap, the kernel does not have to kill it. Not every host has swap.
         assert after["at_limit"] == 0 and after["swap"] == 0
@@ -711,8 +715,24 @@ class TestLargeMail:
         put(large, "INBOX", with_file(subject, large_file()))
         client = sign_in(large, "organise", "send")
         seconds = forward(client, message_id(client, "INBOX", subject))
-        note("forward of 100 MB", seconds=seconds, **memory())
+        note("forward of 50 MB", seconds=seconds, **memory())
         check_delivery(recipient, subject)
+
+    def test_forward_above_the_limit(
+        self, large: Account, recipient: Account, subject: str
+    ) -> None:
+        put(large, "INBOX", with_file(subject, large_file() + b"x" * 1024**2))
+        client = sign_in(large, "organise", "send")
+        mid = message_id(client, "INBOX", subject)
+        arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": mid}
+        text = error(client.call("send_message", arguments))
+        assert "50 MB" in text and "not sent" in text and "link" in text
+        without = data(client.call("send_message", arguments | {"include_attachments": False}))
+        assert without["status"] == "sent" and without["attachments"] == 0
+        wait_until(lambda: recipient.count(subject) >= 1, 60)
+        time.sleep(3)
+        assert recipient.count(subject) == 1  # only the one without the file
+        note("refused forward of 51 MB", **memory())
 
     def test_attachments(self, large: Account, subject: str) -> None:
         """The largest that is allowed, by one user and by many, and one that is not."""

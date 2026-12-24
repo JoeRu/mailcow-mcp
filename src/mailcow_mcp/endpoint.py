@@ -4,6 +4,7 @@ The SDK's own checks are not used: they cover only the MCP route, log requests a
 bodies of up to 4 MB, and let a call of an older client go on after it disconnected.
 """
 
+import asyncio
 from collections.abc import MutableMapping
 from ipaddress import ip_address
 from typing import Any
@@ -21,6 +22,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.logging import RequestReason, TokenReason, log_event
+from mailcow_mcp.mail.errors import Busy
+from mailcow_mcp.memory import ORDINARY, ROOM, Memory, Room
 from mailcow_mcp.oauth.errors import Rejected
 from mailcow_mcp.oauth.provider import Provider
 from mailcow_mcp.signin.address import client_ip
@@ -29,6 +32,11 @@ MAX_BODY = 1024 * 1024
 MAX_HEADERS = 32 * 1024
 MAX_REQUESTS = 256
 """At the same time, without /healthz."""
+ANSWER_SECONDS = 120.0
+"""How long a client may take to read an answer of /mcp. Until then, the memory is reserved."""
+ABORT = "abort"
+"""Key in the ASGI state of a function that cuts the connection."""
+_PIECE = 64 * 1024
 HEALTH_PATH = "/healthz"
 MCP_PATH = "/mcp"
 _SIGNIN_PATH = "/mcp/signin"  # logs its own refusals
@@ -43,6 +51,10 @@ def _error(status: int, text: str, headers: dict[str, str] | None = None) -> Res
     """Return an error in the form that MCP clients expect. No request ID is known."""
     error = {"code": -32600, "message": text}
     return JSONResponse({"jsonrpc": "2.0", "id": None, "error": error}, status, headers)
+
+
+def _busy() -> Response:
+    return _error(503, "The server is busy. Try again soon.", {"Retry-After": "5"})
 
 
 class Front:
@@ -70,8 +82,7 @@ class Front:
             return
         if self._requests >= MAX_REQUESTS:
             _reject(scope, "server_busy")
-            response = _error(503, "The server is busy. Try again soon.", {"Retry-After": "5"})
-            await response(scope, receive, send)
+            await _busy()(scope, receive, send)
             return
         self._requests += 1
         try:
@@ -128,16 +139,44 @@ async def _read(scope: Scope, receive: Receive) -> bytes | None:
             return bytes(body)
 
 
+async def _send_slowly(scope: Scope, answer: list[Message], send: Send) -> None:
+    """Send an answer as fast as the client reads it, but cut a client that takes too long.
+
+    Given a whole body, uvicorn would keep what is unread and report it as sent.
+    """
+    try:
+        async with asyncio.timeout(ANSWER_SECONDS):
+            for message in answer:
+                body = message.get("body", b"")
+                for start in range(0, len(body), _PIECE):
+                    more = message.get("more_body", False) or start + _PIECE < len(body)
+                    piece = body[start : start + _PIECE]
+                    await send({"type": message["type"], "body": piece, "more_body": more})
+                if not body:
+                    await send(message)
+    except TimeoutError:
+        _reject(scope, "answer_not_read")
+        abort = scope.get("state", {}).get(ABORT)
+        if abort:
+            abort()
+            await asyncio.sleep(0)  # now the HTTP server knows
+
+
 class McpEndpoint:
     """The route /mcp. Checks a request, then gives it to the SDK."""
 
     def __init__(
-        self, manager: StreamableHTTPSessionManager, provider: Provider, settings: Settings
+        self,
+        manager: StreamableHTTPSessionManager,
+        provider: Provider,
+        settings: Settings,
+        memory: Memory,
     ) -> None:
         url = AnyHttpUrl(settings.public_url)
         parts = urlsplit(settings.public_url)
         self._origin = f"{parts.scheme}://{parts.netloc}".lower()
         self._manager = manager
+        self._memory = memory
         self._tokens = BearerAuthBackend(provider, resource_server_url=url)
         self._protected = RequireAuthMiddleware(
             self._serve,
@@ -176,6 +215,17 @@ class McpEndpoint:
         return None
 
     async def _serve(self, scope: Scope, receive: Receive, send: Send) -> None:
+        room = scope[ROOM] = self._memory.room()
+        try:
+            await room.enough(ORDINARY)
+            await self._handle(scope, receive, send, room)
+        except Busy:
+            _reject(scope, "server_busy")
+            await _busy()(scope, receive, send)
+        finally:
+            room.leave()
+
+    async def _handle(self, scope: Scope, receive: Receive, send: Send, room: Room) -> None:
         try:
             body = await _read(scope, receive)
         except EOFError:
@@ -200,6 +250,14 @@ class McpEndpoint:
                     pass
                 group.cancel_scope.cancel()
 
+            answer: list[Message] = []
+
+            async def collect(message: Message) -> None:
+                answer.append(message)
+
             group.start_soon(watch)
-            await self._manager.handle_request(scope, replay, send)
+            # Sent only afterwards, so that of all copies only one waits for a slow client.
+            await self._manager.handle_request(scope, replay, collect)
+            room.now(sum(len(message.get("body", b"")) for message in answer))
+            await _send_slowly(scope, answer, send)
             group.cancel_scope.cancel()

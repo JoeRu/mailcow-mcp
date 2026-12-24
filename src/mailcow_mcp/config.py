@@ -9,6 +9,10 @@ from typing import Self
 
 from pydantic import AnyHttpUrl
 
+# What fits into the memory budget (memory.py)
+MAX_ATTACHMENT_MB = 20
+MAX_FORWARD_MB = 50
+
 
 class ConfigError(Exception):
     """Invalid configuration. The message names the variable."""
@@ -66,6 +70,10 @@ def _number(
     if int(value) > maximum:
         raise ConfigError(f"{name} must be at most {maximum}")
     return int(value)
+
+
+def _megabytes(env: Mapping[str, str], name: str, default: int, maximum: int) -> int:
+    return _number(env, name, default, maximum=maximum) * 1024 * 1024
 
 
 def _permission(env: Mapping[str, str], name: str) -> Permission:
@@ -151,6 +159,7 @@ class Settings:
     send_limit_per_hour: int
     max_recipients: int
     attachment_max_bytes: int
+    forward_max_bytes: int
     refresh_token_days: int
     tls_ca_file: Path | None
     data_dir: Path
@@ -176,7 +185,8 @@ class Settings:
             allow_dcr=_boolean(env, "MCP_ALLOW_DCR", True),
             send_limit_per_hour=_number(env, "MCP_SEND_LIMIT_PER_HOUR", 20, minimum=0),
             max_recipients=_number(env, "MCP_MAX_RECIPIENTS", 20),
-            attachment_max_bytes=_number(env, "MCP_ATTACHMENT_MAX_MB", 5) * 1024 * 1024,
+            attachment_max_bytes=_megabytes(env, "MCP_ATTACHMENT_MAX_MB", 5, MAX_ATTACHMENT_MB),
+            forward_max_bytes=_megabytes(env, "MCP_FORWARD_MAX_MB", 25, MAX_FORWARD_MB),
             refresh_token_days=_number(env, "MCP_REFRESH_TOKEN_DAYS", 90),
             tls_ca_file=_ca_file(env, "MCP_TLS_CA_FILE"),
             data_dir=Path(env.get("MCP_DATA_DIR") or "/data"),

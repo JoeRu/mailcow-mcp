@@ -19,13 +19,15 @@ from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware import Middleware
 from starlette.routing import Route
+from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from mailcow_mcp.config import ConfigError, Settings
-from mailcow_mcp.endpoint import MAX_BODY, MAX_HEADERS, MCP_PATH, Front, McpEndpoint
+from mailcow_mcp.endpoint import ABORT, MAX_BODY, MAX_HEADERS, MCP_PATH, Front, McpEndpoint
 from mailcow_mcp.limits import Limits
 from mailcow_mcp.logging import PurgeReason, log_event, log_internal_error
 from mailcow_mcp.mail.imap import ImapPool
 from mailcow_mcp.mail.tls import make_context
+from mailcow_mcp.memory import Memory
 from mailcow_mcp.oauth.cimd import MetadataFetcher
 from mailcow_mcp.oauth.provider import Provider
 from mailcow_mcp.oauth.routes import oauth_routes
@@ -173,6 +175,7 @@ def create_app(
         mailboxes=mailboxes,
         unfinished=access.Unfinished(),
         stopping=access.Stopping(),
+        memory=Memory(),
         store=store,
         pool=pool,
         copies=copies,
@@ -193,7 +196,7 @@ def create_app(
             yield
 
     url = AnyHttpUrl(settings.public_url)
-    endpoint: Any = McpEndpoint(manager, provider, settings)
+    endpoint: Any = McpEndpoint(manager, provider, settings, services.memory)
     app = Starlette(
         routes=[
             Route(MCP_PATH, endpoint),
@@ -238,13 +241,28 @@ class HttpServer(uvicorn.Server):
             super().handle_exit(sig, frame)
 
 
+_SEND_BUFFER = 128 * 1024
+
+
+class _Protocol(H11Protocol):
+    """Lets the application cut a connection, for which ASGI has no message."""
+
+    def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
+        super().connection_made(transport)
+        # The kernel would keep up to 4 MB for a client that does not read, and that counts
+        # as memory of the container.
+        sock = transport.get_extra_info("socket")
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _SEND_BUFFER)
+        self.app_state = {**self.app_state, ABORT: transport.abort}
+
+
 def server_config(app: Starlette, settings: Settings) -> uvicorn.Config:
-    """Return the settings of the HTTP server, which nginx protects from slow clients."""
+    """Return the settings of the HTTP server. nginx passes answers on without a buffer."""
     return uvicorn.Config(
         app,
         host=settings.listen_host,
         port=settings.listen_port,
-        http="h11",  # the only one with a limit for the headers
+        http=_Protocol,  # h11 is the only one with a limit for the headers
         h11_max_incomplete_event_size=MAX_HEADERS,
         ws="none",
         lifespan="on",

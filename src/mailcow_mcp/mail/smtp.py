@@ -15,7 +15,7 @@ from aiosmtplib import SMTP, SMTPResponse
 from aiosmtplib.protocol import SMTPProtocol
 
 from mailcow_mcp.config import ConfigError, Settings
-from mailcow_mcp.mail import large, tls
+from mailcow_mcp.mail import tls
 from mailcow_mcp.mail.compose import check_address
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
@@ -258,6 +258,5 @@ async def send(
             return await _finish(client, protocol)
         raise failure
 
-    async with large.exclusive(len(message)):
-        sender, data = await asyncio.to_thread(_prepare, message)
-        return await _with_login(settings, mailbox, password, action)
+    sender, data = await asyncio.to_thread(_prepare, message)
+    return await _with_login(settings, mailbox, password, action)

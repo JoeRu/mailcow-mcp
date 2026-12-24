@@ -16,6 +16,7 @@ RequestReason = Literal[
     "method_refused",
     "request_too_large",
     "server_busy",
+    "answer_not_read",
     # The sign-in page
     "request_malformed",
     "csrf_failed",
@@ -48,6 +49,7 @@ Outcome = Literal[
     "recipient_refused",
     "refused",
     "temporary",
+    "busy",  # no room in this server at the moment
     "certificate",
     "storage_unavailable",
     "internal_error",

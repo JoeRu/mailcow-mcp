@@ -16,7 +16,8 @@ from mailcow_mcp.config import Permission, Settings
 from mailcow_mcp.limits import Limits
 from mailcow_mcp.logging import Outcome, log_event, log_internal_error
 from mailcow_mcp.mail import errors
-from mailcow_mcp.mail.imap import ImapPool, ImapSession
+from mailcow_mcp.mail.imap import ImapPool, ImapSession, NeedsRoom
+from mailcow_mcp.memory import Memory, Room, Turns, forget
 from mailcow_mcp.oauth.errors import Rejected
 from mailcow_mcp.oauth.provider import Credentials, InvalidToken, Provider
 from mailcow_mcp.tools import results
@@ -24,9 +25,6 @@ from mailcow_mcp.tools.results import Answer, Arguments, Result
 
 THREADS = 32
 """For mail. Token checks and the sign-in page use others."""
-ATTACHMENT_THREADS = 4
-"""For reading attachments, which take several times their size in memory: with as many as
-THREADS at once next to a large message, the container would need more than its 512 MB."""
 COPY_THREADS = 8
 """For saving copies of sent messages, so that nothing else can hold them up."""
 COPIES_PER_CONNECTION = 2
@@ -34,7 +32,9 @@ COPIES_PER_CONNECTION = 2
 ABORT_SECONDS = 3.0
 """How long a call may take to end after it was cancelled, before it is answered."""
 MAX_CALLS = 10
-"""At the same time for one connection, so that it cannot use up the threads."""
+"""At the same time for one mailbox, so that it cannot use up the threads."""
+SESSION_SECONDS = 10.0
+"""How long a call may wait for a session of its connection."""
 
 SIGN_IN_AGAIN = (
     "This connection has ended because the mail server rejected its app password or the user "
@@ -55,6 +55,7 @@ _PERMISSIONS = {
 _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.CertificateInvalid, "certificate"),
     (errors.RateLimited, "rate_limited"),
+    (errors.Busy, "busy"),
     (errors.TemporaryFailure, "temporary"),
     (errors.InvalidInput, "invalid_input"),
     (errors.CredentialsRejected, "signed_out"),
@@ -217,14 +218,6 @@ class _Lent:
                 self._session.interrupt()
 
 
-class _Queue:
-    """Lets the copies of one connection wait for each other."""
-
-    def __init__(self) -> None:
-        self.places = asyncio.Semaphore(COPIES_PER_CONNECTION)
-        self.users = 0
-
-
 class Mailboxes:
     """Runs blocking work with an IMAP session in threads of its own."""
 
@@ -236,12 +229,14 @@ class Mailboxes:
         self._pool = pool
         self._copies = copies
         self._threads = CapacityLimiter(THREADS)
-        self._attachment_threads = CapacityLimiter(ATTACHMENT_THREADS)
         self._copy_threads = CapacityLimiter(COPY_THREADS)
         self._calls = Unfinished()
+        self._sessions = Turns(pool.max_sessions)
+        """By connection. Calls wait here and not in the pool, where they would need a thread."""
+        self._copying = Turns(COPIES_PER_CONNECTION)
         self.running: dict[str, int] = {}
-        """Number of calls by connection, also of those that nobody waits for."""
-        self.copying: dict[str, _Queue] = {}
+        """Number of calls by mailbox, also of those that nobody waits for."""
+        self.copying = self._copying.queues
         """By connection, only while it has copies to save."""
         self.rejected: set[str] = set()
         """Connections whose password was rejected for a copy. Their next call ends them."""
@@ -264,34 +259,45 @@ class Mailboxes:
         self,
         credentials: Credentials,
         use: Callable[[ImapSession], T],
-        *,
-        attachment: bool = False,
+        room: Room,
     ) -> T:
-        """Call use with a session. Cancelling this cuts the session, which is not reused."""
-        threads = self._attachment_threads if attachment else self._threads
-        connection_id = credentials.connection_id
-        if self.running.get(connection_id, 0) >= MAX_CALLS:
-            raise errors.TemporaryFailure(
-                "Too many requests for this mailbox are running. Try again shortly."
-            )
+        """Call use with a session. Cancelling this cuts the session, which is not reused.
+
+        The memory in room stays reserved until the thread is done.
+        """
+        connection_id, mailbox = credentials.connection_id, credentials.mailbox
+        if self.running.get(mailbox, 0) >= MAX_CALLS:
+            raise errors.Busy
 
         async def counted() -> T:
             try:
-                login = lambda: self._login(credentials)  # noqa: E731
-                return await self._run(credentials, use, self._pool, threads, lent, login)
+                with room.used():
+                    try:
+                        async with asyncio.timeout(SESSION_SECONDS):
+                            await self._sessions.take(connection_id)
+                    except TimeoutError:
+                        raise errors.Busy from None
+                    try:
+                        login = lambda: self._login(credentials)  # noqa: E731
+                        return await self._run(
+                            credentials, use, self._pool, self._threads, lent, login
+                        )
+                    finally:
+                        self._sessions.give(connection_id)
             finally:
-                self.running[connection_id] -= 1
-                if not self.running[connection_id]:
-                    del self.running[connection_id]
+                self.running[mailbox] -= 1
+                if not self.running[mailbox]:
+                    del self.running[mailbox]
 
         lent = _Lent()
-        self.running[connection_id] = self.running.get(connection_id, 0) + 1
+        self.running[mailbox] = self.running.get(mailbox, 0) + 1
         return await self._watched(counted(), lent)
 
     async def run_apart[T](
         self,
         credentials: Credentials,
         use: Callable[[ImapSession], T],
+        room: Room,
         on_login: Callable[[], None] = lambda: None,
     ) -> T:
         """Like run(), but with a new session that is closed afterwards.
@@ -311,17 +317,11 @@ class Mailboxes:
                 raise
 
         async def in_turn() -> T:
-            queue = self.copying.setdefault(connection_id, _Queue())
-            queue.users += 1
-            try:
-                async with queue.places:
+            with room.used():
+                async with self._copying.turn(connection_id):
                     return await self._run(
                         credentials, use, self._copies, self._copy_threads, lent, login
                     )
-            finally:
-                queue.users -= 1
-                if not queue.users:
-                    del self.copying[connection_id]
 
         lent = _Lent()
         return await self._watched(in_turn(), lent)
@@ -358,6 +358,9 @@ class Mailboxes:
                 lent.use(session)
                 try:
                     return use(session)
+                except BaseException as error:
+                    forget(error)
+                    raise
                 finally:
                     lent.use(None)
 
@@ -375,6 +378,7 @@ class Services:
     mailboxes: Mailboxes
     unfinished: Unfinished
     stopping: Stopping
+    memory: Memory
 
     async def end(self, credentials: Credentials) -> tuple[Outcome, str]:
         """End a connection whose password was rejected. Return outcome and explanation.
@@ -405,14 +409,30 @@ class Call:
 
     services: Services
     credentials: Credentials = field(repr=False)
+    room: Room = field(repr=False)
     known: Known = field(default_factory=Known, repr=False)
 
     @property
     def settings(self) -> Settings:
         return self.services.settings
 
-    async def mailbox[T](self, use: Callable[[ImapSession], T], *, attachment: bool = False) -> T:
-        return await self.services.mailboxes.run(self.credentials, use, attachment=attachment)
+    async def mailbox[T](self, use: Callable[[ImapSession], T]) -> T:
+        return await self.services.mailboxes.run(self.credentials, use, self.room)
+
+    async def roomy[T](self, use: Callable[[ImapSession, int], T]) -> T:
+        """Like mailbox(), for what may take much memory. use also gets the number of bytes.
+
+        It raises NeedsRoom if they are not enough, and is called again when there are more.
+        Until then, no session or thread is occupied. Some see only in the content that they
+        need more, or a message is replaced meanwhile, so it can happen more than once.
+        """
+        for _ in range(3):
+            try:
+                return await self.mailbox(lambda session: use(session, self.room.size))
+            except NeedsRoom as error:
+                needed = error.size
+            await self.room.enough(needed, self.credentials.mailbox)
+        raise errors.Busy
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -465,8 +485,13 @@ async def call_tool(
     access_token: str,
     mailbox: str | None,
     granted: Permission | None,
+    room: Room | None = None,
 ) -> CallToolResult:
-    """Run a tool and log exactly one event, whatever happens."""
+    """Run a tool and log exactly one event, whatever happens.
+
+    room is the memory of the request, if it has reserved any.
+    """
+    room = room or services.memory.room()
     started = time.monotonic()
     tool = tools.get(name)
     connection: str | None = None
@@ -487,7 +512,7 @@ async def call_tool(
         require(tool.permission, granted, services.settings.max_permission)
         parsed = results.parse_arguments(tool.arguments, arguments)
         try:
-            return await tool.run(Call(services, credentials, known), parsed)
+            return await tool.run(Call(services, credentials, room, known), parsed)
         except errors.CredentialsRejected:
             outcome, text = await services.end(credentials)
             raise ToolError(outcome, f"{text} {tool.not_done}".strip()) from None
@@ -505,12 +530,14 @@ async def call_tool(
             result = results.success(answer)
             count, outcome = answer.count, answer.outcome
             return result
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as error:
+            forget(error)
             if known.answer:
                 count, outcome = known.answer.count, known.answer.outcome
             raise
         except Exception as error:
             outcome, text = _describe(error, tool)
+            forget(error)
             return results.failure(text)
         finally:
             log_event(
@@ -525,5 +552,10 @@ async def call_tool(
 
     if tool is None or tool.permission is Permission.READ:
         return await finish()
+
     # A change that was begun is finished and logged, even if nobody waits for it.
-    return await services.unfinished.run(finish())
+    async def finish_with_memory() -> CallToolResult:
+        with room.used():
+            return await finish()
+
+    return await services.unfinished.run(finish_with_memory())

@@ -2,10 +2,15 @@
 
 import asyncio
 import dataclasses
+import gc
 import json
 import re
+import socket
 import sqlite3
 import threading
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, get_args
 
@@ -20,13 +25,17 @@ from mcp_site import (
     error,
     issue_tokens,
     make_settings,
+    message,
     wait_until,
 )
 from oauth_server import MAILBOX, PASSWORD, events
 
+from mailcow_mcp import memory
 from mailcow_mcp.config import Permission
 from mailcow_mcp.logging import Outcome
 from mailcow_mcp.mail import errors, ids
+from mailcow_mcp.mail.imap import NeedsRoom
+from mailcow_mcp.memory import MIB, TOTAL
 from mailcow_mcp.tools import access, send
 from mailcow_mcp.tools.results import Answer, Result
 
@@ -390,7 +399,7 @@ def in_background(mcp: McpSite, tokens: list[str]) -> list[threading.Thread]:
 def test_slow_mailboxes_do_not_block_the_rest(mcp: McpSite, capsys: Capture) -> None:
     gate = threading.Event()
     mcp.mailbox.answers["folders"] = hang(gate)
-    tokens = [mcp.token() for _ in range(access.THREADS + 5)]
+    tokens = [mcp.token(mailbox=f"u{n}@example.org") for n in range(access.THREADS + 5)]
     threads = in_background(mcp, tokens)
     wait_until(lambda: len(mcp.mailbox.logins) == access.THREADS, 60)
     listed = mcp.client(lambda client: client.list_tools(), MODES[0], tokens[0])
@@ -402,20 +411,17 @@ def test_slow_mailboxes_do_not_block_the_rest(mcp: McpSite, capsys: Capture) -> 
     assert {event["outcome"] for event in tool_calls(capsys)} == {"ok"}
 
 
-def test_few_attachments_at_once(mcp: McpSite) -> None:
-    """Each takes several times its size in memory. Other tools go on meanwhile."""
-    gate, lock = threading.Event(), threading.Lock()
-    busy = 0
+def test_attachments_wait_for_memory(mcp: McpSite) -> None:
+    """Each takes several times its size. Other tools go on meanwhile."""
+    gate = threading.Event()
 
     def read(*_: object) -> object:
-        nonlocal busy
-        with lock:
-            busy += 1
         gate.wait(30)
         return attachment(b"%PDF", "application/pdf")
 
     mcp.mailbox.answers["attachment"] = read
-    tokens = [mcp.token() for _ in range(access.ATTACHMENT_THREADS + 4)]
+    mcp.mailbox.needs["attachment"] = 48 * MIB  # so six fit into the budget
+    tokens = [mcp.token(mailbox=f"u{n}@example.org") for n in range(10)]
     arguments = {"id": ids.encode(MID), "part": "2"}
     results: list[Any] = []
     threads = [
@@ -427,19 +433,217 @@ def test_few_attachments_at_once(mcp: McpSite) -> None:
     ]
     for thread in threads:
         thread.start()
-    limiter = mcp.services.mailboxes._attachment_threads
-
-    def all_there() -> bool:
-        numbers = limiter.statistics()
-        return (numbers.borrowed_tokens, numbers.tasks_waiting) == (access.ATTACHMENT_THREADS, 4)
-
-    wait_until(lambda: all_there() and busy >= access.ATTACHMENT_THREADS, 60)
-    assert busy == access.ATTACHMENT_THREADS == 4
-    data(mcp.call(tokens[-1], "list_folders"))
+    budget, called = mcp.services.memory.budget, mcp.mailbox.called
+    wait_until(lambda: budget.waiting == 4 and len(called("attachment")) == 6, 60)
+    assert budget.small == 6 * 48 * MIB <= TOTAL
     gate.set()
     for thread in threads:
         thread.join(30)
     assert [data(result)["size"] for result in results] == [4] * len(tokens)
+    wait_until(lambda: budget.small == budget.large == 0)
+
+
+def test_one_mailbox_reads_two_attachments_at_a_time(
+    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    """Also over several connections. Who waits too long gets an error that says so."""
+    gate = threading.Event()
+
+    def read(*_: object) -> object:
+        gate.wait(30)
+        return attachment(b"%PDF", "application/pdf")
+
+    mcp.mailbox.answers["attachment"] = read
+    mcp.mailbox.needs["attachment"] = 20 * MIB
+    arguments = {"id": ids.encode(MID), "part": "2"}
+    tokens = [mcp.token() for _ in range(3)]
+    results: list[Any] = []
+    threads = [
+        threading.Thread(
+            target=lambda t=token: results.append(mcp.call(t, "get_attachment", arguments)),
+            daemon=True,
+        )
+        for token in tokens[:2]
+    ]
+    for thread in threads:
+        thread.start()
+    wait_until(lambda: len(mcp.mailbox.called("attachment")) == 2)
+    monkeypatch.setattr(memory, "WAIT", 0)
+    assert "Try again" in error(mcp.call(tokens[2], "get_attachment", arguments))
+    assert tool_calls(capsys)[-1]["outcome"] == "busy"
+    monkeypatch.setattr(memory, "WAIT", 30)
+    data(mcp.call(tokens[2], "list_folders"))
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+    assert len(results) == 2
+    data(mcp.call(tokens[2], "get_attachment", arguments))
+
+
+@contextmanager
+def unread(
+    mcp: McpSite, token: str, tool: str, arguments: dict[str, Any]
+) -> Iterator[socket.socket]:
+    """Call a tool and read only the status line of the answer."""
+    params = {"name": tool, "arguments": arguments}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+    head = (
+        "POST /mcp HTTP/1.1\r\nHost: mail.example.org\r\nX-Real-IP: 203.0.113.7\r\n"
+        f"Accept: application/json, text/event-stream\r\nAuthorization: Bearer {token}\r\n"
+        "MCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    )
+    with socket.create_connection(("127.0.0.1", mcp.port), 30) as sock:
+        sock.sendall((head + body).encode())
+        yield sock
+
+
+SIZE = 12 * MIB
+PDF = {"id": ids.encode(MID), "part": "2"}
+
+
+def test_unread_answer_keeps_its_memory(mcp: McpSite) -> None:
+    """uvicorn would report it as sent at once and keep all of it."""
+    mcp.mailbox.answers["attachment"] = attachment(bytes(SIZE), "application/pdf")
+    mcp.mailbox.needs["attachment"] = 48 * MIB
+    budget, heavy = mcp.services.memory.budget, mcp.services.memory.heavy
+    token = mcp.token()
+    with unread(mcp, token, "get_attachment", PDF) as sock:
+        assert sock.recv(15) == b"HTTP/1.1 200 OK"
+        assert SIZE < budget.small < 2 * SIZE  # base64, and no longer what making it needs
+        assert heavy.queues[MAILBOX].users == 1
+        rest = sock.recv(100_000)
+        size = int(re.search(rb"content-length: (\d+)", rest)[1])  # type: ignore[index]
+        got = len(rest.partition(b"\r\n\r\n")[2])
+        while got < size:
+            got += len(sock.recv(1_000_000))
+        wait_until(lambda: budget.small == 0 and not heavy.queues)
+        assert got == size
+    with unread(mcp, token, "get_attachment", PDF) as sock:
+        assert sock.recv(15) == b"HTTP/1.1 200 OK"
+        assert budget.small > SIZE
+    wait_until(lambda: budget.small == 0 and not heavy.queues)  # the client is gone
+
+
+def test_client_that_does_not_read_is_cut(
+    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.endpoint.ANSWER_SECONDS", 0)  # until the buffers are full
+    mcp.mailbox.answers["attachment"] = attachment(bytes(SIZE), "application/pdf")
+    mcp.mailbox.needs["attachment"] = 48 * MIB
+    budget = mcp.services.memory.budget
+    with unread(mcp, mcp.token(), "get_attachment", PDF) as sock:
+        got = 0
+        with suppress(ConnectionResetError):
+            while piece := sock.recv(1_000_000):
+                got += len(piece)
+        assert got < SIZE
+    wait_until(lambda: budget.small == 0)
+    assert [event for event in events(capsys) if event["event"] != "tool_call"] == [
+        {"event": "request_rejected", "ip": "203.0.113.7", "reason": "answer_not_read"}
+    ]
+
+
+@pytest.mark.parametrize("ends", [True, False])
+def test_memory_of_a_call_whose_client_is_gone(ends: bool, mcp: McpSite) -> None:
+    """A thread that converts a message cannot be stopped, so its memory stays reserved."""
+    gate = threading.Event()
+    mcp.mailbox.answers["message"] = lambda *_: gate.wait(30) and message()
+    mcp.mailbox.needs["message"] = 48 * MIB
+    budget = mcp.services.memory.budget
+    with unread(mcp, mcp.token(), "read_message", {"id": ids.encode(MID)}) as sock:
+        wait_until(lambda: mcp.mailbox.called("message"))
+        if ends:
+            gate.set()
+            assert sock.recv(15) == b"HTTP/1.1 200 OK"
+    if not ends:
+        wait_until(lambda: mcp.mailbox.sessions[-1].interrupted.is_set())
+        assert budget.small == 48 * MIB
+        gate.set()
+    wait_until(lambda: budget.small == 0)
+
+
+@pytest.mark.parametrize("raised", [errors.TooLarge(), NeedsRoom(20 * MIB), RuntimeError("x")])
+def test_file_is_freed_after_an_error(raised: Exception, mcp: McpSite) -> None:
+    """The traceback of the error refers to it, and its memory is given back at once."""
+
+    class File:
+        pass
+
+    files: list[weakref.ref[File]] = []
+
+    def fail(*_: object) -> object:
+        file = File()
+        files.append(weakref.ref(file))
+        try:
+            raise KeyError
+        except KeyError:
+            raise raised  # noqa: B904
+
+    mcp.mailbox.answers["attachment"] = fail
+    token = mcp.token()
+    gc.disable()
+    try:
+        error(mcp.call(token, "get_attachment", PDF))
+        assert files and all(file() is None for file in files)
+    finally:
+        gc.enable()
+
+
+def test_requests_wait_for_memory(
+    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    monkeypatch.setattr(memory, "WAIT", 0)
+    monkeypatch.setattr(memory, "SMALL_SHARE", 2 * memory.ORDINARY)
+    monkeypatch.setattr(memory, "TOTAL", 2 * memory.ORDINARY)
+    gate = threading.Event()
+    mcp.mailbox.answers["folders"] = hang(gate)
+    token = mcp.token()
+    threads = in_background(mcp, [token] * 2)
+    wait_until(lambda: len(mcp.mailbox.called("folders")) == 2)
+    capsys.readouterr()
+    answer = mcp.post_call(token, "list_folders", {})
+    assert answer.status_code == 503 and answer.headers["retry-after"]
+    (event,) = events(capsys)
+    assert event["reason"] == "server_busy"
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+
+
+def test_waiting_for_a_session_needs_no_thread(
+    mcp: McpSite, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    gate = threading.Event()
+    mcp.mailbox.answers["folders"] = hang(gate)
+    token = mcp.token()
+    threads = in_background(mcp, [token] * 6)
+    mailboxes = mcp.services.mailboxes
+    wait_until(lambda: [queue.users for queue in mailboxes._sessions.queues.values()] == [6])
+    wait_until(lambda: len(mcp.mailbox.called("folders")) == 3)
+    assert mailboxes._threads.borrowed_tokens == 3
+    capsys.readouterr()
+    monkeypatch.setattr(access, "SESSION_SECONDS", 0)
+    assert "Too many requests" in error(mcp.call(token, "list_folders"))
+    assert tool_calls(capsys)[-1]["outcome"] == "busy"
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+    assert mailboxes._sessions.queues == {} and mailboxes.running == {}
+
+
+def test_calls_are_counted_by_mailbox(mcp: McpSite) -> None:
+    """Signing in several times does not help to use up the threads."""
+    gate = threading.Event()
+    mcp.mailbox.answers["folders"] = hang(gate)
+    tokens = [mcp.token() for _ in range(4)]
+    threads = in_background(mcp, (tokens * 3)[: access.MAX_CALLS])
+    running = mcp.services.mailboxes.running
+    wait_until(lambda: running == {MAILBOX: access.MAX_CALLS})
+    assert "Too many requests" in error(mcp.call(tokens[0], "list_folders"))
+    gate.set()
+    for thread in threads:
+        thread.join(30)
 
 
 def test_one_mailbox_cannot_use_all_threads(mcp: McpSite, capsys: Capture) -> None:

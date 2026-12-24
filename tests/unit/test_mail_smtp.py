@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from mailcow_mcp.config import Settings
-from mailcow_mcp.mail import large, smtp
+from mailcow_mcp.mail import smtp
 from mailcow_mcp.mail.compose import Outgoing, build
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
@@ -487,31 +487,3 @@ def test_preparing_does_not_block_the_event_loop(
     monkeypatch.setattr(smtp, "_prepare", recorded)
     assert run(settings) is SendResult.SENT
     assert len(threads) == 1 and threads[0] is not threading.main_thread()
-
-
-def test_large_messages_are_sent_one_at_a_time(
-    server: Server, settings: Settings, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(large, "WAIT", 0.2)
-    server.answers["EHLO"] = b"250-x\r\n250 AUTH PLAIN"
-    mail = message(settings) + b"x" * 70 * 1024 + b"\r\n"
-    mail += (b"y" * 998 + b"\r\n") * (BIG // 1000)
-    with large.exclusive_in_thread(BIG):
-        # In a thread without the context of this one, as another request would be.
-        results: list[object] = []
-
-        def other(content: bytes) -> None:
-            try:
-                results.append(run(settings, content))
-            except MailError as error:
-                results.append(error)
-
-        for content in (mail, message(settings)):
-            thread = threading.Thread(target=other, args=(content,))
-            thread.start()
-            thread.join()
-        assert type(results[0]) is TemporaryFailure and "not sent" in str(results[0])
-        assert results[1] is SendResult.SENT
-        assert server.connections == 1
-    assert run(settings, mail) is SendResult.SENT
-    assert run(settings, mail) is SendResult.SENT  # the first one has given the place back

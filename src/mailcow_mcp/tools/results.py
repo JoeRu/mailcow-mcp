@@ -188,6 +188,9 @@ class File(Result):
     untrusted_filename: str | None = None
     untrusted_content_type: Annotated[str, Field(description="As declared by the sender.")]
     untrusted_text: str | None = None
+    untrusted_charset: Annotated[
+        str | None, Field(description="Only for text that is returned as binary data.")
+    ] = None
     damaged: bool | None = None
 
 

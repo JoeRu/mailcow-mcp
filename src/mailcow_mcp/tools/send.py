@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from mailcow_mcp.config import Permission
 from mailcow_mcp.limits import Limited
 from mailcow_mcp.logging import Outcome, log_internal_error
-from mailcow_mcp.mail import compose, ids, large, smtp
+from mailcow_mcp.mail import compose, ids, smtp
 from mailcow_mcp.mail.compose import Outgoing
 from mailcow_mcp.mail.errors import (
     CredentialsRejected,
@@ -44,8 +44,6 @@ _UNCERTAIN = (
     "again on your own. Tell the user, who can ask a recipient. No copy was saved in the Sent "
     "folder."
 )
-_TEXT_ROOM = 3 * 1024 * 1024
-"""Bytes that the text and the quoted original can add to a message."""
 SEND_SECONDS = 300.0
 """For the whole call. nginx ends it after 330 seconds without an answer, and then the client
 does not learn whether the message was sent."""
@@ -126,7 +124,7 @@ async def _save_copy(call: Call, message: bytes, on_login: Callable[[], None]) -
         return _COPY_UNKNOWN if session.broken else _NO_COPY
 
     try:
-        return await call.services.mailboxes.run_apart(call.credentials, save, on_login)
+        return await call.services.mailboxes.run_apart(call.credentials, save, call.room, on_login)
     except CredentialsRejected:
         # The connection does not end here but with the next call. Otherwise a client that
         # goes on to list the tools gets an error and loses the result.
@@ -158,59 +156,50 @@ async def _send(call: Call, arguments: SendMessage) -> Answer:
     now = datetime.now(UTC)
     mid = out.in_reply_to or out.forward
     with_files = out.forward is not None and arguments.include_attachments is not False
-    size: int | None = 0
-    if mid and with_files:
-        looked_at = await call.mailbox(lambda session: session.message(mid))
-        size = sum(file.encoded_size for file in looked_at.attachments)
-        if looked_at.partial:
-            size = None
-
-    # Only one large message at a time, from fetching the original to saving the copy.
-    async with large.exclusive(None if size is None else size + _TEXT_ROOM):
-        original: Original | None = None
-        if mid:
-            original = await call.mailbox(
-                lambda session: session.original(mid, attachments=with_files)
-            )
-        message = await to_thread.run_sync(compose.build, out, original, now, call.settings)
-        attached = len(original.attachments) if original else 0
-        left_out = len(original.message.attachments) if original and not with_files else 0
-        original = None  # frees the attachments
-        # The place is not given back if sending fails: the limit counts attempts, so that
-        # a client cannot go on trying without end. If the user ends the connection only
-        # after this check, during the login to the SMTP server, the message is still sent.
-        await run_in_threadpool(_last_checks, call)
-
-        def answer(status: Literal["sent", "uncertain"], outcome: Outcome, *notes: str) -> Answer:
-            if left_out and out.forward:
-                plural = "attachment was" if left_out == 1 else "attachments were"
-                notes = (*notes, f"{left_out} {plural} not included.")
-            result = results.Sent(
-                status=status,
-                recipients=len(recipients),
-                attachments=attached,
-                copy_saved=outcome == "ok",
-                notes=list(notes),
-            )
-            return Answer(result=result, count=1, outcome=outcome)
-
-        uncertain = call.known.answer = answer("uncertain", "uncertain", _UNCERTAIN)
-        sent = await smtp.send(
-            call.settings, call.credentials.mailbox, call.credentials.password, message, recipients
+    original: Original | None = None
+    if mid:
+        original = await call.roomy(
+            lambda session, room: session.original(mid, attachments=with_files, room=room)
         )
-        if sent is SendResult.UNCERTAIN:
-            return uncertain
-        without_copy = call.known.answer = answer("sent", "sent_copy_failed", _NO_COPY)
+    message = await to_thread.run_sync(compose.build, out, original, now, call.settings)
+    attached = len(original.attachments) if original else 0
+    left_out = len(original.message.attachments) if original and not with_files else 0
+    original = None  # frees the attachments
+    # The place is not given back if sending fails: the limit counts attempts, so that
+    # a client cannot go on trying without end. If the user ends the connection only
+    # after this check, during the login to the SMTP server, the message is still sent.
+    await run_in_threadpool(_last_checks, call)
 
-        def copy_begins() -> None:
-            call.known.answer = answer("sent", "sent_copy_failed", _COPY_UNKNOWN)
+    def answer(status: Literal["sent", "uncertain"], outcome: Outcome, *notes: str) -> Answer:
+        if left_out and out.forward:
+            plural = "attachment was" if left_out == 1 else "attachments were"
+            notes = (*notes, f"{left_out} {plural} not included.")
+        result = results.Sent(
+            status=status,
+            recipients=len(recipients),
+            attachments=attached,
+            copy_saved=outcome == "ok",
+            notes=list(notes),
+        )
+        return Answer(result=result, count=1, outcome=outcome)
 
-        try:
-            async with asyncio.timeout(COPY_SECONDS):
-                problem = await _save_copy(call, message, copy_begins)
-        except TimeoutError:
-            return call.known.answer or without_copy
-        return answer("sent", "sent_copy_failed", problem) if problem else answer("sent", "ok")
+    uncertain = call.known.answer = answer("uncertain", "uncertain", _UNCERTAIN)
+    sent = await smtp.send(
+        call.settings, call.credentials.mailbox, call.credentials.password, message, recipients
+    )
+    if sent is SendResult.UNCERTAIN:
+        return uncertain
+    without_copy = call.known.answer = answer("sent", "sent_copy_failed", _NO_COPY)
+
+    def copy_begins() -> None:
+        call.known.answer = answer("sent", "sent_copy_failed", _COPY_UNKNOWN)
+
+    try:
+        async with asyncio.timeout(COPY_SECONDS):
+            problem = await _save_copy(call, message, copy_begins)
+    except TimeoutError:
+        return call.known.answer or without_copy
+    return answer("sent", "sent_copy_failed", problem) if problem else answer("sent", "ok")
 
 
 TOOLS: list[Tool[Any]] = [

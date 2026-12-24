@@ -24,6 +24,7 @@ def test_hostname_alone_gives_every_default() -> None:
         send_limit_per_hour=20,
         max_recipients=20,
         attachment_max_bytes=5 * 1024 * 1024,
+        forward_max_bytes=25 * 1024 * 1024,
         refresh_token_days=90,
         tls_ca_file=None,
         data_dir=Path("/data"),
@@ -49,6 +50,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         MCP_SEND_LIMIT_PER_HOUR="7",
         MCP_MAX_RECIPIENTS="8",
         MCP_ATTACHMENT_MAX_MB="9",
+        MCP_FORWARD_MAX_MB="11",
         MCP_REFRESH_TOKEN_DAYS="10",
         MCP_TLS_CA_FILE=str(ca),
         MCP_DATA_DIR="/srv/data",
@@ -65,6 +67,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         send_limit_per_hour=7,
         max_recipients=8,
         attachment_max_bytes=9 * 1024 * 1024,
+        forward_max_bytes=11 * 1024 * 1024,
         refresh_token_days=10,
         tls_ca_file=ca,
         data_dir=Path("/srv/data"),
@@ -87,6 +90,7 @@ def test_empty_strings_count_as_unset() -> None:
         "MCP_SEND_LIMIT_PER_HOUR",
         "MCP_MAX_RECIPIENTS",
         "MCP_ATTACHMENT_MAX_MB",
+        "MCP_FORWARD_MAX_MB",
         "MCP_REFRESH_TOKEN_DAYS",
         "MCP_TLS_CA_FILE",
         "MCP_DATA_DIR",
@@ -165,6 +169,7 @@ NUMBERS = [
     "MCP_SEND_LIMIT_PER_HOUR",
     "MCP_MAX_RECIPIENTS",
     "MCP_ATTACHMENT_MAX_MB",
+    "MCP_FORWARD_MAX_MB",
     "MCP_REFRESH_TOKEN_DAYS",
 ]
 
@@ -174,6 +179,14 @@ NUMBERS = [
 def test_bad_number_is_rejected(name: str, value: str) -> None:
     with pytest.raises(ConfigError, match=name):
         load(**{name: value})
+
+
+@pytest.mark.parametrize(("name", "most"), [("ATTACHMENT", 20), ("FORWARD", 50)])
+def test_sizes_must_fit_into_the_memory(name: str, most: int) -> None:
+    settings = load(**{f"MCP_{name}_MAX_MB": str(most)})
+    assert getattr(settings, f"{name.lower()}_max_bytes") == most * 1024 * 1024
+    with pytest.raises(ConfigError, match=f"MCP_{name}_MAX_MB must be at most {most}"):
+        load(**{f"MCP_{name}_MAX_MB": str(most + 1)})
 
 
 def test_send_limit_may_be_zero() -> None:

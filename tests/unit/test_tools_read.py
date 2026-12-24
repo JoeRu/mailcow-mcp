@@ -12,6 +12,7 @@ from oauth_server import MAILBOX, events
 from mailcow_mcp.config import Permission
 from mailcow_mcp.mail import errors, ids
 from mailcow_mcp.mail.imap import Address, AttachmentInfo, Folder, SearchPage, SearchQuery, Thread
+from mailcow_mcp.tools import read
 
 ID = ids.encode(MID)
 WARNING = "untrusted_"
@@ -342,15 +343,50 @@ def test_no_text_makes_a_huge_answer(line: str, kind: str, mcp: McpSite, token: 
     """The text is in the answer twice, once escaped twice. Quotation marks were six times
     the size of the file."""
     content = (f"{line}\n" * (5 * 1024**2 // len(f"{line}\n".encode()))).encode()
-    mcp.mailbox.answers["attachment"] = attachment(content, "text/plain")
+    mcp.mailbox.answers["attachment"] = attachment(content, "text/plain", charset="UTF-8")
     arguments = {"name": "get_attachment", "arguments": {"id": ID, "part": "2"}}
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": arguments}
     answer = mcp.rpc(token, request)
     result = answer.json()["result"]
-    assert result["structuredContent"]["kind"] == kind
+    found = result["structuredContent"]
+    assert found["kind"] == kind
     assert len(answer.content) < 12.1 * 1024**2
     if kind == "binary":
         assert base64.b64decode(result["content"][1]["resource"]["blob"]) == content
+        assert any("too large to be returned as text" in n for n in found["notes"])
+        assert found["untrusted_charset"] == "utf-8"
+    else:
+        assert "untrusted_charset" not in found and "too large" not in str(found["notes"])
+
+
+def test_wide_text_gets_more_memory(mcp: McpSite, token: str) -> None:
+    """One emoji makes the text four times as large in memory. That is only known after
+    it was fetched, so it is fetched again when there is enough memory."""
+    budget, held = mcp.services.memory.budget, []
+
+    def read_file(*_: Any) -> Any:
+        held.append(budget.small + budget.large)
+        return attachment(contents[0], "text/plain")
+
+    contents = [b""]
+    mcp.mailbox.answers["attachment"] = read_file
+    for content, times in ((b"x" * 10**6, 1), ("🙂".encode() + b"x" * 10**6, 2)):
+        held.clear()
+        contents[0] = content
+        mcp.mailbox.needs["attachment"] = 10 * 10**6
+        found = data(mcp.call(token, "get_attachment", {"id": ID, "part": "2"}))
+        assert found["kind"] == "text" and len(held) == times
+    assert held[1] > 18 * 10**6
+
+
+@pytest.mark.parametrize("charset", [None, "x-made-up", "utf-8\0", "a b\n"])
+def test_unknown_charset_is_not_passed_on(
+    charset: str | None, mcp: McpSite, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(read, "_MAX_TEXT_ANSWER", 10)
+    mcp.mailbox.answers["attachment"] = attachment(b"some text", "text/plain", charset=charset)
+    found = data(mcp.call(token, "get_attachment", {"id": ID, "part": "2"}))
+    assert found["kind"] == "binary" and "untrusted_charset" not in found
 
 
 def test_large_attachments_are_not_cut(mcp: McpSite, token: str) -> None:

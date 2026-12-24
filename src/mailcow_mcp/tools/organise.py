@@ -164,11 +164,11 @@ async def save_draft(call: Call, arguments: SaveDraft) -> Answer:
     unknown = results.Draft(status="uncertain", notes=[note])
     call.known.answer = Answer(result=unknown, count=0, outcome="uncertain")
 
-    def save(session: ImapSession) -> None:
-        original = session.original(mid, attachments=False) if mid else None
+    def save(session: ImapSession, room: int) -> None:
+        original = session.original(mid, attachments=False, room=room) if mid else None
         session.append("drafts", compose.build(out, original, now, call.settings))
 
-    await call.mailbox(save)
+    await call.roomy(save)
     notes = [
         "The draft is in the Drafts folder and was not sent. Drafts cannot store Bcc: if the "
         "user wants Bcc recipients, they have to add them when sending."

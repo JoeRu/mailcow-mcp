@@ -19,6 +19,7 @@ from mcp_types import Tool as ToolDescription
 
 from mailcow_mcp import __version__
 from mailcow_mcp.config import Permission
+from mailcow_mcp.memory import ROOM
 from mailcow_mcp.tools import organise, read, send
 from mailcow_mcp.tools.access import Services, Tool, call_tool, permission_of
 from mailcow_mcp.tools.results import schema
@@ -84,6 +85,7 @@ def make_server(services: Services) -> Server[Any]:
             token.token,
             token.subject,
             granted,
+            ctx.request.scope.get(ROOM) if ctx.request else None,
         )
 
     def input_schema(name: str) -> dict[str, Any] | None:

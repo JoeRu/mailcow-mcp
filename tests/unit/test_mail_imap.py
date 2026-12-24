@@ -136,7 +136,9 @@ def server(certificate: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Serve
 @pytest.fixture
 def settings(certificate: Path) -> Settings:
     settings = Settings.from_env({"MAILCOW_HOSTNAME": HOSTNAME, "MCP_IMAP_HOST": "127.0.0.1"})
-    return replace(settings, tls_ca_file=certificate, attachment_max_bytes=1000)
+    return replace(
+        settings, tls_ca_file=certificate, attachment_max_bytes=1000, forward_max_bytes=100_000
+    )
 
 
 @pytest.fixture
@@ -1612,7 +1614,7 @@ def test_original(server: Server, session: ImapSession, monkeypatch: pytest.Monk
     original = session.original(MID, attachments=True)
     assert original.message == message
     assert [(a.part, a.data) for a in original.attachments] == [("2", b"PDF"), ("3", b"x" * 50)]
-    monkeypatch.setattr(imap, "MAX_FORWARD_BYTES", 52)
+    monkeypatch.setattr(session, "_forward_max_bytes", 52)
     with pytest.raises(TooLarge):
         session.original(MID, attachments=True)
 
@@ -1713,9 +1715,60 @@ def test_forwarding_has_a_limit_of_its_own(
         session.attachment(MID, "2")
     (attachment,) = session.original(MID, attachments=True).attachments
     assert attachment.data == content
-    monkeypatch.setattr(imap, "MAX_FORWARD_BYTES", 2000)  # encoded it is larger
-    with pytest.raises(TooLarge, match="forwarded"):
+    monkeypatch.setattr(session, "_forward_max_bytes", 2000)  # encoded it is larger
+    assert session.original(MID, attachments=True).attachments == (attachment,)
+    fetched = lambda: any(b"BODY.PEEK[2]" in command for command in server.commands)  # noqa: E731
+    # 1945 bytes were expected from the encoded size, so only the content shows that it is more.
+    for limit, on_arrival in ((1999, True), (1900, False)):
+        monkeypatch.setattr(session, "_forward_max_bytes", limit)
+        server.commands.clear()
+        with pytest.raises(TooLarge, match="not sent.*link"):
+            session.original(MID, attachments=True)
+        assert fetched() == on_arrival and not session.broken
+
+
+def test_limit_for_forwarding_covers_all_files(
+    server: Server, session: ImapSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_message(server, many_parts(3), {b"1": b"hi", b"2": b"PDF", b"3": b"PDF", b"4": b"PDF"})
+    monkeypatch.setattr(session, "_forward_max_bytes", 9)
+    assert len(session.original(MID, attachments=True).attachments) == 3
+    monkeypatch.setattr(session, "_forward_max_bytes", 8)
+    with pytest.raises(TooLarge):
         session.original(MID, attachments=True)
+    session.original(MID, attachments=False)  # the text is not concerned
+
+
+@pytest.mark.parametrize("call", ["html", "file", "text file", "forward"])
+def test_needed_memory_is_known_before_fetching(
+    call: str, server: Server, settings: Settings
+) -> None:
+    """The size that the server announces decides, and the caller repeats the call."""
+    big = 40 * 1024 * 1024
+    session = ImapSession.login(
+        replace(settings, attachment_max_bytes=big, forward_max_bytes=big), MAILBOX, PASSWORD
+    )
+    kind = b'"text" "csv"' if call == "text file" else b'"application" "x"'
+    file = b"(" + kind + b' NIL NIL NIL "8bit" %d NIL NIL NIL NIL)' % (10 * 1024 * 1024)
+    html = b'("text" "html" NIL NIL NIL "8bit" %d 1 NIL NIL NIL NIL)' % (300 * 1024)
+    serve_message(server, b"(" + html + file + b' "mixed" NIL NIL NIL)', {b"1": b"", b"2": b""})
+
+    def use(room: int | None) -> object:
+        if call == "html":
+            return session.message(MID, room=room)
+        if call == "forward":
+            return session.original(MID, attachments=True, room=room)
+        return session.attachment(MID, "2", room=room)
+
+    with pytest.raises(imap.NeedsRoom) as caught:
+        use(4 * 1024 * 1024)
+    assert not session.broken and not any(
+        b"BODY.PEEK[1]" in c or b"BODY.PEEK[2]" in c for c in server.commands
+    )
+    least = {"html": 30, "file": 40, "text file": 80, "forward": 40}[call]
+    assert least <= caught.value.size / 1024**2 <= least + 3
+    use(caught.value.size)
+    session.close()
 
 
 @pytest.mark.parametrize(("encoding", "data"), [("base64", b"QUJDR"), ("x-uuencode", b"begin")])

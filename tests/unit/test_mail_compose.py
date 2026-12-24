@@ -1,7 +1,6 @@
 import email
 import random
 import re
-import threading
 import tracemalloc
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -11,9 +10,8 @@ from email.message import EmailMessage
 import pytest
 
 from mailcow_mcp.config import Settings
-from mailcow_mcp.mail import large
 from mailcow_mcp.mail.compose import Outgoing, build, check_address, envelope_recipients
-from mailcow_mcp.mail.errors import InvalidInput, TemporaryFailure
+from mailcow_mcp.mail.errors import InvalidInput
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import Attachment, Message, MessageSummary, Original
 from mailcow_mcp.mail.parse import Address
@@ -521,25 +519,3 @@ def test_memory_for_a_large_forward() -> None:
     assert peak < 2 * len(message)  # the message itself included
     (found,) = email.message_from_bytes(message, policy=policy.default).iter_attachments()
     assert found.get_payload(decode=True) == data
-
-
-def test_large_messages_are_built_one_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(large, "WAIT", 0.1)
-    big = original(attachments=(attachment(data=bytes(11 * 1024 * 1024)),))
-    results: list[object] = []
-
-    def other(source: Original) -> None:
-        try:
-            results.append(build(FORWARD, source, NOW, SETTINGS))
-        except TemporaryFailure as error:
-            results.append(error)
-
-    with large.exclusive_in_thread(None):
-        for source in (big, original()):
-            thread = threading.Thread(target=other, args=(source,))
-            thread.start()
-            thread.join()
-        assert build(FORWARD, big, NOW, SETTINGS)  # the holder itself may
-    assert isinstance(results[0], TemporaryFailure) and isinstance(results[1], bytes)
-    other(big)
-    assert isinstance(results[2], bytes)

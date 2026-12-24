@@ -4,7 +4,7 @@ import asyncio
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from email import message_from_bytes, policy
 from pathlib import Path
 from typing import Any
@@ -25,9 +25,10 @@ from mcp_site import (
 )
 from oauth_server import MAILBOX, PASSWORD, events
 
-from mailcow_mcp.mail import compose, errors, ids, large, smtp
+from mailcow_mcp.mail import compose, errors, ids, smtp
 from mailcow_mcp.mail.imap import AttachmentInfo, Original
 from mailcow_mcp.mail.smtp import SendResult
+from mailcow_mcp.memory import MIB
 from mailcow_mcp.tools import access, send
 
 ID = ids.encode(MID)
@@ -39,13 +40,13 @@ class Smtp:
         self.sent: list[tuple[str, str, bytes, tuple[str, ...]]] = []
         self.result: SendResult | Exception = SendResult.SENT
         self.gate: threading.Event | None = None
-        self.exclusive: list[bool] = []
+        self.on_send: Callable[[], None] = lambda: None
 
     async def send(
         self, settings: Any, mailbox: str, password: str, raw: bytes, recipients: Any
     ) -> SendResult:
         self.sent.append((mailbox, password, raw, tuple(recipients)))
-        self.exclusive.append(large._held.get())
+        self.on_send()
         if self.gate:
             await asyncio.to_thread(self.gate.wait, 10)
         if isinstance(self.result, Exception):
@@ -101,17 +102,18 @@ FILE = AttachmentInfo("2", "a.bin", "application/octet-stream", 4)
 
 @pytest.mark.parametrize("include", [True, False, None])
 def test_forward(include: bool | None, mcp: McpSite, server: Smtp, token: str) -> None:
+    budget = mcp.services.memory.budget
     held = []
+    mcp.mailbox.needs["original"] = 100 * MIB if include is not False else 0
 
     def original(_: Any, mid: Any, attachments: bool) -> Original:
-        held.append(large._held.get())
+        held.append(budget.large)
         files = (attachment(b"\x00\x01", "application/octet-stream"),) if attachments else ()
         return Original(message(attachments=(FILE,)), files)
 
-    mcp.mailbox.answers["message"] = message(
-        attachments=(AttachmentInfo("2", "a.bin", "application/octet-stream", 20 * 1024**2),)
-    )
     mcp.mailbox.answers["original"] = original
+    mcp.mailbox.answers["append"] = lambda *_: held.append(budget.large)
+    server.on_send = lambda: held.append(budget.large)
     arguments: dict[str, Any] = {"to": ["bob@x.example"], "text": "FYI", "forward_id": ID}
     if include is not None:
         arguments["include_attachments"] = include
@@ -121,11 +123,33 @@ def test_forward(include: bool | None, mcp: McpSite, server: Smtp, token: str) -
     if include is False:
         assert files == [] and result["attachments"] == 0
         assert any("1 attachment" in note for note in result["notes"])
-        assert held == [False]
+        assert held == [0] * 3
     else:
         assert files == ["a.bin"] and result["attachments"] == 1
-        assert held == server.exclusive == [True]
-    wait_until(lambda: not large._lock.locked())
+        assert held == [100 * MIB] * 3  # reserved from fetching to saving the copy
+    wait_until(lambda: budget.small == budget.large == 0)
+
+
+def test_forward_that_is_too_large(mcp: McpSite, server: Smtp, token: str, capsys: Any) -> None:
+    mcp.mailbox.answers["original"] = errors.TooLarge("Larger than 25 MB. It was not sent.")
+    arguments = {"to": ["bob@x.example"], "text": "FYI", "forward_id": ID}
+    text = error(mcp.call(token, "send_message", arguments))
+    assert text == "Larger than 25 MB. It was not sent." and server.sent == []
+    assert last(capsys) == (0, "too_large")
+
+
+@pytest.mark.parametrize(
+    "failure", [errors.TemporaryFailure(), errors.CredentialsRejected(), RuntimeError("x"), None]
+)
+def test_memory_is_given_back_after_every_end(
+    failure: Any, mcp: McpSite, server: Smtp, token: str
+) -> None:
+    mcp.mailbox.needs["original"] = 100 * MIB
+    server.result = failure or SendResult.UNCERTAIN
+    mcp.call(token, "send_message", {"to": ["b@x.example"], "text": "x", "forward_id": ID})
+    budget = mcp.services.memory.budget
+    wait_until(lambda: budget.small == budget.large == 0)
+    assert mcp.services.memory.heavy.queues == {}
 
 
 @pytest.mark.parametrize(

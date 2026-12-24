@@ -20,7 +20,7 @@ from io import BytesIO
 from typing import Any
 
 from mailcow_mcp.config import Settings
-from mailcow_mcp.mail import large, parse
+from mailcow_mcp.mail import parse
 from mailcow_mcp.mail.errors import InvalidInput
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import Attachment, Message, Original
@@ -322,7 +322,7 @@ def build(out: Outgoing, original: Original | None, now: datetime, settings: Set
 
     `original` is the message named by out.in_reply_to or out.forward. The recipients are
     not required here, so that a draft can do without; see envelope_recipients(). Call it
-    in a worker thread: it can take seconds. See large.exclusive() for large messages.
+    in a worker thread: it can take seconds.
     """
     if out.in_reply_to and out.forward:
         raise InvalidInput("A message can be a reply or a forward, not both.")
@@ -359,5 +359,4 @@ def build(out: Outgoing, original: Original | None, now: datetime, settings: Set
         ]
     )
     attachments = original.attachments if out.forward and original else ()
-    with large.exclusive_in_thread(sum(len(attachment.data) for attachment in attachments)):
-        return _serialise(head, text, attachments)
+    return _serialise(head, text, attachments)

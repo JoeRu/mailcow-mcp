@@ -59,7 +59,7 @@ Read from mailcow source (December 2026) and the MCP specification 2026-07-28. I
 
 - Image `ghcr.io/joeru/mailcow-mcp`, for amd64 and arm64, tagged by version and `latest`.
 - Joins `mailcow-network` with alias `mailcow-mcp`; fixed address `${IPV4_NETWORK}.211`, changeable through `MCP_IPV4_ADDRESS`; no published ports.
-- Memory limit 512 MB.
+- Memory limit 512 MB. The process divides about 300 MB of it itself: a request reserves what it may need, from the sizes the server announces, before it fetches anything, and gives it back when its answer was read or its client is gone. Who gets no memory within 30 seconds receives "try again"; nothing was done or sent then. A part is kept for small requests, so that a large forward and small requests do not block each other. At most two memory-heavy requests per mailbox run at a time. A client that needs more than 2 minutes to read an answer is disconnected.
 - Runs as non-root with a read-only root filesystem, `cap_drop: ALL`, `no-new-privileges` and a tmpfs `/tmp`.
 - Two volumes: `mailcow-mcp-data` (SQLite) and `mailcow-mcp-secret` (server secret, generated on first start with mode 0600). They are separate so a database backup does not contain the secret.
 - Gets no Docker socket, mailcow database, Redis or API credentials.
@@ -92,7 +92,8 @@ Environment variables with working defaults:
 | `MCP_ALLOW_DCR` | `true` | Offer the DCR fallback |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox; `0` disables our limit, mailcow's own limits always apply |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
-| `MCP_ATTACHMENT_MAX_MB` | `5` | Largest attachment `get_attachment` returns; protects the AI client's context |
+| `MCP_ATTACHMENT_MAX_MB` | `5` | Largest attachment `get_attachment` returns, at most 20; protects the AI client's context |
+| `MCP_FORWARD_MAX_MB` | `25` | Total size of the attachments of one forwarded message, 1 to 50, as real file size |
 | `MCP_REFRESH_TOKEN_DAYS` | `90` | Sign-in expires after this many days without use |
 | `MCP_IPV4_ADDRESS` | `${IPV4_NETWORK}.211` | Fixed address of the container, used by the compose file only |
 | `MCP_TLS_CA_FILE` | unset | Extra CA for installations with a private certificate |
@@ -189,7 +190,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 | Read | `search_messages` | Filter by folder, sender, recipient, subject, dates, unread, flagged; paginated, newest first. Body text search is a separate, explicit filter that requires a date range, because full-text search may be off (`SKIP_FTS=y`) |
 | Read | `read_message` | Headers, text body and attachment list; does not mark as read |
 | Read | `read_thread` | Messages of one conversation |
-| Read | `get_attachment` | Text as text, images as images, anything else as binary; limited by `MCP_ATTACHMENT_MAX_MB` |
+| Read | `get_attachment` | Text as text, images as images, anything else as binary, also text too large to be returned as text; limited by `MCP_ATTACHMENT_MAX_MB` |
 | Organise | `set_flags` | Read/unread, flagged/unflagged |
 | Organise | `move_messages` | Move between folders, including Archive; Junk trains the spam filter |
 | Organise | `trash_messages` | Move to Trash; refuses messages already there |
@@ -204,7 +205,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 - Organise tools accept at most 50 messages per call and report results per message.
 - Failures and timeouts are always reported as errors, never as an empty result.
 - Folder roles come from IMAP special-use flags, with mailcow's default names as fallback.
-- HTML is converted to text. Remote content is never fetched. Bodies are truncated at 50,000 characters, with a marker and a way to read on.
+- HTML is converted to text. Remote content is never fetched. HTML with more than 100,000 elements is cut, and marked as cut. Bodies are truncated at 50,000 characters, with a marker and a way to read on.
 - Sender-controlled content is returned in clearly delimited fields labelled as untrusted. This reduces prompt injection risk but cannot remove it.
 
 ### 5.3 Sending
@@ -213,7 +214,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 - `From` defaults to the mailbox address. Aliases are allowed. The envelope sender and the `From:` header always carry the same address, so Postfix's check of the envelope covers both. No `Sender:` or `Reply-To:` header is set.
 - At most `MCP_MAX_RECIPIENTS` recipients per message. Header values containing line breaks are rejected.
 - A copy is saved to Sent. If that fails, the tool reports the message as sent with a warning.
-- Message size is checked against the `SIZE` limit Postfix announces on connect (mailcow default 100 MB, changeable in `extra.cf`). We set no limit of our own.
+- Message size is checked against the `SIZE` limit Postfix announces on connect (mailcow default 100 MB, changeable in `extra.cf`). In addition, `MCP_FORWARD_MAX_MB` limits the attachments of a forward; a larger one is refused before anything is sent, with the advice to share the files in another way. The original can still be read.
 - If mailcow's own rate limit rejects a message, the tool says so.
 - Sends are never retried automatically. If the connection fails after the message data was sent, the tool says delivery is uncertain.
 
@@ -267,7 +268,7 @@ Reasons of `oauth_rejected`: `request_malformed`, `request_too_large`, `resource
 
 Reasons of `token_rejected`: `token_invalid`.
 
-Reasons of `request_rejected`: `host_refused`, `origin_refused`, `method_refused`, `request_too_large`, `server_busy`, `request_malformed`, `csrf_failed`, `permission_refused`, `signin_unknown`, `signin_expired`, `signin_busy`. Requests that are not valid HTTP, or whose headers are too large and arrive in several pieces, are refused by the HTTP server without an event.
+Reasons of `request_rejected`: `host_refused`, `origin_refused`, `method_refused`, `request_too_large`, `server_busy`, `answer_not_read`, `request_malformed`, `csrf_failed`, `permission_refused`, `signin_unknown`, `signin_expired`, `signin_busy`. Requests that are not valid HTTP, or whose headers are too large and arrive in several pieces, are refused by the HTTP server without an event.
 
 Reasons of `connection_ended`: `credentials_rejected`, `revoked`, `code_reused`, `refresh_reused`, `expired`.
 
@@ -275,7 +276,7 @@ Reasons of `forwarding_inactive`: `not_trusted`, `certificate`, `check_failed`.
 
 Reasons of `purge_incomplete`: `blocked`, `failed`.
 
-Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `certificate`, `storage_unavailable`, `internal_error`.
+Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `certificate`, `storage_unavailable`, `internal_error`.
 
 Events that may carry an AI provider's address must not lead to bans by default; the README says so.
 

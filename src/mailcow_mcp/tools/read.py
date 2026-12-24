@@ -1,7 +1,7 @@
 """Tools that read mail. None of them changes anything, not even the read mark."""
 
 import base64
-import re
+import codecs
 from datetime import date
 from typing import Annotated, Any
 
@@ -17,7 +17,14 @@ from pydantic import Field
 from mailcow_mcp.config import Permission
 from mailcow_mcp.mail import ids
 from mailcow_mcp.mail.errors import InvalidInput
-from mailcow_mcp.mail.imap import Attachment, SearchQuery
+from mailcow_mcp.mail.imap import (
+    TEXT_TYPE,
+    Attachment,
+    ImapSession,
+    NeedsRoom,
+    SearchQuery,
+    room_for_text,
+)
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.access import Call, Tool
 from mailcow_mcp.tools.results import Answer, Arguments, MessageRef
@@ -112,7 +119,9 @@ class ReadMessage(Arguments):
 
 async def read_message(call: Call, arguments: ReadMessage) -> Answer:
     mid = ids.decode(arguments.id)
-    message = await call.mailbox(lambda session: session.message(mid, arguments.offset))
+    message = await call.roomy(
+        lambda session, room: session.message(mid, arguments.offset, room=room)
+    )
     fields = results.summary_fields(message.summary, results.MAX_PEOPLE)
     listed = message.attachments[: results.MAX_ATTACHMENTS]
     left_out = len(message.attachments) - len(listed)
@@ -183,10 +192,6 @@ _BINARY_TYPES = {
     "audio/ogg",
     "video/mp4",
 }
-_TEXT_TYPE = re.compile(
-    r"text/.+|message/rfc822|image/svg\+xml|"
-    r"application/(?:json|xml|javascript|ecmascript|yaml|x-yaml|sql|.+\+(?:json|xml))"
-)
 
 
 def _image_type(data: bytes) -> str | None:
@@ -203,10 +208,18 @@ def _image_type(data: bytes) -> str | None:
 
 
 def _is_text(attachment: Attachment, declared: str) -> bool:
-    if not _TEXT_TYPE.fullmatch(declared):
+    if not TEXT_TYPE.fullmatch(declared):
         return False
     wide = (attachment.charset or "").lower().startswith(("utf-16", "utf16", "utf-32", "utf32"))
     return wide or b"\0" not in attachment.data
+
+
+def _known_charset(name: str | None) -> str | None:
+    """Return the charset that the sender declared if there is one with this name."""
+    try:
+        return codecs.lookup(name or "").name
+    except (LookupError, ValueError):  # ValueError: a zero character
+        return None
 
 
 def _fits(text: str) -> bool:
@@ -223,24 +236,33 @@ def _fits(text: str) -> bool:
 async def get_attachment(call: Call, arguments: GetAttachment) -> Answer:
     mid = ids.decode(arguments.id)
 
-    def fetch(session: Any) -> tuple[Attachment, dict[str, Any], tuple[ContentBlock, ...]]:
+    def fetch(
+        session: ImapSession, room: int
+    ) -> tuple[Attachment, dict[str, Any], tuple[ContentBlock, ...]]:
         # Converting megabytes takes a while, so it is done in the thread.
-        attachment: Attachment = session.attachment(mid, arguments.part)
+        attachment = session.attachment(mid, arguments.part, room=room)
         declared = attachment.content_type.lower()
         if image := _image_type(attachment.data):
             data = base64.b64encode(attachment.data).decode()
             return attachment, {"kind": "image"}, (ImageContent(data=data, mime_type=image),)
-        if _is_text(attachment, declared) and _fits(text := attachment.text()):
-            return attachment, {"kind": "text", "untrusted_text": text}, ()
+        fields: dict[str, Any] = {"kind": "binary"}
+        if _is_text(attachment, declared):
+            if _fits(text := attachment.text()):
+                if (needed := room_for_text(attachment.data, text)) > room:
+                    raise NeedsRoom(needed)
+                return attachment, {"kind": "text", "untrusted_text": text}, ()
+            fields["untrusted_charset"] = _known_charset(attachment.charset)
         contents = BlobResourceContents(
             uri="attachment:content",
             mime_type=declared if declared in _BINARY_TYPES else "application/octet-stream",
             blob=base64.b64encode(attachment.data).decode(),
         )
-        return attachment, {"kind": "binary"}, (EmbeddedResource(resource=contents),)
+        return attachment, fields, (EmbeddedResource(resource=contents),)
 
-    attachment, fields, content = await call.mailbox(fetch, attachment=True)
+    attachment, fields, content = await call.roomy(fetch)
     notes = [f"{results.UNTRUSTED} This also applies to the content of the attachment."]
+    if "untrusted_charset" in fields:
+        notes.append("This text is too large to be returned as text. It follows as binary data.")
     if attachment.damaged:
         notes.append("damaged: the attachment is broken in the message. Its end is missing.")
     result = results.File(
@@ -316,8 +338,8 @@ TOOLS: list[Tool[Any]] = [
         title="Get an attachment",
         description=(
             "Get one attachment of a message. Text, HTML and SVG are returned as text; PNG, "
-            "JPEG, GIF and WebP as images; everything else as binary data. Attachments above "
-            "the size limit of this server are refused."
+            "JPEG, GIF and WebP as images; everything else as binary data, also text that is "
+            "too large. Attachments above the size limit of this server are refused."
         ),
         permission=Permission.READ,
         arguments=GetAttachment,

@@ -46,6 +46,7 @@ services:
         MCP_MAX_RECIPIENTS: ${MCP_MAX_RECIPIENTS:-20}
         # The largest attachment that is given to an AI client
         MCP_ATTACHMENT_MAX_MB: ${MCP_ATTACHMENT_MAX_MB:-5}
+        MCP_FORWARD_MAX_MB: ${MCP_FORWARD_MAX_MB:-25}
         # A sign-in ends after this many days without use
         MCP_REFRESH_TOKEN_DAYS: ${MCP_REFRESH_TOKEN_DAYS:-90}
         # Only if mailcow's certificate comes from a private CA: MCP_TLS_CA_FILE=/ca.pem in

@@ -14,6 +14,7 @@ import select
 import socket
 import ssl
 import struct
+import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -30,7 +31,7 @@ from imapclient.tls import IMAP4_TLS
 from imapclient.util import to_bytes
 
 from mailcow_mcp.config import ConfigError, Settings
-from mailcow_mcp.mail import large, parse, tls
+from mailcow_mcp.mail import parse, tls
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
     CredentialsRejected,
@@ -43,7 +44,7 @@ from mailcow_mcp.mail.errors import (
     TooLarge,
 )
 from mailcow_mcp.mail.ids import MessageId, folder_bytes, from_text, to_text
-from mailcow_mcp.mail.parse import Address, Part, Plan
+from mailcow_mcp.mail.parse import Address, Part, Plan, Structure
 
 IMAP_PORT = 993
 # Each covers a whole operation, however many commands it takes.
@@ -63,8 +64,16 @@ MAX_BODY_BYTES = 2 * 1024 * 1024  # encoded, all text parts of a message togethe
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_UID_LIST_BYTES = 8 * 1024 * 1024  # SORT and THREAD: about a million messages
 MAX_FOLDER_LIST_BYTES = 4 * 1024 * 1024
-# Attachments of one forwarded message, encoded: mailcow's default limit for a message.
-MAX_FORWARD_BYTES = 100 * 1024 * 1024
+
+# Memory that a call takes at most until its result is dropped, as a multiple of the bytes on
+# the server or, for files, of the decoded size. Measured with the worst content that was found.
+_TEXT_ROOM = 30
+_HTML_ROOM = 100  # many short elements
+_MAX_HTML_ROOM = 60 * 1024 * 1024  # because the number of elements is limited
+_FILE_ROOM = 4
+_TEXT_FILE_ROOM = 8  # for one byte per character, see room_for_text()
+_FORWARD_ROOM = 4  # until it is sent and the copy is saved
+_MESSAGE_ROOM = 2 * 1024 * 1024  # headers, structure and the text of the caller
 _MAX_TERM = 1000
 _CHUNK = 1024 * 1024
 _SUMMARY_HEADER_BYTES = 16 * 1024
@@ -217,6 +226,17 @@ class ItemResult:
     success: bool | None
     error: str | None = None
     new_id: MessageId | None = None
+
+
+class NeedsRoom(MailError):
+    """The call would take more memory than it may. Nothing was fetched or changed.
+
+    Not shown to anybody: the caller repeats the call when it has `size` bytes.
+    """
+
+    def __init__(self, size: int) -> None:
+        super().__init__()
+        self.size = size
 
 
 # --- Connection
@@ -405,6 +425,39 @@ def _guarded[**P, T](
     return wrapper
 
 
+# --- Memory
+
+TEXT_TYPE = re.compile(
+    r"text/.+|message/rfc822|image/svg\+xml|"
+    r"application/(?:json|xml|javascript|ecmascript|yaml|x-yaml|sql|.+\+(?:json|xml))"
+)
+"""Declared types whose content may be given to the client as text."""
+
+
+def _most(part: Part) -> int:
+    """Return the largest possible size of a part after decoding."""
+    return part.size * 3 // 4 + 3 if part.encoding == "base64" else part.size
+
+
+def _least(part: Part) -> int:
+    """Return the size of a part after decoding if it was encoded with lines of normal length."""
+    factor = {"base64": 0.72, "quoted-printable": 0.31}.get(part.encoding, 1)
+    return int(part.size * factor)
+
+
+def room_for_text(data: bytes, text: str) -> int:
+    """Return how much memory an answer with this text takes until it is ready.
+
+    A single emoji makes Python use four bytes for every character, also in the copies.
+    """
+    return _MESSAGE_ROOM + 3 * len(data) + 4 * sys.getsizeof(text)
+
+
+def _check_room(needed: int, room: int | None) -> None:
+    if room is not None and needed > room:
+        raise NeedsRoom(needed)
+
+
 # --- Session
 
 _FLAG_ROLES: dict[bytes, Role] = {
@@ -549,6 +602,7 @@ class ImapSession:
         self._client = client
         self._imap = client._imap
         self._attachment_max_bytes = settings.attachment_max_bytes
+        self._forward_max_bytes = settings.forward_max_bytes
         self.broken = False
 
     @classmethod
@@ -831,6 +885,22 @@ class ImapSession:
             state.format = "html" if is_html else "plain"
         return text
 
+    @staticmethod
+    def _text_room(plan: Plan) -> int:
+        """Return how much memory the text of a message can take."""
+        plain = html = 0
+        waiting = [*plan]
+        while waiting:
+            item = waiting.pop()
+            if not isinstance(item, Part):
+                waiting += [inner for option in item for inner in option]
+            elif item.content_type == "text/html":
+                html += item.size
+            else:
+                plain += item.size
+        room = min(html * _HTML_ROOM, _MAX_HTML_ROOM) + min(plain, MAX_BODY_BYTES) * _TEXT_ROOM
+        return _MESSAGE_ROOM + min(room, _MAX_HTML_ROOM)
+
     def _render(self, uid: int, plan: Plan, state: _BodyState) -> str:
         texts = []
         for item in plan:
@@ -844,12 +914,16 @@ class ImapSession:
         return "\n\n".join(texts)
 
     @_guarded
-    def message(self, mid: MessageId, body_offset: int = 0) -> Message:
-        """Return headers, attachment list and up to 50,000 characters of the text."""
+    def message(self, mid: MessageId, body_offset: int = 0, *, room: int | None = None) -> Message:
+        """Return headers, attachment list and up to 50,000 characters of the text.
+
+        Raises NeedsRoom if that can take more than room bytes of memory. Same below.
+        """
         self._open(mid)
         limit = parse.MAX_HEADER_BYTES
         row = self._fetch_one(mid.uid, f"BODYSTRUCTURE {_summary_items(_MESSAGE_FIELDS, limit)}")
         structure = parse.read_structure(row[b"BODYSTRUCTURE"])
+        _check_room(self._text_room(structure.body), room)
         summary = self._summary(mid, row, limit)
         headers = parse.parse_headers(row[_SECTION] or b"")
 
@@ -882,23 +956,72 @@ class ImapSession:
         )
 
     @_guarded
-    def attachment(self, mid: MessageId, part: str) -> Attachment:
+    def attachment(self, mid: MessageId, part: str, *, room: int | None = None) -> Attachment:
         """Return one part, decoded. `part` is a number from Message.attachments."""
-        return self._attachment(mid, part, self._attachment_max_bytes)
-
-    @_guarded
-    def _attachment_to_forward(self, mid: MessageId, part: str) -> Attachment:
-        return self._attachment(mid, part, MAX_FORWARD_BYTES, COMMAND_TIMEOUT)
-
-    def _attachment(
-        self, mid: MessageId, part: str, limit: int, per_chunk: float | None = None
-    ) -> Attachment:
-        """per_chunk: begin a new deadline with every chunk, for sizes that take long."""
-        self._open(mid)
-        row = self._fetch_one(mid.uid, "BODYSTRUCTURE")
-        found = parse.read_structure(row[b"BODYSTRUCTURE"]).parts.get(part)
+        found = self._structure(mid).parts.get(part)
         if found is None:
             raise NotFound
+        limit = self._attachment_max_bytes
+        factor = _TEXT_FILE_ROOM if TEXT_TYPE.fullmatch(found.content_type) else _FILE_ROOM
+        _check_room(_MESSAGE_ROOM + min(_most(found), limit) * factor, room)
+        return self._decode(mid, found, limit)
+
+    @_guarded
+    def _files_to_forward(self, mid: MessageId, room: int | None) -> list[str]:
+        """Return the parts to forward. Raises TooLarge if they are above the limit."""
+        structure = self._structure(mid)
+        if structure.partial:
+            raise TooLarge("The message has too many parts to be forwarded with attachments.")
+        numbers = {part.number for part in structure.attachments}
+
+        def is_nested(number: str) -> bool:  # it is forwarded inside the attached message
+            pieces = number.split(".")
+            return any(".".join(pieces[:end]) in numbers for end in range(1, len(pieces)))
+
+        wanted = [part for part in structure.attachments if not is_nested(part.number)]
+        if sum(map(_least, wanted)) > self._forward_max_bytes:
+            raise self._too_large_to_forward()
+        most = min(sum(map(_most, wanted)), self._forward_max_bytes)
+        _check_room(_MESSAGE_ROOM + most * _FORWARD_ROOM, room)
+        return [part.number for part in wanted]
+
+    @_guarded
+    def _fetch_files(self, mid: MessageId, wanted: list[str]) -> list[Attachment]:
+        """Return all of these parts, or raise."""
+        parts, left = self._structure(mid).parts, self._forward_max_bytes
+        found = []
+        for number in wanted:
+            if number not in parts:
+                raise NotFound
+            try:
+                file = self._decode(mid, parts[number], left, COMMAND_TIMEOUT)
+            except TooLarge:  # the size that was announced was only a guess
+                raise self._too_large_to_forward() from None
+            if file.damaged:
+                raise MailError(
+                    "An attachment is damaged or has an unknown encoding, "
+                    "so the message cannot be forwarded with attachments."
+                )
+            left -= len(file.data)
+            found.append(file)
+        return found
+
+    def _too_large_to_forward(self) -> TooLarge:
+        return TooLarge(
+            "The attachments are larger than this server forwards "
+            f"({self._forward_max_bytes // 1024**2} MB in total). The message was not sent. "
+            "Share the files in another way, for example with a link."
+        )
+
+    def _structure(self, mid: MessageId) -> Structure:
+        self._open(mid)
+        row = self._fetch_one(mid.uid, "BODYSTRUCTURE")
+        return parse.read_structure(row[b"BODYSTRUCTURE"])
+
+    def _decode(
+        self, mid: MessageId, found: Part, limit: int, per_chunk: float | None = None
+    ) -> Attachment:
+        """per_chunk: begin a new deadline with every chunk, for sizes that take long."""
         # What encoding adds even with the shortest lines ("QUFB" or "=41=" on each). The
         # decoded size is checked while reading.
         factor = {"base64": 2, "quoted-printable": 6}.get(found.encoding, 1)
@@ -912,39 +1035,21 @@ class ImapSession:
 
         chunks = map(chunk, range(0, found.size, _CHUNK))
         data, damaged = parse.decode_transfer(chunks, found.encoding, limit)
-        return Attachment(part, found.filename, found.content_type, found.charset, data, damaged)
+        return Attachment(
+            found.number, found.filename, found.content_type, found.charset, data, damaged
+        )
 
-    def original(self, mid: MessageId, *, attachments: bool) -> Original:
+    def original(self, mid: MessageId, *, attachments: bool, room: int | None = None) -> Original:
         """Return what compose.build() needs to quote or forward a message.
 
         With attachments, it is all of them or an error. The limit for reading a single
-        one does not apply, only MAX_FORWARD_BYTES for all together.
+        one does not apply, only the one for forwarding.
         """
-        message = self.message(mid)
         if not attachments:
-            return Original(message)
-        if message.attachments_partial:
-            raise TooLarge("The message has too many parts to be forwarded with attachments.")
-        numbers = {info.part for info in message.attachments}
-
-        def is_nested(part: str) -> bool:  # it is forwarded inside the attached message
-            pieces = part.split(".")
-            return any(".".join(pieces[:end]) in numbers for end in range(1, len(pieces)))
-
-        wanted = [info for info in message.attachments if not is_nested(info.part)]
-        size = sum(info.encoded_size for info in wanted)
-        if size > MAX_FORWARD_BYTES:
-            raise TooLarge("The attachments are too large to be forwarded.")
-        found = []
-        with large.exclusive_in_thread(size):
-            for info in wanted:
-                found.append(self._attachment_to_forward(mid, info.part))
-                if found[-1].damaged:
-                    raise MailError(
-                        "An attachment is damaged or has an unknown encoding, "
-                        "so the message cannot be forwarded with attachments."
-                    )
-        return Original(message, tuple(found))
+            return Original(self.message(mid, room=room))
+        wanted = self._files_to_forward(mid, room)
+        message = self.message(mid, room=room)
+        return Original(message, tuple(self._fetch_files(mid, wanted)))
 
     # Threads
 
@@ -1326,7 +1431,7 @@ class ImapPool:
         wait: float = 10,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._max_sessions = max_sessions
+        self.max_sessions = max_sessions
         self._max_idle = max_idle
         self._max_age = max_age
         self._wait = wait
@@ -1377,7 +1482,7 @@ class ImapPool:
                 sessions.waiting += 1
                 try:
                     free = self._changed.wait_for(
-                        lambda: sessions.closed or sessions.busy < self._max_sessions, self._wait
+                        lambda: sessions.closed or sessions.busy < self.max_sessions, self._wait
                     )
                 finally:
                     sessions.waiting -= 1

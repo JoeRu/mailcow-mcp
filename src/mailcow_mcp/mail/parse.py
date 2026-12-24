@@ -29,6 +29,7 @@ MAX_PARTS = 500
 MAX_DEPTH = 50
 MAX_HEADER_BYTES = 64 * 1024
 MAX_HTML_DEPTH = 500
+MAX_HTML_TAGS = 100_000  # start tags, end tags and comments; each takes memory and time
 _MAX_FILENAME = 200
 _MAX_PARAMETER = 4096  # bytes, before decoding
 _MAX_ENCODED_WORDS = 200
@@ -805,7 +806,7 @@ def _simplify(html: str) -> tuple[str, bool]:
         out.append(f"</x-{name if name in _KNOWN else 'other'}>")
 
     position = 0
-    while True:
+    for _ in range(MAX_HTML_TAGS):
         start = html.find("<", position)
         if start < 0:
             out.append(html[position:])
@@ -868,6 +869,11 @@ def _simplify(html: str) -> tuple[str, bool]:
         open_count[name] = open_count.get(name, 0) + 1
         if name in ("br", "hr", "img"):
             close()
+    rest = html[position:]
+    if "<" in rest:
+        return "".join(out), True
+    out.append(rest)
+    return "".join(out), False
 
 
 class _TextWriter:

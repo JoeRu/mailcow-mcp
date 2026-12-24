@@ -33,6 +33,12 @@ class TemporaryFailure(MailError):
     default = "The mail server is not available at the moment. Try again later."
 
 
+class Busy(TemporaryFailure):
+    """This server has no room for the request now. Nothing was done."""
+
+    default = "Too many requests for this mailbox are running. Try again shortly."
+
+
 class CertificateInvalid(TemporaryFailure):
     """The server could not prove that it is our mail server. Nothing was sent to it."""
 
