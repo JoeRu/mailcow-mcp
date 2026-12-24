@@ -1,7 +1,8 @@
 # mailcow-mcp: design
 
 - **Date:** 2026-12-23
-- **Status:** approved 2026-12-23; amended the same day for site-dependent limits
+- **Status:** approved 2026-12-23; amended since then where building and testing showed something else
+- **First release:** 0.1.0, an early version that is not production ready
 - **Licence:** MIT
 
 ## 1. Purpose
@@ -13,10 +14,10 @@ A community add-on for [mailcow: dockerized](https://github.com/mailcow/mailcow-
 1. An admin installs it by copying files, running `docker compose up -d` and reloading nginx and Dovecot once. No DNS record, certificate, mailcow API key or OAuth client is needed.
 2. A user adds `https://<MAILCOW_HOSTNAME>/mcp` to an MCP client, signs in with mailbox address and app password, and can read and organise mail.
 3. Sending is impossible unless the user ticked it.
-4. Deleting the app password in mailcow ends access.
+4. Deleting the app password in mailcow ends access, within about 10 minutes (4.6).
 5. Stopping or removing the add-on does not affect mailcow.
 
-**Not in v1:** mailcow login, calendar, contacts, scheduled sending, Sieve rules, several mailboxes per connection, admin functions, permanent delete, attaching new files to outgoing mail.
+**Not in the first version** (plans: `docs/roadmap.md`)**:** mailcow login, calendar, contacts, scheduled sending, Sieve rules, several mailboxes per connection, admin functions, permanent delete, attaching new files to outgoing mail.
 
 ## 2. Facts the design rests on
 
@@ -178,6 +179,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 ### 4.6 Ending access
 
 - If IMAP or SMTP rejects the stored password, the connection and its tokens are deleted. The current tool call returns "sign in again" and the next request gets 401.
+- After an app password was deleted, Dovecot may accept it for 5 more minutes, and a session opened just before that stays open for up to 5. So access ends after about 10 minutes at the latest.
 - Timeouts and temporary server errors never delete a connection.
 - Clients can revoke tokens at `/mcp/revoke`.
 - Replacing the server secret ends all connections.
@@ -218,7 +220,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 - `From` defaults to the mailbox address. Aliases are allowed. The envelope sender and the `From:` header always carry the same address, so Postfix's check of the envelope covers both. No `Sender:` or `Reply-To:` header is set.
 - At most `MCP_MAX_RECIPIENTS` recipients per message. Header values containing line breaks are rejected.
 - A copy is saved to Sent. If that fails, the tool reports the message as sent with a warning.
-- Message size is checked against the `SIZE` limit Postfix announces on connect (mailcow default 100 MB, changeable in `extra.cf`). In addition, `MCP_FORWARD_MAX_MB` limits the attachments of a forward; a larger one is refused before anything is sent, with the advice to share the files in another way. The original can still be read.
+- Message size is checked against the `SIZE` limit Postfix announces on connect (mailcow default 100 MB, changeable in `extra.cf`). The add-on's own limit is lower: `MCP_FORWARD_MAX_MB` (default 25, at most 50) limits the attachments of a forward; a larger one is refused before anything is sent, with the advice to share the files in another way. The original can still be read.
 - If mailcow's own rate limit rejects a message, the tool says so.
 - Sends are never retried automatically. If the connection fails after the message data was sent, the tool says delivery is uncertain.
 
@@ -230,7 +232,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 | SMTP | `postfix:465` | TLS |
 | ManageSieve | `dovecot:4190` | STARTTLS, required before login |
 
-Certificates are verified against `MAILCOW_HOSTNAME`. IMAP connections are reused per connection for up to 60 seconds idle, with at most 3 per connection, and are closed after 5 minutes at the latest. Operations time out after 30 seconds.
+Certificates are verified against `MAILCOW_HOSTNAME`. IMAP connections are reused per connection for up to 60 seconds idle, with at most 3 per connection, and are closed after 5 minutes at the latest. Each step of an operation times out after 30 seconds, a search in message texts after 60, so a whole operation can take longer: a large attachment is fetched in pieces of 1 MB, each with its own limit. Sending has 300 seconds in total.
 
 ## 6. Security logging and responsibilities
 
@@ -326,8 +328,8 @@ No code is copied from the GPL, AGPL or LGPL projects studied (`mrworf/imap-smtp
 - **CrowdSec:** parser and scenario are tested offline against sample log lines.
 - **Production pilot before release:** one test mailbox, connected from Claude and one other client. Every change on production needs the owner's approval at that moment.
 
-CI builds the image, scans it for vulnerabilities and publishes on version tags.
+CI builds the image and scans it for vulnerabilities. For a version tag it publishes the image, moves `latest` if there is no higher version, and creates the release on GitHub. Versions before 1.0.0 are pre-releases there.
 
 ## 9. Documentation
 
-The README follows the Mailcow-Crowdsec structure: what it does, architecture, prerequisites, installation, verification, creating an app password, connecting a client, configuration, updating, uninstalling and security limits. It states plainly that mail content the AI reads is sent to the user's AI provider.
+The README follows the Mailcow-Crowdsec structure: what it does, architecture, prerequisites, installation, verification, creating an app password, connecting a client, configuration, updating, uninstalling and security limits. It states plainly that mail content the AI reads is sent to the user's AI provider. Longer parts are files of their own in `docs/`: the pilot, reading the logs, troubleshooting, the security review and the roadmap.
