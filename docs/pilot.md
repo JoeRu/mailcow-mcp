@@ -83,6 +83,7 @@ else
   printf 'MAILCOW="%s"\n' "$PWD" > /root/mailcow-mcp-pilot/env.sh
   cat >> /root/mailcow-mcp-pilot/env.sh <<'EOF'
 if [ -z "$BASH_VERSION" ]; then echo "STOP: this is not bash. Enter: bash"; return 1; fi
+unalias -a        # for this shell only: some systems make "cp" and "rm" ask first
 cd "$MAILCOW" || return 1
 [ -f mailcow.conf ] || echo "mailcow.conf is missing! Run: restore mailcow.conf"
 PILOT=/root/mailcow-mcp-pilot
@@ -108,13 +109,14 @@ backup() (
     rm -rf "$PILOT/backup.new"
     mkdir "$PILOT/backup.new" && touch "$PILOT/backup.new/absent" || exit 1
     for f in "${FILES[@]}"; do
+      if [ -L "$f" ] && [ ! -e "$f" ]; then fail "$f is a symbolic link to a file that does not exist"; fi
       if [ -e "$f" ]; then cp -aL --parents "$f" "$PILOT/backup.new/"
       else echo "$f" >> "$PILOT/backup.new/absent"; fi || fail "cannot copy $f"
     done
     mv -T "$PILOT/backup.new" "$PILOT/backup" || exit 1
   fi
   for f in "${FILES[@]}"; do
-    if grep -qxF "$f" "$PILOT/backup/absent"; then [ ! -e "$f" ]
+    if grep -qxF "$f" "$PILOT/backup/absent"; then [ ! -e "$f" ] && [ ! -L "$f" ]
     else cmp "$f" "$PILOT/backup/$f"; fi || fail "$f is not as in the backup. The backup was not changed."
   done
   echo "backup is good"
@@ -160,14 +162,14 @@ add_service() (
   cp "$NEW" "$F" && echo "service added"
 )
 
-# Adds the add-on's address to login_trusted_networks.
+# Adds the add-on's address to login_trusted_networks, before a comment if the line has one.
 trust_address() (
   cd "$MAILCOW" || exit 1
   F=data/conf/dovecot/extra.conf
-  LINE='^ *login_trusted_networks *='
+  LINE='^[[:space:]]*login_trusted_networks[[:space:]]*='
   [ -d "$PILOT/backup" ] || fail "there is no backup yet"
-  if grep -s "$LINE" "$F" | grep -qwF "$ADDRESS"; then echo "the address is there already"
-  elif grep -qs "$LINE" "$F"; then sed -i "/$LINE/s|\$| $ADDRESS|" "$F"
+  if grep -s "$LINE" "$F" | sed 's/#.*//' | grep -qwF "$ADDRESS"; then echo "the address is there already"
+  elif grep -qs "$LINE" "$F"; then sed -i "/$LINE/{s|[[:space:]]*#| $ADDRESS #|;t;s|\$| $ADDRESS|}" "$F"
   else { [ ! -s "$F" ] || [ -z "$(tail -c1 "$F")" ] || echo; echo "login_trusted_networks = $ADDRESS"; } >> "$F"
   fi
 )

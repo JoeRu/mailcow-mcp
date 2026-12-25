@@ -78,7 +78,8 @@ Back up the files that you are going to change:
 BACKUP=/root/mailcow-mcp-backup-$(date +%F-%H%M%S)
 if [ -f mailcow.conf ] && mkdir -m 700 "$BACKUP"; then
   for f in docker-compose.override.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf; do
-    if [ ! -e "$f" ]; then echo "does not exist: $f"
+    if [ -L "$f" ] && [ ! -e "$f" ]; then echo "STOP, symbolic link to a file that does not exist: $f"
+    elif [ ! -e "$f" ]; then echo "does not exist: $f"
     elif cp -aL --parents "$f" "$BACKUP/" && cmp "$f" "$BACKUP/$f"; then echo "saved: $f"
     else echo "STOP, not saved: $f"; fi
   done
@@ -153,7 +154,7 @@ Edit `data/conf/dovecot/extra.conf`:
 |---|---|
 | does not exist | copy ours, see below. If your address is not `172.22.1.211`, change it in the last line |
 | has no `login_trusted_networks` | add the line `login_trusted_networks = 172.22.1.211` with your address |
-| has `login_trusted_networks` | add your address to that line, separated by a space. Dovecot uses only the last such line |
+| has `login_trusted_networks` | add your address to that line, separated by a space and before a comment (`#`). Dovecot uses only the last such line |
 
 ```bash
 if [ -e data/conf/dovecot/extra.conf ]; then echo "You have one. Nothing was copied."
@@ -175,7 +176,7 @@ docker compose exec dovecot-mailcow doveadm reload
 ### 6. Open the web addresses
 
 ```bash
-cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/ &&
+command cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/ &&
   docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
 ```
 
