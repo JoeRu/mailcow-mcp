@@ -1,7 +1,7 @@
 # Security review of mailcow-mcp
 
 - **Date:** 2026-12-24
-- **Reviewed version:** 0.1 before release, commit `ae940c8`
+- **Reviewed version:** 0.1 before release, commit `7800587`
 - **State of the fixes:** 0.1.0, 2026-12-24
 - **Kind:** AI-assisted review of the code by a reviewer that did not write it. It is not an independent audit by a security company, and it does not prove that there are no other flaws.
 
@@ -90,7 +90,7 @@ The running server needs more memory than this test process. The kill by the ker
 
 **Fix.** Limit the number of unused registrations and of open sign-ins, and their total size; refuse new ones above that. Store less for each, for example 2 KB. Do not keep the copy for `VACUUM` in memory, or skip it above a certain size. Log each registration with the client's address. Until then, `MCP_ALLOW_DCR=false` closes this path for installations whose clients do not need it.
 
-**Done:** fixed in `1dd7e7f`. At most 1,000 unused registrations and 1,000 open sign-ins are kept, each of a few kilobytes; then the oldest gives way. `VACUUM` uses a file next to the database. Each registration is logged, and since `ee87977` a flood shows as `storage_limit_reached`. Tested with 4,000 registrations through nginx: 0.4 MB on disk, highest memory use 85 MiB. **What remains:** a flood can push out registrations and sign-ins of others that are not finished yet, and it fills the log. That is left to CrowdSec, netfilter or a firewall.
+**Done:** fixed in `854f80f`. At most 1,000 unused registrations and 1,000 open sign-ins are kept, each of a few kilobytes; then the oldest gives way. `VACUUM` uses a file next to the database. Each registration is logged, and since `46c10a4` a flood shows as `storage_limit_reached`. Tested with 4,000 registrations through nginx: 0.4 MB on disk, highest memory use 85 MiB. **What remains:** a flood can push out registrations and sign-ins of others that are not finished yet, and it fills the log. That is left to CrowdSec, netfilter or a firewall.
 
 ### F2 (Medium): large HTML messages use a lot of memory and time
 
@@ -100,7 +100,7 @@ The running server needs more memory than this test process. The kill by the ker
 
 **Fix.** Limit the number of HTML elements, not only the bytes, and mark the rest as cut off. Allow only one or two large conversions at a time, or count them towards a memory limit for the whole process.
 
-**Done:** fixed in `33f0d95`, with gaps closed in `6361452` and `1c814f2`. HTML with more than 100,000 tags is cut, and marked as cut. All requests share one budget of 304 MiB: who needs more waits up to 30 seconds and is then told to try again. The limit of the container is now 768 MB (`685a039`). Three such messages at once used 193 MiB instead of 706; the highest value under all loads tried was 400 MiB.
+**Done:** fixed in `2535c46`, with gaps closed in `e6daa1d` and `0cbf8ad`. HTML with more than 100,000 tags is cut, and marked as cut. All requests share one budget of 304 MiB: who needs more waits up to 30 seconds and is then told to try again. The limit of the container is now 768 MB (`b9d2f8c`). Three such messages at once used 193 MiB instead of 706; the highest value under all loads tried was 400 MiB.
 
 ### F3 (Medium): a few slow requests block the add-on
 
@@ -110,7 +110,7 @@ The running server needs more memory than this test process. The kill by the ker
 
 **Fix.** Refuse new fetches at once when all 16 places for fetching are taken and a short queue is full. Keep a share of the 256 places for `/mcp` and `/mcp/token`.
 
-**Done:** fixed in `5a3d704` and `0a9a3c1`. 16 documents are fetched at a time and 48 wait, at most 2 and 8 for one host. More are refused at once. `/mcp` and `/mcp/token` have places of their own.
+**Done:** fixed in `6a5ce36` and `1b34ead`. 16 documents are fetched at a time and 48 wait, at most 2 and 8 for one host. More are refused at once. `/mcp` and `/mcp/token` have places of their own.
 
 ### F4 (Medium): mail can be moved into other people's folders
 
@@ -122,7 +122,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Ask the server for its namespaces and refuse targets outside the user's own, at least by default. Ignore shared folders when choosing Sent, Drafts and Trash.
 
-**Done:** fixed in `a4121cc`. Messages, drafts and copies go only to folders of the user's own namespace. If the owner is not known, nothing is moved. Sent, Drafts and Trash are never a shared folder. Tried with two real accounts. Shared folders can still be read. **What remains:** a server that shows shared folders without announcing a namespace for them would not be recognised. mailcow does announce it.
+**Done:** fixed in `2aa167b`. Messages, drafts and copies go only to folders of the user's own namespace. If the owner is not known, nothing is moved. Sent, Drafts and Trash are never a shared folder. Tried with two real accounts. Shared folders can still be read. **What remains:** a server that shows shared folders without announcing a namespace for them would not be recognised. mailcow does announce it.
 
 ### F5 (Medium): a break-in into the container reaches more than documented
 
@@ -139,7 +139,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Say in the README and in `extra.conf` that a compromised add-on must be treated like a compromised mailcow. As a later improvement, use a separate network that contains only nginx, Dovecot and Postfix. Postfix must not trust that network.
 
-**Done:** **not solved, only documented** (`93d7e50`): in the Compose file, in `extra.conf` and in the README. The log has more events (`f9d5dd5`), and [logs.md](logs.md) shows how to compare it with Dovecot's and Postfix's logs. An unexpected line there is an alarm, but finding none does not prove that all is well: the container can report a false address to Dovecot, and probably to some ports of Postfix. A network of its own is an open question in the [roadmap](roadmap.md).
+**Done:** **not solved, only documented** (`324a36a`): in the Compose file, in `extra.conf` and in the README. The log has more events (`54285ef`), and [logs.md](logs.md) shows how to compare it with Dovecot's and Postfix's logs. An unexpected line there is an alarm, but finding none does not prove that all is well: the container can report a false address to Dovecot, and probably to some ports of Postfix. A network of its own is an open question in the [roadmap](roadmap.md).
 
 ### F6 (Low): one mailbox user can use up the threads for mail
 
@@ -149,7 +149,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Count calls by mailbox. Wait for a session before taking a thread.
 
-**Done:** fixed in `33f0d95`. Calls are counted by mailbox, at most ten at a time and two that need much memory. A call waits for its session without a thread.
+**Done:** fixed in `2535c46`. Calls are counted by mailbox, at most ten at a time and two that need much memory. A call waits for its session without a thread.
 
 ### F7 (Low): hidden text reaches the AI
 
@@ -159,7 +159,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Remove variation selectors from the supplementary range (U+E0100 to U+E01EF) and long runs of invisible characters. Cover the most common further styles and simple class rules. This can never be complete. The main protection is the labelling of untrusted text, and a user who checks what the AI does.
 
-**Done:** reduced in `e69c113` and `9dc41ba`. Text in the colour of its background, tiny text, text outside the visible area, empty boxes and simple style rules are recognised. Variation selectors of the supplementary range and runs of three or more invisible characters are removed. As the review says, this can never be complete.
+**Done:** reduced in `87fe1f6` and `5704a88`. Text in the colour of its background, tiny text, text outside the visible area, empty boxes and simple style rules are recognised. Variation selectors of the supplementary range and runs of three or more invisible characters are removed. As the review says, this can never be complete.
 
 ### F8 (Low): no warning for unknown applications with a metadata document
 
@@ -169,7 +169,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Show a warning for these clients, too, such as "Continue only if you know this address and have just started this connection yourself". Point out when publisher and target are on different domains.
 
-**Done:** fixed in `85c868c`. The page warns about these clients, too, and points out when the access goes to another host than the publisher's.
+**Done:** fixed in `8c4efba`. The page warns about these clients, too, and points out when the access goes to another host than the publisher's.
 
 ### F9 (Low): 30 seconds in which a stolen refresh token is not noticed
 
@@ -179,7 +179,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Within the 30 seconds, tolerate a repetition only while none of the new tokens has been used. Otherwise end the connection.
 
-**Done:** fixed in `e215356` and `7fe089e`. A repetition ends the connection if the new tokens have been used already. **Accepted rest:** within 10 seconds after the first use, a repetition is only refused, because two windows of one application may refresh at the same moment. Each such case is logged as `refresh_repeated` with the connection.
+**Done:** fixed in `1f0f106` and `6e7bde8`. A repetition ends the connection if the new tokens have been used already. **Accepted rest:** within 10 seconds after the first use, a repetition is only refused, because two windows of one application may refresh at the same moment. Each such case is logged as `refresh_repeated` with the connection.
 
 ### F10 (Low): updates trust the registry completely
 
@@ -195,7 +195,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 The Compose file limits memory, but neither processes nor processor time. A compromised container could disturb the host with very many processes. **Fix:** add `pids_limit` (the add-on needs well below 512) and consider `cpus`.
 
-**Done:** fixed in `93d7e50`: `pids_limit: 512`. There is no limit for processor time, on purpose.
+**Done:** fixed in `324a36a`: `pids_limit: 512`. There is no limit for processor time, on purpose.
 
 ### F12 (Info): forged client addresses behind private addresses
 
