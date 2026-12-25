@@ -42,6 +42,7 @@ class Server:
         self.plain: list[str] = []
         self.commands: list[str] = []
         self.close_after = ""  # hang up after the answer to this command
+        self.close_within = 0  # hang up after so many bytes of the command after the sign-in
         self.after: dict[str, bytes] = {}  # sent right after the answer, on its own
         self.said_more = threading.Event()
         self.hung_up = threading.Event()
@@ -93,6 +94,9 @@ class Server:
                 if answered and key in self.after:
                     sock.sendall(self.after[key])
                     self.said_more.set()
+                if self.close_within:
+                    stream.read(self.close_within)
+                    return
                 if not answered or key == self.close_after:
                     return
 

@@ -401,6 +401,7 @@ def test_clear_no(
 
 
 UNCLEAR = [b"", b"BYE\r\n", b"BYE (TRYLATER)\r\n", b"secret\r\n", b"OK", b'"secret"\r\nOK\r\n']
+UNCLEAR += [b"OK {3}\r\nabcJUNK\r\n", b"NO {3}\r\nabc {3}\r\nabc\r\n"]
 
 
 @pytest.mark.parametrize("answer", [*UNCLEAR, SILENCE, b"NO " + b"x" * 20_000 + b"\r\n"])
@@ -446,6 +447,36 @@ def test_connection_lost_before_the_command(
             ALL[command](session)
     assert type(caught.value) is TemporaryFailure
     assert_clean(caught.value)
+
+
+def test_connection_lost_while_a_script_is_sent(server: Server, settings: Settings) -> None:
+    server.close_within = 1000
+    with connect(settings) as session:
+        with pytest.raises(Uncertain) as caught:
+            session.put("secretname", "#" + "x" * (MAX_SCRIPT - 1))
+        assert_clean(caught.value)
+        for use in ALL.values():
+            with pytest.raises(TemporaryFailure):
+                use(session)
+    assert len(server.commands) == 1
+
+
+@pytest.mark.parametrize("command", ALL)
+def test_mistake_in_our_code_is_not_hidden(
+    server: Server, settings: Settings, command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def status(_: bytes) -> None:
+        raise KeyError("a mistake")
+
+    with connect(settings) as session:
+        with monkeypatch.context() as patch:
+            patch.setattr(session._connection, "_status", status)
+            with pytest.raises(KeyError):
+                ALL[command](session)
+        for use in ALL.values():  # an answer may be left
+            with pytest.raises(TemporaryFailure):
+                use(session)
+    assert len(server.commands) == 2
 
 
 @pytest.mark.parametrize("extra", [OK, b'BYE "secret"\r\n', b"x"])

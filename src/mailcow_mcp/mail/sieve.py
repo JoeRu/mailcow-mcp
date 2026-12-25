@@ -127,6 +127,8 @@ class _Connection(tls.StartTlsConnection):
         match = _STATUS.fullmatch(line)
         if not match or match["status"].upper() == b"BYE":
             raise TemporaryFailure
+        if (match["message"] or b"").startswith(b"{") and _string(match["message"])[1]:
+            raise TemporaryFailure  # something follows the literal
         return match
 
     @classmethod
@@ -377,7 +379,8 @@ class ScriptSession:
             raise TemporaryFailure
         if self._broken:  # the next answer could belong to the previous command
             raise TemporaryFailure
-        self._broken = True  # until the whole answer is here
+        # Until the whole answer is here. So it stays, whatever is raised.
+        self._broken = True
         connection = self._connection
         sent = False
         failure: MailError
@@ -390,7 +393,7 @@ class ScriptSession:
                     raise TemporaryFailure
                 string(line)
             status = connection._status(line)
-        except Exception as error:
+        except (MailError, OSError, ValueError) as error:  # as in __init__
             if change and sent:
                 failure = Uncertain(
                     "It is not known whether the filter was changed. Look before trying again."
