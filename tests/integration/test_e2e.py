@@ -2103,6 +2103,7 @@ class TestFilters:
         waiting = User()
         waiting.open()
         with running.settings(MCP_ALLOW_FILTERS="false"):
+            assert running.events("started")[-1]["allow_filters"] is False
             assert client.tools() == READ
             assert "MCP_ALLOW_FILTERS" in error(client.call("list_sieve_scripts"))
             assert 'value="filters"' not in waiting.send("GET", waiting.page).text
