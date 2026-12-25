@@ -59,7 +59,7 @@ type Deliver = Callable[[str], None]
 
 
 @pytest.fixture
-def deliver(settings: Settings, credentials: dict[str, str]) -> Deliver:
+def deliver(settings: Settings, credentials: dict[str, str], postfix_after_reload: None) -> Deliver:
     """Send mail from bob to alice through Postfix, as a mail program would."""
 
     def deliver(subject: str) -> None:

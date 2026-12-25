@@ -7,33 +7,22 @@ import asyncio
 import os
 import secrets
 import time
-from contextlib import suppress
 from dataclasses import replace
 
 import pytest
 from helpers import ALICE, DOMAIN, Password, api, app_passwords, dovecot_log
 
 from mailcow_mcp.config import Grant, Permission, Settings
-from mailcow_mcp.mail.errors import TemporaryFailure
 from mailcow_mcp.mail.sieve import login_refused, probe_forwarding
-from mailcow_mcp.mail.smtp import check_login
 from mailcow_mcp.signin.forwarding import Forwarding
 from mailcow_mcp.signin.method import AppPasswordMethod, SignInFailed, SignInForm
 
-pytestmark = pytest.mark.mailcow
+pytestmark = [pytest.mark.mailcow, pytest.mark.usefixtures("postfix_after_reload")]
 
 BOB = f"bob@{DOMAIN}"
 FORWARDING = os.environ.get("MCPTEST_FORWARDING") == "1"
 with_setting = pytest.mark.skipif(not FORWARDING, reason="needs MCPTEST_FORWARDING=1")
 without_setting = pytest.mark.skipif(FORWARDING, reason="needs a run without the setting")
-
-
-@pytest.fixture(scope="module", autouse=True)
-def postfix_after_reload(settings: Settings, credentials: dict[str, str]) -> None:
-    """Reloading Dovecot cuts Postfix's connection to it, which the next login notices."""
-    if FORWARDING:
-        with suppress(TemporaryFailure):
-            asyncio.run(check_login(settings, ALICE, credentials["ALICE_NARROW"]))
 
 
 @pytest.fixture

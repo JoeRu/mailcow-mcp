@@ -1,15 +1,19 @@
 """Access to the test mailcow. Start with tests/integration/run.sh."""
 
+import asyncio
 import secrets
 import sys
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
 from helpers import ALICE, BOB, RUN, MakeFolder, Password
 
 from mailcow_mcp.config import Settings
+from mailcow_mcp.mail.errors import TemporaryFailure
 from mailcow_mcp.mail.imap import ImapSession
+from mailcow_mcp.mail.smtp import check_login
 
 # For the HTTP client that the tests of the whole application use.
 sys.path.append(str(Path(__file__).parents[1] / "unit"))
@@ -36,6 +40,14 @@ def settings() -> Settings:
             "MCP_ATTACHMENT_MAX_MB": "1",
         }
     )
+
+
+@pytest.fixture(scope="session")
+def postfix_after_reload(settings: Settings, credentials: dict[str, str]) -> None:
+    """Reloading Dovecot cuts Postfix's connection to it, which the next login notices. run.sh and
+    the tests before this run may have done that."""
+    with suppress(TemporaryFailure):
+        asyncio.run(check_login(settings, ALICE, credentials["ALICE_NARROW"]))
 
 
 @pytest.fixture
