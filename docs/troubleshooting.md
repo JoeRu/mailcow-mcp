@@ -70,7 +70,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | "The server is processing other large messages" | The memory for large mail is in use. Try again in a minute |
 | Attachment too large | `MCP_ATTACHMENT_MAX_MB` or, for a forward, `MCP_FORWARD_MAX_MB` |
 | "The app password of this connection does not allow managing filters (any more)" | Sieve was taken from the app password or the mailbox. Allow it again, and wait 10 minutes, or connect again with another app password |
-| A filter is refused | It contains something that is [not allowed](../README.md#filters), such as a forwarding or a regular expression, looks for too much in the text of mails, or names a folder that does not exist. The answer says what. Use `:contains` or `:matches` instead of `:regex`, or make the filter in webmail |
+| A filter is refused | It contains something that is [not allowed](../README.md#filters), such as a forwarding or `\d` in a regular expression, is too complex, looks for too much in the text of mails, or names a folder that does not exist. The answer says what, and often what to use instead, for example `:contains` instead of a complex `:regex`. Or make the filter in webmail |
 | Spam lands in a folder instead of Junk | A filter with `fileinto` has moved it. mailcow sorts spam only after that, and only mail that is still kept. Ask the AI application to add the condition `not header :contains "X-Spam-Flag" "YES"` |
 | `MCP_ALLOW_FILTERS=false` has no effect | The add-on was installed before 0.3.0, and the line for it is missing in the Compose file. See [New settings](../README.md#new-settings) |
 | Mail is sorted, or answered, though the access has ended | Filters stay. See [below](#a-filter-that-nobody-wants-any-more) |

@@ -85,7 +85,7 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 | Allowed | Condition |
 |---|---|
-| `require` | Only `fileinto`, `copy`, `mailbox`, `imap4flags`, `envelope`, `body`, `date`, `relational`, `subaddress`, `duplicate`, `vacation`, `comparator-i;ascii-numeric` |
+| `require` | Only `fileinto`, `copy`, `mailbox`, `imap4flags`, `envelope`, `body`, `date`, `relational`, `subaddress`, `duplicate`, `regex`, `vacation`, `comparator-i;ascii-numeric` |
 | `if`, `elsif`, `else`, `stop`, `keep` | |
 | Tests | `address`, `allof`, `anyof`, `body`, `currentdate`, `date`, `duplicate`, `envelope`, `exists`, `false`, `hasflag`, `header`, `not`, `size`, `true` |
 | `fileinto` | Only into the user's own folders. The folder must exist. Not with `:create` |
@@ -100,9 +100,36 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 **`:create` and the test `mailboxexists` are not allowed,** although `mailbox` may be declared.
 
-**`regex` is refused.** Dovecot's library writes out repetitions and classes of letters, when a script is checked and again for every mail. Measured in the test mailcow on 2026-12-25: `(a{1,255}){1,255}` needs more than 300 MB and crashes the process. `[a-ÿ]` five times, which has only 30 bytes, needs more than 400 MB. A rule for the cost would depend on the inner workings of the library. `:contains` and `:matches` cover everyday filters. The answer suggests them.
+**Regular expressions (`regex`, `:regex`) are allowed with a syntax and limits of our own.** Dovecot's library writes out repetitions and stores every step from one position to the next, when a script is checked and again for every mail. Some expressions of 30 bytes, for example `(a{1,255}){1,255}`, need more than 300 MB and crash the process. An AI application that was misled by a mail could write one. So a parser reads the expression and allows only this:
 
-**Searches in the text of mails are limited:** everything that all `body` tests of a script look for may have 500 bytes together, and each term counts one more. Measured with `sieve-test` on 2026-12-25:
+- letters and other characters, `.`, `^`, `$`, groups with `|`, and a backslash before a punctuation character
+- `*`, `+`, `?`, `{n}`, `{n,}` and `{n,m}` up to 255, but no repetition of a repetition such as `a+?`
+- brackets with single characters, ASCII ranges and POSIX classes such as `[[:alpha:]]`, also with `[^...]`
+
+Not allowed are references such as `\1`, `\d`, `\w`, `\s` and `\b`, `(?...)`, `[=a=]`, `[.a.]` and ranges with a letter that is not ASCII. The answer says what to write instead.
+
+**Dovecot reads bytes, not characters.** Tested on 2026-12-25: `^..$` finds `ä`, `gr[uü]n` does not find `grün`, and `[^ä]` also leaves out `ö`. So a letter that is not ASCII may stand anywhere outside brackets, but may be repeated only in a group: `(ü)?`. In brackets it needs `*` or `+` after them: `[A-Za-zäöüß]+`. Such brackets also find other letters that share a byte. Capital and small letters are the same only in ASCII, so `(ä|Ä)` needs both.
+
+**The cost of an expression** is the number of positions and of steps between them, after all repetitions are written out. An ASCII letter has two positions because the case is ignored, and brackets have one for each range. A step to `.` counts 3 and one to a class such as `[:alpha:]` counts 30, because they take that much longer.
+
+| Limit | Cost |
+|---|---|
+| one expression | 5,000 |
+| all of a script, each counted once for every header it is looked for in | 10,000 |
+| all in `body` tests | 1,000, less what other terms use up: 2 count as one of the 500 bytes below |
+
+For comparison: `^\[?(invoice|rechnung)[ #:-]*[0-9]{4,10}` costs 397, `^[a-z0-9._%+-]+@example\.org$` 206, a UUID 1,217 and an IBAN 2,099. Measured on 2026-12-25 with `sievec` and `sieve-test`:
+
+| Expression | Cost | Result |
+|---|---|---|
+| none (the program alone) | | 9 MB, 0.03 s |
+| `a?` 1,000 times | 2,000,001 | 191 MB, 5 s |
+| `a?` 250 times | 125,001 | 21 MB, 0.08 s; header of 9,000 characters: 3.4 s |
+| 1,800 scripts with 2,700 random expressions near the limits | 3,000 to 10,000 | at most 12 MB and 0.15 s |
+| the worst found within the limits, header of 9,000 characters | 5,000, 10,000 | 0.4 s, 0.7 s |
+| the worst found within the limits, `body` | 1,000 | 9.5 s for each MB |
+
+**Searches in the text of mails are limited:** everything that all `body` tests of a script look for may have 500 bytes together, and each term counts one more. A regular expression counts half its cost instead. Measured with `sieve-test` on 2026-12-25:
 
 | Search | Time |
 |---|---|

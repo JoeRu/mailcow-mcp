@@ -491,7 +491,7 @@ A filter is stronger than the other tools: it works for every future mail, witho
 |---|---|
 | Possible | Sort mail into the user's own folders, which must exist; mark it; keep it; stop. Conditions on sender, recipient, subject and other headers, text, size and date, with `*` and `?` |
 | Only together with **Send** | Automatic replies. They must have `:days` with at least 1, so that nobody gets an answer to every mail |
-| Refused | Forwarding (`redirect`), rejecting, deleting (`discard`, the flag `\Deleted`), notifying, other scripts (`include`), changing headers, variables, regular expressions, and everything else that is not on [the list](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) |
+| Refused | Forwarding (`redirect`), rejecting, deleting (`discard`, the flag `\Deleted`), notifying, other scripts (`include`), changing headers, variables, and everything else that is not on [the list](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) |
 
 - **For a forwarding, or another filter that is refused, use webmail.** A script that contains something like that can be read by the AI, but not changed, copied or activated.
 - **Instead of deleting mail,** a filter can move it to the trash.
@@ -502,7 +502,7 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - What a tool overwrites or deletes is returned to the AI application, so the text is not lost at once. The add-on keeps no copy.
 - A script may have 64 KB, its name 128 characters and 200 bytes. Umlauts take two bytes, emoji four.
 - All that a script looks for in the text of mails (`body`) may have 500 bytes together, and each term counts one more: about 30 terms of 15 letters. More would keep Dovecot busy for a long time with a large mail. There is no such limit for sender, recipient and subject.
-- Regular expressions (`regex`) are refused, because some of 30 bytes already use up the memory of Dovecot. `:contains`, or `:matches` with `*` and `?`, is enough for most filters.
+- Regular expressions (`:regex`) are allowed in the POSIX syntax, for example `^\[?(invoice|rechnung)[ #:-]*[0-9]{4,10}`. `\d`, `\w` and references such as `\1` are not: write `[0-9]` and `[[:alnum:]_]`. Very complex ones are refused, because some of 30 bytes already use up the memory of Dovecot, and in the text of mails only simple ones are allowed. Dovecot reads a letter such as `ä` as two characters, so write `(u|ü)` instead of `[uü]`. [The spec](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) has the details.
 - If the AI application leaves before a change was sent to Dovecot, the change is given up. After that, it is finished, and nobody sees the result.
 
 **For admins:** do not add `variables` or `encoded-character` to `sieve_implicit_extensions` in Dovecot. mailcow does not. Scripts could then use them without naming them, and a folder name could become another one after the add-on's check.

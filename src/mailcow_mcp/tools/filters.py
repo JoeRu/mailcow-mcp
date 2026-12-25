@@ -63,8 +63,12 @@ _SOGO_UNCHECKED = (
 _STAYS = "The filter keeps working after the access of this AI application has ended."
 _RULES = (
     "fileinto works only with existing folders of the user, named as in list_folders. To delete "
-    'mail, use fileinto "Trash". Regular expressions are not allowed: use ":contains", or '
-    '":matches" with * and ?.'
+    'mail, use fileinto "Trash". '
+    ":regex takes POSIX extended expressions without regard to ASCII case: . ^ $ ( | ) * + ? "
+    r"{n,m} [a-z] [^a-z] [[:alnum:]], and \ only before punctuation. Not \d \w \s \b, (?...), "
+    "a+? or \\1. In a script in quotation marks, write each \\ twice. Letters that are not ASCII "
+    "are several characters there: write (u|ü) instead of [uü]. Prefer :contains or :matches "
+    "for simple searches."
 )
 _REPLIES = 'vacation needs ":days" with at least 1.'
 _NO_REPLIES = "vacation, an automatic reply, needs the permission 'Send', too."
@@ -188,7 +192,11 @@ ScriptText = Annotated[
     Field(
         # check_script has the real limit, which is in bytes.
         max_length=500_000,
-        description=f"The whole Sieve script (RFC 5228), at most {MAX_SCRIPT // 1024} KB.",
+        description=(
+            f"The whole Sieve script (RFC 5228), at most {MAX_SCRIPT // 1024} KB. :regex takes "
+            r"POSIX extended expressions with [0-9] and [[:alpha:]] instead of \d and \w, without "
+            "references such as \\1 and without a+?."
+        ),
     ),
 ]
 
@@ -450,8 +458,8 @@ TOOLS: list[Tool[Any]] = [
         title="List what filters can do",
         description=(
             "List the extensions, commands and tests that a filter script can use here, and what "
-            "is not allowed, such as forwarding, rejecting or deleting mail, and regular "
-            "expressions."
+            "is not allowed, such as forwarding, rejecting or deleting mail. Also how to write "
+            "regular expressions."
         ),
         permission=Permission.READ,
         filters=True,

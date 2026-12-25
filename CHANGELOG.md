@@ -13,7 +13,7 @@
   then shows `"allow_filters":false`. See "New settings" in the README
 - **Filters keep working after the access has ended.** So the add-on refuses every script that forwards, rejects or
   deletes mail, and everything else that it does not know. Automatic replies need "Send" and `:days`.
-  Regular expressions are refused, and searches in the text of mails are limited, because both can overload Dovecot
+  Regular expressions and searches in the text of mails are limited, because both can overload Dovecot
 - A filter that moves mail with `fileinto` keeps mailcow from putting that mail into Junk, even if it is spam. The
   tools tell the AI to ask for `X-Spam-Flag` first
 - The script of the webmail (SOGo) can be read and activated, but not changed
