@@ -6,6 +6,7 @@ What a filter may contain is compared with Dovecot in test_sieve_compare.py.
 import asyncio
 import json
 import secrets
+import smtplib
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -238,6 +239,43 @@ def test_duplicate_loses_nothing(
     use('require ["duplicate", "imap4flags"];\nif duplicate { addflag "$Label1"; }')
     deliver(subject)
     wait_for(session, subject)
+
+
+SPAM = 'header :contains "X-Spam-Flag" "YES"'
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (None, {"Junk"}),
+        # As long as the mail is kept, mailcow's own filter comes to its turn, too.
+        ('if header "subject" "x" { fileinto "FOLDER"; }', {"Junk"}),
+        ("stop;", {"Junk"}),
+        ("keep;", {"Junk"}),
+        ('fileinto :copy "FOLDER";', {"FOLDER", "Junk"}),
+        # But not if a filter of the user has moved it.
+        ('fileinto "FOLDER";', {"FOLDER"}),
+        (f'if not {SPAM} {{ fileinto "FOLDER"; }}', {"Junk"}),
+    ],
+)
+def test_spam_and_the_filters_of_mailcow(
+    script: str | None,
+    expected: set[str],
+    use: Use,
+    session: ImapSession,
+    folder: str,
+    subject: str,
+) -> None:
+    """mailcow's global filter puts mail with this header into Junk, after the user's filter."""
+    if script:
+        use('require ["fileinto", "copy"];\n' + script.replace("FOLDER", folder))
+    with smtplib.LMTP("dovecot", 24, timeout=30) as lmtp:
+        token = subject.split()[0]
+        text = f"From: {BOB}\r\nTo: {ALICE}\r\nSubject: {token}\r\nX-Spam-Flag: YES\r\n\r\ntext\r\n"
+        assert lmtp.sendmail(BOB, [ALICE], text) == {}
+    # The mail has been stored when LMTP answers.
+    places = {"INBOX": "INBOX", "Junk": "Junk", folder: "FOLDER"}
+    assert {place for name, place in places.items() if find(session, token, name)} == expected
 
 
 def test_automatic_reply_comes_once(

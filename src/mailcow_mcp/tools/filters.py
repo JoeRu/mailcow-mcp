@@ -56,10 +56,15 @@ _SOGO_OFF = (
     "The script that was active before belongs to SOGo, the webmail. Filters, forwarding and the "
     "vacation message that are set up there do not work until it is active again. Tell the user."
 )
+_SOGO_UNCHECKED = (
+    "The script sogo was not checked. It has what the user set up in SOGo, the webmail, and may "
+    "contain a forwarding. get_sieve_script shows it. Tell the user."
+)
 _STAYS = "The filter keeps working after the access of this AI application has ended."
 _RULES = (
     "fileinto works only with existing folders of the user, named as in list_folders. To delete "
-    'mail, use fileinto "Trash".'
+    'mail, use fileinto "Trash". Regular expressions are not allowed: use ":contains", or '
+    '":matches" with * and ?.'
 )
 _REPLIES = 'vacation needs ":days" with at least 1.'
 _NO_REPLIES = "vacation, an automatic reply, needs the permission 'Send', too."
@@ -314,7 +319,7 @@ async def activate_sieve_script(call: Call, arguments: OneScript) -> Answer:
         previous = None if active is None else results.cut(active, _MAX_NAME)
         if not is_sogos:
             check_script(session.get(name), folders, may_send=_may_send(call))
-        notes = [_STAYS]
+        notes = [_SOGO_UNCHECKED, _STAYS] if is_sogos else [_STAYS]
         if active is not None and active != name:
             notes += [_SWITCHED, results.UNTRUSTED]
             if _is_sogo(active):
@@ -445,7 +450,8 @@ TOOLS: list[Tool[Any]] = [
         title="List what filters can do",
         description=(
             "List the extensions, commands and tests that a filter script can use here, and what "
-            "is not allowed, such as forwarding, rejecting or deleting mail."
+            "is not allowed, such as forwarding, rejecting or deleting mail, and regular "
+            "expressions."
         ),
         permission=Permission.READ,
         filters=True,
@@ -463,7 +469,9 @@ TOOLS: list[Tool[Any]] = [
             "the filter keeps working after the access of this AI application has ended. "
             "An existing script is overwritten only with replace = true, and its old text is "
             "returned. Forwarding, rejecting and deleting mail are not allowed. The script sogo "
-            "cannot be overwritten."
+            "cannot be overwritten. mailcow puts spam into Junk only after this script, and not "
+            "if fileinto has moved the mail: so use fileinto only if "
+            'not header :contains "X-Spam-Flag" "YES", unless the user wants spam there, too.'
         ),
         permission=Permission.READ,
         filters=True,

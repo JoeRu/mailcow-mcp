@@ -387,11 +387,41 @@ def test_text_is_read_in_the_session_that_activates_it(
     assert sieve.calls == [("scripts",), ("get", "work"), ("activate", "work")]
 
 
+def test_the_description_names_the_order_with_spam() -> None:
+    """fileinto keeps mailcow's own filter from putting spam into Junk."""
+    [put] = [tool for tool in filters.TOOLS if tool.name == "put_sieve_script"]
+    assert 'not header :contains "X-Spam-Flag" "YES"' in put.description
+
+
+def test_existing_script_with_regular_expressions(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    """Another program has stored it. It can be read, and all else is up to the user."""
+    old = 'require "regex";\nif header :regex "subject" "a+" { stop; }\n'
+    sieve.stored["old"] = old
+    read = data(mcp.call(token, "get_sieve_script", {"name": "old"}))
+    assert read["untrusted_script"] == old
+    for tool, arguments in (
+        ("put_sieve_script", {"name": "old", "script": FILE, "replace": True}),
+        ("delete_sieve_script", {"name": "old"}),
+        ("rename_sieve_script", {"name": "old", "new_name": "new"}),
+    ):
+        text = error(mcp.call(token, tool, arguments))
+        assert "set it up elsewhere" in text and "Only the user can change it" in text
+        assert 'Line 1: the extension "regex" is not allowed.' in text
+        assert text.endswith("Nothing was changed.")
+    text = error(mcp.call(token, "activate_sieve_script", {"name": "old"}))
+    assert 'Line 1: the extension "regex" is not allowed.' in text
+    assert sieve.changes == []
+
+
 def test_sogo_is_activated_without_our_check(mcp: McpSite, sieve: Scripts, token: str) -> None:
     sieve.active = "work"
     result = data(mcp.call(token, "activate_sieve_script", {"name": "sogo"}))
     assert result["untrusted_previous_name"] == "work" and sieve.active == "sogo"
     assert not noted(result, "do not work")
+    assert noted(result, "was not checked") and noted(result, "forwarding")
+    # Not with any other script
+    result = data(mcp.call(token, "activate_sieve_script", {"name": "work"}))
+    assert not noted(result, "was not checked")
 
 
 @pytest.mark.parametrize("name", SOGO[1:])
