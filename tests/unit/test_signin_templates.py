@@ -452,3 +452,21 @@ def test_main_password_with_filters_does_not_advise_against_sieve(language: str)
     assert "POP3" in summary and "Sieve" in summary
     old = {"en": "with only IMAP, plus SMTP", "de": "nur mit IMAP und zum Senden"}[language]
     assert old not in summary
+
+
+@pytest.mark.parametrize(
+    ("language", "without", "with_filters"),
+    [
+        ("en", "IMAP and SMTP,", "IMAP, SMTP and Sieve,"),
+        ("de", "IMAP und SMTP,", "IMAP, SMTP und Sieve,"),
+    ],
+)
+def test_app_password_for_sending_with_filters_needs_sieve(
+    language: str, without: str, with_filters: str
+) -> None:
+    html, _ = render(language, reason="smtp_not_allowed", allow_filters=True, filters=True)
+    [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
+    assert with_filters in summary
+    html, _ = render(language, reason="smtp_not_allowed", allow_filters=True)
+    [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
+    assert without in summary and "Sieve" not in summary

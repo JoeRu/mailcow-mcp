@@ -20,7 +20,7 @@ from mailcow_mcp.mail.smtp import QUIT_TIMEOUT, check_login
 # nginx waits 60 s for an answer.
 TOTAL_SECONDS = 50.0
 IMAP_SECONDS = 30.0
-LATER_SECONDS = 10.0  # at least this for SMTP, for ManageSieve and for POP3
+LATER_SECONDS = 10.0  # at least this for SMTP and for ManageSieve; with filters, see below
 _IMAP_THREADS = 64
 
 Reason = Literal[
@@ -91,9 +91,16 @@ class AppPasswordMethod:
         # ManageSieve tells main passwords apart, and filters need it. With filters, or if
         # ManageSieve accepts, POP3 has to tell them apart.
         ask_sieve = need_app_password or filters
-        later = send + ask_sieve + need_app_password
+        # IMAP always has its time: a delayed wrong password must still count as one, or
+        # nobody gets banned. With filters, POP3 must answer, so the checks after IMAP share
+        # the rest. Without them, it only explains a refusal and takes what is left.
+        share = 0.0
+        if filters:
+            later = send + ask_sieve + need_app_password
+            share = min(LATER_SECONDS, (TOTAL_SECONDS - IMAP_SECONDS) / later)
+        pop3_reserve = share if need_app_password else 0.0
 
-        imap_deadline = loop.time() + min(IMAP_SECONDS, TOTAL_SECONDS - later * LATER_SECONDS)
+        imap_deadline = loop.time() + IMAP_SECONDS
 
         def imap() -> None:
             # The login may have waited for a thread, and nobody may have stopped it in time.
@@ -109,17 +116,19 @@ class AppPasswordMethod:
                 await loop.run_in_executor(self._threads, imap)
             if send:
                 rejected = "smtp_not_allowed"
-                reserve = (ask_sieve + need_app_password) * LATER_SECONDS or QUIT_TIMEOUT
+                if filters:
+                    reserve = share + pop3_reserve
+                else:
+                    reserve = LATER_SECONDS if need_app_password else QUIT_TIMEOUT
                 async with asyncio.timeout_at(deadline - reserve):
                     await check_login(self._settings, form.mailbox, form.password)
             if ask_sieve:
-                reserve = LATER_SECONDS if need_app_password else 0
                 accepted = not await login_refused(
                     self._settings,
                     form.mailbox,
                     form.password,
                     client_ip,
-                    timeout=deadline - reserve - loop.time(),
+                    timeout=deadline - pop3_reserve - loop.time(),
                 )
                 if filters and not accepted:
                     refusal = "sieve_not_allowed"

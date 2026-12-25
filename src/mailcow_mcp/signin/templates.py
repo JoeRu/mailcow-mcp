@@ -100,6 +100,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "smtp_not_allowed_help": "Use an app password with IMAP and SMTP, or remove the tick at "
         "“Send”.",
         "smtp_not_allowed_link": "Enter another app password",
+        "smtp_not_allowed_help_filters": "Use an app password with IMAP, SMTP and Sieve, or "
+        "remove the tick at “Send”.",
         "main_password": "This password allows too much",
         "main_password_help": "It is your main password, or an app password that also allows "
         "Sieve. Sieve is a protocol for mail filters, which this application does not need. "
@@ -217,6 +219,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "smtp_not_allowed_help": "Verwenden Sie ein App-Passwort mit IMAP und SMTP, oder "
         "entfernen Sie das Häkchen bei „Senden“.",
         "smtp_not_allowed_link": "Anderes App-Passwort eingeben",
+        "smtp_not_allowed_help_filters": "Verwenden Sie ein App-Passwort mit IMAP, SMTP und "
+        "Sieve, oder entfernen Sie das Häkchen bei „Senden“.",
         "main_password": "Dieses Passwort erlaubt zu viel",
         "main_password_help": "Es ist Ihr Hauptpasswort oder ein App-Passwort, das auch Sieve "
         "erlaubt. Sieve ist ein Protokoll für E-Mail-Filter, das diese Anwendung nicht braucht. "
@@ -540,7 +544,7 @@ class SignInPage:
         help_key = f"{self.reason}_help"
         if self.reason == "sieve_not_ticked" and not self.allow_filters:
             help_key += "_off"  # there is no box to tick
-        elif self.reason == "main_password" and self.filters:
+        elif self.filters and self.reason in ("smtp_not_allowed", "main_password"):
             help_key += "_filters"
         return (
             '<div class="error" id="error" role="alert" tabindex="-1" autofocus>\n'

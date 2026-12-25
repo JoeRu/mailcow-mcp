@@ -332,16 +332,10 @@ def test_main_password_is_not_reported_before_the_password_is_known_to_be_right(
 def test_time_limits(mailcow: Mailcow, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
     assert (method.TOTAL_SECONDS, method.IMAP_SECONDS, method.LATER_SECONDS) == (50, 30, 10)
     verify(settings)
-    assert 30 < mailcow.sieve_timeout <= 40  # nothing used so far, and POP3 may follow
-    mailcow.sieve = ACCEPTED
-    verify(settings, filters=True)
-    assert 40 < mailcow.pop3_timeout <= 50
-    mailcow.sieve = REFUSED
-    # Even if IMAP and SMTP use all their time, ManageSieve and POP3 have the rest.
-    monkeypatch.setattr(method, "TOTAL_SECONDS", 7.0)
-    monkeypatch.setattr(method, "LATER_SECONDS", 2.0)
+    assert 40 < mailcow.sieve_timeout <= 50  # nothing used so far
+    # Even if IMAP and SMTP use all their time, ManageSieve has the rest.
+    monkeypatch.setattr(method, "TOTAL_SECONDS", 10.2)
     mailcow.smtp = TimeoutError()
-    mailcow.calls.clear()
     started = time.monotonic()
     assert reason(settings) == "temporary"
     assert time.monotonic() - started < 5
@@ -349,38 +343,82 @@ def test_time_limits(mailcow: Mailcow, settings: Settings, monkeypatch: pytest.M
 
 
 @pytest.mark.parametrize(
-    ("permission", "require", "filters", "seconds"),
+    ("permission", "require", "filters", "limits"),
     [
-        (Permission.READ, False, False, 30),  # nothing else to do
-        (Permission.SEND, False, False, 30),
-        (Permission.SEND, False, True, 30),
-        (Permission.READ, True, False, 30),
-        (Permission.READ, True, True, 30),
-        (Permission.SEND, True, False, 20),  # SMTP, ManageSieve and POP3 follow
-        (Permission.SEND, True, True, 20),
+        # Without the tick, IMAP, SMTP and ManageSieve have what they had without filters,
+        # and POP3 has what is left.
+        (Permission.READ, True, False, [30, None, 50, 50]),
+        (Permission.SEND, True, False, [30, 40, 50, 50]),
+        (Permission.SEND, False, False, [30, 50 - method.QUIT_TIMEOUT, None, None]),
+        # With the tick, the checks after IMAP share the other 20 s.
+        (Permission.SEND, True, True, [30, 50 - 2 * 20 / 3, 50 - 20 / 3, 50]),
+        (Permission.READ, True, True, [30, None, 40, 50]),
+        (Permission.SEND, False, True, [30, 40, 50, None]),
     ],
 )
-def test_imap_leaves_room_for_the_checks_that_follow(
+def test_limit_of_each_check(
     permission: Permission,
     require: bool,
     filters: bool,
-    seconds: int,
+    limits: list[float | None],
     mailcow: Mailcow,
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    limits: list[float] = []
+    """In seconds from the start, for IMAP, SMTP, ManageSieve and POP3. No time passes."""
+    ends: list[float] = []
     timeout_at = asyncio.timeout_at
 
     def record(when: float | None) -> asyncio.Timeout:
         assert when is not None
-        limits.append(when - asyncio.get_running_loop().time())
+        ends.append(when - asyncio.get_running_loop().time())
         return timeout_at(when)
 
     monkeypatch.setattr(method.asyncio, "timeout_at", record)
-    mailcow.sieve = ACCEPTED if filters else REFUSED
-    verify(replace(settings, require_app_password=require), permission, filters)
-    assert limits[0] == pytest.approx(seconds, abs=1)
+    # Accepted, so that POP3 is asked wherever it can be.
+    mailcow.sieve = ACCEPTED
+    form = SignInForm(MAILBOX, PASSWORD, Grant(permission, filters))
+    try:
+        asyncio.run(
+            AppPasswordMethod(replace(settings, require_app_password=require)).verify(form, IP)
+        )
+    except SignInFailed as error:
+        assert error.reason == "sieve_not_ticked"
+    imap, smtp, sieve, pop3 = limits
+    assert ends == pytest.approx([end for end in (imap, smtp) if end is not None], abs=0.5)
+    assert (mailcow.sieve_timeout or None) == (sieve and pytest.approx(sieve, abs=0.5))
+    assert (mailcow.pop3_timeout or None) == (pop3 and pytest.approx(pop3, abs=0.5))
+
+
+@pytest.mark.parametrize("filters", [False, True])
+def test_late_refusal_of_imap_is_a_wrong_password(
+    filters: bool, mailcow: Mailcow, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dovecot delays wrong passwords, and bans depend on the reason in the log."""
+    passed = 0.0
+    loops: list[asyncio.AbstractEventLoop] = []
+    mailcow.imap = CredentialsRejected()
+
+    def answer_after_25_seconds() -> None:
+        nonlocal passed
+        passed = 25.0
+        # The answer comes only after the loop has run the timers that are due by then.
+        seen = threading.Event()
+        loops[0].call_soon_threadsafe(loops[0].call_later, 0.01, seen.set)
+        assert seen.wait(5)
+
+    async def sign_in() -> None:
+        loop = asyncio.get_running_loop()
+        loops.append(loop)
+        clock = loop.time
+        monkeypatch.setattr(loop, "time", lambda: clock() + passed)
+        form = SignInForm(MAILBOX, PASSWORD, Grant(Permission.SEND, filters))
+        await AppPasswordMethod(settings).verify(form, IP)
+
+    mailcow.wait = answer_after_25_seconds
+    with pytest.raises(SignInFailed) as caught:
+        asyncio.run(sign_in())
+    assert caught.value.reason == "bad_credentials"
 
 
 def test_slow_imap_is_temporary_and_its_session_is_closed(

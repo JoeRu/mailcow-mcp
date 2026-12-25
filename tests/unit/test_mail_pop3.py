@@ -260,3 +260,11 @@ def test_errors_carry_no_server_text_or_credentials(server: Server, settings: Se
         refused(settings)
     assert caught.value.__context__ is None and caught.value.__cause__ is None
     assert "secret" not in str(caught.value)
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_no_time_left_is_temporary(server: Server, settings: Settings, timeout: float) -> None:
+    """A sign-in without filters gives POP3 only what the other checks left."""
+    with pytest.raises(TemporaryFailure):
+        refused(settings, timeout=timeout)
+    assert server.commands == []
