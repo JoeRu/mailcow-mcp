@@ -68,6 +68,9 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         out, err = process.communicate(timeout=30)
     assert process.returncode == 0 and err == ""
     lines = [json.loads(line) for line in out.splitlines()]
+    # The store above is a second connection. It can block the first purge of the process.
+    blocked = {"event": "purge_incomplete", "reason": "blocked"}
+    lines = [line for line in lines if {k: line[k] for k in line if k != "time"} != blocked]
     names = [line["event"] for line in lines]
     assert names == ["started", "forwarding_inactive", "tool_call", "tool_call", "stopped"]
     del lines[0]["time"], lines[-1]["time"]
