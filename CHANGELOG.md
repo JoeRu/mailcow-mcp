@@ -5,8 +5,8 @@
 - **Mail filters:** eight new tools list, read, check, store, activate, rename and delete the filters (Sieve) of a
   mailbox, and say what the server supports
 - **They need a new permission, "Manage filters", which is not ticked by default.** Existing connections do not get
-  it. To use it, create an app password with IMAP and Sieve, plus SMTP for sending, disconnect, connect again and
-  tick the box
+  it. To use it, create an app password with IMAP and Sieve, plus SMTP for sending, but without POP3. Then
+  disconnect, connect again and tick the box
 - **`MCP_ALLOW_FILTERS=false` switches filters off for the whole server. If you have installed the add-on before
   0.3.0, it has no effect until you add a line** under `environment:` of the service in
   `docker-compose.override.yml`: `MCP_ALLOW_FILTERS: ${MCP_ALLOW_FILTERS:-true}`. The line `started` in the log
@@ -16,7 +16,9 @@
   Regular expressions and searches in the text of mails are limited, because both can overload Dovecot
 - A filter that moves mail with `fileinto` keeps mailcow from putting that mail into Junk, even if it is spam. The
   tools tell the AI to ask for `X-Spam-Flag` first
-- The script of the webmail (SOGo) can be read and activated, but not changed
+- **Only one script is active at a time. If the AI activates another one, everything that was set up in the webmail
+  (SOGo) stops: filters, forwarding and the vacation message.** The script of the webmail can be read and
+  activated again, but not changed. This was read in SOGo's source and not yet tried with a real SOGo
 - With "Manage filters", main passwords are recognised with POP3 instead of Sieve. If POP3 is disabled for a mailbox,
   its main password is accepted
 - The sign-in page explains more precisely what is wrong with an app password
