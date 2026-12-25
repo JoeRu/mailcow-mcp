@@ -81,6 +81,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "filters_help": "Read, create, change and delete your mail filters. Needs an app password "
         "with Sieve. <strong>Filters keep working after the access has ended.</strong> They cannot "
         "forward, reject or delete mail.",
+        "filters_help_send": "Read, create, change and delete your mail filters. Needs an app "
+        "password with Sieve. <strong>Filters keep working after the access has ended.</strong> "
+        "Together with “Send”, they can also answer mail automatically, even after the access has "
+        "ended. They cannot forward, reject or delete mail.",
         "lasting": "The access lasts until it is ended. This server keeps the app password "
         "stored encrypted. To end the access, delete the app password in mailcow.",
         "allow": "Allow access",
@@ -112,14 +116,18 @@ TEXTS: dict[Language, dict[str, str]] = {
         "allows POP3. POP3 is another way to fetch mail, which this application does not need. "
         "Nothing was stored. Create an app password with only IMAP and Sieve, plus SMTP for "
         "sending.",
-        "sieve_not_ticked": "This app password also allows Sieve",
-        "sieve_not_ticked_help": "Sieve is the protocol for mail filters. Nothing was stored. "
-        "Tick “Manage filters” if the application may manage your filters. Otherwise create an "
-        "app password without Sieve in mailcow: under “Allowed protocols”, select only IMAP, plus "
+        # If POP3 is disabled for a mailbox, its main password looks like this, too.
+        "sieve_not_ticked": "This password also allows Sieve",
+        "sieve_not_ticked_help": "If this is the main password of your mailbox, do not use it "
+        "here. Create an app password in mailcow instead. Sieve is the protocol for mail filters. "
+        "Nothing was stored. If it is an app password, tick “Manage filters” if the application "
+        "may manage your filters. Otherwise create an app password without Sieve: under “Allowed "
+        "protocols”, select only IMAP, plus SMTP for sending.",
+        "sieve_not_ticked_help_off": "If this is the main password of your mailbox, do not use it "
+        "here. Create an app password in mailcow instead. Sieve is the protocol for mail "
+        "filters, which this server does not let applications manage. Nothing was stored. The app "
+        "password must not allow Sieve: under “Allowed protocols”, select only IMAP, plus "
         "SMTP for sending.",
-        "sieve_not_ticked_help_off": "Sieve is the protocol for mail filters, which this server "
-        "does not let applications manage. Nothing was stored. Create an app password without "
-        "Sieve in mailcow: under “Allowed protocols”, select only IMAP, plus SMTP for sending.",
         "sieve_not_ticked_link": "Go to “Manage filters”",
         "sieve_not_ticked_link_off": "Enter the app password again",
         "sieve_not_allowed": "This app password does not allow Sieve",
@@ -200,6 +208,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "filters_help": "Ihre E-Mail-Filter lesen, anlegen, ändern und löschen. Benötigt ein "
         "App-Passwort mit Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet "
         "ist.</strong> Die Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
+        "filters_help_send": "Ihre E-Mail-Filter lesen, anlegen, ändern und löschen. Benötigt ein "
+        "App-Passwort mit Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet "
+        "ist.</strong> Zusammen mit „Senden“ können sie auch automatisch antworten, auch nach dem "
+        "Ende des Zugriffs. Die Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
         "lasting": "Der Zugriff gilt, bis er beendet wird. Das App-Passwort wird auf diesem "
         "Server verschlüsselt gespeichert. Um den Zugriff zu beenden, müssen Sie das "
         "App-Passwort in mailcow löschen.",
@@ -232,15 +244,19 @@ TEXTS: dict[Language, dict[str, str]] = {
         "POP3 erlaubt. POP3 ist ein weiterer Weg, E-Mails abzurufen, den diese Anwendung nicht "
         "braucht. Es wurde nichts gespeichert. Erstellen Sie ein App-Passwort nur mit IMAP und "
         "Sieve und zum Senden zusätzlich SMTP.",
-        "sieve_not_ticked": "Dieses App-Passwort erlaubt auch Sieve",
-        "sieve_not_ticked_help": "Sieve ist das Protokoll für E-Mail-Filter. Es wurde nichts "
-        "gespeichert. Kreuzen Sie „Filter verwalten“ an, wenn die Anwendung Ihre Filter "
-        "verwalten darf. Andernfalls erstellen Sie in mailcow ein App-Passwort ohne Sieve: Wählen "
-        "Sie bei „Zugelassene Protokolle“ nur IMAP und zum Senden zusätzlich SMTP.",
-        "sieve_not_ticked_help_off": "Sieve ist das Protokoll für E-Mail-Filter, die Anwendungen "
-        "auf diesem Server nicht verwalten dürfen. Es wurde nichts gespeichert. Erstellen Sie in "
-        "mailcow ein App-Passwort ohne Sieve: Wählen Sie bei „Zugelassene Protokolle“ nur IMAP "
-        "und zum Senden zusätzlich SMTP.",
+        "sieve_not_ticked": "Dieses Passwort erlaubt auch Sieve",
+        "sieve_not_ticked_help": "Wenn dies das Hauptpasswort Ihres Postfachs ist, verwenden Sie "
+        "es hier nicht. Erstellen Sie stattdessen in mailcow ein App-Passwort. Sieve ist das "
+        "Protokoll für E-Mail-Filter. Es wurde nichts gespeichert. Wenn es ein App-Passwort ist, "
+        "kreuzen Sie „Filter verwalten“ an, falls die Anwendung Ihre Filter verwalten darf. "
+        "Andernfalls erstellen Sie ein App-Passwort ohne Sieve: Wählen Sie bei "
+        "„Zugelassene Protokolle“ nur IMAP und zum Senden zusätzlich SMTP.",
+        "sieve_not_ticked_help_off": "Wenn dies das Hauptpasswort Ihres Postfachs ist, verwenden "
+        "Sie es hier nicht. Erstellen Sie stattdessen in mailcow ein App-Passwort. Sieve ist das "
+        "Protokoll für E-Mail-Filter, die Anwendungen auf diesem Server nicht verwalten "
+        "dürfen. Es wurde nichts gespeichert. Das App-Passwort darf Sieve nicht "
+        "erlauben: Wählen Sie bei „Zugelassene Protokolle“ nur IMAP und zum Senden "
+        "zusätzlich SMTP.",
         "sieve_not_ticked_link": "Zu „Filter verwalten“",
         "sieve_not_ticked_link_off": "App-Passwort erneut eingeben",
         "sieve_not_allowed": "Dieses App-Passwort erlaubt kein Sieve",
@@ -632,9 +648,12 @@ class SignInPage:
         return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"
 
     def _choice(self, text: dict[str, str], name: str, state: str, error: str = "") -> str:
+        help_key = f"{name}_help"
+        if name == "filters" and self.max_permission >= Permission.SEND:
+            help_key += "_send"  # there is a box "Send"
         return (
             f'<div class="choice">\n<input type="checkbox" id="{name}"{state} '
             f'aria-describedby="{error}{name}-help">\n'
             f'<div><label for="{name}">{text[name]}</label>\n'
-            f'<p class="help" id="{name}-help">{text[f"{name}_help"]}</p></div>\n</div>\n'
+            f'<p class="help" id="{name}-help">{text[help_key]}</p></div>\n</div>\n'
         )

@@ -399,9 +399,60 @@ def test_box_for_filters(language: str, maximum: Permission) -> None:
     assert "checked" not in box and box["aria-describedby"] == "filters-help"
     label, help_text = FILTERS[language]
     assert f'<label for="filters">{label}</label>' in html
-    assert f'<p class="help" id="filters-help">{help_text}</p>' in html
+    [shown] = re.findall(r'id="filters-help">(.*?)</p>', html)
+    if maximum is Permission.SEND:
+        shown = re.sub(r" (Together with|Zusammen mit) .*?\.(?= )", "", shown)
+    assert shown == help_text
     [ticked] = Outline(render(allow_filters=True, filters=True)[0]).find("input", id="filters")
     assert "checked" in ticked
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        (
+            "en",
+            "Together with “Send”, they can also answer mail automatically, even "
+            "after the access has ended.",
+        ),
+        (
+            "de",
+            "Zusammen mit „Senden“ können sie auch automatisch antworten, auch "
+            "nach dem Ende des Zugriffs.",
+        ),
+    ],
+)
+def test_help_for_filters_names_automatic_replies(language: str, expected: str) -> None:
+    for maximum in Permission:  # only if there is a box "Send"
+        html, _ = render(language, allow_filters=True, max_permission=maximum)
+        [help_text] = re.findall(r'id="filters-help">(.*?)</p>', html)
+        assert (expected in help_text) == (maximum is Permission.SEND)
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize(
+    ("language", "title", "first"),
+    [
+        (
+            "en",
+            "This password also allows Sieve",
+            "If this is the main password of your mailbox, do not use it here. Create an app "
+            "password in mailcow instead.",
+        ),
+        (
+            "de",
+            "Dieses Passwort erlaubt auch Sieve",
+            "Wenn dies das Hauptpasswort Ihres Postfachs ist, verwenden Sie es hier nicht. "
+            "Erstellen Sie stattdessen in mailcow ein App-Passwort.",
+        ),
+    ],
+)
+def test_a_main_password_is_warned_about_first(
+    language: str, title: str, first: str, allowed: bool
+) -> None:
+    """If POP3 is disabled, a main password looks like an app password with Sieve."""
+    html, _ = render(language, reason="sieve_not_ticked", allow_filters=allowed)
+    assert f"<h2>{title}</h2>\n<p>{first} " in html
 
 
 def test_without_filters_nothing_names_them() -> None:
