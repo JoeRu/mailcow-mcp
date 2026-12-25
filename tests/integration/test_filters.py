@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from every_tool import FILTER_TOOLS
 from helpers import ALICE, BOB, MakeFolder, Password, dovecot_log, find, wait_for
 from mcp_site import HttpSite, Storage, data, error, issue_tokens, oauth, running
 from oauth_server import Documents
@@ -33,11 +34,6 @@ from mailcow_mcp.store import Store
 from mailcow_mcp.vault import load_server_secret
 
 pytestmark = pytest.mark.mailcow
-
-FILTERS = [
-    *("list_sieve_scripts", "get_sieve_script", "check_sieve_script", "get_sieve_capabilities"),
-    *("put_sieve_script", "activate_sieve_script", "delete_sieve_script", "rename_sieve_script"),
-]
 
 
 def clean(settings: Settings, password: str) -> None:
@@ -167,7 +163,7 @@ def sign_in(site: HttpSite, password: str, *levels: str) -> str:
     storage = Storage()
     auth = oauth(site, storage, None, ALICE, password, *levels)
     tools = site.client(lambda client: client.list_tools(), "legacy", auth).tools
-    assert [tool.name for tool in tools][-len(FILTERS) :] == FILTERS
+    assert [tool.name for tool in tools][-len(FILTER_TOOLS) :] == FILTER_TOOLS
     assert storage.tokens
     return Password(storage.tokens.access_token)
 

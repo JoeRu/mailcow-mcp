@@ -152,6 +152,38 @@ def main() -> None:
         check(remote[-1], state)
         steps.append("https")
 
+        state = start(page, REMOTE)
+        assert not page.is_checked("#filters")
+        help_text = page.inner_text("#filters-help")
+        assert "keep working after the access has ended" in help_text
+        page.check("#filters")
+        assert page.inner_text("#allow") == "Allow: read and organise, manage filters"
+        page.uncheck("#filters")
+        assert page.inner_text("#allow") == "Allow: read and organise"
+        fill(page, TASK["sieve"])
+        page.click("#allow")
+        page.wait_for_selector("#error")
+        measured["outline"] = page.evaluate("getComputedStyle(filters).outline")
+        link = page.locator("#error a")
+        assert link.get_attribute("href") == "#filters"
+        assert link.inner_text() == "Go to \u201cManage filters\u201d"
+        link.click()
+        assert urlsplit(page.url).fragment == "filters"
+        assert page.locator("#filters").is_visible() and not page.is_checked("#filters")
+        steps.append("missing tick")
+
+        page.check("#filters")
+        # As a user does it: keys, and at once the button, with nothing in between.
+        page.focus("#password")
+        page.keyboard.type(TASK["sieve"])
+        page.locator("#allow").scroll_into_view_if_needed()
+        box = page.locator("#allow").bounding_box()
+        assert box
+        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.wait_for_url(f"{REMOTE}*")
+        check(remote[-1], state)
+        steps.append("filters")
+
         start(page, REMOTE)
         page.click("button[name=cancel]")
         page.wait_for_url(f"{REMOTE}*")

@@ -13,6 +13,10 @@ from mailcow_mcp.mail.imap import ImapSession
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 40
 SENDER = "joerg@example.org"
+FILTER_TOOLS = [
+    *("list_sieve_scripts", "get_sieve_script", "check_sieve_script", "get_sieve_capabilities"),
+    *("put_sieve_script", "activate_sieve_script", "delete_sieve_script", "rename_sieve_script"),
+]
 
 type Call = Callable[[str, dict[str, Any], str], Any]
 
@@ -96,3 +100,40 @@ def use_every_tool(
     gone = data(call("delete_folder", {"folder": f"{name} neu"}, mode))
     assert gone["untrusted_name"] == f"Trash/{name} neu"
     return current
+
+
+def use_every_filter_tool(call: Call, folder: str, word: str, mode: str) -> str:
+    """Use all tools for filters. Two calls must fail. There may be no script before. Return the
+    name of the one script that is left, which is active and moves mail with word to folder."""
+    offered = data(call("get_sieve_capabilities", {}, mode))
+    assert "fileinto" in offered["extensions"] and "redirect" in offered["not_allowed"]
+    assert data(call("list_sieve_scripts", {}, mode))["scripts"] == []
+
+    first, second = (f"filter {secrets.token_hex(4)} Größe" for _ in range(2))
+    old = "# old\nkeep;\n"
+    script = (
+        f'require "fileinto";\nif header :contains "subject" "{word}" {{ fileinto "{folder}"; }}\n'
+    )
+    assert data(call("check_sieve_script", {"script": script}, mode))["valid"]
+    assert not data(call("check_sieve_script", {"script": "redirect;"}, mode))["valid"]
+    stored = data(call("put_sieve_script", {"name": first, "script": old}, mode))
+    assert (stored["status"], stored["active"]) == ("done", False)
+    again = {"name": first, "script": script}
+    assert "replace" in error(call("put_sieve_script", again, mode))
+    stored = data(call("put_sieve_script", again | {"replace": True}, mode))
+    assert stored["untrusted_previous_script"] == old
+    assert data(call("activate_sieve_script", {"name": first}, mode))["status"] == "done"
+    read = data(call("get_sieve_script", {"name": first}, mode))
+    assert (read["untrusted_script"], read["active"]) == (script, True)
+    assert "active" in error(call("delete_sieve_script", {"name": first}, mode))
+
+    call("put_sieve_script", {"name": second, "script": old}, mode)
+    switched = data(call("activate_sieve_script", {"name": second}, mode))
+    assert switched["untrusted_previous_name"] == first
+    data(call("activate_sieve_script", {"name": first}, mode))
+    gone = data(call("delete_sieve_script", {"name": second}, mode))
+    assert gone["untrusted_previous_script"] == old
+    data(call("rename_sieve_script", {"name": first, "new_name": second}, mode))
+    [left] = data(call("list_sieve_scripts", {}, mode))["scripts"]
+    assert (left["untrusted_name"], left["active"]) == (second, True)
+    return second
