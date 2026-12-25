@@ -1962,7 +1962,9 @@ def test_create_a_folder_that_exists(keeper: ImapSession, server: Server, name: 
 
 
 @pytest.mark.parametrize(
-    "name", ["", "/a", "a/", "a//b", "..", "../a", "a/./b", "~a", "a*", "a%b", "a\r\nb", "a\tb"]
+    "name",
+    ["", "/a", "a/", "a//b", "..", "../a", "a/./b", "~a", "a*", "a%b", "a\r\nb", "a\tb"]
+    + ["a\x85b", "Trash ", " a", "a /b", "Sent\u200b", "a\u202eb", "a\u2028b", "\ufeffa"],
 )
 def test_impossible_names_for_folders(keeper: ImapSession, server: Server, name: str) -> None:
     with pytest.raises(InvalidInput, match="name"):
@@ -2073,22 +2075,96 @@ def test_subscribe_and_unsubscribe(keeper: ImapSession, tree: Tree) -> None:
 
 def test_impossible_subscriptions(keeper: ImapSession, tree: Tree, server: Server) -> None:
     tree.folders["Shared/bob/x"] = {}
+    with pytest.raises(NotFound):
+        keeper.subscribe_folder("missing", True)
     for wanted in (True, False):
-        with pytest.raises(NotFound):
-            keeper.subscribe_folder("missing", wanted)
         with pytest.raises(SharedFolder, match="own"):
             keeper.subscribe_folder("Shared/bob/x", wanted)
     assert changes(server) == []
 
 
 @pytest.mark.parametrize("answer", [b"close", b"BAD x"])
+@pytest.mark.parametrize(
+    ("command", "change"),
+    [
+        (b"CREATE", lambda session: session.create_folder("New")),
+        (b"RENAME", lambda session: session.rename_folder("Work", "New")),
+        (b"RENAME", lambda session: session.trash_folder("Work")),
+        (b"SUBSCRIBE", lambda session: session.subscribe_folder("Work", True)),
+        (b"UNSUBSCRIBE", lambda session: session.subscribe_folder("Work", False)),
+    ],
+)
 def test_lost_connection_leaves_a_folder_change_unknown(
-    keeper: ImapSession, server: Server, answer: bytes
+    keeper: ImapSession,
+    server: Server,
+    command: bytes,
+    change: Callable[[ImapSession], object],
+    answer: bytes,
 ) -> None:
-    server.on(b"CREATE", answer)
+    server.on(command, answer)
     with pytest.raises(Uncertain, match="not known") as caught:
-        keeper.create_folder("New")
+        change(keeper)
     assert caught.value.__context__ is None and keeper.broken
+
+
+def test_create_a_folder_that_only_contains_others(keeper: ImapSession, tree: Tree) -> None:
+    tree.folders["Top/x"] = {}
+    tree.server.on(b"LIST", b'* LIST (\\NonExistent) "/" Top\r\n* LIST () "/" "Top/x"\r\n')
+    assert keeper.create_folder("Top") == imap.FolderChange("Top", True)
+    with pytest.raises(InvalidInput, match="exists already"):
+        keeper.rename_folder("Top/x", "Top")
+
+
+def test_similar_names_are_not_subfolders(keeper: ImapSession, tree: Tree) -> None:
+    tree.subscribed.add("Workshop")
+    assert keeper.rename_folder("Work", "Job").complete
+    assert "Workshop" in tree.subscribed and "Jobshop" not in tree.subscribed
+
+
+def test_new_name_that_cannot_be_subscribed(
+    keeper: ImapSession, tree: Tree, server: Server
+) -> None:
+    server.on(b"SUBSCRIBE", b"NO no")
+    assert keeper.rename_folder("Work", "Job") == imap.FolderChange("Job", False)
+
+
+def test_another_separator(keeper: ImapSession, server: Server) -> None:
+    server.on(b"NAMESPACE", b'* NAMESPACE (("" ".")) NIL NIL\r\n')
+    server.on(
+        b"LIST",
+        b'* LIST (\\Trash) "." Trash\r\n* LIST (\\Subscribed) "." a\r\n'
+        b'* LIST (\\Subscribed) "." a.b\r\n',
+    )
+    server.on(b"RENAME|SUBSCRIBE|UNSUBSCRIBE", b"")
+    assert keeper.trash_folder("a").name == "Trash.a"
+    assert b"SUBSCRIBE Trash.a.b" in [command.replace(b'"', b"") for command in changes(server)]
+    with pytest.raises(InvalidInput, match="name"):
+        keeper.create_folder("x..y")
+
+
+def test_old_subscription_can_be_removed(keeper: ImapSession, tree: Tree) -> None:
+    tree.subscribed.add("gone")
+    assert keeper.subscribe_folder("gone", False).complete
+    assert "gone" not in tree.subscribed
+
+
+@pytest.mark.parametrize("code", [b"CANNOT", b"NOPERM"])
+def test_name_that_the_server_refuses(keeper: ImapSession, server: Server, code: bytes) -> None:
+    server.on(b"CREATE|RENAME", b"NO [%s] x" % code)
+    for change in (
+        lambda: keeper.create_folder("New"),
+        lambda: keeper.rename_folder("Work", "New"),
+    ):
+        with pytest.raises(InvalidInput, match="Nothing was changed"):
+            change()
+    assert not keeper.broken
+
+
+def test_trash_that_is_known_only_by_its_name(keeper: ImapSession, tree: Tree) -> None:
+    tree.folders |= {"Trash/x": {}, "Shared/bob/Trash": {}}
+    tree.roles = {"Shared/bob/Trash": b"\\Trash"}
+    with pytest.raises(InvalidInput, match="already in the trash"):
+        keeper.trash_folder("Trash/x")
 
 
 def test_refused_folder_change(keeper: ImapSession, server: Server) -> None:

@@ -18,7 +18,7 @@ import struct
 import sys
 import time
 from array import array
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
@@ -402,8 +402,16 @@ _OWN_FOLDERS_TEXT = (
 )
 _FOLDER_NAME_TEXT = (
     "The folder name is not valid. No level of it may be empty, '.' or '..', and it may not "
-    "begin with ~ or contain *, % or control characters."
+    "begin with ~, begin or end with a space, or contain *, % or invisible characters. Nothing "
+    "was changed."
 )
+_REFUSED_NAME_TEXT = (
+    "The mail server refused this. It may not allow the name, or the folder no longer exists. "
+    "Nothing was changed."
+)
+# Control characters, line separators and characters that hide text or turn it around. Not
+# those that join letters and emoji.
+_INVISIBLE = "\\x00-\\x1f\\x7f-\\x9f\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff"
 _SPECIAL_FOLDER_TEXT = (
     "This is a special folder, such as the inbox, Sent, Drafts, Junk, Archive or Trash, or it "
     "contains one. These cannot be renamed or deleted. Nothing was changed."
@@ -1284,18 +1292,18 @@ class ImapSession:
         if not self._own([Folder(name, None, None, None)]):
             raise SharedFolder(_OWN_FOLDERS_TEXT)
 
-    def _check_new_name(self, name: str, folders: list[Folder]) -> None:
+    def _check_new_name(self, name: str, taken: Iterable[Folder]) -> None:
         """Refuse names that are taken, belong to others or cause trouble in mail programs."""
         folder_bytes(name)
         self._check_own(name)
         levels = name.split(self._separator())
         if (
-            any(level in ("", ".", "..") for level in levels)
+            any(level in ("", ".", "..") or level != level.strip() for level in levels)
             or name.startswith("~")
-            or re.search(r"[*%\x00-\x1f\x7f]", name)
+            or re.search(f"[*%{_INVISIBLE}]", name)
         ):
             raise InvalidInput(_FOLDER_NAME_TEXT)
-        if any(_canonical(folder.name) == _canonical(name) for folder in folders):
+        if any(_canonical(folder.name) == _canonical(name) for folder in taken):
             raise FolderExists
 
     def _find_own(self, name: str, folders: list[Folder]) -> Folder:
@@ -1319,6 +1327,16 @@ class ImapSession:
             return
         raise Uncertain  # outside the handler, so that __context__ stays empty
 
+    def _name_folder(self, command: Callable[[], object]) -> None:
+        """Like _change_folder(), for commands with a new name, which the server may refuse."""
+        try:
+            self._change_folder(command)
+        except NotFound:
+            refused = InvalidInput(_REFUSED_NAME_TEXT)
+        else:
+            return
+        raise refused
+
     def _subscribe(self, names: Sequence[str], wanted: bool) -> bool:
         """Change subscriptions after another change, which stays valid if this fails."""
         change = self._client.subscribe_folder if wanted else self._client.unsubscribe_folder
@@ -1336,8 +1354,9 @@ class ImapSession:
     @_guarded
     def create_folder(self, name: str) -> FolderChange:
         """Create a folder and subscribe to it, because many programs show only such folders."""
-        self._check_new_name(name, self._folders())
-        self._change_folder(lambda: self._client.create_folder(name))
+        # A missing folder that contains others is listed, too, and can be created.
+        self._check_new_name(name, (folder for folder in self._folders() if folder.selectable))
+        self._name_folder(lambda: self._client.create_folder(name))
         return FolderChange(name, self._subscribe([name], True))
 
     def _movable(self, name: str, folders: list[Folder]) -> list[Folder]:
@@ -1354,7 +1373,7 @@ class ImapSession:
         if self._imap.state == "SELECTED":
             # Dovecot ends the session if the open folder gets another name.
             self._client.unselect_folder()
-        self._change_folder(lambda: self._client.rename_folder(old_name, new_name))
+        self._name_folder(lambda: self._client.rename_folder(old_name, new_name))
         # The server keeps subscriptions by name and does not rename them.
         old = [folder.name for folder in tree if folder.subscribed]
         added = self._subscribe([new_name + name[len(old_name) :] for name in old], True)
@@ -1377,7 +1396,11 @@ class ImapSession:
         tree = self._movable(name, folders)
         separator = self._separator()
         source = tree[0].name
-        if any(source.startswith(f.name + separator) for f in folders if f.role == "trash"):
+        if any(
+            source.startswith(folder.name + separator)
+            for folder in folders
+            if folder.role == "trash" or _DEFAULT_NAMES.get(folder.name) == "trash"
+        ):
             raise InvalidInput("The folder is already in the trash. Nothing was changed.")
         trash = self._role_folder(folders, "trash")
         if trash is None:
@@ -1393,10 +1416,15 @@ class ImapSession:
     @_guarded
     def subscribe_folder(self, name: str, wanted: bool) -> FolderChange:
         """Subscribe to a folder, or end that. Many programs show only subscribed folders."""
-        found = self._find_own(name, self._folders())
-        change = self._client.subscribe_folder if wanted else self._client.unsubscribe_folder
-        self._change_folder(lambda: change(found.name))
-        return FolderChange(found.name, True)
+        folder_bytes(name)
+        if wanted:
+            name = self._find_own(name, self._folders()).name
+            change = self._client.subscribe_folder
+        else:  # also from a folder that is gone, whose name mail programs may still show
+            self._check_own(name)
+            change = self._client.unsubscribe_folder
+        self._change_folder(lambda: change(name))
+        return FolderChange(name, True)
 
     # Organising
 

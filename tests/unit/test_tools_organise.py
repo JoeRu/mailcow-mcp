@@ -236,7 +236,7 @@ def test_folder_change_with_incomplete_subscriptions(mcp: McpSite, token: str, c
     mcp.mailbox.answers["rename_folder"] = FolderChange("b", False)
     result = data(mcp.call(token, "rename_folder", {"folder": "a", "new_name": "b"}))
     assert result["status"] == "done"
-    assert any("subscription" in note for note in result["notes"])
+    assert any("unsubscribe_folder" in note for note in result["notes"])
     assert last(capsys) == ("rename_folder", 1, "partial")
 
 

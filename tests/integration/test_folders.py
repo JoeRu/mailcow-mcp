@@ -45,6 +45,8 @@ def test_create(session: ImapSession, token: str) -> None:
     found = named(session, token)
     assert found[name].subscribed and found[name].selectable
     assert not found[token].selectable  # was missing, contains only others
+    assert session.create_folder(token).complete
+    assert named(session, token)[token].selectable
     with pytest.raises(InvalidInput, match="exists already"):
         session.create_folder(name)
 
@@ -110,6 +112,8 @@ def test_folders_that_must_not_be_changed(session: ImapSession, token: str) -> N
             session.create_folder(name)
     with pytest.raises(NotFound):
         session.trash_folder(token)
+    with pytest.raises(InvalidInput, match="Nothing was changed"):
+        session.create_folder("x" * 2000)  # refused by the server
     assert session.folders() == before
 
 

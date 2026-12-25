@@ -180,7 +180,7 @@ async def save_draft(call: Call, arguments: SaveDraft) -> Answer:
 
 _FOLDER_UNKNOWN = (
     "The connection ended before the mail server confirmed the change. Call list_folders to see "
-    "whether it was made before trying again."
+    "whether it was made before trying again, and whether the folder is subscribed."
 )
 _NEW_IDS = (
     "Messages in this folder and in folders inside it have new IDs. Search again to get them."
@@ -195,7 +195,8 @@ _IN_TRASH = (
 )
 _SUBSCRIPTIONS = (
     "The folder was changed, but not every subscription. Mail programs may not show the folder, "
-    "or still show its old name. subscribe_folder may help."
+    "or still show its old name. To correct it, use subscribe_folder with the new name and "
+    "unsubscribe_folder with the old one, also for the folders inside it."
 )
 
 
@@ -421,7 +422,8 @@ TOOLS: list[Tool[Any]] = [
         title="Unsubscribe from a folder",
         description=(
             "End the subscription to one of the user's own folders. The folder and its messages "
-            "stay, but many mail programs no longer show it."
+            "stay, but many mail programs no longer show it. Also removes the subscription to a "
+            "folder that no longer exists."
         ),
         permission=Permission.ORGANISE,
         arguments=OneFolder,
