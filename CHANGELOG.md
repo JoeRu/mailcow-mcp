@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 - not released yet
+## 0.3.0 - 2026-12-25
 
 - **Mail filters:** eight new tools list, read, check, store, activate, rename and delete the filters (Sieve) of a
   mailbox, and say what the server supports
