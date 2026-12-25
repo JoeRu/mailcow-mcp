@@ -1,10 +1,8 @@
 """What applies to all tools: permissions, arguments, credentials, errors and the log."""
 
 import asyncio
-import base64
 import dataclasses
 import gc
-import hashlib
 import json
 import re
 import socket
@@ -30,7 +28,7 @@ from mcp_site import (
     message,
     wait_until,
 )
-from oauth_server import CALLBACK, CLIENT_URL, MAILBOX, PASSWORD, Documents, events, query
+from oauth_server import MAILBOX, PASSWORD, events
 
 from mailcow_mcp import memory
 from mailcow_mcp.config import Grant, Permission
@@ -807,27 +805,13 @@ def filter_tool(**changes: Any) -> access.Tool[Any]:
     return dataclasses.replace(base, **values | changes)
 
 
-async def filter_tokens(site: McpSite, filters: bool) -> str:
-    """Like issue_tokens(), which cannot ask for filters. Return the access token."""
-    client = Documents().clients[CLIENT_URL]
-    verifier = "v" * 43
-    digest = hashlib.sha256(verifier.encode()).digest()
-    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
-    started = await site.provider.authorize(client, CALLBACK, None, challenge)
-    signin = (started.pending_id, started.secret, MAILBOX, PASSWORD)
-    url = await site.provider.finish_signin(*signin, Grant(Permission.READ, filters))
-    code = query(url)["code"]
-    tokens = await site.provider.exchange_code(CLIENT_URL, code, verifier, CALLBACK)
-    return str(tokens["access_token"])
-
-
 @pytest.mark.parametrize("granted", [False, True])
 def test_filter_tool_needs_its_permission(
     granted: bool, tmp_path: Path, mailbox: Any, monkeypatch: pytest.MonkeyPatch, capsys: Capture
 ) -> None:
     monkeypatch.setitem(server.TOOLS, "list_filters", filter_tool())
     site = McpSite(make_settings(tmp_path), mailbox)
-    token = asyncio.run(filter_tokens(site, granted))
+    token = site.token(Permission.READ, filters=granted)
     with site.serve():
         listed = site.client(lambda client: client.list_tools(), MODES[0], token)
         answer = site.call(token, "list_filters")
@@ -846,7 +830,7 @@ def test_filters_switched_off_by_the_administrator(
 ) -> None:
     monkeypatch.setitem(server.TOOLS, "list_filters", filter_tool())
     before = McpSite(make_settings(tmp_path), mailbox)
-    token = asyncio.run(filter_tokens(before, True))
+    token = before.token(Permission.READ, filters=True)
     after = McpSite(make_settings(tmp_path, MCP_ALLOW_FILTERS="false"), mailbox)
     with after.serve():
         listed = after.client(lambda client: client.list_tools(), MODES[0], token)
@@ -885,9 +869,9 @@ def test_change_by_a_read_tool_is_finished_without_its_client(
     tool = filter_tool(run=run, changes=changes)
 
     async def leave() -> None:
-        token = await filter_tokens(site, True)
+        tokens = await issue_tokens(site.provider, Permission.READ, filters=True)
         call = access.call_tool(
-            *(site.services, {tool.name: tool}, tool.name, {}, token),
+            *(site.services, {tool.name: tool}, tool.name, {}, tokens["access_token"]),
             *(MAILBOX, Grant(Permission.READ, True), site.services.memory.room()),
         )
         waiting = asyncio.create_task(call)

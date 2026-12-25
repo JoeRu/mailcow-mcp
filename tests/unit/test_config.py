@@ -199,7 +199,10 @@ def test_other_numbers_must_be_positive(name: str) -> None:
         load(**{name: "0"})
 
 
-@pytest.mark.parametrize("name", ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR"])
+BOOLEANS = ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR", "MCP_ALLOW_FILTERS"]
+
+
+@pytest.mark.parametrize("name", BOOLEANS)
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -209,11 +212,10 @@ def test_other_numbers_must_be_positive(name: str) -> None:
 )
 def test_booleans(name: str, value: str, expected: bool) -> None:
     settings = load(**{name: value})
-    field = {"MCP_REQUIRE_APP_PASSWORD": "require_app_password", "MCP_ALLOW_DCR": "allow_dcr"}
-    assert getattr(settings, field[name]) is expected
+    assert getattr(settings, name.removeprefix("MCP_").lower()) is expected
 
 
-@pytest.mark.parametrize("name", ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR"])
+@pytest.mark.parametrize("name", BOOLEANS)
 @pytest.mark.parametrize("value", ["maybe", "on", "2"])
 def test_bad_boolean_is_rejected(name: str, value: str) -> None:
     with pytest.raises(ConfigError, match=name):
@@ -412,5 +414,3 @@ def test_filters_are_allowed_unless_switched_off() -> None:
     assert load(MCP_ALLOW_FILTERS="").allow_filters
     limited = load(MCP_ALLOW_FILTERS="false", MCP_MAX_PERMISSION="read")
     assert limited.max_grant == Grant(Permission.READ, False)
-    with pytest.raises(ConfigError, match="MCP_ALLOW_FILTERS"):
-        load(MCP_ALLOW_FILTERS="maybe")

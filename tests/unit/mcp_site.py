@@ -211,7 +211,11 @@ class Nginx(httpx2.AsyncBaseTransport):
 
 
 async def issue_tokens(
-    provider: Any, permission: Permission, mailbox: str = MAILBOX, password: str = PASSWORD
+    provider: Any,
+    permission: Permission,
+    mailbox: str = MAILBOX,
+    password: str = PASSWORD,
+    filters: bool = False,
 ) -> dict[str, Any]:
     """Sign in without the page and return the token response."""
     verifier = secrets.token_urlsafe(32)
@@ -220,7 +224,7 @@ async def issue_tokens(
     client = Documents().clients[CLIENT_URL]
     started = await provider.authorize(client, CALLBACK, None, challenge)
     url = await provider.finish_signin(
-        started.pending_id, started.secret, mailbox, password, Grant(permission)
+        started.pending_id, started.secret, mailbox, password, Grant(permission, filters)
     )
     tokens: dict[str, Any] = await provider.exchange_code(
         CLIENT_URL, query(url)["code"], verifier, CALLBACK
@@ -297,12 +301,20 @@ class McpSite(HttpSite):
         self.pool = self.services.pool
 
     def tokens(
-        self, permission: Permission = Permission.SEND, mailbox: str = MAILBOX
+        self,
+        permission: Permission = Permission.SEND,
+        mailbox: str = MAILBOX,
+        filters: bool = False,
     ) -> dict[str, Any]:
-        return asyncio.run(issue_tokens(self.provider, permission, mailbox))
+        return asyncio.run(issue_tokens(self.provider, permission, mailbox, filters=filters))
 
-    def token(self, permission: Permission = Permission.SEND, mailbox: str = MAILBOX) -> str:
-        access: str = self.tokens(permission, mailbox)["access_token"]
+    def token(
+        self,
+        permission: Permission = Permission.SEND,
+        mailbox: str = MAILBOX,
+        filters: bool = False,
+    ) -> str:
+        access: str = self.tokens(permission, mailbox, filters)["access_token"]
         return access
 
     def connection(self, token: str) -> str:

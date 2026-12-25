@@ -128,6 +128,17 @@ def test_401_names_the_metadata(mcp: McpSite, capsys: Capture) -> None:
     assert events(capsys) == [{"event": "token_rejected", "ip": IP, "reason": "token_invalid"}]
 
 
+@pytest.mark.parametrize("allowed", [False, True])
+def test_401_names_the_scopes(allowed: bool, tmp_path: Path, mailbox: Any) -> None:
+    settings = make_settings(tmp_path, MCP_ALLOW_FILTERS="true" if allowed else "false")
+    site = McpSite(settings, mailbox)
+    with site.serve():
+        challenge = site.rpc(None, LIST).headers["www-authenticate"]
+    site.store.close()
+    scopes = "mail:read mail:organise mail:send" + " mail:filters" * allowed
+    assert f'scope="{scopes}"' in challenge
+
+
 def test_expired_token(mcp: McpSite, capsys: Capture) -> None:
     token = mcp.token()
     assert mcp.rpc(token, LIST).status_code == 200
