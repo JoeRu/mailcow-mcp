@@ -295,6 +295,20 @@ def test_sign_in_waits_longer_than_a_tool_call(
     assert type(caught.value) is error
 
 
+@pytest.mark.parametrize(("seconds", "error"), [(24, CredentialsRejected), (26, TemporaryFailure)])
+def test_login_with_a_time_limit_of_its_own(
+    server: Server, settings: Settings, clock: Clock, seconds: int, error: type[MailError]
+) -> None:
+    def slow() -> None:
+        clock.now += seconds
+
+    server.before_login = slow
+    server.login = b"NO [AUTHENTICATIONFAILED] x"
+    with pytest.raises(MailError) as caught:
+        ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock, timeout=25)
+    assert type(caught.value) is error
+
+
 def test_handshake_gets_only_the_time_that_is_left(
     server: Server, settings: Settings, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,7 +1,6 @@
 """What applies to every tool call: permission, credentials, threads, errors and the log."""
 
 import asyncio
-import math
 import sqlite3
 import threading
 import time
@@ -264,6 +263,15 @@ class _Lent:
                 self._session.interrupt()
 
 
+@dataclass(slots=True)
+class _Refusal:
+    """By ManageSieve, which does not say whether the password is wrong or only lacks Sieve."""
+
+    when: float
+    confirmed: bool = False
+    """Whether IMAP has accepted the password since then."""
+
+
 class Mailboxes:
     """Runs blocking work with an IMAP or ManageSieve session in threads of its own."""
 
@@ -297,8 +305,8 @@ class Mailboxes:
         """By connection, only while it has copies to save."""
         self.rejected: set[str] = set()
         """Connections whose password was rejected for a copy. Their next call ends them."""
-        self.sieve_refused: dict[str, float] = {}
-        """Connections whose password ManageSieve refused, and when."""
+        self.sieve_refused: dict[str, _Refusal] = {}
+        """Connections whose password ManageSieve refused."""
         self._filtering: dict[str, set[_Lent]] = {}
         """Running ManageSieve sessions by connection. The pool does the same for IMAP."""
         self._filtering_lock = threading.Lock()
@@ -307,9 +315,11 @@ class Mailboxes:
         if not self._provider.is_connected(credentials.connection_id):
             raise ConnectionEnded
 
-    def _login(self, credentials: Credentials) -> ImapSession:
+    def _login(self, credentials: Credentials, timeout: float | None = None) -> ImapSession:
         self._check_connected(credentials)
-        session = ImapSession.login(self._settings, credentials.mailbox, credentials.password)
+        session = ImapSession.login(
+            self._settings, credentials.mailbox, credentials.password, timeout=timeout
+        )
         try:
             self._check_connected(credentials)
         except BaseException:
@@ -375,8 +385,9 @@ class Mailboxes:
         or ConnectionEnded.
 
         ManageSieve does not say whether a password is wrong or lacks Sieve, so IMAP is asked
-        after a refusal. This raises CredentialsRejected if the password is wrong, and otherwise
-        SieveNotAllowed, for some time without another login.
+        after a refusal. This raises CredentialsRejected if the password is wrong, and
+        SieveNotAllowed if IMAP accepts it, for some time without another login. As long as IMAP
+        gives no clear answer, this raises TemporaryFailure, and the next call asks only IMAP.
         """
         connection_id = credentials.connection_id
 
@@ -391,7 +402,7 @@ class Mailboxes:
                     self._settings, credentials.mailbox, credentials.password, left
                 )
             except errors.SieveNotAllowed:
-                self.sieve_refused[connection_id] = self._clock()
+                self.sieve_refused[connection_id] = _Refusal(self._clock())
                 self._forget_if_ended(connection_id)
                 raise
             with session:
@@ -401,9 +412,9 @@ class Mailboxes:
         async def in_turn() -> T:
             with room.used():
                 async with self._soon(self._sieve_turns, credentials.mailbox):
-                    refused = self.sieve_refused.get(connection_id, -math.inf)
+                    refusal = self.sieve_refused.get(connection_id)
                     # Not if the clock was set back, which could make this last for long.
-                    if 0 <= self._clock() - refused < SIEVE_REFUSED_SECONDS:
+                    if refusal and 0 <= self._clock() - refusal.when < SIEVE_REFUSED_SECONDS:
                         raise errors.SieveNotAllowed
                     return await to_thread.run_sync(work, limiter=self._sieve_threads)
 
@@ -418,8 +429,10 @@ class Mailboxes:
                 raise errors.Uncertain from None
             except errors.SieveNotAllowed:
                 pass
-        if lent.begun:  # it was refused now and not some time ago
+        refusal = self.sieve_refused.get(connection_id)  # None if the connection has ended
+        if refusal and not refusal.confirmed:
             await self._look_at_password(credentials, room, deadline)
+            refusal.confirmed = True
         raise errors.SieveNotAllowed(_SIEVE_REFUSED)
 
     @contextmanager
@@ -439,17 +452,13 @@ class Mailboxes:
     async def _look_at_password(
         self, credentials: Credentials, room: Room, deadline: float
     ) -> None:
-        """Raise CredentialsRejected if IMAP refuses the password."""
+        """Return if IMAP accepts the password. Raise CredentialsRejected if it refuses it."""
         try:
             async with asyncio.timeout(deadline - time.monotonic()):
                 # A new session: one from the pool may be older than the end of the password.
-                await self.run_apart(credentials, lambda session: session.folders(), room)
+                await self.run_apart(credentials, lambda _: None, room, deadline=deadline)
         except TimeoutError:
             raise errors.TemporaryFailure from None
-        except errors.CredentialsRejected:
-            raise
-        except errors.MailError:
-            pass  # that says nothing about the password, so the connection stays
 
     async def run_apart[T](
         self,
@@ -457,19 +466,25 @@ class Mailboxes:
         use: Callable[[ImapSession], T],
         room: Room,
         on_login: Callable[[], None] = lambda: None,
+        deadline: float | None = None,
     ) -> T:
         """Like run(), but with a new session that is closed afterwards.
 
         Neither the limit of calls nor other calls of the connection can get in the way.
         Only a few of these run at the same time for one connection; the others wait here,
-        without a thread. on_login is called in a thread when the login begins.
+        without a thread. on_login is called in a thread when the login begins. With a deadline,
+        the login may take until then: Dovecot delays its answer to a wrong password, after
+        several of them for longer than a login usually may take.
         """
         connection_id = credentials.connection_id
 
         def login() -> ImapSession:
             on_login()
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                raise errors.TemporaryFailure
             try:
-                return self._login(credentials)
+                return self._login(credentials, left)
             except errors.CredentialsRejected:
                 self._remember_rejected(connection_id)
                 raise

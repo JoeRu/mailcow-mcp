@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from every_tool import FILTER_TOOLS
-from helpers import ALICE, BOB, MakeFolder, Password, dovecot_log, find, wait_for
+from helpers import ALICE, BOB, MakeFolder, Password, dovecot_entries, find, wait_for
 from mcp_site import HttpSite, Storage, data, error, issue_tokens, oauth, running
 from oauth_server import Documents
 from test_server import Server
@@ -25,8 +25,14 @@ from test_server import Server
 from mailcow_mcp.app import DATABASE
 from mailcow_mcp.config import Permission, Settings
 from mailcow_mcp.mail.compose import Outgoing, build
-from mailcow_mcp.mail.errors import InvalidInput, MailError, NotFound, ScriptExists
-from mailcow_mcp.mail.imap import ImapSession
+from mailcow_mcp.mail.errors import (
+    CredentialsRejected,
+    InvalidInput,
+    MailError,
+    NotFound,
+    ScriptExists,
+)
+from mailcow_mcp.mail.imap import LOGIN_TIMEOUT, ImapSession
 from mailcow_mcp.mail.sieve import ScriptSession
 from mailcow_mcp.mail.sieve_rules import ALLOWED_EXTENSIONS
 from mailcow_mcp.mail.smtp import SendResult, send
@@ -336,7 +342,11 @@ def test_script_from_another_program(
 
 
 def test_password_without_sieve(settings: Settings, credentials: dict[str, str]) -> None:
-    """Connections made as if Sieve had been taken from the password, and as if it were gone."""
+    """Connections made as if Sieve had been taken from the password, and as if it were gone.
+
+    Before the second, other logins are refused, because Dovecot then delays its answers for
+    longer than an ordinary login of this server may take.
+    """
     with tempfile.TemporaryDirectory() as directory:
         server = Server(Path(directory))
         with running(server.env) as process:
@@ -350,11 +360,11 @@ def test_password_without_sieve(settings: Settings, credentials: dict[str, str])
                 )
                 return Password(tokens["access_token"])
 
-            def logins() -> set[str]:
-                """Dovecot's lines about ManageSieve. Each has a session ID of its own."""
+            def logins() -> set[tuple[str, str]]:
+                """Dovecot's lines about ManageSieve, with their times."""
                 time.sleep(3)
-                lines = dovecot_log(settings)
-                return {each for each in lines if each.startswith("managesieve-login:")}
+                lines = dovecot_entries(settings)
+                return {each for each in lines if each[1].startswith("managesieve-login:")}
 
             narrow = connect(credentials["ALICE_NARROW"])
             wrong = connect(Password(secrets.token_hex(12)))
@@ -363,18 +373,31 @@ def test_password_without_sieve(settings: Settings, credentials: dict[str, str])
             first = error(server.call(narrow, "list_sieve_scripts"))
             assert "does not allow managing filters" in first
             after = logins()
-            [refused] = after - before
+            [(_, refused)] = after - before
             assert "auth failed" in refused and ALICE in refused
             for tool in ("list_sieve_scripts", "get_sieve_capabilities"):
                 assert "10 minutes" in error(server.call(narrow, tool))
             assert logins() <= after
             assert data(server.call(narrow, "list_folders"))["folders"]
 
-            for _ in range(5):
-                text = error(server.call(wrong, "list_sieve_scripts"))
-                if "sign in again" in text:
+            def refused_login() -> float:
+                began = time.monotonic()
+                with pytest.raises(CredentialsRejected):
+                    ImapSession.login(settings, ALICE, secrets.token_hex(12), timeout=40)
+                return time.monotonic() - began
+
+            delays = [refused_login()]
+            while delays[-1] < LOGIN_TIMEOUT + 1 and len(delays) < 10:
+                delays.append(refused_login())
+            print("Dovecot refuses after", *(f"{delay:.1f}" for delay in delays), "s")
+            assert delays[-1] > LOGIN_TIMEOUT
+            texts = []
+            for _ in range(3):
+                texts.append(error(server.call(wrong, "list_sieve_scripts")))
+                if "sign in again" in texts[-1]:
                     break
-            assert "sign in again" in text
+            assert "sign in again" in texts[-1]
+            assert all("Try again later" in text for text in texts[:-1])  # nothing else before
             ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
             assert server.rpc(wrong, ping).status_code == 401
             process.terminate()
@@ -382,3 +405,4 @@ def test_password_without_sieve(settings: Settings, credentials: dict[str, str])
     events = [json.loads(line) for line in out.splitlines()]
     calls: list[Any] = [each["outcome"] for each in events if each["event"] == "tool_call"]
     assert calls[:4] == ["sieve_not_allowed"] * 3 + ["ok"] and calls[-1] == "signed_out"
+    assert set(calls[4:-1]) <= {"temporary"}

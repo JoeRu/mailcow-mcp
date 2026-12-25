@@ -256,6 +256,7 @@ class Mailbox:
     def __init__(self) -> None:
         self.sieve = Scripts()
         self.logins: list[tuple[str, str, str | None]] = []
+        self.timeouts: list[float | None] = []
         self.sessions: list[Session] = []
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
         self.needs: dict[str, int] = {}
@@ -283,8 +284,17 @@ class Mailbox:
             "subscribe_folder": lambda _, name, wanted: FolderChange(name, True),
         }
 
-    def login(self, settings: Settings, mailbox: str, password: str, ip: Any = None) -> Session:
+    def login(
+        self,
+        settings: Settings,
+        mailbox: str,
+        password: str,
+        ip: Any = None,
+        *,
+        timeout: float | None = None,
+    ) -> Session:
         self.logins.append((mailbox, password, ip))
+        self.timeouts.append(timeout)
         self.on_login()
         self.sessions.append(Session(self))
         return self.sessions[-1]
@@ -363,7 +373,7 @@ class HttpSite:
 
     def http(self, headers: dict[str, str] | None = None, **options: Any) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(
-            transport=Nginx(self.port, headers), base_url=ORIGIN, timeout=30, **options
+            transport=Nginx(self.port, headers), base_url=ORIGIN, timeout=45, **options
         )
 
     def request(

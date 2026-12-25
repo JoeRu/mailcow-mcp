@@ -79,7 +79,13 @@ def app_passwords(settings: Settings, mailbox: str) -> dict[str, int]:
 
 def dovecot_log(settings: Settings) -> list[str]:
     """Return the latest messages of Dovecot as the mailcow UI shows them."""
-    return [entry["message"] for entry in _call(settings, "GET", "get/logs/dovecot/200")]
+    return [message for _, message in dovecot_entries(settings)]
+
+
+def dovecot_entries(settings: Settings) -> list[tuple[str, str]]:
+    """The same with their times, because messages can be equal."""
+    entries = _call(settings, "GET", "get/logs/dovecot/200")
+    return [(entry["time"], entry["message"]) for entry in entries]
 
 
 def api(settings: Settings, path: str, data: object) -> None:

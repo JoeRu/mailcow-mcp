@@ -604,8 +604,10 @@ def _connect(
     password: str,
     client_ip: str | None,
     clock: Callable[[], float],
+    timeout: float | None,
 ) -> _Client:
-    timeout = LOGIN_TIMEOUT if client_ip is None else SIGN_IN_TIMEOUT
+    if timeout is None:
+        timeout = LOGIN_TIMEOUT if client_ip is None else SIGN_IN_TIMEOUT
     client = _Client(settings, timeout, clock)
     try:
         if client_ip is not None:
@@ -710,13 +712,17 @@ class ImapSession:
         client_ip: str | None = None,
         *,
         clock: Callable[[], float] = time.monotonic,
+        timeout: float | None = None,
     ) -> Self:
-        """Sign in. Pass client_ip only when the user signs in, never for tool calls (3.5)."""
+        """Sign in. Pass client_ip only when the user signs in, never for tool calls (3.5).
+
+        timeout replaces the usual one, for the login only.
+        """
         check_credentials(mailbox, password)
         address = None if client_ip is None else client_address(client_ip)
         failure: MailError
         try:
-            return cls(_connect(settings, mailbox, password, address, clock), settings)
+            return cls(_connect(settings, mailbox, password, address, clock, timeout), settings)
         except (MailError, ConfigError):
             raise
         except Exception as error:

@@ -820,10 +820,26 @@ def test_time_is_up_while_imap_is_asked(
     try:
         error(mcp.call(token, "list_sieve_scripts"))
         assert last(capsys)[2] == "temporary"
-        error(mcp.call(token, "list_sieve_scripts"))
-        assert last(capsys)[2] == "sieve_not_allowed" and len(sieve.logins) == 1
+        text = error(mcp.call(token, "list_sieve_scripts"))
+        assert "Try again later" in text and last(capsys)[2] == "temporary"
+        assert len(sieve.logins) == 1 and len(mcp.mailbox.logins) == 2  # only IMAP is asked again
     finally:
         gate.set()
+    monkeypatch.setattr(access, "FILTER_SECONDS", 30.0)
+    for _ in range(2):
+        error(mcp.call(token, "list_sieve_scripts"))
+        assert last(capsys)[2] == "sieve_not_allowed"
+    assert len(sieve.logins) == 1 and len(mcp.mailbox.logins) == 3  # now it is certain
+
+
+def test_imap_gets_the_time_that_is_left(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    """Dovecot delays the answer to a wrong password, longer than an ordinary login may take."""
+    sieve.refused = True
+    error(mcp.call(token, "list_sieve_scripts"))
+    [timeout] = mcp.mailbox.timeouts
+    assert timeout is not None and 20 < timeout <= 30
+    data(mcp.call(token, "list_folders"))
+    assert mcp.mailbox.timeouts[1:] == [None]
 
 
 def test_turn_is_given_back_before_imap_is_asked(mcp: McpSite, sieve: Scripts, token: str) -> None:
@@ -895,8 +911,25 @@ def test_imap_is_down_after_a_refused_login(
 ) -> None:
     sieve.refused = True
     mcp.mailbox.on_login = raising_now(errors.TemporaryFailure())
+    text = error(mcp.call(token, "list_sieve_scripts"))
+    assert "Try again later" in text and "app password" not in text
+    assert last(capsys)[2] == "temporary" and mcp.alive(token)
+
+    mcp.mailbox.on_login = raising_now(errors.CredentialsRejected())
+    text = error(mcp.call(token, "list_sieve_scripts"))
+    assert "sign in again" in text and not mcp.alive(token)
+    assert last(capsys)[2] == "signed_out" and len(sieve.logins) == 1
+    assert mcp.services.mailboxes.sieve_refused == {}
+
+
+def test_imap_is_not_asked_after_ten_minutes(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    sieve.refused = True
+    mcp.mailbox.on_login = raising_now(errors.TemporaryFailure())
     error(mcp.call(token, "list_sieve_scripts"))
-    assert last(capsys)[2] == "sieve_not_allowed" and mcp.alive(token)
+    sieve.refused = False
+    mcp.clock.now += 600
+    data(mcp.call(token, "list_sieve_scripts"))
+    assert len(sieve.logins) == 2 and len(mcp.mailbox.logins) == 1
 
 
 def test_temporary_failure_is_not_remembered(
