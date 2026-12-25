@@ -146,7 +146,11 @@ class FolderItem(BaseModel):
     unread: int | None = None
     selectable: Annotated[bool, Field(description="False: contains only other folders.")]
     subscribed: Annotated[
-        bool, Field(description="Many mail programs show only subscribed folders.")
+        bool,
+        Field(
+            description="Many mail programs show only subscribed folders. True for the inbox, "
+            "which they always show."
+        ),
     ]
 
 

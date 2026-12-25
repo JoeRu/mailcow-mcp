@@ -675,7 +675,8 @@ def test_folders(server: Server, session: ImapSession) -> None:
     assert folders["Papierkorb"] == imap.Folder("Papierkorb", "trash", 0, 0)
     assert folders["Sent"].role == "sent"  # by name, because no folder has the flag
     assert folders["a b"] == imap.Folder("a b", None, None, None, selectable=False)
-    assert folders["inbox"].role == "inbox"
+    # mailcow keeps no subscription for it, but mail programs always show it.
+    assert folders["inbox"].role == "inbox" and folders["inbox"].subscribed
     assert {"Entwürfe/Größe & mehr", "123", 'x"y'} <= folders.keys()
 
 

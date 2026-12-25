@@ -863,7 +863,8 @@ class ImapSession:
                     count.get(b"MESSAGES"),
                     count.get(b"UNSEEN"),
                     selectable,
-                    b"\\subscribed" in flags,
+                    # Mail programs always show the inbox. mailcow keeps no subscription for it.
+                    b"\\subscribed" in flags or role == "inbox",
                 )
             )
         flagged = {folder.role for folder in folders}
