@@ -171,7 +171,6 @@ def test_broken_or_too_large(text: str) -> None:
         "# a\rredirect;\nkeep;",
         "keep;\r\r\n",
         'fileinto "\ud800";',
-        "size :over ٣;",
         # Strings
         'fileinto "a\\";',
         'fileinto "a\\\\"b";',
@@ -303,7 +302,6 @@ def test_broken_or_too_large(text: str) -> None:
         'addflag "${a}";',
         # Automatic replies. mailcow allows 5 seconds between two of them.
         "vacation;",
-        'vacation ["x"];',
         'vacation :days 0 "x";',
         'vacation :days "1" "x";',
         'vacation :days 213503982334602 "x";',  # 2**64 seconds and a little
@@ -315,6 +313,19 @@ def test_refused_where_dovecot_could_read_something_else(text: str) -> None:
     message = refusal(text)
     assert message
     assert len(message) < 300
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ('vacation :days 1 ["x"];', "a text in quotation marks is missing"),
+        ("if size :over ٣ { keep; }", "a character that is not allowed here"),
+        ("if size :over { keep; }", "a number is missing"),
+        ('fileinto ["a"];', "a text in quotation marks is missing"),
+    ],
+)
+def test_refused_for_the_right_reason(text: str, reason: str) -> None:
+    assert reason in refusal(text)
 
 
 @pytest.mark.parametrize(
@@ -591,6 +602,12 @@ def test_replies_need_send() -> None:
     script = 'keep;\nvacation :days 1 "x";'
     check_script(script, (), may_send=True)
     with pytest.raises(ScriptRefused, match=r"^Line 2: .*vacation.*Send"):
+        check_script(script, (), may_send=False)
+
+
+def test_the_first_reply_is_named() -> None:
+    script = 'keep;\nif true { vacation :days 1 "x"; }\nvacation :days 1 "y";'
+    with pytest.raises(ScriptRefused, match=r"^Line 2: "):
         check_script(script, (), may_send=False)
 
 
