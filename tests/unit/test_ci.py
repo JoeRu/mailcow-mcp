@@ -88,12 +88,14 @@ def test_kinds_of_release(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("release", "image", "allowed"),
     [
-        ("release not found", "ghcr.io/x/y:0.1.0: not found", True),
-        ("release not found", "denied: requested access to the resource is denied", True),
+        ("gh: Not Found (HTTP 404)", "ghcr.io/x/y:0.1.0: not found", True),
+        ("gh: Not Found (HTTP 404)", "denied: requested access to the resource is denied", True),
         ("", "ghcr.io/x/y:0.1.0: not found", False),  # "Re-run all jobs" after a release
-        ("release not found", "", False),  # published, but the page is missing
-        ("HTTP 502", "ghcr.io/x/y:0.1.0: not found", False),
-        ("release not found", "dial tcp: i/o timeout", False),
+        ("gh: Not Found (HTTP 404)", "", False),  # published, but the page is missing
+        ("gh: Bad Gateway (HTTP 502)", "ghcr.io/x/y:0.1.0: not found", False),
+        ("gh: Bad credentials (HTTP 401)", "ghcr.io/x/y:0.1.0: not found", False),
+        ("release not found", "ghcr.io/x/y:0.1.0: not found", False),  # not an answer of the API
+        ("gh: Not Found (HTTP 404)", "dial tcp: i/o timeout", False),
     ],
 )
 def test_nothing_is_published_twice(
@@ -102,13 +104,14 @@ def test_nothing_is_published_twice(
     """An empty message: the command succeeds, so there is one."""
     for name, message in (("gh", release), ("docker", image)):
         script = tmp_path / name
-        script.write_text(f"#!/bin/sh\necho '{message}' >&2\nexit {1 if message else 0}\n")
+        script.write_text(f"#!/bin/sh\necho \"$@\" >'{script}.args'\necho '{message}' >&2\nexit {1 if message else 0}\n")
         script.chmod(0o755)
     done = subprocess.run(
         ["sh", str(REPO / ".github/check-unpublished.sh"), "0.1.0", "ghcr.io/x/y"],
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "GH_REPO": "x/y"},
     )
     assert (done.returncode == 0) is allowed
+    assert (tmp_path / "gh.args").read_text() == "api repos/x/y/releases/tags/v0.1.0\n"
 
 
 def test_the_check_runs_before_anything_is_published() -> None:

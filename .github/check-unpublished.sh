@@ -3,7 +3,7 @@
 # Runs before anything is built. Otherwise "Re-run all jobs" would build another image and move
 # the tag to it, while the release still names the old digest.
 #
-# Usage: check-unpublished.sh 1.2.3 ghcr.io/owner/image
+# Usage: GH_REPO=owner/repository check-unpublished.sh 1.2.3 ghcr.io/owner/image
 set -eu
 version=$1 image=$2
 
@@ -21,7 +21,7 @@ absent() {
   return 1
 }
 
-absent "The release v$version" "release not found" gh release view "v$version"
+absent "The release v$version" "\(HTTP 404\)" gh api "repos/$GH_REPO/releases/tags/v$version"
 # Before the first version, there is no package, and the registry may call that "denied".
 absent "$image:$version" "not found|manifest unknown|name unknown|denied|403 forbidden" \
   docker buildx imagetools inspect "$image:$version"
