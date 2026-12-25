@@ -20,6 +20,10 @@ _MAX_TOKENS = 5000
 _MAX_DEPTH = 15  # blocks and tests together; Dovecot allows 32 of each
 # No mail is larger. Dovecot counts :days in seconds with 64 bits, and this many still fit.
 _MAX_NUMBER = 2**40
+# Dovecot writes out what is repeated, when it checks a script and for every mail. With twice the
+# first number, that took 190 MB and 5 s, and with four times as much, the process crashed.
+_MAX_REGEX = 1000  # bytes of one regular expression, times its numbers of repetitions
+_MAX_REGEXES = 5000  # the same for all of a script together
 
 ALLOWED_EXTENSIONS = frozenset(
     {
@@ -169,6 +173,8 @@ _TESTS = {
 _COMPARATORS = frozenset({"i;octet", "i;ascii-casemap", "i;ascii-numeric"})
 _RELATIONS = frozenset({"gt", "ge", "lt", "le", "eq", "ne"})
 _SYSTEM_FLAGS = frozenset({"\\answered", "\\flagged", "\\seen", "\\draft"})
+_REPEAT = re.compile(r"\{([0-9]*)(,?)([0-9]*)")
+_REPEATED_AGAIN = re.compile(r"[)}*+?]\{")
 _KEYWORD = re.compile(r"[A-Za-z0-9!#$&'+,./:;<=>?@^_`|}~-]+")
 
 # Words that an error may name, in addition to those above.
@@ -323,6 +329,7 @@ class _Parser:
         self._position = 0
         self.targets: list[tuple[int, str]] = []  # line and folder
         self.reply_line: int | None = None
+        self._regexes = 0  # their cost, see _MAX_REGEXES
         self._read_requirements()
         self._read_commands(0)
         if self._next.kind is not _Kind.END:
@@ -410,6 +417,7 @@ class _Parser:
     def _read_arguments(self, rule: _Rule, line: int) -> list[str]:
         """Read what follows a word in this line. Return the strings that do not belong to a tag."""
         used: set[str] = set()
+        regex = False
         while self._next.kind is _Kind.TAG:
             token = self._take()
             tag = rule.tags.get(token.text)
@@ -418,11 +426,32 @@ class _Parser:
             if tag.group in used:
                 _refuse(token.line, f'"{token.text}" is used twice or contradicts another tag.')
             used.add(tag.group)
+            regex = regex or token.text == ":regex"
             if tag.value:
                 self._read_value(tag.value)
         if rule.needs and rule.needs not in used:
             _refuse(line, rule.missing)
-        return [text for value in rule.arguments for text in self._read_value(value)]
+        values = [self._read_value(value) for value in rule.arguments]
+        if regex:  # what is looked for is always last
+            self._check_regexes(line, values[-1])
+        return [text for value in values for text in value]
+
+    def _check_regexes(self, line: int, texts: list[str]) -> None:
+        for text in texts:
+            cost = _regex_cost(text)
+            self._regexes += cost
+            if cost > _MAX_REGEX:
+                _refuse(
+                    line,
+                    "a regular expression is too long or repeats too much. Use smaller numbers "
+                    "in {}, * instead of {}, or :contains.",
+                )
+            if self._regexes > _MAX_REGEXES:
+                _refuse(
+                    line,
+                    "the regular expressions of the filter together are too long or repeat too "
+                    "much. Use :contains where that is enough.",
+                )
 
     def _read_value(self, value: _Value) -> list[str]:
         token = self._next
@@ -481,6 +510,28 @@ class _Parser:
         if word in _REFUSED_WORDS:
             _refuse(token.line, f'"{word}" is not allowed.')
         _refuse(token.line, f"unknown {kind}.")
+
+
+def _regex_cost(text: str) -> int:
+    """Return at least the length that a regular expression has without {}, up to a limit.
+
+    Where groups begin is not looked at: finding that out differently than Dovecot would let
+    something through. So this can be too much, never too little.
+    """
+    size = len(text.encode())
+    largest = product = 1
+    for least, comma, most in _REPEAT.findall(text):
+        # More than three digits are not valid. "{2,}" is "{2}" and one more with "*".
+        low, high = (int(n) if len(n) < 4 else _MAX_REGEX for n in (_short(least), _short(most)))
+        times = max(1, low + (comma == "," and not most), high)
+        largest = max(largest, times)
+        product = min(product * times, _MAX_REGEX + 1)
+    # Repetitions are multiplied only if a group or another repetition is repeated.
+    return size * (product if _REPEATED_AGAIN.search(text) else largest)
+
+
+def _short(digits: str) -> str:
+    return digits.lstrip("0") or "0"
 
 
 def _check_flags(line: int, text: str) -> None:

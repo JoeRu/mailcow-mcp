@@ -387,6 +387,65 @@ def test_everything_the_spec_allows(text: str) -> None:
     assert read_script(text) == Script((), replies=False)
 
 
+def regex(text: str) -> str:
+    return 'if header :regex "subject" "' + text.replace("\\", "\\\\") + '" { stop; }'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Measured with Dovecot: the first two need more than 300 MB, and it crashes. The third
+        # needs 190 MB and 5 s.
+        "((a{1,255}){1,255}){1,255}",
+        "(a{1,255}){1,255}",
+        "a?" * 1000,
+        "a{255}{255}",
+        "(((a{2,}){2,}){2,}){2,}" * 4,
+        "a{0000000000000000200}" * 2,
+        "a{" + "9" * 5000 + "}",
+        "(a|b{,200}){,200}",
+        "a*{200}b{200}",
+        "a" * 10 + "{101}",
+        "x" * 1001,
+    ],
+)
+def test_regular_expressions_that_need_too_much(text: str) -> None:
+    message = refusal("keep;\n" + regex(text))
+    assert message.startswith("Line 2: ") and "regular expression" in message
+    # In every place that can have one, and in a list
+    for test in (
+        f'address :regex "from" ["a", "{text}"]',
+        f'envelope :regex "from" "{text}"',
+        f'body :regex "{text}"',
+        f'date :regex "date" "hour" "{text}"',
+        f'currentdate :regex "hour" "{text}"',
+        f'hasflag :regex "{text}"',
+    ):
+        with pytest.raises(ScriptRefused):
+            read_script(f"if {test} {{ stop; }}")
+    # Without :regex it is only text.
+    assert read_script(f'if header :contains "subject" "{text}" {{ stop; }}')
+
+
+def test_usual_regular_expressions() -> None:
+    usual = (
+        r"^\[?(Rechnung|Invoice)[ -]*[0-9]{4}-[0-9]{2}-[0-9]{1,6}\]?.*$",
+        r"([0-9a-f]{2}:){5}[0-9a-f]{2}",
+        "x" * 1000,
+        "a{b} {} { a{,} {1,}",
+    )
+    for text in usual:
+        assert read_script(regex(text)) == Script((), replies=False)
+
+
+def test_all_regular_expressions_of_a_script_together() -> None:
+    keys = ", ".join(['"' + "x" * 1000 + '"'] * 5)
+    test = f'header :regex "subject" [{keys}]'
+    read_script(f"if {test} {{ stop; }}")
+    message = refusal(f'if {test} {{ stop; }}\nif header :regex "subject" "a" {{ stop; }}')
+    assert message.startswith("Line 2: ") and "regular expression" in message
+
+
 def test_the_extensions_are_those_of_the_spec() -> None:
     expected = {
         "fileinto", "copy", "mailbox", "imap4flags", "envelope", "body", "date", "relational",

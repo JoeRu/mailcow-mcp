@@ -100,6 +100,8 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 **`:create` and the test `mailboxexists` are not allowed,** although `mailbox` may be declared.
 
+**Regular expressions are limited** to 1,000 bytes each and 5,000 bytes for a script, counted as often as `{}` repeats them. Dovecot writes repetitions out: `(a{1,255}){1,255}` needs more than 300 MB and crashes the process, when a script is checked and again for every mail. Measured in the test mailcow on 2026-12-25.
+
 **The parser is stricter than Dovecot.** Where the two could read a script differently, the parser refuses it. A test compares both with the same scripts.
 
 - **Instead of `discard`:** `fileinto "Trash"`. The answer suggests it.
