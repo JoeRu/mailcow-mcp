@@ -103,13 +103,13 @@ A script is checked by a parser of our own before it is stored **and** before it
 **Regular expressions (`regex`, `:regex`) are allowed with a syntax and limits of our own.** Dovecot's library writes out repetitions and stores every step from one position to the next, when a script is checked and again for every mail. Some expressions of 30 bytes, for example `(a{1,255}){1,255}`, need more than 300 MB and crash the process. An AI application that was misled by a mail could write one. So a parser reads the expression and allows only this:
 
 - letters and other characters, `.`, groups with `|`, at most 10 in each other, and a backslash before a punctuation character
-- `^` only at the beginning and `$` only at the end of an alternative, and neither in a group that is repeated or optional, nor next to an empty alternative such as in `(^|)`
+- `^` only at the beginning and `$` only at the end of an alternative, and neither in a group that is repeated or optional, nor next to an empty alternative such as in `(^|)`. A group with `^` may not follow something that cannot be empty, and a group with `$` may not stand before it, as in `($|€)[0-9]`
 - `*`, `+`, `?`, `{n}`, `{n,}` and `{n,m}` up to 255, but no repetition of a repetition such as `a+?`
 - brackets with single characters, ASCII ranges and POSIX classes such as `[[:alpha:]]`, also with `[^...]`
 
 Not allowed are references such as `\1`, `\d`, `\w`, `\s` and `\b`, `(?...)`, `[=a=]`, `[.a.]` and ranges with a letter that is not ASCII. The answer says what to write instead.
 
-**`^` and `$` are limited because Dovecot would not find what the expression says.** `$[0-9]+` never matches `$100`: it needs `\$`. The library also asks for the beginning in `(^)?a`, although the part can be left out. This was found by comparing sieve-test with Python's `re` on 2026-12-25. With the rule, 6,600 random expressions, each with a random subject, gave the same result in both.
+**`^` and `$` are limited because Dovecot would not find what the expression says.** `$[0-9]+` never matches `$100`: it needs `\$`. The library also asks for the beginning in `(^)?a`, although the part can be left out. This was found by comparing sieve-test with Python's `re` on 2026-12-25. With the rule, 6,600 random expressions, each with a random subject, gave the same result in both. That comparison was made once, by hand; it is not one of the tests. The place of groups was limited afterwards: that only refuses more. A unit test tries all short expressions, and in each accepted one, every `^` and `$` can be part of a match.
 
 **`^` and `$` mean the whole text, not a line.** Tested with `body :text` and the lines `Hello` and `Invoice`: `^Hello` is found, `^Invoice`, `Hello$` and even `Invoice$` are not, because the text ends with a line end. `(^|[[:space:]])Invoice` and `Invoice[[:space:]]*$` are found, and `.` also matches a line end.
 
@@ -131,8 +131,7 @@ For comparison: `^\[?(invoice|rechnung)[ #:-]*[0-9]{4,10}` costs 397, `^[a-z0-9.
 | `a?` 1,000 times | 2,000,001 | 191 MB, 5 s |
 | `a?` 250 times | 125,001 | 21 MB, 0.08 s; header of 9,000 characters: 3.4 s |
 | 1,800 scripts with 2,700 random expressions near the limits | 3,000 to 10,000 | at most 12 MB and 0.15 s |
-| the worst found within the limits, header of 9,000 characters | 5,000, 10,000 | 0.4 s, 0.7 s |
-| `1`, 2,400 times in a list, header of 9,000 characters | 4,800 | 0.8 s |
+| the worst found within the limits, header of 9,000 characters | up to 10,000 | about 1 s, on a busy host |
 | `.{0,50}~` twice, header of 9,000 characters | 7,554 | 0.05 s |
 | `.{0,20}x`, `body` | 633 | 0.3 s for each MB |
 | `1`, 250 times in a list, `body` | 500 | 4.6 s for each MB |

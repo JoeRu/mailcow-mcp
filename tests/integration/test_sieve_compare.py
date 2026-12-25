@@ -427,10 +427,18 @@ def test_meaning_of_regular_expressions() -> None:
 
 def test_lines_in_regular_expressions() -> None:
     lines = "Hello\r\nInvoice\r\n"
-    asked = ["^Hello", "^Invoice", "Hello$", "Invoice$", "Invoice[[:space:]]*$", "Hello.+Invoice"]
-    asked.append("(^|[[:space:]])Invoice")
-    found = finds("body :text :regex", [(each, lines) for each in asked], "Subject: a\r\n\r\n{}")
-    print("\n[measured]", dict(zip(asked, found, strict=True)))
+    expected = {
+        "^Hello": True,
+        "^Invoice": False,
+        "Hello$": False,
+        "Invoice$": False,  # the text ends with a line end
+        "Invoice[[:space:]]*$": True,
+        "Hello.+Invoice": True,
+        "(^|[[:space:]])Invoice": True,
+    }
+    pairs = [(each, lines) for each in expected]
+    found = finds("body :text :regex", pairs, "Subject: a\r\n\r\n{}")
+    assert dict(zip(expected, found, strict=True)) == expected
 
 
 def test_what_the_spec_allows_is_accepted() -> None:

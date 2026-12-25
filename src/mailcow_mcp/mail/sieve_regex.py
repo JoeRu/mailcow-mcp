@@ -49,6 +49,13 @@ def _refuse(reason: str) -> NoReturn:
     raise RegexRefused(reason)
 
 
+def _refuse_place(char: str, side: str) -> NoReturn:
+    _refuse(
+        f'has a "{char}" in a group {side} something else, where it never matches. Write '
+        f"\\{char} for the character, or leave it out"
+    )
+
+
 def _refuse_cost() -> NoReturn:
     _refuse(
         "is too complex for Dovecot. Use + or * instead of large numbers in {n,m}, fewer "
@@ -67,7 +74,8 @@ class _Size(NamedTuple):
     last: int  # positions that can match the last letter
     empty: bool  # whether it matches the empty text
     steps: int  # from one position to a next one
-    anchor: bool = False  # whether it contains "^" or "$"
+    begin: bool = False  # whether it contains "^"
+    end: bool = False  # whether it contains "$"
     empty_anchor: bool = False  # whether one of them can match alone
 
     def then(self, other: "_Size") -> "_Size":
@@ -77,7 +85,8 @@ class _Size(NamedTuple):
             other.last + (self.last if other.empty else 0),
             self.empty and other.empty,
             self.steps + other.steps + self.last * other.first,
-            self.anchor or other.anchor,
+            self.begin or other.begin,
+            self.end or other.end,
             self.empty and other.empty and (self.empty_anchor or other.empty_anchor),
         )
 
@@ -88,7 +97,8 @@ class _Size(NamedTuple):
             self.last + other.last,
             self.empty or other.empty,
             self.steps + other.steps,
-            self.anchor or other.anchor,
+            self.begin or other.begin,
+            self.end or other.end,
             self.empty_anchor or other.empty_anchor,
         )
 
@@ -102,7 +112,8 @@ class _Size(NamedTuple):
 _NOTHING = _Size(0, 0, 0, True, 0)
 # What matches no letter, such as "^" or an empty group. When repeated, it takes memory, too.
 _EMPTY = _Size(1, 0, 0, True, 0)
-_ANCHOR = _EMPTY._replace(anchor=True, empty_anchor=True)
+_BEGIN = _EMPTY._replace(begin=True, empty_anchor=True)
+_END = _EMPTY._replace(end=True, empty_anchor=True)
 
 
 def _letter(ranges: int, cost: int = 1) -> _Size:
@@ -161,7 +172,13 @@ class _Reader:
         size = _EMPTY
         begin = self._position
         while not self._at_end():
-            size = size.then(self._read_repeated(depth, self._position == begin))
+            item = self._read_repeated(depth, self._position == begin)
+            # What can be empty only at "$" is not enough before "^", and the other way round.
+            if item.begin and (size.end or not size.empty):
+                _refuse_place("^", "after")
+            if size.end and not item.empty:
+                _refuse_place("$", "before")
+            size = size.then(item)
         return size
 
     def _at_end(self) -> bool:
@@ -183,7 +200,7 @@ class _Reader:
                     f'has a "{char}" that is not at the {place}, where it never matches. '
                     f"Write \\{char} for the character"
                 )
-            return _ANCHOR
+            return _BEGIN if char == "^" else _END
         if char == "(":
             if self._at("?i"):
                 _refuse('has "(?i". Leave it out: the case of ASCII letters is ignored already')
@@ -240,7 +257,7 @@ class _Reader:
 
     def _repeat(self, size: _Size) -> _Size:
         # The library then asks for "^" in (^)?a, too, but not every time in (^a|b*)+.
-        if size.anchor:
+        if size.begin or size.end:
             _refuse(
                 'has "^" or "$" in a group that is repeated or optional. Dovecot does not find it '
                 "correctly. Put the character outside the group, or leave it out"

@@ -27,7 +27,7 @@ _MAX_SEARCHES = 500
 # A regular expression that costs this much takes as long there as one byte of other terms.
 _REGEX_PER_BYTE = 2
 # What all regular expressions may cost together (see sieve_regex), counted once for each header
-# in which one is looked for. Measured for a header of 9,000 characters: 0.7 s.
+# in which one is looked for. Measured for a header of 9,000 characters: about 1 s.
 _MAX_REGEX_COST = 10_000
 
 ALLOWED_EXTENSIONS = frozenset(

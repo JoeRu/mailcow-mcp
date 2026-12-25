@@ -1,12 +1,15 @@
 """sieve_regex: which regular expressions a filter may use, and what they cost."""
 
+import itertools
 import random
+import re
 import time
 
 import pytest
 
 from mailcow_mcp.mail.sieve_regex import MAX_COST, RegexRefused, cost
 
+LONGEST = 5  # of all expressions that are tried; 6 was tried once, too
 UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 EVERYDAY = [
     r"^\[?(invoice|rechnung)[ #:-]*[0-9]{4,10}",
@@ -129,7 +132,7 @@ def test_allowed(expression: str) -> None:
         ("((^)|b)?a", "repeated or optional"),
         ("(^b?)?a", "repeated or optional"),
         ("(^a|b*)+", "repeated or optional"),
-        ("((a$|b)c)*", "repeated or optional"),
+        ("(c(a$|b))*", "repeated or optional"),
         ("(?:a)", '"(?"'),
         ("(?i)a", "is ignored already"),
         ("(?i:a)", "is ignored already"),
@@ -169,14 +172,87 @@ def test_too_complex(expression: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("expression", "part"),
+    [
+        *((text, "Write \\$ for") for text in ("($|€) ?[0-9]+", "USD ($|€)100", "($)100")),
+        *((text, "Write \\$ for") for text in ("(a$)b", "((a|b$))c", "(a$|b)c?d")),
+        *(
+            (text, "Write \\^ for")
+            for text in ("a(^b)", "a?b(c|(^d))", "(a|b)(^)", "(a|$)(^|b)", "(^a|b)(^|c)")
+        ),
+    ],
+)
+def test_groups_where_they_never_match(expression: str, part: str) -> None:
+    message = refusal(expression)
+    assert part in message and "group" in message
+
+
+@pytest.mark.parametrize(
     "expression",
     [
+        *("^Re:", "(^|[^a-z])word", "word$", "^(Re|Fwd):", "(^| )word( |$)", "(^Re:|^Fwd:)"),
+        *("^((Re|Fwd): ?)*Invoice", "^$", r"US\$ ?[0-9]+", "a?(^b)", "(a$)b?", "(^|a)(b|$)"),
         *("^", "$", "^a$", "(^a$)", "(^|a)b", "a(b|$)", "^a$|^b$", "a|$", "(a$|b)", "(a|^)"),
         *("(^a|)b", "a(b$|)", "(^|a)b?", "((^|x)y|z)", r"\$1\^"),
     ],
 )
 def test_beginning_and_end(expression: str) -> None:
     assert cost(expression) >= 1
+
+
+type Variant = tuple[str, frozenset[int]]
+
+
+def variants(text: str) -> list[Variant]:
+    """Every way through the alternatives of an accepted expression, as an expression without
+    alternatives and the places of the anchors in it. Without a group that is repeated."""
+
+    def choice(at: int) -> tuple[list[Variant], int]:
+        found: list[Variant] = []
+        while True:
+            ways: list[Variant] = [("", frozenset())]
+            while at < len(text) and text[at] not in "|)":
+                begin, items = at, [(text[at], frozenset({at} if text[at] in "^$" else ()))]
+                at += 1
+                if text[begin] == "(":
+                    items, at = choice(at)
+                    at += 1
+                if text[at : at + 1] == "?":
+                    at += 1
+                    items = [(text[begin:at], frozenset())]  # contains no anchor
+                ways = [(a + b, m | n) for a, m in ways for b, n in items]
+            found += ways
+            if text[at : at + 1] != "|":
+                return found, at
+            at += 1
+
+    return choice(0)[0]
+
+
+def test_no_anchor_without_effect() -> None:
+    """All short expressions: each ^ and $ in an accepted one can be part of a match."""
+    lengths = range(LONGEST + 1)
+    texts = ["".join(each) for size in lengths for each in itertools.product("ab", repeat=size)]
+    accepted = 0
+    for length in range(1, LONGEST + 1):
+        for chars in itertools.product("ab^$()|?", repeat=length):
+            text = "".join(chars)
+            try:
+                cost(text)
+            except RegexRefused:
+                continue
+            unused = {at for at, char in enumerate(text) if char in "^$"}
+            if not unused:
+                continue
+            accepted += 1
+            for way, used in variants(text):
+                if not used & unused:
+                    continue
+                pattern = re.compile(way.replace("$", r"\Z"))
+                if any(pattern.search(each) for each in texts):
+                    unused -= used
+            assert not unused, text
+    assert accepted > 300
 
 
 def test_cost_is_what_dovecot_writes_out() -> None:
