@@ -108,7 +108,7 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 Not allowed are references such as `\1`, `\d`, `\w`, `\s` and `\b`, `(?...)`, `[=a=]`, `[.a.]` and ranges with a letter that is not ASCII. The answer says what to write instead.
 
-**Dovecot reads bytes, not characters.** Tested on 2026-12-25: `^..$` finds `ä`, `gr[uü]n` does not find `grün`, and `[^ä]` also leaves out `ö`. So a letter that is not ASCII may stand anywhere outside brackets, but may be repeated only in a group: `(ü)?`. In brackets it needs `*` or `+` after them: `[A-Za-zäöüß]+`. Such brackets also find other letters that share a byte. Capital and small letters are the same only in ASCII, so `(ä|Ä)` needs both.
+**Dovecot reads bytes, not characters.** Tested on 2026-12-25: `^..$` finds `ä`, `gr[uü]n` does not find `grün`, and `^[^ä]+$` does not find `aö`. So a letter that is not ASCII may stand anywhere outside brackets, but may be repeated only in a group: `(ü)?`. In brackets it needs `*` or `+` after them: `[A-Za-zäöüß]+`. Such brackets also find other letters that share a byte. Capital and small letters are the same only in ASCII, so `(ä|Ä)` needs both.
 
 **The cost of an expression** is the number of positions and of steps between them, after all repetitions are written out. An ASCII letter has two positions because the case is ignored, and brackets have one for each range. A step to `.` counts 3 and one to a class such as `[:alpha:]` counts 30, because they take that much longer.
 

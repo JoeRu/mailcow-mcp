@@ -418,6 +418,8 @@ def test_password_without_sieve(settings: Settings, credentials: dict[str, str])
             assert all("Try again later" in text for text in texts[:-1])  # nothing else before
             ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
             assert server.rpc(wrong, ping).status_code == 401
+            # A login that works ends the delay, which would disturb the tests after this one.
+            ImapSession.login(settings, ALICE, credentials["ALICE_NARROW"], timeout=40).close()
             process.terminate()
             out, _ = process.communicate(timeout=40)
     events = [json.loads(line) for line in out.splitlines()]
