@@ -85,7 +85,7 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 | Allowed | Condition |
 |---|---|
-| `require` | Only `fileinto`, `copy`, `mailbox`, `imap4flags`, `envelope`, `body`, `date`, `relational`, `regex`, `subaddress`, `duplicate`, `vacation`, `comparator-i;ascii-numeric` |
+| `require` | Only `fileinto`, `copy`, `mailbox`, `imap4flags`, `envelope`, `body`, `date`, `relational`, `subaddress`, `duplicate`, `vacation`, `comparator-i;ascii-numeric` |
 | `if`, `elsif`, `else`, `stop`, `keep` | |
 | Tests | `address`, `allof`, `anyof`, `body`, `currentdate`, `date`, `duplicate`, `envelope`, `exists`, `false`, `hasflag`, `header`, `not`, `size`, `true` |
 | `fileinto` | Only into the user's own folders. The folder must exist. Not with `:create` |
@@ -100,7 +100,20 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 **`:create` and the test `mailboxexists` are not allowed,** although `mailbox` may be declared.
 
-**Regular expressions are limited** to 1,000 bytes each and 5,000 bytes for a script, counted as often as `{}` repeats them. Dovecot writes repetitions out: `(a{1,255}){1,255}` needs more than 300 MB and crashes the process, when a script is checked and again for every mail. Measured in the test mailcow on 2026-12-25.
+**`regex` is refused.** Dovecot's library writes out repetitions and classes of letters, when a script is checked and again for every mail. Measured in the test mailcow on 2026-12-25: `(a{1,255}){1,255}` needs more than 300 MB and crashes the process, and so does `[a-ÿ]` five times, which has only 30 bytes, with 400 MB. A rule for the cost would depend on the inner workings of the library. `:contains` and `:matches` cover everyday filters. The answer suggests them.
+
+**Searches in the text of mails are limited:** everything that all `body` tests of a script look for may have 500 bytes together, and each term counts one more. Measured with `sieve-test` on 2026-12-25:
+
+| Search | Time |
+|---|---|
+| `:matches` with 1, 10 or 100 `*`, header of 9,000 characters or body of 1 MB | 0.03 to 0.15 s |
+| ordinary text of 1 MB, 100, 1,000 or 2,400 words | 1.3 s, 13 s, 32 s |
+| 1 MB of one letter, one term of 100, 1,000 or 10,000 of it | 0.7 s, 7 s, more than 60 s |
+| 1 MB of one letter, `*a?a?...b*` with 1,000 characters | 18 s |
+| the worst found within the limit: ordinary words, one long term, `*a?a?...b*` | 5 s, 3 s, 10.5 s for each MB |
+| header of 9,000 characters, nearly 64 KB of terms, or 2,400 terms | 3.7 s, 0.4 s |
+
+So the number of `*` does not matter, and headers need no limit.
 
 **The parser is stricter than Dovecot.** Where the two could read a script differently, the parser refuses it. A test compares both with the same scripts.
 
@@ -112,7 +125,16 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 - SOGo keeps its filters, forwarding and vacation message in one script with the name `sogo`, and writes it anew with every change there. **The add-on can read this script and activate it, but not overwrite, rename or delete it.** Names are compared without regard to case, as SOGo does.
 - If another script is active, SOGo's filters, forwarding and vacation message do not work. SOGo still stores changes to them but leaves the other script active, unless the user explicitly switches back there. The result of `activate_sieve_script` says so.
-- mailcow's own filters (before and after) run in any case, whichever script is active.
+- mailcow's own filters that come before the user's always run. **Those that come after run only if the mail is still kept.** Tested on 2026-12-25 with `X-Spam-Flag: YES`, which `global_sieve_after` sorts into Junk:
+
+| Filter of the user | The mail is in |
+|---|---|
+| none, `stop`, `keep`, or a `fileinto` that does not match | Junk |
+| `fileinto` that matches | only the user's folder |
+| `fileinto :copy` that matches | the user's folder and Junk |
+| `fileinto` only if `not header :contains "X-Spam-Flag" "YES"` | Junk |
+
+  So the description of `put_sieve_script` asks for this condition. It is not enforced, because a user can want spam to be sorted, too.
 
 SOGo's behaviour was read in its source on 2026-12-25 (`SoObjects/SOGo/SOGoSieveManager.m`), not tried: the test mailcow runs without SOGo. The first use in production has to confirm it.
 

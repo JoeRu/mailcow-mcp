@@ -51,7 +51,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 |---|---|
 | "Sign-in failed" | Wrong address or password, or IMAP is not allowed for the app password. Mind spaces when copying |
 | "This password allows too much" | A main password, or an app password that allows nearly everything. Create one with only IMAP, plus SMTP for sending, plus Sieve for filters |
-| "This app password also allows Sieve" | Tick **Manage filters** if the application may manage filters. If not, create an app password without Sieve. **If you have entered your main password, do not tick it:** create an app password instead. The page cannot tell the two apart if POP3 is disabled for the mailbox |
+| "This password also allows Sieve" | **If it is your main password, do not use it here:** create an app password instead. The page cannot tell the two apart if POP3 is disabled for the mailbox. If it is an app password, tick **Manage filters** if the application may manage filters. If not, create one without Sieve |
 | "This app password does not allow Sieve" | **Manage filters** is ticked. Allow Sieve for the app password in mailcow, or remove the tick. If you have just allowed it, wait up to 5 minutes, because Dovecot remembers passwords. If it still fails, an admin may have disabled Sieve for the mailbox |
 | "This app password cannot send mail" | SMTP is not allowed for it. Create another one, or remove the tick at **Send** |
 | "The mail server did not answer in time" | Try again. It can happen once after `doveadm reload`. If it repeats, look for many `signin_failed` and for `forwarding_inactive` |
@@ -70,7 +70,9 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | "The server is processing other large messages" | The memory for large mail is in use. Try again in a minute |
 | Attachment too large | `MCP_ATTACHMENT_MAX_MB` or, for a forward, `MCP_FORWARD_MAX_MB` |
 | "The app password of this connection does not allow managing filters (any more)" | Sieve was taken from the app password or the mailbox. Allow it again, and wait 10 minutes, or connect again with another app password |
-| A filter is refused | It contains something that is [not allowed](../README.md#filters), such as a forwarding, or names a folder that does not exist. The answer says what. Make such a filter in webmail |
+| A filter is refused | It contains something that is [not allowed](../README.md#filters), such as a forwarding or a regular expression, looks for too much in the text of mails, or names a folder that does not exist. The answer says what. Use `:contains` or `:matches` instead of `:regex`, or make the filter in webmail |
+| Spam lands in a folder instead of Junk | A filter with `fileinto` has moved it. mailcow sorts spam only after that, and only mail that is still kept. Ask the AI application to add the condition `not header :contains "X-Spam-Flag" "YES"` |
+| `MCP_ALLOW_FILTERS=false` has no effect | The add-on was installed before 0.3.0, and the line for it is missing in the Compose file. See [New settings](../README.md#new-settings) |
 | Mail is sorted, or answered, though the access has ended | Filters stay. See [below](#a-filter-that-nobody-wants-any-more) |
 | Filters, forwarding or automatic reply of the webmail stopped working | Another script is active. Ask the AI application to activate `sogo` again, or activate it in webmail |
 | Mail cannot be moved to a shared folder | On purpose, see the [roadmap](roadmap.md) |

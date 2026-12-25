@@ -409,7 +409,7 @@ Start a new connection each time.
 | # | Password | Expected on the page |
 |---|---|---|
 | S1 | the main password of the test mailbox | "This password allows too much" |
-| S2 | `mcp-filter`, without a tick at **Manage filters** | "This app password also allows Sieve", with a link to the box |
+| S2 | `mcp-filter`, without a tick at **Manage filters** | "This password also allows Sieve". It warns about main passwords first, and has a link to the box |
 | S3 | `mcp-read`, with a tick at **Manage filters** | "This app password does not allow Sieve" |
 | S4 | button **Cancel** | Back to the client, no connection |
 

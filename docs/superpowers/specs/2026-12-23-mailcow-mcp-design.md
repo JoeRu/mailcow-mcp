@@ -159,7 +159,7 @@ Run in this order; the first failure ends the attempt.
 
 If a service is unreachable or answers with a temporary error (IMAP `[UNAVAILABLE]`, SMTP `454`, ManageSieve `TRYLATER`), sign-in reports "try again" and stores nothing. In particular, `TRYLATER` never counts as a refused ManageSieve login.
 
-**Known gap:** a main password goes undetected if the mailbox has ManageSieve access disabled, or, with "Manage filters", POP3.
+**Known gap:** a main password goes undetected if the mailbox has ManageSieve access disabled, or, with "Manage filters", POP3. The same happens, rarely, if mailcow's PHP answers this check with an unusual HTTP status, which Dovecot reports as a wrong password.
 
 This step sits behind a `SignInMethod` interface that returns a verified mailbox address and password. A later mailcow login implements the same interface.
 

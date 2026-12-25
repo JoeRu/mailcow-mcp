@@ -296,7 +296,7 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 | Setting | Default | Meaning |
 |---|---|---|
 | `MCP_MAX_PERMISSION` | `send` | The most that users can allow: `read`, `organise` or `send`. Also limits existing connections |
-| `MCP_ALLOW_FILTERS` | `true` | Let users allow the management of filters. `false` also takes it from existing connections |
+| `MCP_ALLOW_FILTERS` | `true` | Let users allow the management of filters. `false` also takes it from existing connections. **Installed before 0.3.0?** Then it needs [a new line in the Compose file](#new-settings) first |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
 | `MCP_ATTACHMENT_MAX_MB` | `5` | Largest attachment that an AI client gets, at most 20 |
@@ -336,7 +336,9 @@ Read the [changelog](CHANGELOG.md) first. It says what changes for your users. T
 
    The digest must be the one on the [release page](https://github.com/JoeRu/mailcow-mcp/releases).
 
-4. **Start it.** The name of the service matters: without it, Compose looks at all of mailcow.
+4. **Look for [new settings](#new-settings).** Each one needs a new line in your Compose file, or it has no effect. For 0.3.0, that is `MCP_ALLOW_FILTERS`.
+
+5. **Start it.** The name of the service matters: without it, Compose looks at all of mailcow.
 
    ```bash
    docker compose up -d mailcow-mcp
@@ -355,7 +357,7 @@ In the first update on a live mailcow, from 0.1.0 to 0.2.0, `/mcp` answered with
 git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.3.0
 ```
 
-**Going back:** put the version before, or the digest from step 2, after `image:` in `docker-compose.override.yml`, and repeat step 4. **This has not been tried yet.** According to the code, connections survive going back from 0.3.0 to 0.2.0, which ignores the permission for filters. Filters that are active stay active. If the add-on does not start then, or nobody can sign in, [start with an empty database](docs/troubleshooting.md#damaged-database). Everybody has to connect again after that.
+**Going back:** put the version before, or the digest from step 2, after `image:` in `docker-compose.override.yml`, and repeat step 5. **This has not been tried yet.** According to the code, connections survive going back from 0.3.0 to 0.2.0, which ignores the permission for filters. Filters that are active stay active. If the add-on does not start then, or nobody can sign in, [start with an empty database](docs/troubleshooting.md#damaged-database). Everybody has to connect again after that.
 
 **The old image stays on the disk,** in case you go back. Remove it by its ID when you do not need it any more:
 
@@ -375,6 +377,33 @@ Good to know:
 
   Put the result after `image:` in `docker-compose.override.yml`, then run `docker compose up -d mailcow-mcp`.
 - Do not delete the image while mailcow is stopped, for example with `docker system prune -a`. If the registry cannot be reached then, mailcow does not start.
+
+### New settings
+
+**A new setting needs its line in the Compose file.** The add-on sees only those settings in `mailcow.conf` that the block of the service passes on under `environment:`. Without the line, the setting has no effect, and nothing tells you. An update of the image does not change your Compose file.
+
+**New in 0.3.0:** if you have installed the add-on before, add this line under `environment:` of `mailcow-mcp`, also if you want to forbid filters:
+
+```yaml
+        MCP_ALLOW_FILTERS: ${MCP_ALLOW_FILTERS:-true}
+```
+
+Then run `docker compose up -d mailcow-mcp`, and check what the add-on has read:
+
+```bash
+docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tail -n 1
+```
+
+With `MCP_ALLOW_FILTERS=false` in `mailcow.conf`, it must show `"allow_filters":false`.
+
+**To find what is missing in your block,** compare it with the new file, after you have got the new tag in your clone, see [Updating](#updating). This shows the lines that only one of the two has, `<` for yours and `>` for the new ones:
+
+```bash
+diff -w <(sed -n '/^ *mailcow-mcp:/,/^volumes:/p' docker-compose.override.yml) \
+  <(sed -n '/^ *mailcow-mcp:/,/^volumes:/p' /opt/mailcow-mcp/deploy/docker-compose.override.yml)
+```
+
+Lines that you have changed yourself, such as the image, are shown, too. Keep those.
 
 ## Uninstalling
 
@@ -460,18 +489,20 @@ A filter is stronger than the other tools: it works for every future mail, witho
 
 | | |
 |---|---|
-| Possible | Sort mail into the user's own folders, which must exist; mark it; keep it; stop. Conditions on sender, recipient, subject and other headers, text, size and date, also with regular expressions |
+| Possible | Sort mail into the user's own folders, which must exist; mark it; keep it; stop. Conditions on sender, recipient, subject and other headers, text, size and date, with `*` and `?` |
 | Only together with **Send** | Automatic replies. They must have `:days` with at least 1, so that nobody gets an answer to every mail |
-| Refused | Forwarding (`redirect`), rejecting, deleting (`discard`, the flag `\Deleted`), notifying, other scripts (`include`), changing headers, variables, and everything else that is not on [the list](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) |
+| Refused | Forwarding (`redirect`), rejecting, deleting (`discard`, the flag `\Deleted`), notifying, other scripts (`include`), changing headers, variables, regular expressions, and everything else that is not on [the list](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) |
 
 - **For a forwarding, or another filter that is refused, use webmail.** A script that contains something like that can be read by the AI, but not changed, copied or activated.
 - **Instead of deleting mail,** a filter can move it to the trash.
 - **Only one script is active at a time.** Activating one switches the one before off, also an automatic reply in it.
 - **webmail (SOGo)** keeps its filters, forwarding and automatic reply in one script with the name `sogo`. The AI can read and activate it, but not change it. If another script is active, those of SOGo do not work. This comes from SOGo's source and was not tried with a real SOGo yet.
 - **An AI can activate `sogo` again,** including a forwarding that the user has set up there.
-- mailcow's own filters, which admins manage in mailcow, always run and are not visible to the add-on.
+- **A filter that moves mail keeps mailcow from sorting spam.** mailcow's own filters are not visible to the add-on. Those that run before the user's always run. Those that run after it, such as the one that puts spam into Junk, run only if the mail is still kept. So spam that matches a `fileinto` of the user lands in that folder, not in Junk. This was tested. To avoid it, a filter can ask first: `if allof (not header :contains "X-Spam-Flag" "YES", ...)`. The description of the tool tells the AI to do so.
 - What a tool overwrites or deletes is returned to the AI application, so the text is not lost at once. The add-on keeps no copy.
-- A script may have 64 KB, its name 128 characters and 200 bytes. Umlauts take two bytes, emoji four. Regular expressions may have 1,000 bytes each and 5,000 in a script, counted as often as `{}` repeats them, because larger ones can use up the memory of Dovecot.
+- A script may have 64 KB, its name 128 characters and 200 bytes. Umlauts take two bytes, emoji four.
+- All that a script looks for in the text of mails (`body`) may have 500 bytes together, and each term counts one more: about 30 terms of 15 letters. More would keep Dovecot busy for a long time with a large mail. There is no such limit for sender, recipient and subject.
+- Regular expressions (`regex`) are refused, because some of 30 bytes already use up the memory of Dovecot. `:contains`, or `:matches` with `*` and `?`, is enough for most filters.
 - If the AI application leaves before a change was sent to Dovecot, the change is given up. After that, it is finished, and nobody sees the result.
 
 **For admins:** do not add `variables` or `encoded-character` to `sieve_implicit_extensions` in Dovecot. mailcow does not. Scripts could then use them without naming them, and a folder name could become another one after the add-on's check.
@@ -509,7 +540,7 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - **With Manage filters, a hostile mail could make the AI create a filter.** It cannot forward, reject or delete mail, but it can hide it, for example in the trash or in a folder that nobody reads, and with **Send** answer automatically. Look [at the log](docs/logs.md#every-day) for changes, and set `MCP_ALLOW_FILTERS=false` where nobody needs it.
 - **If somebody takes over the add-on, treat all of mailcow as taken over.** The container is in mailcow's network, where dockerapi, PHP-FPM and Postfix ask for no password. It can also capture app passwords while they are used, and get wrong addresses banned. A network of its own is an [open question](docs/roadmap.md). Until then, [watch the logs](docs/logs.md), and [pin the image](#updating).
 - **The sign-in page is one more place to try passwords**, also if you have closed the IMAP port to the internet. So step 5 and real client addresses matter.
-- **In two cases, a main password is accepted.** The add-on recognises it by trying a protocol that an app password for this purpose does not have: Sieve, or POP3 if **Manage filters** is ticked. So the main password gets in if Sieve is disabled for the mailbox, and with **Manage filters** if POP3 is disabled. In the second case, the page takes the main password for an app password with Sieve and advises to tick **Manage filters**.
+- **In two cases, a main password is accepted.** The add-on recognises it by trying a protocol that an app password for this purpose does not have: Sieve, or POP3 if **Manage filters** is ticked. So the main password gets in if Sieve is disabled for the mailbox, and with **Manage filters** if POP3 is disabled. In the second case, the page cannot tell it from an app password with Sieve, and says first not to use a main password. A third case is rare: if mailcow's PHP answers the POP3 check with an unusual error, such as 403 or 429, right after the other checks have worked, Dovecot reports a wrong password, and the add-on takes the main password for an app password. This was read in mailcow's source, not tested.
 - **Do not ban the servers of AI providers.** One address stands for all users of that provider. Normal refusals, such as expired tokens, come from there.
 - **Floods of requests are the job of CrowdSec, netfilter or a web application firewall.** The add-on limits its own memory and storage, but a flood can push out sign-ins that are not finished, and fills the log.
 - nginx disconnects clients that do not read an answer for 60 seconds.
