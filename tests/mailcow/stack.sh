@@ -347,12 +347,12 @@ cmd_seed() {
   (
     umask 077
     sed -n 's/^API_KEY=/X-API-Key: /p' "$CHECKOUT/mailcow.conf" >"$DIR/api-header"
-    if [ ! -e "$CREDENTIALS" ]; then
-      for name in ALICE_MAIN ALICE_NARROW ALICE_IMAPONLY ALICE_BROAD BOB_MAIN BOB_NARROW; do
-        echo "$name=$(random)"
-      done >"$CREDENTIALS.new"
-      mv "$CREDENTIALS.new" "$CREDENTIALS"
-    fi
+    # What is there stays: an older stack may lack only some of them.
+    [ ! -e "$CREDENTIALS" ] || cp -- "$CREDENTIALS" "$CREDENTIALS.new"
+    for name in ALICE_MAIN ALICE_NARROW ALICE_IMAPONLY ALICE_BROAD ALICE_SIEVE BOB_MAIN BOB_NARROW; do
+      grep -qs "^$name=" "$CREDENTIALS.new" || echo "$name=$(random)" >>"$CREDENTIALS.new"
+    done
+    mv "$CREDENTIALS.new" "$CREDENTIALS"
   )
   # shellcheck source=/dev/null
   . "$CREDENTIALS"
@@ -374,6 +374,7 @@ cmd_seed() {
   add_app_password alice imaponly "$ALICE_IMAPONLY" '["imap_access"]'
   add_app_password alice broad "$ALICE_BROAD" \
     '["imap_access","smtp_access","pop3_access","sieve_access","dav_access","eas_access"]'
+  add_app_password alice sieve "$ALICE_SIEVE" '["imap_access","smtp_access","sieve_access"]'
   add_app_password bob narrow "$BOB_NARROW" '["imap_access","smtp_access"]'
   log "seeded, passwords are in $CREDENTIALS"
 }

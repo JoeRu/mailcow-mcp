@@ -1,0 +1,310 @@
+"""Compares sieve_rules with Dovecot's own compiler, in the test mailcow.
+
+uv run pytest -m deploy tests/integration/test_sieve_compare.py
+
+Runs on the host, because it calls sievec in the Dovecot container. If read_script() accepts a
+script, Dovecot must find nothing in it that we have not seen. Nothing is stored in a mailbox.
+"""
+
+import json
+import random
+import re
+import subprocess
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+import test_sieve_rules as rules
+from test_deploy import DOVECOT
+
+from mailcow_mcp.mail.sieve_rules import ALLOWED_EXTENSIONS, ScriptRefused, read_script
+
+pytestmark = pytest.mark.deploy
+
+# Reads a list of scripts and returns what sieve-dump shows of each, or null if sievec refuses it.
+_COMPILE = r"""
+import json, subprocess, sys, tempfile
+from pathlib import Path
+
+results = []
+with tempfile.TemporaryDirectory(prefix="mcptest-sieve-") as name:
+    source, binary = Path(name, "script.sieve"), Path(name, "script.svbin")
+    for script in json.load(sys.stdin):
+        binary.unlink(missing_ok=True)
+        source.write_bytes(script.encode())
+        done = subprocess.run(["sievec", source, binary], capture_output=True, timeout=20)
+        if done.returncode or not binary.exists():
+            results.append(None)
+            continue
+        dump = subprocess.run(["sieve-dump", binary], capture_output=True, timeout=20, check=True)
+        results.append(dump.stdout.decode("latin-1"))
+print(json.dumps(results))
+"""
+_INSTRUCTION = re.compile(r"[0-9a-f]{8}: +\d+: ([A-Z\[].*)")
+_STRING = re.compile(r'STR\[(\d+)\] "(.*)"')
+# All that may be in a script that we accept. Something new must be looked at first.
+_KNOWN = {
+    *("[End of code]", "JMP", "JMPTRUE", "JMPFALSE", "STOP", "KEEP", "FILEINTO"),
+    *("SETFLAG", "ADDFLAG", "REMOVEFLAG", "HASFLAG", "VACATION"),
+    *("ADDRESS", "HEADER", "EXISTS", "SIZE-OVER", "SIZE-UNDER", "ENVELOPE", "BODY", "DATE"),
+    *("CURRENTDATE", "DUPLICATE"),
+}
+
+
+@dataclass
+class Compiled:
+    """What Dovecot would do with a script."""
+
+    instructions: Counter[str] = field(default_factory=Counter)
+    folders: list[tuple[int, str]] = field(default_factory=list)
+    """Length in bytes and text, with ? instead of line ends."""
+    flags: list[str] = field(default_factory=list)
+    """Those that are set or removed."""
+
+
+def understand(dump: str) -> Compiled:
+    found = Compiled()
+    current = ""
+    for line in dump.splitlines():
+        if instruction := _INSTRUCTION.match(line):
+            current = instruction[1].split(" ")[0] if instruction[1][0] != "[" else instruction[1]
+            found.instructions[current] += 1
+        elif current != "HASFLAG" and (string := _STRING.search(line)):
+            if "folder:" in line:
+                found.folders.append((int(string[1]), string[2]))
+            elif "flags:" in line:
+                found.flags.append(string[2])
+    return found
+
+
+def compile_all(scripts: list[str]) -> list[Compiled | None]:
+    command = ["docker", "exec", "-i", DOVECOT, "python3", "-I", "-c", _COMPILE]
+    done = subprocess.run(
+        command, input=json.dumps(scripts), capture_output=True, text=True, timeout=600
+    )
+    assert done.returncode == 0, done.stderr
+    dumps = json.loads(done.stdout)
+    assert len(dumps) == len(scripts)
+    return [None if dump is None else understand(dump) for dump in dumps]
+
+
+def as_dumped(folder: str) -> tuple[int, str]:
+    data = folder.encode()
+    return len(data), re.sub(r"[\r\n]", "?", data.decode("latin-1"))
+
+
+def check(script: str, compiled: Compiled) -> None:
+    """Compare a script that we accept with what Dovecot has made of it."""
+    ours = read_script(script)
+    assert set(compiled.instructions) <= _KNOWN, script
+    assert not any("deleted" in flags.lower() for flags in compiled.flags), script
+    # Dovecot leaves out what can never run, so it may see fewer.
+    seen = Counter(as_dumped(folder) for folder in ours.folders)
+    assert not Counter(compiled.folders) - seen, script
+    assert ours.replies or not compiled.instructions["VACATION"], script
+
+
+def cases(test: Any) -> list[Any]:
+    """The parameters of a unit test."""
+    [mark] = [mark for mark in test.pytestmark if mark.name == "parametrize"]
+    return list(mark.args[1])
+
+
+def declared(script: str, *more: str) -> str:
+    names = sorted({*ALLOWED_EXTENSIONS, *more})
+    return "require [" + ", ".join(f'"{name}"' for name in names) + "];\n" + script
+
+
+# --- Scripts
+
+
+class Writer:
+    """Writes random scripts, most of them correct, in all the ways that Sieve allows."""
+
+    STRINGS = (
+        *("Trash", "Größe/2026", 'a"b', "a\\b", "x", "", "${a}", "${hex:41}", "/* a", "# a"),
+        *('"; redirect "a@x.example"; #', "\r\n.\r\n; discard;\r\n", ".", "..", "a\r\n..b", "*/"),
+        *("text:", "a\\", "\\", "\r\n", ";}", "\\Deleted", "INBOX"),
+    )
+    SPACE = (
+        *(" ", " ", " ", "\n", "\r\n", "\t", "  ", "/**/", "/***/", "/* a */", "/*/ */"),
+        *('/* redirect "a@x.example"; */', '/* " */', "# discard;\n", '# "\r\n', "# /*\n"),
+        *("/* # */", "/* * / **/", "#\n", "/*\r\n*/", "# \\\n", "# text:\n"),
+    )
+    FORBIDDEN = (
+        *('redirect "a@x.example";', 'redirect :copy "a@x.example";', "discard;"),
+        *('reject "x";', 'ereject "x";', 'notify "mailto:a@x.example";'),
+        *('addflag "\\\\Deleted";', 'setflag "\\\\Seen \\\\DELETED";', 'set "a" "b";'),
+        *('keep :flags "\\\\deleted";', 'fileinto :create "a";', 'addheader "X-a" "b";'),
+    )
+    NOISE = (
+        *('"', "\\", "*/", "/*", "#", "\r", "text:", "text:\n", "\n.\n", "\r\n.\r\n", "\n.\r"),
+        *(".", ";", "}", "{", "(", ")", "]", "[", ",", ":", "\x00", "\u00a0", "ä", "1", "\ufeff"),
+        *("discard;", 'redirect "a@x.example";', "stop;", "keep"),
+    )
+
+    def __init__(self, seed: int) -> None:
+        self.random = random.Random(seed)
+
+    def one(self, *choices: str) -> str:
+        return self.random.choice(choices)
+
+    def word(self, word: str) -> str:
+        kind = self.random.randrange(6)
+        if kind == 0:
+            return word.upper()
+        return word.title() if kind == 1 else word
+
+    def space(self) -> str:
+        return "".join(self.random.choices(self.SPACE, k=self.random.choice((1, 1, 1, 2, 3))))
+
+    def string(self, text: str | None = None) -> str:
+        text = self.one(*self.STRINGS) if text is None else text
+        end = self.one("\n", "\r\n")
+        if self.random.random() < 0.25:
+            lines = re.split(r"\r?\n", text)
+            body = "".join(("." + x if x.startswith(".") else x) + end for x in lines)
+            head = self.word("text") + ":" + self.one("", " ", "\t", "# a", " # .") + end
+            return f"{head}{body}.{end}"
+        quoted = re.sub(r'(["\\])', r"\\\1", text).replace("\r\n", end)
+        if self.random.random() < 0.2:  # a backslash before any other letter means nothing
+            quoted = re.sub(r"(?<!\\)([a-z])", r"\\\1", quoted, count=1)
+        return f'"{quoted}"'
+
+    def strings(self, *choices: str) -> str:
+        chosen = [self.string(self.one(*choices)) for _ in range(self.random.randint(1, 3))]
+        if len(chosen) == 1 and self.random.random() < 0.7:
+            return chosen[0]
+        return "[" + ("," + self.one("", " ")).join(chosen) + "]"
+
+    def test(self, depth: int) -> str:
+        s = self.space
+        kind = self.random.randrange(12 if depth < 4 else 9)
+        match kind:
+            case 0:
+                match_type = self.one(":is", ":contains", ":matches", ":regex")
+                return f"header{s()}{match_type}{s()}{self.strings('subject')}{s()}{self.string()}"
+            case 1:
+                return f"exists{s()}{self.strings('x', 'to')}"
+            case 2:
+                return f"size{s()}{self.one(':over', ':under')}{s()}{self.one('1', '10K', '1M')}"
+            case 3:
+                part = self.one(":all", ":domain", ":localpart", ":user", ":detail")
+                return f"address{s()}{part}{s()}{self.strings('from', 'to')}{s()}{self.string('a')}"
+            case 4:
+                return f'envelope{s()}"from"{s()}{self.string("a")}'
+            case 5:
+                return f'body{s()}:content{s()}"text"{s()}:contains{s()}{self.string()}'
+            case 6:
+                return f'currentdate{s()}:value{s()}"ge"{s()}"hour"{s()}{self.string("09")}'
+            case 7:
+                return f"hasflag{s()}{self.strings('Deleted', 'Seen')}"
+            case 8:
+                return f'duplicate{s()}:handle{s()}"a"'
+            case 9:
+                return f"not{s()}{self.test(depth + 1)}"
+            case _:
+                inner = f"{s()},{s()}".join(
+                    self.test(depth + 1) for _ in range(self.random.randint(1, 3))
+                )
+                return f"{self.one('anyof', 'allof')}{s()}({s()}{inner}{s()})"
+
+    def block(self, depth: int) -> str:
+        return "".join(self.command(depth) for _ in range(self.random.randint(0, 3)))
+
+    def command(self, depth: int = 0) -> str:
+        s = self.space
+        if self.random.random() < 0.03:
+            return self.one(*self.FORBIDDEN) + s()
+        kind = self.random.randrange(10 if depth < 4 else 8)
+        match kind:
+            case 0 | 1 | 2:
+                tag = self.one("", f":copy{s()}", f':flags{s()}"\\\\Seen Work"{s()}')
+                text = f"{self.word('fileinto')}{s()}{tag}{self.string()}{s()};"
+            case 3:
+                text = f"{self.word('keep')}{self.one('', s())};"
+            case 4 | 5:
+                verb = self.one("setflag", "addflag", "removeflag")
+                text = f"{self.word(verb)}{s()}{self.strings('Work', 'a b', '$Label1')};"
+            case 6:
+                tags = f":days{s()}{self.one('1', '7')}{s()}:subject{s()}{self.string()}"
+                # Dovecot allows only one that can be reached, but several with handles.
+                handle = f':handle "{self.random.random()}"'
+                text = f"{self.word('vacation')}{s()}{tags}{s()}{handle}{s()}{self.string()};"
+            case 7:
+                text = "stop;" if depth else ""
+            case _:
+                text = f"{self.word('if')}{s()}{self.test(depth)}{s()}{{{s()}"
+                text += f"{self.block(depth + 1)}}}"
+                if self.random.random() < 0.3:
+                    text += f"{s()}elsif{s()}{self.test(depth)}{{{self.block(depth + 1)}}}"
+                if self.random.random() < 0.3:
+                    text += f"{s()}else{s()}{{{self.block(depth + 1)}}}"
+        return text + s()
+
+    def script(self) -> str:
+        more = ("reject", "enotify", "variables", "editheader")
+        text = "".join(self.command() for _ in range(self.random.randint(1, 5)))
+        if self.random.random() < 0.3:  # something is lost, or comes in at any place
+            at = self.random.randrange(len(text))
+            text = text[:at] + self.one(*self.NOISE) + text[at + self.random.randrange(3) :]
+        return declared(text, *more) if self.random.random() < 0.1 else declared(text)
+
+
+# --- Tests
+
+
+def test_random_scripts() -> None:
+    writer = Writer(20261225)
+    scripts = [writer.script() for _ in range(300)]
+    found = compile_all(scripts)
+    both = neither = too_strict = 0
+    seen: Counter[str] = Counter()
+    for script, compiled in zip(scripts, found, strict=True):
+        try:
+            read_script(script)
+        except ScriptRefused:
+            too_strict += compiled is not None
+            neither += compiled is None
+            continue
+        if compiled:
+            check(script, compiled)
+            both += 1
+            seen += compiled.instructions
+    print(f"\n[measured] accepted by both {both}, by Dovecot only {too_strict}, by none {neither}")
+    # Otherwise the comparison says little.
+    assert both > 100 and too_strict > 20
+    assert {"FILEINTO", "SETFLAG", "ADDFLAG", "VACATION", "HASFLAG", "DUPLICATE"} <= set(seen)
+
+
+def test_what_the_spec_allows_is_accepted() -> None:
+    scripts = [declared(text) for text in cases(rules.test_everything_the_spec_allows)]
+    scripts += [declared(text) for text, _ in cases(rules.test_allowed)]
+    scripts.append(declared("keep;" * 2400))
+    # About the most expensive regular expressions that we accept
+    costly = '"' + "a?" * 500 + '"'
+    scripts.append(declared(f'if header :regex "x" [{", ".join([costly] * 5)}] {{ stop; }}'))
+    refused = []
+    for script, compiled in zip(scripts, compile_all(scripts), strict=True):
+        if compiled:
+            check(script, compiled)
+        else:
+            refused.append(script)
+    assert refused == []
+
+
+def test_what_is_forbidden() -> None:
+    """Dovecot accepts most of it, so nothing but our own rules stops it."""
+    more = ("reject", "enotify", "variables", "editheader", "vacation-seconds")
+    scripts = [declared(text, *more) for text, _ in cases(rules.test_forbidden)]
+    found = compile_all(scripts)
+    for script in scripts:
+        with pytest.raises(ScriptRefused):
+            read_script(script)
+    accepted = [compiled for compiled in found if compiled]
+    seen = set().union(*(compiled.instructions for compiled in accepted))
+    print(f"\n[measured] Dovecot accepts {len(accepted)} of {len(scripts)}: {sorted(seen)}")
+    # This also shows that check() would find something.
+    assert {"REDIRECT", "DISCARD", "REJECT", "NOTIFY", "DELETEHEADER"} <= seen
+    assert any("deleted" in flags.lower() for each in accepted for flags in each.flags)
