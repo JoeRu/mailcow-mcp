@@ -71,6 +71,12 @@ def _call(settings: Settings, method: str, path: str, data: object = None) -> An
     return answer
 
 
+def app_passwords(settings: Settings, mailbox: str) -> dict[str, int]:
+    """Return the IDs by name."""
+    found = _call(settings, "GET", f"get/app-passwd/all/{mailbox}")
+    return {each["name"]: each["id"] for each in found}
+
+
 def dovecot_log(settings: Settings) -> list[str]:
     """Return the latest messages of Dovecot as the mailcow UI shows them."""
     return [entry["message"] for entry in _call(settings, "GET", "get/logs/dovecot/200")]

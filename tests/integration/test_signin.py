@@ -8,9 +8,10 @@ import os
 import secrets
 import time
 from contextlib import suppress
+from dataclasses import replace
 
 import pytest
-from helpers import ALICE, DOMAIN, Password, dovecot_log
+from helpers import ALICE, DOMAIN, Password, api, app_passwords, dovecot_log
 
 from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.mail.errors import TemporaryFailure
@@ -42,10 +43,15 @@ def ip() -> str:
 
 
 def sign_in(
-    settings: Settings, mailbox: str, password: str, permission: Permission, ip: str
+    settings: Settings,
+    mailbox: str,
+    password: str,
+    permission: Permission,
+    ip: str,
+    filters: bool = False,
 ) -> str:
     """Return "ok" or the reason of the refusal."""
-    form = SignInForm(mailbox, Password(password), Grant(permission))
+    form = SignInForm(mailbox, Password(password), Grant(permission, filters))
     started = time.monotonic()
     try:
         verified = asyncio.run(AppPasswordMethod(settings).verify(form, ip))
@@ -82,10 +88,68 @@ def test_passwords(
     assert sign_in(settings, mailbox, credentials[name], permission, ip) == result
 
 
+@pytest.mark.parametrize(
+    ("mailbox", "name", "without", "ticked"),
+    [
+        (ALICE, "ALICE_NARROW", "ok", "sieve_not_allowed"),
+        (ALICE, "ALICE_SIEVE", "sieve_not_ticked", "ok"),
+        (ALICE, "ALICE_BROAD", "main_password", "main_password"),
+        (ALICE, "ALICE_MAIN", "main_password", "main_password"),
+        (BOB, "BOB_NARROW", "ok", "sieve_not_allowed"),
+        (BOB, "BOB_MAIN", "ok", "sieve_not_allowed"),  # bob has no ManageSieve
+    ],
+)
+@pytest.mark.parametrize("permission", [Permission.READ, Permission.SEND])
+def test_passwords_for_filters(
+    permission: Permission,
+    mailbox: str,
+    name: str,
+    without: str,
+    ticked: str,
+    settings: Settings,
+    credentials: dict[str, str],
+    ip: str,
+) -> None:
+    password = credentials[name]
+    assert sign_in(settings, mailbox, password, permission, ip) == without
+    assert sign_in(settings, mailbox, password, permission, ip, filters=True) == ticked
+
+
+@pytest.mark.parametrize(
+    ("name", "ticked"),
+    [("ALICE_NARROW", "sieve_not_allowed"), ("ALICE_SIEVE", "ok"), ("ALICE_MAIN", "ok")],
+)
+def test_passwords_for_filters_if_main_passwords_are_allowed(
+    name: str, ticked: str, settings: Settings, credentials: dict[str, str], ip: str
+) -> None:
+    settings = replace(settings, require_app_password=False)
+    password = credentials[name]
+    assert sign_in(settings, ALICE, password, Permission.READ, ip) == "ok"
+    assert sign_in(settings, ALICE, password, Permission.READ, ip, filters=True) == ticked
+
+
+def test_longest_app_password(settings: Settings, ip: str) -> None:
+    """500 bytes, which no line of POP3 or ManageSieve may cut."""
+    longest, name = Password(secrets.token_hex(249) + "aA"), f"mcptest-{secrets.token_hex(4)}"
+    new = {"username": ALICE, "app_name": name, "active": 1}
+    new |= {"app_passwd": longest, "app_passwd2": longest}
+    protocols = ["imap_access", "smtp_access", "sieve_access"]
+    api(settings, "add/app-passwd", new | {"protocols": protocols})
+    try:
+        assert sign_in(settings, ALICE, longest, Permission.SEND, ip, filters=True) == "ok"
+        assert sign_in(settings, ALICE, longest, Permission.SEND, ip) == "sieve_not_ticked"
+    finally:
+        api(settings, "delete/app-passwd", [app_passwords(settings, ALICE)[name]])
+
+
+@pytest.mark.parametrize("filters", [False, True])
 @pytest.mark.parametrize("mailbox", [ALICE, f"nobody@{DOMAIN}"])
-def test_wrong_password_and_unknown_mailbox(mailbox: str, settings: Settings, ip: str) -> None:
+def test_wrong_password_and_unknown_mailbox(
+    mailbox: str, filters: bool, settings: Settings, ip: str
+) -> None:
     wrong = secrets.token_hex(12)
-    assert sign_in(settings, mailbox, wrong, Permission.SEND, ip) == "bad_credentials"
+    found = sign_in(settings, mailbox, wrong, Permission.SEND, ip, filters=filters)
+    assert found == "bad_credentials"
 
 
 @without_setting
@@ -126,6 +190,18 @@ def test_mailcow_logs_the_forwarded_address(prefix: str, settings: Settings, pas
     assert sign_in(settings, ALICE, password, Permission.READ, address) == "ok"
     assert "Login: user=" in wait_for_log(settings, "imap", address)
     assert "auth failed" in wait_for_log(settings, "managesieve", address)
+
+
+@with_setting
+def test_mailcow_logs_the_address_of_the_pop3_check(
+    settings: Settings, credentials: dict[str, str]
+) -> None:
+    address = f"198.51.100.{secrets.randbelow(200) + 20}"
+    password = credentials["ALICE_SIEVE"]
+    assert sign_in(settings, ALICE, password, Permission.READ, address, filters=True) == "ok"
+    line = wait_for_log(settings, "pop3", address)
+    assert "auth failed, 1 attempts" in line and "method=PLAIN" in line
+    assert "Login: user=" in wait_for_log(settings, "managesieve", address)
 
 
 @with_setting
