@@ -270,6 +270,8 @@ class _Refusal:
     when: float
     confirmed: bool = False
     """Whether IMAP has accepted the password since then."""
+    checks: int = 0
+    """How often IMAP was asked, with any result."""
 
 
 class Mailboxes:
@@ -298,6 +300,8 @@ class Mailboxes:
         self._sieve_turns = Turns(1)
         """By mailbox. A tool looks before it changes something, and no other call of ours may
         change it in between."""
+        self._password_turns = Turns(1)
+        """By connection. Dovecot delays all logins of our address after refused ones."""
         self.running: dict[str, int] = {}
         """Number of calls by mailbox, also of those that nobody waits for or whose answer is
         still being sent."""
@@ -431,8 +435,7 @@ class Mailboxes:
                 pass
         refusal = self.sieve_refused.get(connection_id)  # None if the connection has ended
         if refusal and not refusal.confirmed:
-            await self._look_at_password(credentials, room, deadline)
-            refusal.confirmed = True
+            await self._look_at_password(credentials, refusal, room, deadline)
         raise errors.SieveNotAllowed(_SIEVE_REFUSED)
 
     @contextmanager
@@ -450,13 +453,31 @@ class Mailboxes:
                     del self._filtering[connection_id]
 
     async def _look_at_password(
-        self, credentials: Credentials, room: Room, deadline: float
+        self, credentials: Credentials, refusal: _Refusal, room: Room, deadline: float
     ) -> None:
-        """Return if IMAP accepts the password. Raise CredentialsRejected if it refuses it."""
+        """Return if IMAP accepts the password. Raise CredentialsRejected if it refuses it.
+
+        Only one call of a connection asks. Those that wait meanwhile get the same result.
+        """
+        connection_id = credentials.connection_id
+        checks = refusal.checks
         try:
-            async with asyncio.timeout(deadline - time.monotonic()):
-                # A new session: one from the pool may be older than the end of the password.
-                await self.run_apart(credentials, lambda _: None, room, deadline=deadline)
+            async with (
+                asyncio.timeout(deadline - time.monotonic()),
+                self._password_turns.turn(connection_id),
+            ):
+                if refusal.confirmed:
+                    return
+                if connection_id in self.rejected:
+                    raise errors.CredentialsRejected
+                if refusal.checks > checks:
+                    raise errors.TemporaryFailure
+                try:
+                    # A new session: one from the pool may be older than the end of the password.
+                    await self.run_apart(credentials, lambda _: None, room, deadline=deadline)
+                    refusal.confirmed = True
+                finally:
+                    refusal.checks += 1
         except TimeoutError:
             raise errors.TemporaryFailure from None
 

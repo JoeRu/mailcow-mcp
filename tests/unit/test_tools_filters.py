@@ -860,6 +860,71 @@ def test_turn_is_given_back_before_imap_is_asked(mcp: McpSite, sieve: Scripts, t
 # --- a login that is refused
 
 
+@pytest.mark.parametrize(
+    ("failure", "outcome"),
+    [
+        (None, "sieve_not_allowed"),
+        (errors.CredentialsRejected(), "signed_out"),
+        (errors.TemporaryFailure(), "temporary"),
+    ],
+)
+def test_calls_at_once_cause_one_login(
+    failure: Exception | None,
+    outcome: str,
+    mcp: McpSite,
+    sieve: Scripts,
+    token: str,
+    capsys: Any,
+) -> None:
+    """Dovecot delays all logins of this server's address after refused ones."""
+    gate = threading.Event()
+
+    def login() -> None:
+        assert gate.wait(10)
+        if failure:
+            raise failure
+
+    sieve.refused = True
+    mcp.mailbox.on_login = login
+    capsys.readouterr()
+    threads = [
+        threading.Thread(target=mcp.call, args=(token, "list_sieve_scripts")) for _ in range(5)
+    ]
+    for thread in threads:
+        thread.start()
+    turns = mcp.services.mailboxes._password_turns.queues
+    try:
+        wait_until(lambda: [queue.users for queue in turns.values()] == [5])
+    finally:
+        gate.set()
+    for thread in threads:
+        thread.join(30)
+    assert len(sieve.logins) == len(mcp.mailbox.logins) == 1 and turns == {}
+    calls = [each["outcome"] for each in events(capsys) if each["event"] == "tool_call"]
+    assert calls == [outcome] * 5
+    assert mcp.alive(token) == (outcome != "signed_out")
+
+
+def test_waiting_for_the_password_has_a_limit(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    sieve.refused = True
+    mcp.mailbox.on_login = lambda: gate.wait(10) and None
+    first = threading.Thread(target=mcp.call, args=(token, "list_sieve_scripts"))
+    first.start()
+    try:
+        wait_until(lambda: mcp.mailbox.logins)
+        monkeypatch.setattr(access, "FILTER_SECONDS", 0.5)
+        error(mcp.call(token, "list_sieve_scripts"))
+        assert last(capsys)[2] == "temporary"
+    finally:
+        gate.set()
+        first.join(30)
+    assert last(capsys)[2] == "sieve_not_allowed"
+    assert len(sieve.logins) == len(mcp.mailbox.logins) == 1
+
+
 def test_password_that_no_longer_allows_sieve(
     mcp: McpSite, sieve: Scripts, token: str, capsys: Any
 ) -> None:

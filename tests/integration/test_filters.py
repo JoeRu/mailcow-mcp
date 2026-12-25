@@ -426,3 +426,48 @@ def test_password_without_sieve(settings: Settings, credentials: dict[str, str])
     calls: list[Any] = [each["outcome"] for each in events if each["event"] == "tool_call"]
     assert calls[:4] == ["sieve_not_allowed"] * 3 + ["ok"] and calls[-1] == "signed_out"
     assert set(calls[4:-1]) <= {"temporary"}
+
+
+def test_calls_at_once_after_the_password_is_gone(
+    settings: Settings, credentials: dict[str, str]
+) -> None:
+    """They cause one refused login to each service, because each delays all users' logins."""
+    ImapSession.login(settings, ALICE, credentials["ALICE_NARROW"], timeout=40).close()
+
+    def refused() -> set[tuple[str, str]]:
+        time.sleep(3)
+        return {each for each in dovecot_entries(settings) if "login:" in each[1]}
+
+    with tempfile.TemporaryDirectory() as directory:
+        server = Server(Path(directory))
+        with running(server.env):
+            used = Settings.from_env(server.env)
+            store = Store(used.data_dir / DATABASE)
+            provider = Provider(used, store, load_server_secret(used.secret_dir), Documents())
+            tokens = [
+                Password(
+                    asyncio.run(
+                        issue_tokens(provider, Permission.READ, mailbox, password, filters=True)
+                    )["access_token"]
+                )
+                for mailbox, password in (
+                    (ALICE, Password(secrets.token_hex(12))),
+                    (BOB, credentials["BOB_NARROW"]),
+                )
+            ]
+            store.close()
+            before = refused()
+            with ThreadPoolExecutor(5) as threads:
+                began = time.monotonic()
+                answers = threads.map(
+                    lambda _: error(server.call(tokens[0], "list_sieve_scripts")), range(5)
+                )
+                assert all("sign in again" in answer for answer in answers)
+                took = time.monotonic() - began
+            began = time.monotonic()
+            assert data(server.call(tokens[1], "list_folders"))["folders"]
+            other = time.monotonic() - began
+            lines = sorted(message for _, message in refused() - before if ALICE in message)
+    print(f"\n[measured] five calls: {took:.1f} s, next call of another user: {other:.1f} s")
+    assert [line.split(":")[0] for line in lines] == ["imap-login", "managesieve-login"]
+    assert all("auth failed" in line for line in lines)
