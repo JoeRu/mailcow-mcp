@@ -336,8 +336,8 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
 3. Take its address out of `data/conf/dovecot/extra.conf`, or delete the file if you copied ours. **Do not skip this:** Dovecot would trust the next container that gets this address. The first command must no longer show it:
 
    ```bash
-   docker compose exec dovecot-mailcow doveconf login_trusted_networks
-   docker compose exec dovecot-mailcow doveadm reload
+   docker compose exec dovecot-mailcow doveconf login_trusted_networks &&
+     docker compose exec dovecot-mailcow doveadm reload
    ```
 
 4. Remove the container **before** you change the Compose file:

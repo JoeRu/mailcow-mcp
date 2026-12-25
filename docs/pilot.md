@@ -191,8 +191,8 @@ snapshot() (
   find data/conf crowdsec -type f 2>/dev/null | sort > "$S/files"
   for f in "${FILES[@]}"; do if [ -e "$f" ]; then sha256sum "$f"; else echo "absent $f"; fi; done > "$S/checksums"
   docker compose config | sha256sum > "$S/compose"
-  docker compose exec -T nginx-mailcow nginx -T 2>/dev/null > "$S/nginx"
-  docker compose exec -T dovecot-mailcow doveconf -n > "$S/dovecot"
+  docker compose exec -T nginx-mailcow nginx -T < /dev/null 2>/dev/null > "$S/nginx"
+  docker compose exec -T dovecot-mailcow doveconf -n < /dev/null > "$S/dovecot"
   for f in "$S"/*; do [ -s "$f" ] || fail "could not read: ${f##*/}"; done
   git status --short > "$S/git-status" || exit 1
   mv -T "$S" "$1"
@@ -490,8 +490,8 @@ Disconnect in the AI client, and delete the remaining app password and the test 
 
 ```bash
 rm -f data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf
-docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
-sleep 2; curl -s -o /dev/null -w '%{http_code}\n' "https://$MAIL_HOST/mcp"
+docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload &&
+  sleep 2 && curl -s -o /dev/null -w '%{http_code}\n' "https://$MAIL_HOST/mcp"
 ```
 
 **Expected:** `test is successful`, then 404.
@@ -499,9 +499,9 @@ sleep 2; curl -s -o /dev/null -w '%{http_code}\n' "https://$MAIL_HOST/mcp"
 ### 4.3 Dovecot must not trust the address any more
 
 ```bash
-restore data/conf/dovecot/extra.conf
-docker compose exec dovecot-mailcow doveconf login_trusted_networks
-docker compose exec dovecot-mailcow doveadm reload
+restore data/conf/dovecot/extra.conf &&
+  docker compose exec dovecot-mailcow doveconf login_trusted_networks &&
+  docker compose exec dovecot-mailcow doveadm reload
 ```
 
 **Expected:** the address is gone, and what was there before is still there.
@@ -543,12 +543,12 @@ If the last command still lists an image, remove it with `docker image rm <image
 
 ```bash
 dry_run
-docker compose exec nginx-mailcow nginx -t
 curl -sI "https://$MAIL_HOST/" | head -1
 LEFT=$(docker ps -a && docker volume ls && docker image ls) && { grep mailcow-mcp <<< "$LEFT" || echo "nothing left"; }
+docker compose exec nginx-mailcow nginx -t
 ```
 
-**Expected:** `no difference`. The time after `since` is part of the comparison, so this also proves that no other container was restarted. Then `Compose would change nothing`, `test is successful`, mailcow answers, and `nothing left`. If a container is left, remove it with `docker rm -f <name>`. Open webmail, and send and receive a mail.
+**Expected:** `no difference`. The time after `since` is part of the comparison, so this also proves that no other container was restarted. Then `Compose would change nothing`, mailcow answers, `nothing left`, and `test is successful`. If a container is left, remove it with `docker rm -f <name>`. Open webmail, and send and receive a mail.
 
 What may differ for other reasons:
 

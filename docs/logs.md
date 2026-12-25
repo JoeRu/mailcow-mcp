@@ -10,7 +10,7 @@ Run this in your mailcow directory, once in every new shell. All commands below 
 
 ```bash
 ADDRESS=$(docker compose config --format json | jq -r '.services["mailcow-mcp"].networks["mailcow-network"].ipv4_address // empty')
-ADDRESS6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "$(docker compose ps -aq mailcow-mcp)")
+ADDRESS6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "$(docker compose ps -aq mailcow-mcp)" | grep :)
 mcplog() { docker compose logs --no-log-prefix --since "${1:-24h}" mailcow-mcp | jq -cR 'fromjson?'; }
 fromaddon() {
   if [ -z "$ADDRESS" ]; then echo "STOP: ADDRESS is empty, so nothing can be found" >&2; return 1; fi
