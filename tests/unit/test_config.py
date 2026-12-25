@@ -21,6 +21,7 @@ def test_hostname_alone_gives_every_default() -> None:
         max_permission=Permission.SEND,
         require_app_password=True,
         allow_dcr=True,
+        allow_filters=True,
         send_limit_per_hour=20,
         max_recipients=20,
         attachment_max_bytes=5 * 1024 * 1024,
@@ -32,6 +33,12 @@ def test_hostname_alone_gives_every_default() -> None:
         imap_host="dovecot",
         smtp_host="postfix",
     )
+
+
+def test_nothing_is_allowed_by_default_in_the_code() -> None:
+    """Only from_env() has defaults, so nobody gets a permission by forgetting it."""
+    optional = {f.name for f in dataclasses.fields(Settings) if f.default is not f.default_factory}
+    assert optional == {"listen_host", "listen_port"}
 
 
 def test_settings_are_immutable() -> None:
@@ -47,6 +54,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         MCP_MAX_PERMISSION="organise",
         MCP_REQUIRE_APP_PASSWORD="false",
         MCP_ALLOW_DCR="false",
+        MCP_ALLOW_FILTERS="false",
         MCP_SEND_LIMIT_PER_HOUR="7",
         MCP_MAX_RECIPIENTS="8",
         MCP_ATTACHMENT_MAX_MB="9",
@@ -64,6 +72,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         max_permission=Permission.ORGANISE,
         require_app_password=False,
         allow_dcr=False,
+        allow_filters=False,
         send_limit_per_hour=7,
         max_recipients=8,
         attachment_max_bytes=9 * 1024 * 1024,

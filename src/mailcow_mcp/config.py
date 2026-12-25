@@ -183,6 +183,7 @@ class Settings:
     max_permission: Permission
     require_app_password: bool
     allow_dcr: bool
+    allow_filters: bool
     send_limit_per_hour: int
     max_recipients: int
     attachment_max_bytes: int
@@ -193,7 +194,6 @@ class Settings:
     secret_dir: Path
     imap_host: str
     smtp_host: str
-    allow_filters: bool = True
     # Only tests change these.
     listen_host: str = "0.0.0.0"
     listen_port: int = 8080
