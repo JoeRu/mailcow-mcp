@@ -100,7 +100,7 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 **`:create` and the test `mailboxexists` are not allowed,** although `mailbox` may be declared.
 
-**`regex` is refused.** Dovecot's library writes out repetitions and classes of letters, when a script is checked and again for every mail. Measured in the test mailcow on 2026-12-25: `(a{1,255}){1,255}` needs more than 300 MB and crashes the process, and so does `[a-ÿ]` five times, which has only 30 bytes, with 400 MB. A rule for the cost would depend on the inner workings of the library. `:contains` and `:matches` cover everyday filters. The answer suggests them.
+**`regex` is refused.** Dovecot's library writes out repetitions and classes of letters, when a script is checked and again for every mail. Measured in the test mailcow on 2026-12-25: `(a{1,255}){1,255}` needs more than 300 MB and crashes the process. `[a-ÿ]` five times, which has only 30 bytes, needs more than 400 MB. A rule for the cost would depend on the inner workings of the library. `:contains` and `:matches` cover everyday filters. The answer suggests them.
 
 **Searches in the text of mails are limited:** everything that all `body` tests of a script look for may have 500 bytes together, and each term counts one more. Measured with `sieve-test` on 2026-12-25:
 
@@ -113,7 +113,7 @@ A script is checked by a parser of our own before it is stored **and** before it
 | the worst found within the limit: ordinary words, one long term, `*a?a?...b*` | 5 s, 3 s, 10.5 s for each MB |
 | header of 9,000 characters, nearly 64 KB of terms, or 2,400 terms | 3.7 s, 0.4 s |
 
-So the number of `*` does not matter, and headers need no limit.
+So the number of `*` does not matter, and one header with many terms is cheap. **Not limited, and not measured:** many names of headers together with many long terms in one test. Dovecot may look for each term in each header, which could take very long. No everyday filter looks like that, and the owner of a mailbox can store one without the add-on, too. A limit is on the roadmap.
 
 **The parser is stricter than Dovecot.** Where the two could read a script differently, the parser refuses it. A test compares both with the same scripts.
 
