@@ -459,20 +459,31 @@ def test_fetches_at_a_time_are_limited(
 ) -> None:
     active = most = total = 0
 
-    async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
-        nonlocal active, most, total
-        active += 1
-        total += 1
-        most = max(most, active)
-        await asyncio.sleep(0.01)
-        active -= 1
-        raise ConnectionRefusedError
-
     async def run() -> None:
-        fetcher = MetadataFetcher(network.resolve, connect, 5)
-        await asyncio.gather(
-            *(fetcher.fetch(url) for url in urls(40, host)), return_exceptions=True
-        )
+        reached, release = asyncio.Event(), asyncio.Event()
+
+        async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
+            nonlocal active, most, total
+            active += 1
+            total += 1
+            most = max(most, active)
+            if active == limit:
+                reached.set()
+            await release.wait()
+            active -= 1
+            raise ConnectionRefusedError
+
+        fetcher = MetadataFetcher(network.resolve, connect, 60)
+        fetches = [asyncio.create_task(fetcher.fetch(url)) for url in urls(40, host)]
+        try:
+            async with asyncio.timeout(30):
+                await reached.wait()
+            # No place becomes free now, so one more would show here.
+            await asyncio.sleep(0.3)
+            assert (active, total) == (limit, limit)
+        finally:
+            release.set()
+            await asyncio.gather(*fetches, return_exceptions=True)
 
     asyncio.run(run())
     assert (most, total) == (limit, fetched)
