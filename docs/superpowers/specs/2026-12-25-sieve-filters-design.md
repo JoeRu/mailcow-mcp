@@ -75,7 +75,7 @@ All need `mail:filters`.
 - **Only one script is active at a time.** Activating one switches the other off, including an automatic reply in it. The description of the tool and its result say so.
 - **Overwriting the active script takes effect at once.** The result says so.
 - Texts and names are labelled as untrusted, as with mail.
-- A script may have at most 64 KB.
+- A script may have at most 64 KB. Its name may have 128 characters and 200 bytes. Dovecot adds up to 46 bytes to a file name of 255 while it stores a script; in the test mailcow, 212 bytes worked and 213 did not.
 - If the connection ends before the server has confirmed a change, the result is `uncertain`.
 - `put`, `activate`, `delete` and `rename` are marked as destructive, so that AI applications ask first.
 

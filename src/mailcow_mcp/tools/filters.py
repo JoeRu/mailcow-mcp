@@ -172,7 +172,11 @@ async def list_sieve_scripts(call: Call, _: NoArguments) -> Answer:
 ScriptName = Annotated[
     str,
     # ScriptSession knows the rules for names. This only keeps the schema bounded.
-    Field(min_length=1, max_length=1000, description="Name of the script. At most 128 characters."),
+    Field(
+        min_length=1,
+        max_length=1000,
+        description="Name of the script. At most 128 characters and 200 bytes.",
+    ),
 ]
 ScriptText = Annotated[
     str,

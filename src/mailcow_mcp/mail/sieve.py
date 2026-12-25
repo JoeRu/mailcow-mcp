@@ -45,7 +45,9 @@ _PROBE_ADDRESS = "192.0.2.1"  # reserved for documentation, so nobody can be ban
 _MAX_RESPONSE = 16 * 1024
 _MAX_LISTED = 100  # scripts
 _MAX_NAME = 128  # characters
-_MAX_NAME_BYTES = 240  # Dovecot makes a file name of it, with something added
+# While Dovecot stores a script, it adds time, process and the name of its container to the name.
+# In mailcow, 209 bytes are left for sure. With more it says TRYLATER.
+_MAX_NAME_BYTES = 200
 
 _STRING = rb'"(?:[^"\\\r\n]|\\[^\r\n])*"'
 _STATUS = re.compile(
@@ -251,11 +253,17 @@ def _name(name: str) -> bytes:
     if (
         data is None
         or not 1 <= len(name) <= _MAX_NAME
-        or len(data) > _MAX_NAME_BYTES
-        or any(char == "/" or unicodedata.category(char) == "Cc" for char in name)
+        or any(char == "/" or unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in name)
     ):
         raise InvalidInput(
-            "The name of a filter script has 1 to 128 characters, without control characters or /."
+            "The name of a filter script has 1 to 128 characters, without control characters, "
+            "line breaks or /."
+        )
+    if len(data) > _MAX_NAME_BYTES:
+        raise InvalidInput(
+            "This name of a filter script is too long for the mail server, which allows only "
+            f"{_MAX_NAME_BYTES} bytes. A letter such as ä or é has 2 bytes, others have up to 4. "
+            "Use a shorter name."
         )
     return _literal(data)
 

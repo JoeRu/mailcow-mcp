@@ -321,18 +321,22 @@ def test_commands_of_the_changes(server: Server, settings: Settings) -> None:
         session.activate("Ärger")
         session.delete("x\u00a0y")
         session.rename("old", "n" * 128)
-        session.delete("ü" * 120)
+        session.delete("ü" * 100)
     assert server.commands[1:] == [
         f"PUTSCRIPT {sent('a ' + chr(34) + 'b' + chr(34) + ' ' + chr(92))} {sent(SCRIPT)}",
         f"SETACTIVE {sent('Ärger')}",
         f"DELETESCRIPT {sent('x' + chr(160) + 'y')}",
         f"RENAMESCRIPT {sent('old')} {sent('n' * 128)}",
-        f"DELETESCRIPT {sent('ü' * 120)}",
+        f"DELETESCRIPT {sent('ü' * 100)}",
     ]
 
 
 @pytest.mark.parametrize(
-    "name", ["", "n" * 129, "a\r\nb", "a\0", "a\x7f", "a\x85", "a/b", "ü" * 121, "secret\ud800"]
+    "name",
+    [
+        *("", "n" * 129, "a\r\nb", "a\0", "a\x7f", "a\x85", "a/b", "ü" * 101, "secret\ud800"),
+        *("a\u2028b", "a\u2029"),
+    ],
 )
 def test_bad_name_is_not_sent(server: Server, settings: Settings, name: str) -> None:
     uses: list[Use] = [
@@ -349,6 +353,15 @@ def test_bad_name_is_not_sent(server: Server, settings: Settings, name: str) -> 
                 use(session)
             assert_clean(caught.value)
     assert len(server.commands) == 1
+
+
+@pytest.mark.parametrize("name", ["ü" * 101, "日" * 67, "\U0001f600" * 51])
+def test_name_with_too_many_bytes(server: Server, settings: Settings, name: str) -> None:
+    """Dovecot would say TRYLATER, which sounds as if it could work some time."""
+    text = failure(settings, lambda session: session.get(name), InvalidInput).user_message
+    assert "200 bytes" in text and "ä" in text
+    text = failure(settings, lambda session: session.get("ä" * 129), InvalidInput).user_message
+    assert "128 characters" in text
 
 
 def test_text_that_cannot_be_encoded_is_not_sent(server: Server, settings: Settings) -> None:

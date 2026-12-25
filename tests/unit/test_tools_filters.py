@@ -105,7 +105,7 @@ def test_list_that_is_cut(mcp: McpSite, sieve: Scripts, token: str) -> None:
     assert result["scripts"][-1]["active"]
 
 
-@pytest.mark.parametrize("name", ["n" * 5000, "n" * 129, "ü" * 121, "a\x07b", "a/b"])
+@pytest.mark.parametrize("name", ["n" * 5000, "n" * 129, "ü" * 101, "a\x07b", "a/b"])
 @pytest.mark.parametrize("tool", ["get_sieve_script", *CHANGES])
 def test_listed_name_that_cannot_be_used(
     tool: str, name: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
@@ -114,7 +114,8 @@ def test_listed_name_that_cannot_be_used(
     listed = data(mcp.call(token, "list_sieve_scripts"))["scripts"][-1]["untrusted_name"]
     assert listed.startswith(name[:128]) and len(listed) < 200
     text = error(mcp.call(token, tool, CHANGES.get(tool, {}) | {"name": listed}))
-    assert "128 characters" in text and listed not in text
+    limit = "200 bytes" if name[0] == "ü" else "128 characters"
+    assert limit in text and listed not in text
     assert last(capsys) == (tool, 0, "invalid_input") and sieve.changes == []
 
 
