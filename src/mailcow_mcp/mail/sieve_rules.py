@@ -20,10 +20,9 @@ _MAX_TOKENS = 5000
 _MAX_DEPTH = 15  # blocks and tests together; Dovecot allows 32 of each
 # No mail is larger. Dovecot counts :days in seconds with 64 bits, and this many still fit.
 _MAX_NUMBER = 2**40
-# Dovecot writes out what is repeated, when it checks a script and for every mail. With twice the
-# first number, that took 190 MB and 5 s, and with four times as much, the process crashed.
-_MAX_REGEX = 1000  # bytes of one regular expression, times its numbers of repetitions
-_MAX_REGEXES = 5000  # the same for all of a script together
+# What all "body" tests may look for together, in bytes, with one more for each term. Measured for
+# 1 MB of text: 13 ms for a word, and up to 18 ms for each letter if the mail is made for that.
+_MAX_SEARCHES = 500
 
 ALLOWED_EXTENSIONS = frozenset(
     {
@@ -36,7 +35,6 @@ ALLOWED_EXTENSIONS = frozenset(
         "fileinto",
         "imap4flags",
         "mailbox",
-        "regex",
         "relational",
         "subaddress",
         "vacation",
@@ -90,7 +88,6 @@ _MATCH = {
     ":is": _Tag("match"),
     ":contains": _Tag("match"),
     ":matches": _Tag("match"),
-    ":regex": _Tag("match"),
     ":value": _Tag("match", _Value.RELATION),
     ":count": _Tag("match", _Value.RELATION),
 }
@@ -173,8 +170,6 @@ _TESTS = {
 _COMPARATORS = frozenset({"i;octet", "i;ascii-casemap", "i;ascii-numeric"})
 _RELATIONS = frozenset({"gt", "ge", "lt", "le", "eq", "ne"})
 _SYSTEM_FLAGS = frozenset({"\\answered", "\\flagged", "\\seen", "\\draft"})
-_REPEAT = re.compile(r"\{([0-9]*)(,?)([0-9]*)")
-_REPEATED_AGAIN = re.compile(r"[)}*+?]\{")
 _KEYWORD = re.compile(r"[A-Za-z0-9!#$&'+,./:;<=>?@^_`|}~-]+")
 
 # Words that an error may name, in addition to those above.
@@ -186,17 +181,23 @@ _REFUSED = """
     servermetadata servermetadataexists spamtest specialuse_exists string valid_ext_list
     valid_notify_method virustest
     :anychild :contenttype :create :first :from :global :importance :index :list :message :mime
-    :name :once :optional :options :param :personal :specialuse :subtype :type
+    :name :once :optional :options :param :personal :regex :specialuse :subtype :type
 """
 _OTHER_EXTENSIONS = """
     editheader enclose encoded-character enotify environment ereject extlists extracttext
-    foreverypart ihave imapflags imapsieve include index mboxmetadata mime notify reject replace
-    servermetadata spamtest spamtestplus special-use vacation-seconds variables virustest
+    foreverypart ihave imapflags imapsieve include index mboxmetadata mime notify regex reject
+    replace servermetadata spamtest spamtestplus special-use vacation-seconds variables virustest
     vnd.dovecot.config vnd.dovecot.debug vnd.dovecot.duplicate vnd.dovecot.environment
     vnd.dovecot.execute vnd.dovecot.filter vnd.dovecot.imapsieve vnd.dovecot.pipe
     vnd.dovecot.report
 """
 _REFUSED_WORDS = frozenset(_REFUSED.split())
+# What an error adds. Dovecot needs hundreds of MB for some regular expressions of 30 bytes.
+_INSTEAD = {
+    "discard": ' Use fileinto "Trash" to put mail into the trash.',
+    "regex": ' Use ":contains", or ":matches" with * and ?.',
+    ":regex": ' Use ":contains", or ":matches" with * and ?.',
+}
 _REFUSED_EXTENSIONS = frozenset(_OTHER_EXTENSIONS.split())
 # What a script must require for a word. The server may lack the extension.
 _NEEDS = {
@@ -329,7 +330,7 @@ class _Parser:
         self._position = 0
         self.targets: list[tuple[int, str]] = []  # line and folder
         self.reply_line: int | None = None
-        self._regexes = 0  # their cost, see _MAX_REGEXES
+        self._searches = 0  # see _MAX_SEARCHES
         self._read_requirements()
         self._read_commands(0)
         if self._next.kind is not _Kind.END:
@@ -360,8 +361,9 @@ class _Parser:
                 if name in ALLOWED_EXTENSIONS:
                     continue
                 # Dovecot distinguishes capital letters here.
-                if name.lower() in _REFUSED_EXTENSIONS:
-                    _refuse(line, f'the extension "{name.lower()}" is not allowed.')
+                if (known := name.lower()) in _REFUSED_EXTENSIONS:
+                    advice = _INSTEAD.get(known, "")
+                    _refuse(line, f'the extension "{known}" is not allowed.{advice}')
                 _refuse(line, "unknown extension.")
             self._expect(";")
 
@@ -405,7 +407,9 @@ class _Parser:
                 self._read_test(depth)
             self._expect(")")
         elif rule := _TESTS.get(test.text):
-            self._read_arguments(rule, test.line)
+            terms = self._read_arguments(rule, test.line)
+            if test.text == "body":
+                self._check_searches(test.line, terms)
         else:
             self._refuse_word(test, "test")
 
@@ -417,7 +421,6 @@ class _Parser:
     def _read_arguments(self, rule: _Rule, line: int) -> list[str]:
         """Read what follows a word in this line. Return the strings that do not belong to a tag."""
         used: set[str] = set()
-        regex = False
         while self._next.kind is _Kind.TAG:
             token = self._take()
             tag = rule.tags.get(token.text)
@@ -426,32 +429,21 @@ class _Parser:
             if tag.group in used:
                 _refuse(token.line, f'"{token.text}" is used twice or contradicts another tag.')
             used.add(tag.group)
-            regex = regex or token.text == ":regex"
             if tag.value:
                 self._read_value(tag.value)
         if rule.needs and rule.needs not in used:
             _refuse(line, rule.missing)
-        values = [self._read_value(value) for value in rule.arguments]
-        if regex:  # what is looked for is always last
-            self._check_regexes(line, values[-1])
-        return [text for value in values for text in value]
+        return [text for value in rule.arguments for text in self._read_value(value)]
 
-    def _check_regexes(self, line: int, texts: list[str]) -> None:
-        for text in texts:
-            cost = _regex_cost(text)
-            self._regexes += cost
-            if cost > _MAX_REGEX:
-                _refuse(
-                    line,
-                    "a regular expression is too long or repeats too much. Use smaller numbers "
-                    "in {}, * instead of {}, or :contains.",
-                )
-            if self._regexes > _MAX_REGEXES:
-                _refuse(
-                    line,
-                    "the regular expressions of the filter together are too long or repeat too "
-                    "much. Use :contains where that is enough.",
-                )
+    def _check_searches(self, line: int, terms: list[str]) -> None:
+        self._searches += sum(len(term.encode()) + 1 for term in terms)
+        if self._searches > _MAX_SEARCHES:
+            _refuse(
+                line,
+                f"all that is looked for in the text of mails may have {_MAX_SEARCHES} bytes "
+                "together, and each term counts one more. Use fewer or shorter terms, or look at "
+                "the subject or the sender instead.",
+            )
 
     def _read_value(self, value: _Value) -> list[str]:
         token = self._next
@@ -500,38 +492,11 @@ class _Parser:
         word = token.text
         if word == "require":
             _refuse(token.line, '"require" is allowed only at the beginning.')
-        if word == "discard":
-            _refuse(
-                token.line,
-                '"discard" is not allowed. Use fileinto "Trash" to put mail into the trash.',
-            )
         if word in _ALLOWED_WORDS:
             _refuse(token.line, f'"{word}" cannot be used here.')
         if word in _REFUSED_WORDS:
-            _refuse(token.line, f'"{word}" is not allowed.')
+            _refuse(token.line, f'"{word}" is not allowed.{_INSTEAD.get(word, "")}')
         _refuse(token.line, f"unknown {kind}.")
-
-
-def _regex_cost(text: str) -> int:
-    """Return at least the length that a regular expression has without {}, up to a limit.
-
-    Where groups begin is not looked at: finding that out differently than Dovecot would let
-    something through. So this can be too much, never too little.
-    """
-    size = len(text.encode())
-    largest = product = 1
-    for least, comma, most in _REPEAT.findall(text):
-        # More than three digits are not valid. "{2,}" is "{2}" and one more with "*".
-        low, high = (int(n) if len(n) < 4 else _MAX_REGEX for n in (_short(least), _short(most)))
-        times = max(1, low + (comma == "," and not most), high)
-        largest = max(largest, times)
-        product = min(product * times, _MAX_REGEX + 1)
-    # Repetitions are multiplied only if a group or another repetition is repeated.
-    return size * (product if _REPEATED_AGAIN.search(text) else largest)
-
-
-def _short(digits: str) -> str:
-    return digits.lstrip("0") or "0"
 
 
 def _check_flags(line: int, text: str) -> None:

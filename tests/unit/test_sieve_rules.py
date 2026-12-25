@@ -370,7 +370,6 @@ def test_strings_and_comments_as_dovecot_reads_them(text: str, folders: tuple[st
         'if hasflag :contains ["Work", "\\\\Deleted"] { stop; }',
         'if header :comparator "i;ascii-numeric" :value "ge" ["x", "y"] "5" { stop; }',
         'if header :count "eq" "x" "1" { stop; }',
-        'if header :regex "subject" "^a.*b$" { stop; }',
         'if header :matches :comparator "i;octet" "subject" "a*" { stop; }',
         'if address :all :comparator "i;ascii-casemap" "from" "a@x.example" { stop; }',
         'if address :localpart "from" "a" { stop; }',
@@ -398,69 +397,59 @@ def test_everything_the_spec_allows(text: str) -> None:
     assert read_script(text) == Script((), replies=False)
 
 
-def regex(text: str) -> str:
-    return 'if header :regex "subject" "' + text.replace("\\", "\\\\") + '" { stop; }'
+@pytest.mark.parametrize(
+    "text",
+    [
+        'require "regex";',
+        'require ["fileinto", "regex"]; fileinto "a";',
+        'if header :regex "subject" "a" { stop; }',
+        'if body :Regex "a" { stop; }',
+        'if false { if address :all :regex "from" "a" { stop; } }',
+    ],
+)
+def test_regular_expressions_are_refused_with_advice(text: str) -> None:
+    """Dovecot needs hundreds of MB for some of 30 bytes, and no rule could name them all."""
+    message = refusal("keep;\n" + text if "require" not in text else text)
+    assert "regex" in message and '":contains"' in message and '":matches"' in message
+    assert "* and ?" in message
+
+
+def body(*terms: str, test: str = "body :contains") -> str:
+    return f"if {test} [" + ", ".join(f'"{term}"' for term in terms) + "] { stop; }\n"
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        # Measured with Dovecot: the first two need more than 300 MB, and it crashes. The third
-        # needs 190 MB and 5 s.
-        "((a{1,255}){1,255}){1,255}",
-        "(a{1,255}){1,255}",
-        "a?" * 1000,
-        "a{255}{255}",
-        "(((a{2,}){2,}){2,}){2,}" * 4,
-        "a{0000000000000000200}" * 2,
-        "a{" + "9" * 5000 + "}",
-        "(a|b{,200}){,200}",
-        "a*{200}b{200}",
-        "a" * 10 + "{101}",
-        "x" * 1001,
+        body("x" * 500),
+        body("ä" * 250),
+        body(*["x"] * 251),
+        body(*["x" * 9] * 51),
+        body(*["x" * 9] * 25) + body(*["x" * 9] * 26, test='not body :content "text" :matches'),
+        body(*["x"] * 251, test="body"),
+        'if body "" { stop; }\n' * 501,
     ],
 )
-def test_regular_expressions_that_need_too_much(text: str) -> None:
-    message = refusal("keep;\n" + regex(text))
-    assert message.startswith("Line 2: ") and "regular expression" in message
-    # In every place that can have one, and in a list
-    for test in (
-        f'address :regex "from" ["a", "{text}"]',
-        f'envelope :regex "from" "{text}"',
-        f'body :regex "{text}"',
-        f'date :regex "date" "hour" "{text}"',
-        f'currentdate :regex "hour" "{text}"',
-        f'hasflag :regex "{text}"',
-    ):
-        with pytest.raises(ScriptRefused):
-            read_script(f"if {test} {{ stop; }}")
-    # Without :regex it is only text.
-    assert read_script(f'if header :contains "subject" "{text}" {{ stop; }}')
+def test_a_search_in_the_body_that_takes_too_long(text: str) -> None:
+    """Measured: 1,000 letters or 1,000 words need 7 to 18 s for a mail of 1 MB."""
+    message = refusal(text)
+    assert "500 bytes" in message and "text of mails" in message
 
 
-def test_usual_regular_expressions() -> None:
-    usual = (
-        r"^\[?(Rechnung|Invoice)[ -]*[0-9]{4}-[0-9]{2}-[0-9]{1,6}\]?.*$",
-        r"([0-9a-f]{2}:){5}[0-9a-f]{2}",
-        "x" * 1000,
-        "a{b} {} { a{,} {1,}",
-    )
-    for text in usual:
-        assert read_script(regex(text)) == Script((), replies=False)
-
-
-def test_all_regular_expressions_of_a_script_together() -> None:
-    keys = ", ".join(['"' + "x" * 1000 + '"'] * 5)
-    test = f'header :regex "subject" [{keys}]'
-    read_script(f"if {test} {{ stop; }}")
-    message = refusal(f'if {test} {{ stop; }}\nif header :regex "subject" "a" {{ stop; }}')
-    assert message.startswith("Line 2: ") and "regular expression" in message
+def test_usual_searches() -> None:
+    read_script(body("x" * 499))
+    read_script(body(*["x" * 9] * 50))
+    read_script(body(*["unsubscribe", "Newsletter abbestellen", "Größe"] * 10))
+    # Headers are short, so lists of senders may be long.
+    senders = ", ".join(f'"somebody-{n}@example.org"' for n in range(1000))
+    read_script(f'if address "from" [{senders}] {{ stop; }}')
+    read_script('if header :matches "subject" "' + "*a" * 100 + '" { stop; }')
 
 
 def test_the_extensions_are_those_of_the_spec() -> None:
     expected = {
         "fileinto", "copy", "mailbox", "imap4flags", "envelope", "body", "date", "relational",
-        "regex", "subaddress", "duplicate", "vacation", "comparator-i;ascii-numeric",
+        "subaddress", "duplicate", "vacation", "comparator-i;ascii-numeric",
     }  # fmt: skip
     assert expected == ALLOWED_EXTENSIONS
 
@@ -656,6 +645,7 @@ def test_available_is_what_the_rules_allow() -> None:
     named = {*found.extensions, *found.commands, *found.tests}
     assert not named & set(found.refused)
     assert {"redirect", "discard", "include", "variables", ":create"} <= set(found.refused)
+    assert {"regex", ":regex"} <= set(found.refused)
 
 
 @pytest.mark.parametrize(

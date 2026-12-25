@@ -183,7 +183,7 @@ class Writer:
         kind = self.random.randrange(12 if depth < 4 else 9)
         match kind:
             case 0:
-                match_type = self.one(":is", ":contains", ":matches", ":regex")
+                match_type = self.one(":is", ":contains", ":matches")
                 return f"header{s()}{match_type}{s()}{self.strings('subject')}{s()}{self.string()}"
             case 1:
                 return f"exists{s()}{self.strings('x', 'to')}"
@@ -282,9 +282,6 @@ def test_what_the_spec_allows_is_accepted() -> None:
     scripts = [declared(text) for text in cases(rules.test_everything_the_spec_allows)]
     scripts += [declared(text) for text, _ in cases(rules.test_allowed)]
     scripts.append(declared("keep;" * 2400))
-    # About the most expensive regular expressions that we accept
-    costly = '"' + "a?" * 500 + '"'
-    scripts.append(declared(f'if header :regex "x" [{", ".join([costly] * 5)}] {{ stop; }}'))
     refused = []
     for script, compiled in zip(scripts, compile_all(scripts), strict=True):
         if compiled:
