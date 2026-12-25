@@ -2,7 +2,7 @@
 
 For maintainers.
 
-1. Set the version in `pyproject.toml`, run `uv lock`, and change it in `README.md`, `docs/pilot.md` and `deploy/docker-compose.override.yml`. A test compares them.
+1. Set the version in `pyproject.toml`, run `uv lock`, and change it in `README.md`, `SECURITY.md`, `docs/pilot.md` and `deploy/docker-compose.override.yml`. A test compares them.
 2. Replace "not released yet" in `CHANGELOG.md` by the date. The section becomes the text of the release.
 3. If mailcow has a new release: test with it, and change the version in the README and the version and checksum in section 1.1 of the [pilot](pilot.md).
 4. Run all tests on the commit that you want to release, including those for which the CI has no mailcow. See [tests/mailcow](../tests/mailcow/README.md):
@@ -11,6 +11,7 @@ For maintainers.
    tests/integration/run.sh
    uv run pytest -m deploy tests/integration/test_deploy.py
    MCPTEST_FORWARDING=1 uv run pytest -m deploy tests/integration/test_deploy.py
+   uv run pytest -m deploy tests/integration/test_sieve_compare.py
    MCPTEST_FORWARDING=1 uv run pytest -m e2e -s --tb=short tests/integration/test_e2e.py
    ```
 

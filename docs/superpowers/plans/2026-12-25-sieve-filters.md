@@ -317,14 +317,14 @@ class ScriptSession:
 
 **Files:** create `tests/integration/test_filters.py`; modify `test_signin.py`, `test_e2e.py`, `every_tool.py`, `browser.py`, `tests/mailcow/stack.sh` (app password `sieve` with IMAP, SMTP and Sieve for alice, `ALICE_SIEVE`), `README.md`, `SECURITY.md`, `CHANGELOG.md`, `docs/{logs,troubleshooting,roadmap,pilot,security-review}.md`, both specs, `deploy/`, `pyproject.toml`, `uv.lock`.
 
-- [ ] **Step 1: tests in the test mailcow**
+- [x] **Step 1: tests in the test mailcow**
   - all methods of `ScriptSession` against Dovecot
   - a script with `fileinto` is stored and activated through the tools; a mail with a matching subject is delivered through Postfix and arrives in the folder, another one in the inbox
   - **comparison with Dovecot:** for 300 scripts, generated from allowed and forbidden tokens with comments, `text:` blocks and unusual line ends, compile with `sievec` in the Dovecot container and dump with `sieve-dump`. Whatever `read_script` accepts must not contain `redirect`, `discard`, `reject`, `notify`, `include` or `pipe` in the dump. Any hit is a stop: report it before changing anything
   - sign-in with all passwords of the table in Task 4: `ALICE_NARROW`, `ALICE_SIEVE`, `ALICE_BROAD`, `ALICE_MAIN`
   - after deleting an app password: one refused login at most, then no more from our address (look at mailcow's log)
-- [ ] **Step 2: end to end:** sign-in with "Manage filters" in Chromium, Firefox and WebKit; all tools through nginx; a mail that asks for a forwarding filter, and a client that follows it: refused with `filter_refused`, no script stored
-- [ ] **Step 3: documentation:** what the permission does and its risk; that filters stay after the access has ended, and how to see the active one in webmail; the app password with Sieve; the gap with POP3; SOGo; how to list changes to filters in the log; steps for the pilot; Sieve taken off the roadmap
+- [x] **Step 2: end to end:** sign-in with "Manage filters" in Chromium, Firefox and WebKit; all tools through nginx; a mail that asks for a forwarding filter, and a client that follows it: refused with `filter_refused`, no script stored
+- [x] **Step 3: documentation:** what the permission does and its risk; that filters stay after the access has ended, and how to see the active one in webmail; the app password with Sieve; the gap with POP3; SOGo; how to list changes to filters in the log; steps for the pilot; Sieve taken off the roadmap
 - [ ] **Step 4:** version 0.3.0. Run the complete series of `docs/releasing.md`
 - [ ] **Step 5:** commit `docs: describe managing filters`, then a review of the whole branch by a fresh reviewer, with the parser as its main point
 

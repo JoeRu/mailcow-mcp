@@ -122,7 +122,7 @@ Each call gives a `tool_call`, as with the other tools, with the name of the too
 
 ## 8. Ending access
 
-Deleting the app password ends access, as before, but **filters stay.** The sign-in page, the README and `docs/troubleshooting.md` say so, and how to look at the active filter in webmail.
+Deleting the app password ends access, as before, but **filters stay.** The sign-in page, the README and `docs/troubleshooting.md` say so, and how to look at the active filter: mailcow's own page for users shows its text ("Show active user sieve filter").
 
 ## 9. Tests
 

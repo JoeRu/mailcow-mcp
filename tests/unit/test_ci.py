@@ -130,3 +130,6 @@ def test_version_is_the_same_everywhere() -> None:
         text = (REPO / name).read_text()
         named = re.findall(r"(?:ghcr\.io/joeru/mailcow-mcp:|--branch v)(\d[\w.]*)", text)
         assert set(named) == {version}, name
+    short = version.rpartition(".")[0]
+    assert f"**Early version {short}, " in (REPO / "README.md").read_text()
+    assert f"This is an early version, {short}. " in (REPO / "SECURITY.md").read_text()

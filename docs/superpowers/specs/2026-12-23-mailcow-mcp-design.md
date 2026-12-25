@@ -17,7 +17,7 @@ A community add-on for [mailcow: dockerized](https://github.com/mailcow/mailcow-
 4. Deleting the app password in mailcow ends access, within about 10 minutes (4.6).
 5. Stopping or removing the add-on does not affect mailcow.
 
-**Not in the first version** (plans: `docs/roadmap.md`)**:** mailcow login, calendar, contacts, scheduled sending, Sieve rules, several mailboxes per connection, admin functions, permanent delete, attaching new files to outgoing mail.
+**Not in the first version** (plans: `docs/roadmap.md`)**:** mailcow login, calendar, contacts, scheduled sending, Sieve rules (added in 0.3, see [their design](2026-12-25-sieve-filters-design.md)), several mailboxes per connection, admin functions, permanent delete, attaching new files to outgoing mail.
 
 ## 2. Facts the design rests on
 
@@ -91,7 +91,8 @@ Environment variables with working defaults:
 |---|---|---|
 | `MCP_PUBLIC_URL` | `https://${MAILCOW_HOSTNAME}/mcp` | Public URL, OAuth issuer and resource. The path must be `/mcp`; set this for a non-standard HTTPS port |
 | `MCP_MAX_PERMISSION` | `send` | Highest permission users can grant: `read`, `organise` or `send` |
-| `MCP_REQUIRE_APP_PASSWORD` | `true` | Refuse passwords that also open ManageSieve |
+| `MCP_ALLOW_FILTERS` | `true` | Whether users can grant the management of filters (0.3) |
+| `MCP_REQUIRE_APP_PASSWORD` | `true` | Refuse main passwords, see 4.3 |
 | `MCP_ALLOW_DCR` | `true` | Offer the DCR fallback |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox; `0` disables our limit, mailcow's own limits always apply |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
@@ -127,7 +128,9 @@ Each level includes the previous one.
 | `mail:organise` | Organise | Ticked |
 | `mail:send` | Send | Not ticked |
 
-The sign-in page, not the scopes a client requests, determines the grant. The token response states the scopes granted. Levels above `MCP_MAX_PERMISSION` are not shown. The maximum is also applied on every request, so lowering it affects existing connections. Ticking Send also ticks Organise.
+Independent of these levels is `mail:filters`, "Manage filters", not ticked (0.3). [Its design](2026-12-25-sieve-filters-design.md) describes it.
+
+The sign-in page, not the scopes a client requests, determines the grant. The token response states the scopes granted. Levels above `MCP_MAX_PERMISSION` are not shown, nor filters with `MCP_ALLOW_FILTERS=false`. The maximum is also applied on every request, so lowering it affects existing connections. Ticking Send also ticks Organise.
 
 `offline_access` is accepted and listed only in the authorization server metadata, because some clients need it to request refresh tokens.
 
@@ -144,7 +147,7 @@ Errors before the user has acted never redirect automatically, except to loopbac
 
 Each sign-in is bound to the browser that started it: the response to `/mcp/authorize` sets a random `__Host-` cookie, and only its hash is stored. Without the matching cookie, the sign-in can be neither viewed, finished nor cancelled.
 
-The page has CSRF protection, a strict Content Security Policy, `frame-ancestors 'none'` and `Referrer-Policy: no-referrer`. It loads no external resources and links to mailcow's app password page, with a note to enable only IMAP and SMTP.
+The page has CSRF protection, a strict Content Security Policy, `frame-ancestors 'none'` and `Referrer-Policy: no-referrer`. It loads no external resources and links to mailcow's app password page, with a note to enable only IMAP, SMTP for sending and Sieve for filters.
 
 ### 4.3 Credential checks
 
@@ -152,11 +155,11 @@ Run in this order; the first failure ends the attempt.
 
 1. **IMAP login** must succeed.
 2. **SMTP AUTH** must succeed, only if Send is ticked.
-3. **ManageSieve login** must be refused, if `MCP_REQUIRE_APP_PASSWORD` is on. If it succeeds, the password is a main password or an overly broad app password. The page explains how to create a suitable one.
+3. **ManageSieve login** must be refused, if `MCP_REQUIRE_APP_PASSWORD` is on. If it succeeds, the password is a main password or an overly broad app password. The page explains how to create a suitable one. If "Manage filters" is ticked, ManageSieve must accept the password instead, and **POP3** must refuse it (0.3).
 
 If a service is unreachable or answers with a temporary error (IMAP `[UNAVAILABLE]`, SMTP `454`, ManageSieve `TRYLATER`), sign-in reports "try again" and stores nothing. In particular, `TRYLATER` never counts as a refused ManageSieve login.
 
-**Known gap:** a main password goes undetected if the mailbox has ManageSieve access disabled.
+**Known gap:** a main password goes undetected if the mailbox has ManageSieve access disabled, or, with "Manage filters", POP3.
 
 This step sits behind a `SignInMethod` interface that returns a verified mailbox address and password. A later mailcow login implements the same interface.
 
@@ -203,6 +206,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 | Organise | `rename_folder` | Renames or moves a folder with everything in it, and its subscriptions, which Dovecot does not rename (0.2) |
 | Organise | `delete_folder` | Moves a folder with everything in it to Trash. The IMAP command `DELETE` is never used, because it destroys the messages at once (0.2) |
 | Organise | `subscribe_folder`, `unsubscribe_folder` | Change whether mail programs show a folder (0.2) |
+| Manage filters | `list_sieve_scripts`, `get_sieve_script`, `check_sieve_script`, `get_sieve_capabilities`, `put_sieve_script`, `activate_sieve_script`, `delete_sieve_script`, `rename_sieve_script` | See [their design](2026-12-25-sieve-filters-design.md) (0.3) |
 | Send | `send_message` | New, reply or forward; forwards can include the original attachments |
 
 ### 5.2 Rules
@@ -236,6 +240,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 | IMAP | `dovecot:993` | TLS |
 | SMTP | `postfix:465` | TLS |
 | ManageSieve | `dovecot:4190` | STARTTLS, required before login |
+| POP3, only to recognise main passwords | `dovecot:110` | STARTTLS, required before login |
 
 Certificates are verified against `MAILCOW_HOSTNAME`. IMAP connections are reused per connection for up to 60 seconds idle, with at most 3 per connection, and are closed after 5 minutes at the latest. Each step of an operation times out after 30 seconds, a search in message texts after 60, so a whole operation can take longer: a large attachment is fetched in pieces of 1 MB, each with its own limit. Sending has 300 seconds in total.
 
@@ -262,7 +267,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `stopped` | The service ended in good order. Otherwise `internal_error` with `shutdown_timeout`, or nothing if it was killed | none |
 | `signin_failed` | A sign-in was refused | the user's |
 | `signin_ok` | A connection was created | the user's |
-| `connection_created` | The same. Fields: `connection`, `mailbox`, `permission`, and `client`: the host that published the client's metadata document, or `unverified` for a client that registered itself; then also `client_id` as in `client_registered` | not logged |
+| `connection_created` | The same. Fields: `connection`, `mailbox`, `permission`, `filters`, and `client`: the host that published the client's metadata document, or `unverified` for a client that registered itself; then also `client_id` as in `client_registered` | not logged |
 | `connection_refreshed` | A client exchanged a refresh token | not logged |
 | `client_registered` | A client registered itself (DCR). Field `client_id` | the user's or the AI provider's |
 | `client_document_fetched` | A client's metadata document was fetched. Field `client`: its host | not logged |
@@ -301,7 +306,7 @@ Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `canc
 
 Events that may carry an AI provider's address must not lead to bans by default; the README says so.
 
-Each tool call records connection ID, mailbox, tool, number of messages, outcome, duration and size: of the message for `send_message`, which also records the number of recipients, otherwise of the answer. Our own limits show as outcomes (`busy`, `too_large`, `send_limit`) or reasons. The connection ID is random and follows a connection from sign-in to end; it gives no access. Passwords, tokens, codes, subjects, addresses of senders and recipients, folder and file names, search terms and message content are never logged. Values are escaped and cut after 300 characters.
+Each tool call records connection ID, mailbox, tool, number of messages, outcome, duration and size: of the message for `send_message`, which also records the number of recipients, otherwise of the answer. Our own limits show as outcomes (`busy`, `too_large`, `send_limit`) or reasons. The connection ID is random and follows a connection from sign-in to end; it gives no access. Passwords, tokens, codes, subjects, addresses of senders and recipients, folder and file names, search terms, message content and names and texts of filters are never logged. Values are escaped and cut after 300 characters.
 
 ## 7. Code structure
 

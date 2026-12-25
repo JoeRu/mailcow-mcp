@@ -1,6 +1,6 @@
 # Security
 
-This is an early version, 0.2. Only the newest version gets fixes.
+This is an early version, 0.3. Only the newest version gets fixes.
 
 ## Reporting a vulnerability
 

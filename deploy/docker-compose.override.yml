@@ -1,4 +1,4 @@
-# mailcow-mcp: lets AI clients read, organise and send mail after a sign-in with an app password.
+# mailcow-mcp: lets AI clients read, organise and send mail, and manage filters, after a sign-in with an app password.
 #
 # Keep to this order. Docker Compose starts all of mailcow or, if a service in this file cannot
 # start, perhaps nothing. That would also happen during mailcow's next update.
@@ -29,7 +29,7 @@
 services:
 
     mailcow-mcp:
-      # Another tag than "latest" pins a version, for example ghcr.io/joeru/mailcow-mcp:0.2.0
+      # Another tag than "latest" pins a version, for example ghcr.io/joeru/mailcow-mcp:0.3.0
       image: ghcr.io/joeru/mailcow-mcp:latest
       # Start with the image that is there, even if the registry cannot be reached. To update:
       # docker compose pull mailcow-mcp && docker compose up -d mailcow-mcp
@@ -43,9 +43,9 @@ services:
         MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-https://${MAILCOW_HOSTNAME}/mcp}
         # The most that users can allow: read, organise or send
         MCP_MAX_PERMISSION: ${MCP_MAX_PERMISSION:-send}
-        # Let users allow the management of filters
+        # Let users allow the management of their mail filters: true or false
         MCP_ALLOW_FILTERS: ${MCP_ALLOW_FILTERS:-true}
-        # Refuse main passwords and app passwords that also open ManageSieve
+        # Refuse main passwords and app passwords that allow too much
         MCP_REQUIRE_APP_PASSWORD: ${MCP_REQUIRE_APP_PASSWORD:-true}
         # Let clients register themselves (DCR). Some need it, newer ones do not.
         MCP_ALLOW_DCR: ${MCP_ALLOW_DCR:-true}

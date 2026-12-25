@@ -1,12 +1,34 @@
 # Changelog
 
+## 0.3.0 - not released yet
+
+- **Mail filters:** eight new tools list, read, check, store, activate, rename and delete the filters (Sieve) of a
+  mailbox, and say what the server supports
+- **They need a new permission, "Manage filters", which is not ticked by default.** Existing connections do not get
+  it. To use it, create an app password with IMAP and Sieve, plus SMTP for sending, disconnect, connect again and
+  tick the box. `MCP_ALLOW_FILTERS=false` switches it off for the whole server
+- **Filters keep working after the access has ended.** So the add-on refuses every script that forwards, rejects or
+  deletes mail, and everything else that it does not know. Automatic replies need "Send" and `:days`
+- The script of the webmail (SOGo) can be read and activated, but not changed
+- With "Manage filters", main passwords are recognised with POP3 instead of Sieve. If POP3 is disabled for a mailbox,
+  its main password is accepted
+- The sign-in page explains more precisely what is wrong with an app password
+- `list_folders` reports the inbox always as subscribed, as mail programs show it
+- The README has a complete guide for updates
+- New outcomes in the log: `filter_refused`, `script_exists`, `sieve_not_allowed`. New reasons of `signin_failed`:
+  `sieve_not_allowed`, `sieve_not_ticked`. New fields: `filters`, `allow_filters`
+- Still an early version, not production ready
+
 ## 0.2.0 - 2026-12-25
 
 - **Folders:** five new tools create, rename, delete, subscribe to and unsubscribe from folders of the user's own.
   Deleting moves the folder to the trash with everything in it, so nothing is lost. Special and shared folders
   are refused. `list_folders` also says which folders are subscribed
 - **The new tools belong to "Organise".** Connections that have this permission get them with the update,
-  without a new sign-in. To prevent that, disconnect first, or set `MCP_MAX_PERMISSION=read`
+  without a new sign-in. To prevent that, disconnect first, or set `MCP_MAX_PERMISSION=read`.
+  *Corrected after the release:* the permission takes effect at once, but AI applications can keep the list
+  of tools that they loaded before, as seen with Claude (claude.ai) and ChatGPT. First try to refresh the list in
+  the application. If that does not help, disconnect and connect again
 - The button on the sign-in page names what is allowed, for example "Allow: read and organise"
 - Still an early version, not production ready
 - The guide for the pilot explains what caused questions in the first one

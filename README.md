@@ -2,7 +2,7 @@
 
 Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-dockerized) server connect their own AI client to their mailbox, over the Model Context Protocol (MCP). It is one more container, added through `docker-compose.override.yml`. No file that mailcow tracks is changed.
 
-> **Early version 0.2, not production ready.** Test it with a separate mailbox first, and read [what has not been tested](#not-tested-yet).
+> **Early version 0.3, not production ready.** Test it with a separate mailbox first, and read [what has not been tested](#not-tested-yet).
 
 > **What the AI reads leaves your server.** The text and attachments of every mail that an AI client opens go to the provider of that AI. Tell your users.
 
@@ -11,6 +11,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 - **Read:** list folders, search and read mail, show conversations, get attachments
 - **Organise:** mark, move, move to the trash, save drafts, manage folders
 - **Send:** send, reply and forward. Off unless the user ticks it, and admins can forbid it
+- **Manage filters:** read, create, change and delete the user's mail filters (Sieve). Off unless the user ticks it, and admins can forbid it. [Filters that forward, reject or delete mail are refused](#filters)
 - **App passwords only:** users sign in on a page of your own server with an [app password](#create-an-app-password). Main passwords are refused
 - **No new open port, no DNS record, no API key:** everything goes through mailcow's nginx, at `https://<your mailcow>/mcp`
 - **Works with mailcow's protection:** netfilter can ban whoever guesses passwords. Files for CrowdSec are included
@@ -18,7 +19,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 ## Architecture
 
 ```
-AI client ──HTTPS──> mailcow's nginx ──> mailcow-mcp ──TLS──> Dovecot (IMAP), Postfix (SMTP)
+AI client ──HTTPS──> mailcow's nginx ──> mailcow-mcp ──TLS──> Dovecot (IMAP, Sieve), Postfix (SMTP)
                           ▲
 Your browser ─────────────┘  signs in once, with an app password
 ```
@@ -49,7 +50,7 @@ bash
 ```
 
 ```bash
-git clone --branch v0.2.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.3.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
 Go to your mailcow directory. Change the path if yours is different:
@@ -127,10 +128,11 @@ You must see `address works` and `address is not in the Compose files`. If not, 
       mailcow-mcp-secret:
   ```
 
-**Recommended if your users do not need to send:** add this line to `mailcow.conf`. All [settings](#settings) go there.
+**Recommended if your users do not need to send, or to manage filters:** add these lines, or one of them, to `mailcow.conf`. All [settings](#settings) go there.
 
 ```
 MCP_MAX_PERMISSION=organise
+MCP_ALLOW_FILTERS=false
 ```
 
 ### 4. Start only the add-on
@@ -249,10 +251,10 @@ The file `mailcow-mcp-ai-providers.yaml` is optional, but recommended if CrowdSe
 For each user:
 
 1. Sign in to mailcow with the mailbox and open **App passwords**.
-2. Create one, for example with the name `Claude`. Under **Allowed protocols**, choose only **IMAP**, or **IMAP** and **SMTP** if the AI may send.
+2. Create one, for example with the name `Claude`. Under **Allowed protocols**, choose only **IMAP**, plus **SMTP** if the AI may send, plus **Sieve** if it may manage filters.
 3. Copy the password. mailcow shows it only once.
 
-Do not add other protocols: an app password that also allows Sieve is refused.
+Do not add other protocols. mailcow ticks some for you, so look at all of them. An app password with Sieve is refused if **Manage filters** is not ticked on the sign-in page, and one with Sieve and POP3 always.
 
 ## Connect an AI client
 
@@ -281,6 +283,7 @@ Then enter `/mcp` in Claude Code and sign in.
 | Read | everything that changes nothing. Mail stays unread | always on |
 | Organise | mark, move, trash, drafts, folders | on |
 | Send | send, reply, forward. Includes Organise | **off** |
+| Manage filters | read, create, change and delete mail filters. Can be combined with each of the others. **[Filters stay when the access ends](#filters)** | **off** |
 
 The check takes 3 to 5 seconds, longer during an attack. The page is valid for 10 minutes and only in the browser that opened it. To change the permission later, disconnect and connect again.
 
@@ -293,6 +296,7 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 | Setting | Default | Meaning |
 |---|---|---|
 | `MCP_MAX_PERMISSION` | `send` | The most that users can allow: `read`, `organise` or `send`. Also limits existing connections |
+| `MCP_ALLOW_FILTERS` | `true` | Let users allow the management of filters. `false` also takes it from existing connections |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
 | `MCP_ATTACHMENT_MAX_MB` | `5` | Largest attachment that an AI client gets, at most 20 |
@@ -306,14 +310,64 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 
 ## Updating
 
+Read the [changelog](CHANGELOG.md) first. It says what changes for your users. Then, in your mailcow directory:
+
+1. **Save the log if you want to keep it.** It goes away with the old container:
+
+   ```bash
+   (umask 077; docker compose logs --no-log-prefix mailcow-mcp > "/root/mailcow-mcp-$(date +%F-%H%M%S).log")
+   ```
+
+2. **Look at the image line, and write down the digest that you have now:**
+
+   ```bash
+   grep 'image:.*mailcow-mcp' docker-compose.override.yml
+   docker inspect -f '{{.Image}}' "$(docker compose ps -aq mailcow-mcp)" | xargs docker image inspect -f '{{index .RepoDigests 0}}'
+   ```
+
+   With `latest`, nothing needs to be changed. If the line names a version or a digest, put in the new one. Otherwise nothing is updated.
+
+3. **Get the new image, and compare it:**
+
+   ```bash
+   docker compose config -q && docker compose pull mailcow-mcp
+   docker image inspect -f '{{index .RepoDigests 0}}' "$(docker compose config --images | grep mailcow-mcp)"
+   ```
+
+   The digest must be the one on the [release page](https://github.com/JoeRu/mailcow-mcp/releases).
+
+4. **Start it.** The name of the service matters: without it, Compose looks at all of mailcow.
+
+   ```bash
+   docker compose up -d mailcow-mcp
+   docker compose ps mailcow-mcp
+   ```
+
+   After a few seconds, the status must be `healthy`.
+
+In the first update on a live mailcow, from 0.1.0 to 0.2.0, `/mcp` answered with 503 for one to two seconds. No other container was restarted, and Claude Code went on without a new sign-in.
+
+**The AI does not find the new tools?** A permission takes effect with the update, but AI applications can keep the list of tools that they loaded before. This was seen with Claude (claude.ai) and ChatGPT after the update to 0.2.0. After an update that brings new tools, first try to refresh the list in the AI application; it is not confirmed yet that this is enough. If it does not help, or there is no such function, disconnect and connect again. Tools for a permission that is new, such as **Manage filters**, need a new sign-in in any case.
+
+**Files from this repository:** if files in `deploy/` have changed, copy them again as above. For that, or to use the pilot guide of the new version, get the new tag in your clone:
+
 ```bash
-docker compose pull mailcow-mcp && docker compose up -d mailcow-mcp
+git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.3.0
 ```
 
-Read the [changelog](CHANGELOG.md) first. If files in `deploy/` have changed, copy them again as above.
+**Going back:** put the version before, or the digest from step 2, after `image:` in `docker-compose.override.yml`, and repeat step 4. **This has not been tried yet.** According to the code, connections survive going back from 0.3.0 to 0.2.0, which ignores the permission for filters. Filters that are active stay active. If the add-on does not start then, or nobody can sign in, [start with an empty database](docs/troubleshooting.md#damaged-database). Everybody has to connect again after that.
+
+**The old image stays on the disk,** in case you go back. Remove it by its ID when you do not need it any more:
+
+```bash
+docker image ls --digests | grep mailcow-mcp
+docker image rm <image ID>
+```
+
+Good to know:
 
 - mailcow's `update.sh` also fetches the image that your Compose file names.
-- **`latest` installs whatever the project publishes, unchecked.** To decide yourself, name a version, such as `ghcr.io/joeru/mailcow-mcp:0.2.0`, or, safest, the digest of the image that you have tested. Then updates happen only when you change the line:
+- **`latest` installs whatever the project publishes, unchecked.** To decide yourself, name a version, such as `ghcr.io/joeru/mailcow-mcp:0.3.0`, or, safest, the digest of the image that you have tested. Then updates happen only when you change the line:
 
   ```bash
   docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
@@ -350,7 +404,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
 5. Take the service and the two volumes out of `docker-compose.override.yml`, or delete the file if you copied ours. Remove the settings, and check:
 
    ```bash
-   sed -i -E '/^MCP_(MAX_PERMISSION|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
+   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
    docker compose config -q
    ```
 
@@ -369,7 +423,10 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
    ```bash
    docker volume rm "${PROJECT}_mailcow-mcp-data" "${PROJECT}_mailcow-mcp-secret"
    docker image rm "$IMAGE"
+   docker image ls | grep mailcow-mcp
    ```
+
+   Each update leaves the image before it on the disk. Remove all that are still listed, with `docker image rm <image ID>`.
 
 8. Nothing must be left:
 
@@ -381,8 +438,6 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
    grep -F "${ADDRESS:?is not set}" data/conf/dovecot/extra.conf
    ```
 
-   If an image is left, for example because you have pinned a digest, remove it with `docker image rm <image ID>`.
-
 Then delete `/opt/mailcow-mcp` and your backup.
 
 **If mailcow does not start and you have no time:** `docker compose rm -sf mailcow-mcp`, take the service out of the file, `docker compose up -d`.
@@ -392,9 +447,34 @@ Then delete `/opt/mailcow-mcp` and your backup.
 ### Ending access
 
 - **Disconnecting** in the AI application ends access at once if the application tells the server. The log then shows `connection_ended` with `revoked`.
+- **Filters stay,** whatever you do here. [Look at the active one](#filters) if the application could manage filters.
 - **Deleting the app password** always works, but it can be accepted for up to about 10 minutes more.
 - **To be sure at once,** stop the add-on: `docker compose stop mailcow-mcp`. This cuts off everybody.
 - Taking IMAP away from a mailbox does **not** stop its app passwords. mailcow treats them separately.
+
+### Filters
+
+A filter is stronger than the other tools: it works for every future mail, without the AI, **and it goes on when the access has ended or the app password is deleted.** So the add-on checks each script itself, before it is stored and before it is activated, and does not rely on the AI.
+
+**To see the active filter,** sign in to mailcow with the mailbox and choose **Show active user sieve filter**. It shows the text. The filters in webmail (SOGo) show only what was made there. To switch a filter off, let the AI application activate another script, or change your filters in webmail and let SOGo activate its own script again.
+
+| | |
+|---|---|
+| Possible | Sort mail into the user's own folders, which must exist; mark it; keep it; stop. Conditions on sender, recipient, subject and other headers, text, size and date, also with regular expressions |
+| Only together with **Send** | Automatic replies. They must have `:days` with at least 1, so that nobody gets an answer to every mail |
+| Refused | Forwarding (`redirect`), rejecting, deleting (`discard`, the flag `\Deleted`), notifying, other scripts (`include`), changing headers, variables, and everything else that is not on [the list](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) |
+
+- **For a forwarding, or another filter that is refused, use webmail.** A script that contains something like that can be read by the AI, but not changed, copied or activated.
+- **Instead of deleting mail,** a filter can move it to the trash.
+- **Only one script is active at a time.** Activating one switches the one before off, also an automatic reply in it.
+- **webmail (SOGo)** keeps its filters, forwarding and automatic reply in one script with the name `sogo`. The AI can read and activate it, but not change it. If another script is active, those of SOGo do not work. This comes from SOGo's source and was not tried with a real SOGo yet.
+- **An AI can activate `sogo` again,** including a forwarding that the user has set up there.
+- mailcow's own filters, which admins manage in mailcow, always run and are not visible to the add-on.
+- What a tool overwrites or deletes is returned to the AI application, so the text is not lost at once. The add-on keeps no copy.
+- A script may have 64 KB, its name 128 characters and 200 bytes. Umlauts take two bytes, emoji four. Regular expressions may have 1,000 bytes each and 5,000 in a script, counted as often as `{}` repeats them, because larger ones can use up the memory of Dovecot.
+- If the AI application leaves before a change was sent to Dovecot, the change is given up. After that, it is finished, and nobody sees the result.
+
+**For admins:** do not add `variables` or `encoded-character` to `sieve_implicit_extensions` in Dovecot. mailcow does not. Scripts could then use them without naming them, and a folder name could become another one after the add-on's check.
 
 ### Limits
 
@@ -409,12 +489,16 @@ Then delete `/opt/mailcow-mcp` and your backup.
 - If the connection breaks while a mail is being sent, the answer is that it may have been sent. Look into **Sent** before you repeat it. The add-on never repeats a send by itself.
 - After `doveadm reload`, the first sign-in with **Send** may fail once.
 - Clients need MCP 2026-07-28 or 2025-11-25. The version 2025-03-26 is not supported.
-- No calendar, contacts or filter rules yet. See the [roadmap](docs/roadmap.md).
+- No calendar or contacts yet. See the [roadmap](docs/roadmap.md).
 
 ### Not tested yet
 
 - real bans by netfilter or CrowdSec. Tested: the log lines, against mailcow's own rules and in an offline CrowdSec
 - real AI applications for more than a few hours. In a first pilot with version 0.1.0, Claude Code used all tools of that time, ChatGPT read and sent mail, and claude.ai signed in
+- claude.ai and ChatGPT with the tools for folders and filters
+- filters together with a real SOGo
+- the sign-in page in Safari on a real device. Tested: WebKit, on which Safari is based
+- going back to an older version. The update from 0.1.0 to 0.2.0 was done on a live mailcow
 - IPv6, apart from signing in and netfilter's count of wrong passwords in that pilot
 - the hook together with mailcow's real `update.sh`
 - a long time in operation
@@ -422,9 +506,10 @@ Then delete `/opt/mailcow-mcp` and your backup.
 ## Security notes
 
 - **A mail can contain instructions for the AI.** The add-on marks mail content as untrusted and removes much hidden text, but the AI decides. With **Send**, a hostile mail could make it forward mail to strangers. Use `MCP_MAX_PERMISSION=organise` where nobody needs to send, and let the AI application ask before each change.
+- **With Manage filters, a hostile mail could make the AI create a filter.** It cannot forward, reject or delete mail, but it can hide it, for example in the trash or in a folder that nobody reads, and with **Send** answer automatically. Look [at the log](docs/logs.md#every-day) for changes, and set `MCP_ALLOW_FILTERS=false` where nobody needs it.
 - **If somebody takes over the add-on, treat all of mailcow as taken over.** The container is in mailcow's network, where dockerapi, PHP-FPM and Postfix ask for no password. It can also capture app passwords while they are used, and get wrong addresses banned. A network of its own is an [open question](docs/roadmap.md). Until then, [watch the logs](docs/logs.md), and [pin the image](#updating).
 - **The sign-in page is one more place to try passwords**, also if you have closed the IMAP port to the internet. So step 5 and real client addresses matter.
-- **If Sieve is disabled for a mailbox, its main password is accepted.** The add-on recognises main passwords by trying Sieve.
+- **In two cases, a main password is accepted.** The add-on recognises it by trying a protocol that an app password for this purpose does not have: Sieve, or POP3 if **Manage filters** is ticked. So the main password gets in if Sieve is disabled for the mailbox, and with **Manage filters** if POP3 is disabled. In the second case, the page takes the main password for an app password with Sieve and advises to tick **Manage filters**.
 - **Do not ban the servers of AI providers.** One address stands for all users of that provider. Normal refusals, such as expired tokens, come from there.
 - **Floods of requests are the job of CrowdSec, netfilter or a web application firewall.** The add-on limits its own memory and storage, but a flood can push out sign-ins that are not finished, and fills the log.
 - nginx disconnects clients that do not read an answer for 60 seconds.

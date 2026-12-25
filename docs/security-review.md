@@ -215,7 +215,7 @@ The sign-in page accepts mailbox passwords from the internet even if the admin h
 |---|---|
 | No limits of its own for sign-ins, registrations and requests | Reasonable for passwords, because netfilter sees them. **Not reasonable for stored data and shared places**, see F1 and F3 (both have limits now). A limit on what is stored is not a rate limit, and no outside tool can replace it |
 | Only app passwords, checked with ManageSieve | Good. The check is a help for users, not a barrier for attackers |
-| A main password is accepted if the mailbox has Sieve disabled | Acceptable if documented: the password is stored in the same way, but gives more access if it is captured |
+| A main password is accepted if the mailbox has Sieve disabled (since 0.3.0 also with "Manage filters" if POP3 is disabled) | Acceptable if documented: the password is stored in the same way, but gives more access if it is captured |
 | A deleted app password works for up to about 10 minutes | Acceptable if documented. For an emergency, stop the container |
 | The AI may send mail if the user allows it | The biggest remaining risk. A hostile message can make an AI forward mail to strangers, and 20 messages per hour to 20 recipients each are enough for much harm. Admins who do not need it should set `MCP_MAX_PERMISSION=organise` |
 | Mail content goes to the AI provider | Inherent. Users must know it |
@@ -224,6 +224,8 @@ The sign-in page accepts mailbox passwords from the internet even if the admin h
 ## Not checked
 
 This list is from the review. Since then, F4 was tried with two real accounts, and the add-on ran in a test mailcow with real nginx, Dovecot and Postfix, also under load. The other points are still open.
+
+**Mail filters came with 0.3.0 and were not part of this review.** Their [design](superpowers/specs/2026-12-25-sieve-filters-design.md) says what is refused and why. Each change was reviewed by an AI on its own, and the rules were compared with Dovecot's own compiler.
 
 - The installed add-on in a running mailcow: it was not running during the review. nginx, Dovecot and CrowdSec rules were read, not attacked.
 - F4 with two real accounts, F5 in practice, and the kill by the kernel in F1.

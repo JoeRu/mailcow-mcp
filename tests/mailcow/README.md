@@ -57,6 +57,14 @@ uv run pytest -m deploy tests/integration/test_deploy.py
 MCPTEST_FORWARDING=1 uv run pytest -m deploy tests/integration/test_deploy.py
 ```
 
+`tests/integration/test_sieve_compare.py` compares our rules for filters with Dovecot: it compiles generated
+scripts with `sievec` in the Dovecot container. **If it finds a script that we accept and that forwards, rejects
+or deletes mail, do not release.** It takes less than a minute:
+
+```sh
+uv run pytest -m deploy tests/integration/test_sieve_compare.py
+```
+
 `tests/integration/test_e2e.py` uses the same installation for complete runs: all tools through nginx, real
 browsers, bans, large messages, failures and mailcow's settings. It takes more than an hour, needs 40 GB of
 free disk space and pulls Playwright's container image. `-s` shows what was measured:

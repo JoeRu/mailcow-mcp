@@ -50,7 +50,9 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | The page or client says | Likely cause and solution |
 |---|---|
 | "Sign-in failed" | Wrong address or password, or IMAP is not allowed for the app password. Mind spaces when copying |
-| "This password allows too much" | A main password, or an app password that also allows Sieve. Create one with only IMAP, or IMAP and SMTP |
+| "This password allows too much" | A main password, or an app password that allows nearly everything. Create one with only IMAP, plus SMTP for sending, plus Sieve for filters |
+| "This app password also allows Sieve" | Tick **Manage filters** if the application may manage filters. If not, create an app password without Sieve. **If you have entered your main password, do not tick it:** create an app password instead. The page cannot tell the two apart if POP3 is disabled for the mailbox |
+| "This app password does not allow Sieve" | **Manage filters** is ticked. Allow Sieve for the app password in mailcow, or remove the tick. If you have just allowed it, wait up to 5 minutes, because Dovecot remembers passwords. If it still fails, an admin may have disabled Sieve for the mailbox |
 | "This app password cannot send mail" | SMTP is not allowed for it. Create another one, or remove the tick at **Send** |
 | "The mail server did not answer in time" | Try again. It can happen once after `doveadm reload`. If it repeats, look for many `signin_failed` and for `forwarding_inactive` |
 | "This sign-in is no longer valid" | More than 10 minutes, or another browser. Start again in the AI application |
@@ -61,10 +63,30 @@ All connections are gone, and everybody has to sign in again in their AI applica
 
 | Problem | Likely cause and solution |
 |---|---|
-| A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION` forbids it. Disconnect and connect again |
+| A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION` or `MCP_ALLOW_FILTERS` forbids it. Disconnect and connect again |
+| The AI does not find a new tool after an update | The application can keep the list of tools that it loaded before. This was seen with Claude (claude.ai) and ChatGPT. First try to refresh the list in the application. If that does not help, or there is no such function, disconnect and connect again. The tools for filters always need a new sign-in with **Manage filters** ticked |
 | The client has to sign in again | The app password was deleted, the connection was unused for 90 days, or a refresh token was used twice (`refresh_reused`) |
 | "Too many requests for this mailbox are running" | About ten slow requests at once. Try again |
 | "The server is processing other large messages" | The memory for large mail is in use. Try again in a minute |
 | Attachment too large | `MCP_ATTACHMENT_MAX_MB` or, for a forward, `MCP_FORWARD_MAX_MB` |
+| "The app password of this connection does not allow managing filters (any more)" | Sieve was taken from the app password or the mailbox. Allow it again, and wait 10 minutes, or connect again with another app password |
+| A filter is refused | It contains something that is [not allowed](../README.md#filters), such as a forwarding, or names a folder that does not exist. The answer says what. Make such a filter in webmail |
+| Mail is sorted, or answered, though the access has ended | Filters stay. See [below](#a-filter-that-nobody-wants-any-more) |
+| Filters, forwarding or automatic reply of the webmail stopped working | Another script is active. Ask the AI application to activate `sogo` again, or activate it in webmail |
 | Mail cannot be moved to a shared folder | On purpose, see the [roadmap](roadmap.md) |
 | Many clients of one provider fail at once | Look whether the provider's address is banned: in the Fail2ban parameters of mailcow, and with `cscli decisions list` in CrowdSec. See [logs.md](logs.md#which-lines-are-for-crowdsec-and-netfilter) |
+
+### A filter that nobody wants any more
+
+Filters are kept by mailcow, not by the add-on, so they work on when the app password is deleted or the add-on is removed.
+
+1. **Look at it:** sign in to mailcow with the mailbox and choose **Show active user sieve filter**. If it shows nothing, no script is active. mailcow's own filters, which admins manage, are not shown there.
+2. **Switch it off:** ask the AI application to activate another script, change the filters in webmail and let it activate its own script, or use a mail program that can manage Sieve scripts.
+3. **As admin,** you can do it without the user's password. This lists the scripts of a mailbox, and then switches all of them off:
+
+   ```bash
+   docker compose exec dovecot-mailcow doveadm sieve list -u user@example.org
+   docker compose exec dovecot-mailcow doveadm sieve deactivate -u user@example.org
+   ```
+
+   This also ends the filters, the forwarding and the automatic reply of the webmail, if its script `sogo` was the active one.

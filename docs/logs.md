@@ -1,6 +1,6 @@
 # Reading the logs
 
-The add-on writes one line of JSON for each event. Passwords, tokens, subjects, folder names, search terms, recipients and mail text are never logged. **Mailbox and IP addresses are:** they are personal data, so remove them before you post a log in public.
+The add-on writes one line of JSON for each event. Passwords, tokens, subjects, folder names, search terms, recipients, mail text and the names and texts of filters are never logged. **Mailbox and IP addresses are:** they are personal data, so remove them before you post a log in public.
 
 ```json
 {"event":"signin_failed","ip":"203.0.113.7","mailbox":"user@example.org","reason":"bad_credentials","time":"2026-12-24T10:15:02.113Z"}
@@ -46,10 +46,10 @@ A normal day:
 **2. New connections.** Do you know all of them?
 
 ```bash
-mcplog | jq -c 'select(.event == "connection_created") | {time, mailbox, permission, client, connection}'
+mcplog | jq -c 'select(.event == "connection_created") | {time, mailbox, permission, filters, client, connection}'
 ```
 
-`client` is the host that published the application's description, or `unverified` if the application registered itself. Neither proves who it is.
+`client` is the host that published the application's description, or `unverified` if the application registered itself. Neither proves who it is. `filters` says whether the application may manage filters.
 
 **3. Failed sign-ins,** by address and reason:
 
@@ -72,7 +72,15 @@ mcplog | jq -r 'select(.event == "tool_call" and .tool == "send_message" and .re
   awk '{ mails[$1]++; to[$1] += $2 } END { for (m in mails) print mails[m], "mails to", to[m], "recipients:", m }' | sort -rn
 ```
 
-**6. Memory and restarts:**
+**6. Changes to filters.** Filters stay when the access ends, so look at each of them:
+
+```bash
+mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(put|activate|delete|rename)_sieve_script$"))) | {time, mailbox, tool, outcome, connection}'
+```
+
+`ok` and `uncertain` are changes, `filter_refused` is an attempt. **If `filter_refused` repeats, ask the user:** a mail may have told the AI to set up a forwarding. The log does not say what a filter contains. The user sees that [in mailcow](troubleshooting.md#a-filter-that-nobody-wants-any-more).
+
+**7. Memory and restarts:**
 
 ```bash
 ID=$(docker compose ps -aq mailcow-mcp)
@@ -124,7 +132,7 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 | `purge_incomplete` | Expired data could not be removed yet | Watch if it repeats |
 | `internal_error` | A fault of the add-on | Please report it with this line |
 
-The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed.
+The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox.
 
 ## Compare with mailcow's own logs
 
@@ -140,7 +148,7 @@ The outcomes of `tool_call` and all reasons are listed in section 6 of the [desi
 docker compose logs --no-log-prefix --since 24h dovecot-mailcow | fromaddon | grep -o 'Login: user=<[^>]*>' | sort | uniq -c
 ```
 
-There must be no mailbox whose owner has not connected an application. These are the sign-ins for tool calls. When a user signs in on the page, Dovecot logs the user's address instead.
+There must be no mailbox whose owner has not connected an application. These are the sign-ins for tool calls. When a user signs in on the page, Dovecot logs the user's address instead. Each call of a tool for filters signs in once more, with ManageSieve.
 
 **Mails that the add-on sent,** according to Postfix:
 
@@ -177,6 +185,8 @@ docker compose logs --no-log-prefix --since 24h nginx-mailcow | grep -E '"(GET|P
 ```
 
 This shows how often each address got which status. 401 is normal at the start of each connection.
+
+**Refused sign-ins that are normal.** To recognise a main password, the add-on tries Sieve at each sign-in, or POP3 if the user has ticked **Manage filters**. For a good app password, mailcow refuses that and logs `Login denied for user ... with service sieve` or `... pop3`, with the user's address. netfilter does not count these lines, only `Login failed`.
 
 ## Which lines are for CrowdSec and netfilter
 
