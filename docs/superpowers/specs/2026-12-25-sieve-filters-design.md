@@ -1,7 +1,7 @@
 # Filter rules (Sieve): design
 
 - **Date:** 2026-12-25
-- **Status:** draft, for review
+- **Status:** approved 2026-12-25
 - **Planned for:** 0.3.0, after the folder tools of 0.2.0
 - **Extends:** [the design of the add-on](2026-12-23-mailcow-mcp-design.md). What it says applies here, too, unless stated otherwise
 
@@ -85,12 +85,18 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 | Allowed | Condition |
 |---|---|
-| `require`, `if`, `elsif`, `else`, `stop`, `keep` and all tests | `require` only for the extensions behind allowed commands and tests |
-| `fileinto` | Only into the user's own folders. The name must be fixed text without variables, so that it can be checked |
-| `setflag`, `addflag`, `removeflag`, `:flags` | Not `\Deleted`; fixed text only |
-| `vacation` | Only if the connection also has Send. Not with `:mime` |
+| `require` | Only `fileinto`, `copy`, `mailbox`, `imap4flags`, `envelope`, `body`, `date`, `relational`, `regex`, `subaddress`, `duplicate`, `vacation`, `comparator-i;ascii-numeric` |
+| `if`, `elsif`, `else`, `stop`, `keep` | |
+| Tests | `address`, `allof`, `anyof`, `body`, `currentdate`, `date`, `duplicate`, `envelope`, `exists`, `false`, `hasflag`, `header`, `not`, `size`, `true` |
+| `fileinto` | Only into the user's own folders. The folder must exist. Not with `:create` |
+| `setflag`, `addflag`, `removeflag`, `:flags` | Not `\Deleted` |
+| `vacation` | Only if the connection also has Send. Not with `:mime`, `:from` or `:seconds` |
 
 **So these are refused, among others:** `redirect`, `notify`, `reject`, `ereject`, `discard`, `include`, `addheader`, `deleteheader`, `pipe`, `execute`.
+
+**The extensions `variables` and `encoded-character` are refused, too.** With them, the server would replace parts of a text after the check, so a folder name could become another one.
+
+**The parser is stricter than Dovecot.** Where the two could read a script differently, the parser refuses it. A test compares both with the same scripts.
 
 - **Instead of `discard`:** `fileinto "Trash"`. The answer suggests it.
 - **A script that already contains something forbidden,** for example a forwarding that the user set up, can be read but not changed, copied or activated. The user does that in webmail. Deactivating it by activating another script is possible, and the result says which one was active.
@@ -98,11 +104,11 @@ A script is checked by a parser of our own before it is stored **and** before it
 
 ## 6. Together with SOGo and mailcow
 
-- SOGo keeps its filters, forwarding and vacation message in one script of its own, and rewrites it with every change there. **The add-on can read SOGo's script, but not overwrite, rename or delete it.**
-- If another script is activated, SOGo's filters no longer work, although SOGo still shows them. The result says so. If the user saves something in SOGo later, SOGo's script may become active again.
+- SOGo keeps its filters, forwarding and vacation message in one script with the name `sogo`, and writes it anew with every change there. **The add-on can read this script and activate it, but not overwrite, rename or delete it.** Names are compared without regard to case, as SOGo does.
+- If another script is active, SOGo's filters, forwarding and vacation message do not work. SOGo still stores changes to them but leaves the other script active, unless the user explicitly switches back there. The result of `activate_sieve_script` says so.
 - mailcow's own filters (before and after) run in any case, whichever script is active.
 
-SOGo's behaviour is known from its documentation and has not been measured, because the test mailcow runs without SOGo. Checking it, including the name of its script, is the first step of the work. If it differs, this section changes first.
+SOGo's behaviour was read in its source on 2026-12-25 (`SoObjects/SOGo/SOGoSieveManager.m`), not tried: the test mailcow runs without SOGo. The first use in production has to confirm it.
 
 ## 7. Log
 
@@ -118,7 +124,7 @@ Deleting the app password ends access, as before, but **filters stay.** The sign
 - In the test mailcow: each tool; a mail that is really put into a folder by a filter; each forbidden command, compared with what Dovecot itself accepts
 - End to end: sign-in with "Manage filters" in a browser, and a hostile mail that asks for a forwarding
 
-## 10. Open points for the review
+## 10. Decided in the review
 
-1. **Automatic replies:** allowed with Send, as described? The alternative is to refuse them completely.
-2. **POP3:** is the gap in 3.2 acceptable? The alternative is to refuse "Manage filters" for mailboxes where POP3 is disabled; but the add-on cannot tell that apart from a correct app password.
+1. Automatic replies are allowed if the connection also has Send.
+2. The gap for mailboxes with POP3 disabled (3.2) is accepted and documented.
