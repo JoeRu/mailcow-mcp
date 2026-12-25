@@ -46,6 +46,16 @@ class FolderExists(InvalidInput):
     default = "A folder with this name exists already. Nothing was changed."
 
 
+class ScriptExists(InvalidInput):
+    default = "A filter script with this name exists already. Nothing was changed."
+
+
+class SieveNotAllowed(MailError):
+    """The login to ManageSieve was clearly refused."""
+
+    default = "The mail server does not allow this password to manage filters."
+
+
 class Uncertain(TemporaryFailure):
     """The connection was lost before the server confirmed a change."""
 
