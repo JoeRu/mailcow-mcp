@@ -339,6 +339,7 @@ def test_button_names_the_permission(language: str, read: str, organise: str, se
         organise,
         send,
     ]
+    assert 'form.addEventListener("change"' not in html  # WebKit would drop clicks
     # Without the script it could not follow the ticks, so the page itself must not claim it.
     assert f">{read}<" not in html and f">{organise}<" not in html
 

@@ -254,6 +254,8 @@ button:disabled{opacity:.7;cursor:progress}
 # between two clicks anyway. "pageshow" also comes when the user goes back to the page.
 # Nothing tells the page that the user stopped loading, so the button also returns by itself.
 # It names what is ticked. Without the script it cannot, and then says only "Allow access".
+# Its text must not change when a text field reports its change: that happens in the middle of
+# a click on the button, and WebKit then drops the click.
 _SCRIPT = """
 const o=document.getElementById("organise"),s=document.getElementById("send");
 const b=document.getElementById("allow");
@@ -262,7 +264,7 @@ if(s){
 s.addEventListener("change",()=>{if(s.checked)o.checked=true});
 o.addEventListener("change",()=>{if(!o.checked)s.checked=false});
 }
-b.form.addEventListener("change",name);
+for(const each of [o,s])if(each)each.addEventListener("change",name);
 let timer;
 const ready=()=>{clearTimeout(timer);b.disabled=false;name()};
 ready();
