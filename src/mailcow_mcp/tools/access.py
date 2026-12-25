@@ -12,7 +12,7 @@ from anyio import CapacityLimiter, to_thread
 from mcp_types import CallToolResult, ToolAnnotations
 from starlette.concurrency import run_in_threadpool
 
-from mailcow_mcp.config import Permission, Settings
+from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.limits import Limits
 from mailcow_mcp.logging import Outcome, log_event, log_internal_error
 from mailcow_mcp.mail import errors
@@ -93,20 +93,11 @@ def outcome_of(error: errors.MailError) -> Outcome:
     return next((outcome for kind, outcome in _OUTCOMES if isinstance(error, kind)), "refused")
 
 
-def permission_of(scopes: list[str]) -> Permission | None:
-    """Return the permission of a token, whose scopes are already capped to the maximum."""
-    return Permission.from_scopes(scopes)
-
-
-def require(permission: Permission, granted: Permission | None, maximum: Permission) -> None:
-    """Raise ToolError if a connection does not have a permission."""
-    if granted is not None and granted >= permission:
-        return
-    name = _PERMISSIONS[permission]
-    if permission > maximum:
+def _denied(name: str, allowed: bool, setting: str) -> ToolError:
+    if not allowed:
         text = (
             f"This tool needs the permission '{name}', which the administrator of this server "
-            "does not allow (MCP_MAX_PERMISSION)."
+            f"does not allow ({setting})."
         )
     else:
         text = (
@@ -114,7 +105,17 @@ def require(permission: Permission, granted: Permission | None, maximum: Permiss
             "to disconnect this server in the AI application, connect it again and choose "
             f"'{name}' on the sign-in page."
         )
-    raise ToolError("permission_denied", text)
+    return ToolError("permission_denied", text)
+
+
+def require(tool: "Tool[Any]", granted: Grant | None, maximum: Grant) -> None:
+    """Raise ToolError if a connection may not use a tool."""
+    if granted is not None and tool.allowed(granted):
+        return
+    level = tool.permission
+    if granted is None or granted.permission < level:
+        raise _denied(_PERMISSIONS[level], level <= maximum.permission, "MCP_MAX_PERMISSION")
+    raise _denied("Manage filters", maximum.filters, "MCP_ALLOW_FILTERS")
 
 
 # --- Work that goes on without its client
@@ -445,12 +446,23 @@ class Tool[A: Arguments]:
     annotations: ToolAnnotations
     not_done: str = ""
     """What to add if it is certain that nothing happened."""
+    filters: bool = False
+    """Whether it needs the permission for filters, too."""
+    changes: bool = False
+    """Whether it changes something. Always so above READ."""
+
+    def __post_init__(self) -> None:
+        if self.permission is not Permission.READ:
+            object.__setattr__(self, "changes", True)
+
+    def allowed(self, grant: Grant) -> bool:
+        return self.permission <= grant.permission and (grant.filters or not self.filters)
 
 
 def _describe(error: Exception, tool: Tool[Any] | None) -> tuple[Outcome, str]:
     """Return outcome and text for whatever ended a call. tool is None for an unknown name."""
     not_done = tool.not_done if tool else ""
-    changes = tool is not None and tool.permission is not Permission.READ
+    changes = tool is not None and tool.changes
     match error:
         case ToolError():
             return error.outcome, error.text
@@ -486,7 +498,7 @@ async def call_tool(
     arguments: dict[str, Any],
     access_token: str,
     mailbox: str | None,
-    granted: Permission | None,
+    granted: Grant | None,
     room: Room,
 ) -> CallToolResult:
     """Run a tool and log exactly one event, whatever happens. room is the request's."""
@@ -507,7 +519,7 @@ async def call_tool(
             raise ToolError(outcome, f"{text} {tool.not_done if tool else ''}".strip())
         if tool is None:
             raise ToolError("unknown_tool", "There is no tool with this name.")
-        require(tool.permission, granted, services.settings.max_permission)
+        require(tool, granted, services.settings.max_grant)
         parsed = results.parse_arguments(tool.arguments, arguments)
         try:
             return await tool.run(Call(services, credentials, room, known), parsed)
@@ -554,7 +566,7 @@ async def call_tool(
                 **({} if recipients is None else {"recipient_count": recipients}),
             )
 
-    if tool is None or tool.permission is Permission.READ:
+    if tool is None or not tool.changes:
         return await finish()
 
     # A change that was begun is finished and logged, even if nobody waits for it.

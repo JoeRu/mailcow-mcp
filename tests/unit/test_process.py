@@ -78,6 +78,7 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         "max_permission": "send",
         "require_app_password": True,
         "allow_dcr": True,
+        "allow_filters": True,
         "send_limit_per_hour": 20,
         "max_recipients": 20,
         "attachment_max_mb": 5,

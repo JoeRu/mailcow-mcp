@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from mailcow_mcp.config import Permission, Settings
+from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.logging import RequestReason, log_event
 from mailcow_mcp.oauth.browser import (
     csrf_token,
@@ -143,7 +143,7 @@ def signin_routes(
             verified = await method.verify(SignInForm(mailbox, password, permission), ip)
             used_up = True
             url = await provider.finish_signin(
-                pending_id, secret, verified.mailbox, verified.password, permission
+                pending_id, secret, verified.mailbox, verified.password, Grant(permission)
             )
         except SignInFailed as error:
             return _failed(error.reason, ip, mailbox)

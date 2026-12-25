@@ -36,6 +36,33 @@ class Permission(enum.IntEnum):
         return max((level for level in cls if granted.issuperset(level.scopes)), default=None)
 
 
+_FILTERS_SCOPE = "mail:filters"
+
+
+@dataclass(frozen=True, slots=True)
+class Grant:
+    """What a connection may do."""
+
+    permission: Permission
+    filters: bool = False
+    """Manage filter rules. Apart from the levels, and can be combined with each."""
+
+    @property
+    def scopes(self) -> tuple[str, ...]:
+        return self.permission.scopes + ((_FILTERS_SCOPE,) if self.filters else ())
+
+    @classmethod
+    def from_scopes(cls, scopes: Iterable[str]) -> Self | None:
+        """Return None without a level: filters alone are no grant."""
+        found = set(scopes)
+        permission = Permission.from_scopes(found)
+        return None if permission is None else cls(permission, _FILTERS_SCOPE in found)
+
+    def limited(self, maximum: "Grant") -> "Grant":
+        permission = min(self.permission, maximum.permission)
+        return Grant(permission, self.filters and maximum.filters)
+
+
 _BOOLEANS = {
     "true": True,
     "1": True,
@@ -166,9 +193,15 @@ class Settings:
     secret_dir: Path
     imap_host: str
     smtp_host: str
+    allow_filters: bool = True
     # Only tests change these.
     listen_host: str = "0.0.0.0"
     listen_port: int = 8080
+
+    @property
+    def max_grant(self) -> Grant:
+        """The most that users can allow."""
+        return Grant(self.max_permission, self.allow_filters)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Self:
@@ -183,6 +216,7 @@ class Settings:
             max_permission=_permission(env, "MCP_MAX_PERMISSION"),
             require_app_password=_boolean(env, "MCP_REQUIRE_APP_PASSWORD", True),
             allow_dcr=_boolean(env, "MCP_ALLOW_DCR", True),
+            allow_filters=_boolean(env, "MCP_ALLOW_FILTERS", True),
             send_limit_per_hour=_number(env, "MCP_SEND_LIMIT_PER_HOUR", 20, minimum=0),
             max_recipients=_number(env, "MCP_MAX_RECIPIENTS", 20),
             attachment_max_bytes=_megabytes(env, "MCP_ATTACHMENT_MAX_MB", 5, MAX_ATTACHMENT_MB),

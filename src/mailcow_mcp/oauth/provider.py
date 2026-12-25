@@ -25,7 +25,7 @@ from urllib.parse import urlencode
 from mcp.server.auth.provider import AccessToken
 from starlette.concurrency import run_in_threadpool
 
-from mailcow_mcp.config import Permission, Settings
+from mailcow_mcp.config import Grant, Settings
 from mailcow_mcp.logging import EndReason, StorageReason, log_event
 from mailcow_mcp.oauth.browser import PENDING_SECONDS
 from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, is_client_url
@@ -164,7 +164,7 @@ class Provider:
         whatever reason, or that could not be ended because the store failed.
         """
         self._url = settings.public_url
-        self._max_permission = settings.max_permission
+        self._max_grant = settings.max_grant
         self._refresh_seconds = settings.refresh_token_days * 24 * 3600
         self._store = store
         self._server_secret = server_secret
@@ -306,7 +306,7 @@ class Provider:
         secret: str | None,
         mailbox: str,
         password: str,
-        permission: Permission,
+        grant: Grant,
     ) -> str:
         """Create a connection and return the URL to redirect to.
 
@@ -314,8 +314,8 @@ class Provider:
         SignInExpired, Rejected if the client's registration ended meanwhile, and
         InvalidCredentials, which leaves the sign-in open.
         """
-        if permission > self._max_permission:
-            raise ValueError("the permission exceeds the maximum")
+        if grant.limited(self._max_grant) != grant:
+            raise ValueError("the grant exceeds the maximum")
         # Checked first, because the exceptions of encode() contain the text.
         if not _is_unicode(mailbox) or not _is_unicode(password):
             raise InvalidCredentials
@@ -334,7 +334,7 @@ class Provider:
                 id=connection_id,
                 mailbox=mailbox,
                 client_id=client_id,
-                scopes=permission.scopes,
+                scopes=grant.scopes,
                 sealed_password=seal(key, password.encode(), _context(connection_id, mailbox)),
                 created_at=now,
             )
@@ -346,7 +346,8 @@ class Provider:
                 "connection_created",
                 connection=connection_id,
                 mailbox=mailbox,
-                permission=permission.name.lower(),
+                permission=grant.permission.name.lower(),
+                filters=grant.filters,
                 client=client_url_host(client_id) if verified else "unverified",
                 **({} if verified else {"client_id": client_id}),  # as in client_registered
             )
@@ -393,14 +394,14 @@ class Provider:
         """Return connection key and effective scopes, or None if the token gives no access."""
         if json.loads(row.data)["resource"] != self._url:
             return None
-        granted = Permission.from_scopes(connection.scopes)
+        granted = Grant.from_scopes(connection.scopes)
         if granted is None:
             return None
         try:
             key = unwrap_key(row.wrapped_key, token, self._server_secret, row.kind)
         except VaultError:  # for example after the server secret was replaced
             return None
-        return key, min(granted, self._max_permission).scopes
+        return key, granted.limited(self._max_grant).scopes
 
     def _end(self, connection_id: str, reason: EndReason) -> None:
         try:

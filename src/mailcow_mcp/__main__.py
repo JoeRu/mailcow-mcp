@@ -78,6 +78,7 @@ def main() -> int:
         max_permission=settings.max_permission.name.lower(),
         require_app_password=settings.require_app_password,
         allow_dcr=settings.allow_dcr,
+        allow_filters=settings.allow_filters,
         send_limit_per_hour=settings.send_limit_per_hour,
         max_recipients=settings.max_recipients,
         attachment_max_mb=settings.attachment_max_bytes // 1024**2,

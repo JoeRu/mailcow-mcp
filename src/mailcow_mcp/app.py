@@ -200,7 +200,7 @@ def create_app(
     app = Starlette(
         routes=[
             Route(MCP_PATH, endpoint),
-            *create_protected_resource_routes(url, [url], list(settings.max_permission.scopes)),
+            *create_protected_resource_routes(url, [url], list(settings.max_grant.scopes)),
             *oauth_routes(provider, settings),
             *signin_routes(provider, method or AppPasswordMethod(settings), settings),
         ],

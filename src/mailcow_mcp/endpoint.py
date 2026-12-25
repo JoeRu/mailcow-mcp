@@ -196,7 +196,7 @@ class McpEndpoint:
             self._serve,
             [],
             build_resource_metadata_url(url),
-            scopes_supported=list(settings.max_permission.scopes),
+            scopes_supported=list(settings.max_grant.scopes),
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:

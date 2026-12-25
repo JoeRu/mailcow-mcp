@@ -20,7 +20,7 @@ from starlette.responses import PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from mailcow_mcp.config import Permission, Settings
+from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.oauth.browser import (
     cookie_name,
     csrf_token,
@@ -88,7 +88,7 @@ def signin_page(provider: Provider) -> Callable[[Request], Awaitable[Response]]:
                 url = await provider.cancel_signin(pending_id, secret)
             else:
                 url = await provider.finish_signin(
-                    pending_id, secret, MAILBOX, PASSWORD, Permission.READ
+                    pending_id, secret, MAILBOX, PASSWORD, Grant(Permission.READ)
                 )
         except SignInExpired:
             return PlainTextResponse("expired", 404)
@@ -170,7 +170,7 @@ class OAuthServer:
         """Finish a sign-in and return the URL to redirect to."""
         secret = self.secret(pending)
         return self.call(
-            self.provider.finish_signin, pending, secret, MAILBOX, PASSWORD, permission
+            self.provider.finish_signin, pending, secret, MAILBOX, PASSWORD, Grant(permission)
         )
 
     def secret(self, pending: str) -> str | None:

@@ -12,7 +12,7 @@ def server_metadata(settings: Settings) -> dict[str, object]:
         "token_endpoint": f"{url}/token",
         "revocation_endpoint": f"{url}/revoke",
         # offline_access has no effect, but some clients need it to ask for refresh tokens.
-        "scopes_supported": [*settings.max_permission.scopes, "offline_access"],
+        "scopes_supported": [*settings.max_grant.scopes, "offline_access"],
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],

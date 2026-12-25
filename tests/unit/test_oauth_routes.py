@@ -1048,6 +1048,7 @@ def test_log_follows_a_connection(server: OAuthServer, capsys: Capture) -> None:
         "connection": connection,
         "mailbox": MAILBOX,
         "permission": "organise",
+        "filters": False,
         "client": "app.example.com",
     }
     assert refreshed == {"event": "connection_refreshed", "connection": connection}

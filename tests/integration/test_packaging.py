@@ -204,6 +204,7 @@ DEFAULTS = {
     "MCP_MAX_PERMISSION": "send",
     "MCP_REQUIRE_APP_PASSWORD": "true",
     "MCP_ALLOW_DCR": "true",
+    "MCP_ALLOW_FILTERS": "true",
     "MCP_SEND_LIMIT_PER_HOUR": "20",
     "MCP_MAX_RECIPIENTS": "20",
     "MCP_ATTACHMENT_MAX_MB": "5",

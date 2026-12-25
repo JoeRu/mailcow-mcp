@@ -20,7 +20,9 @@ def test_lists_exactly_what_the_server_does(settings: Settings) -> None:
         "token_endpoint": f"{URL}/token",
         "registration_endpoint": f"{URL}/register",
         "revocation_endpoint": f"{URL}/revoke",
-        "scopes_supported": ["mail:read", "mail:organise", "mail:send", "offline_access"],
+        "scopes_supported": [
+            *("mail:read", "mail:organise", "mail:send", "mail:filters", "offline_access")
+        ],
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -38,4 +40,13 @@ def test_registration_is_listed_only_if_offered(settings: Settings) -> None:
 
 def test_scopes_above_the_maximum_are_not_listed(settings: Settings) -> None:
     limited = replace(settings, max_permission=Permission.READ)
-    assert server_metadata(limited)["scopes_supported"] == ["mail:read", "offline_access"]
+    assert server_metadata(limited)["scopes_supported"] == [
+        "mail:read",
+        "mail:filters",
+        "offline_access",
+    ]
+
+
+def test_filters_are_not_listed_if_not_allowed(settings: Settings) -> None:
+    scopes = server_metadata(replace(settings, allow_filters=False))["scopes_supported"]
+    assert scopes == ["mail:read", "mail:organise", "mail:send", "offline_access"]

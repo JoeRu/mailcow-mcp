@@ -17,9 +17,15 @@ from oauth_server import (
     query,
 )
 
-from mailcow_mcp.config import Permission
+from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.oauth.errors import Rejected
-from mailcow_mcp.oauth.provider import InvalidCredentials, InvalidToken, PendingView, SignInExpired
+from mailcow_mcp.oauth.provider import (
+    InvalidCredentials,
+    InvalidToken,
+    PendingView,
+    Provider,
+    SignInExpired,
+)
 from mailcow_mcp.vault import token_hash, unseal, unwrap_key
 
 
@@ -112,7 +118,7 @@ def test_invalid_unicode_ends_nothing_and_shows_nothing(
             server.secret(pending),
             mailbox,
             password,
-            Permission.READ,
+            Grant(Permission.READ),
         )
     error: BaseException | None = caught.value
     while error:  # also what "from None" only hides
@@ -279,3 +285,57 @@ def test_nothing_secret_is_stored_or_logged(
     # The mailbox is named once, like in signin_ok.
     named = [json.loads(line)["event"] for line in logged.splitlines() if MAILBOX in line]
     assert named == ["connection_created"]
+
+
+def tokens_with_filters(server: OAuthServer) -> dict[str, str]:
+    pending, verifier = server.start()
+    grant = Grant(Permission.ORGANISE, True)
+    url = server.call(
+        server.provider.finish_signin, pending, server.secret(pending), MAILBOX, PASSWORD, grant
+    )
+    tokens: dict[str, str] = server.redeem(query(url)["code"], verifier).json()
+    return tokens
+
+
+def scopes_of(server: OAuthServer, provider: Provider, token: str) -> list[str]:
+    access = server.call(provider.verify_token, token)
+    assert access is not None
+    return access.scopes
+
+
+def test_connection_of_an_earlier_version_has_no_filters(server: OAuthServer) -> None:
+    tokens = server.tokens(Permission.SEND)
+    with sqlite3.connect(server.path) as db:  # what 0.2.0 stored
+        db.execute("UPDATE connections SET scopes = 'mail:read mail:organise mail:send'")
+    db.close()
+    scopes = scopes_of(server, server.provider, tokens["access_token"])
+    assert scopes == ["mail:read", "mail:organise", "mail:send"]
+    refreshed = server.refresh(tokens["refresh_token"]).json()
+    assert refreshed["scope"] == "mail:read mail:organise mail:send"
+
+
+def test_switching_filters_off_applies_to_existing_connections(
+    server: OAuthServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tokens = tokens_with_filters(server)
+    created = [e for e in events(capsys, routine=True) if e["event"] == "connection_created"]
+    assert [(e["permission"], e["filters"]) for e in created] == [("organise", True)]
+    full = ["mail:read", "mail:organise", "mail:filters"]
+    assert scopes_of(server, server.provider, tokens["access_token"]) == full
+    off = server.make_provider(replace(server.settings, allow_filters=False))
+    assert scopes_of(server, off, tokens["access_token"]) == full[:2]
+    refreshed = server.call(off.refresh, CLIENT_URL, tokens["refresh_token"])
+    assert refreshed["scope"] == "mail:read mail:organise"
+    # The grant itself is unchanged.
+    assert scopes_of(server, server.provider, str(refreshed["access_token"])) == full
+
+
+def test_filters_that_are_not_allowed_are_a_programming_error(tmp_path: Path) -> None:
+    server = OAuthServer(tmp_path, allow_filters=False)
+    with server.http:
+        pending, _ = server.start()
+        with pytest.raises(ValueError):
+            signin = (pending, server.secret(pending), MAILBOX, PASSWORD)
+            server.call(server.provider.finish_signin, *signin, Grant(Permission.READ, True))
+        assert server.call(server.provider.pending, pending, server.secret(pending))
+    server.store.close()

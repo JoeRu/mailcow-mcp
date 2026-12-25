@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import AnyHttpUrl
 
-from mailcow_mcp.config import ConfigError, Permission, Settings
+from mailcow_mcp.config import ConfigError, Grant, Permission, Settings
 
 HOST = "mail.example.org"
 
@@ -388,3 +388,29 @@ def test_every_accepted_url_is_what_pydantic_makes_of_it() -> None:
         assert str(AnyHttpUrl(url)) == url
         accepted += 1
     assert accepted > 0
+
+
+@pytest.mark.parametrize("permission", list(Permission))
+@pytest.mark.parametrize("filters", [False, True])
+def test_grant_round_trip(permission: Permission, filters: bool) -> None:
+    grant = Grant(permission, filters)
+    assert Grant.from_scopes(reversed(grant.scopes)) == grant
+
+
+def test_filters_alone_are_no_grant() -> None:
+    assert Grant.from_scopes(["mail:filters"]) is None
+
+
+def test_limits_apply_separately() -> None:
+    full = Grant(Permission.SEND, True)
+    assert full.limited(Grant(Permission.READ, True)) == Grant(Permission.READ, True)
+    assert full.limited(Grant(Permission.SEND, False)) == Grant(Permission.SEND, False)
+
+
+def test_filters_are_allowed_unless_switched_off() -> None:
+    assert load().max_grant == Grant(Permission.SEND, True)
+    assert load(MCP_ALLOW_FILTERS="").allow_filters
+    limited = load(MCP_ALLOW_FILTERS="false", MCP_MAX_PERMISSION="read")
+    assert limited.max_grant == Grant(Permission.READ, False)
+    with pytest.raises(ConfigError, match="MCP_ALLOW_FILTERS"):
+        load(MCP_ALLOW_FILTERS="maybe")

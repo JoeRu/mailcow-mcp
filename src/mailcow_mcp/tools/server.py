@@ -18,10 +18,10 @@ from mcp_types import (
 from mcp_types import Tool as ToolDescription
 
 from mailcow_mcp import __version__
-from mailcow_mcp.config import Permission
+from mailcow_mcp.config import Grant
 from mailcow_mcp.memory import ROOM, Room
 from mailcow_mcp.tools import organise, read, send
-from mailcow_mcp.tools.access import Services, Tool, call_tool, permission_of
+from mailcow_mcp.tools.access import Services, Tool, call_tool
 from mailcow_mcp.tools.results import schema
 
 TOOLS: dict[str, Tool[Any]] = {
@@ -53,13 +53,14 @@ def _describe(tool: Tool[Any]) -> ToolDescription:
 def make_server(services: Services) -> Server[Any]:
     descriptions = {name: _describe(tool) for name, tool in TOOLS.items()}
 
-    def user(ctx: ServerRequestContext[Any]) -> tuple[AuthenticatedUser, Permission | None, Room]:
+    def user(ctx: ServerRequestContext[Any]) -> tuple[AuthenticatedUser, Grant | None, Room]:
         # RequireAuthMiddleware lets nobody else through, and McpEndpoint adds the room.
         scope = ctx.request.scope if ctx.request else {}
         found = scope.get("user")
         if not isinstance(found, AuthenticatedUser):
             raise RuntimeError("request without a user")
-        return found, permission_of(found.scopes), scope[ROOM]
+        # The scopes of a token are already capped to the maximum.
+        return found, Grant.from_scopes(found.scopes), scope[ROOM]
 
     async def list_tools(
         ctx: ServerRequestContext[Any], _: PaginatedRequestParams | None
@@ -69,7 +70,7 @@ def make_server(services: Services) -> Server[Any]:
             tools=[
                 descriptions[name]
                 for name, tool in TOOLS.items()
-                if granted is not None and tool.permission <= granted
+                if granted is not None and tool.allowed(granted)
             ]
         )
 

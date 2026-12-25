@@ -43,6 +43,8 @@ services:
         MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-https://${MAILCOW_HOSTNAME}/mcp}
         # The most that users can allow: read, organise or send
         MCP_MAX_PERMISSION: ${MCP_MAX_PERMISSION:-send}
+        # Let users allow the management of filters
+        MCP_ALLOW_FILTERS: ${MCP_ALLOW_FILTERS:-true}
         # Refuse main passwords and app passwords that also open ManageSieve
         MCP_REQUIRE_APP_PASSWORD: ${MCP_REQUIRE_APP_PASSWORD:-true}
         # Let clients register themselves (DCR). Some need it, newer ones do not.

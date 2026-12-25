@@ -32,7 +32,7 @@ from oauth_server import CALLBACK, CLIENT_URL, MAILBOX, PASSWORD, URL, Clock, Do
 from signin_site import Method, returned, token_in
 
 from mailcow_mcp.app import HttpServer, create_app
-from mailcow_mcp.config import Permission, Settings
+from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import (
     Address,
@@ -220,7 +220,7 @@ async def issue_tokens(
     client = Documents().clients[CLIENT_URL]
     started = await provider.authorize(client, CALLBACK, None, challenge)
     url = await provider.finish_signin(
-        started.pending_id, started.secret, mailbox, password, permission
+        started.pending_id, started.secret, mailbox, password, Grant(permission)
     )
     tokens: dict[str, Any] = await provider.exchange_code(
         CLIENT_URL, query(url)["code"], verifier, CALLBACK

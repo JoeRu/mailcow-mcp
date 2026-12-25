@@ -8,6 +8,7 @@ import pytest
 from oauth_server import CALLBACK, ORIGIN, OAuthServer, query
 from starlette.testclient import TestClient
 
+from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.oauth.browser import cookie_name, csrf_token, csrf_valid
 from mailcow_mcp.oauth.provider import SignInExpired
 from mailcow_mcp.vault import token_hash
@@ -112,7 +113,9 @@ def test_other_browsers_change_nothing_and_learn_nothing(case: str, server: OAut
     with pytest.raises(SignInExpired):
         server.call(provider.cancel_signin, pending, sent)
     with pytest.raises(SignInExpired):
-        server.call(provider.finish_signin, pending, sent, "a@example.org", "pw", 1)
+        server.call(
+            provider.finish_signin, pending, sent, "a@example.org", "pw", Grant(Permission.READ)
+        )
     assert pending_rows(server) == 2
     assert server.finish(pending).startswith(f"{CALLBACK}?code=")
 

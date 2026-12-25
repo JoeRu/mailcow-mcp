@@ -1,8 +1,10 @@
 """What applies to all tools: permissions, arguments, credentials, errors and the log."""
 
 import asyncio
+import base64
 import dataclasses
 import gc
+import hashlib
 import json
 import re
 import socket
@@ -28,15 +30,15 @@ from mcp_site import (
     message,
     wait_until,
 )
-from oauth_server import MAILBOX, PASSWORD, events
+from oauth_server import CALLBACK, CLIENT_URL, MAILBOX, PASSWORD, Documents, events, query
 
 from mailcow_mcp import memory
-from mailcow_mcp.config import Permission
+from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.logging import Outcome
 from mailcow_mcp.mail import errors, ids
 from mailcow_mcp.mail.imap import NeedsRoom
 from mailcow_mcp.memory import MIB, TOTAL
-from mailcow_mcp.tools import access, send
+from mailcow_mcp.tools import access, send, server
 from mailcow_mcp.tools.results import Answer, Result
 
 type Capture = pytest.CaptureFixture[str]
@@ -775,7 +777,7 @@ def test_task_of_a_call_is_cancelled(
         tokens = await issue_tokens(site.provider, Permission.SEND)
         call = access.call_tool(
             *(site.services, {tool.name: tool}, tool.name, arguments, tokens["access_token"]),
-            *(MAILBOX, Permission.SEND, site.services.memory.room()),
+            *(MAILBOX, Grant(Permission.SEND), site.services.memory.room()),
         )
         waiting = asyncio.create_task(call)
         await asyncio.wait_for(begun.wait(), 10)
@@ -789,3 +791,120 @@ def test_task_of_a_call_is_cancelled(
     (event,) = tool_calls(capsys)
     expected = (1, "uncertain") if known else (0, "cancelled")
     assert (event["count"], event["outcome"]) == expected
+
+
+# --- the permission for filters
+
+
+def filter_tool(**changes: Any) -> access.Tool[Any]:
+    """A tool made for the tests. It takes no arguments."""
+
+    async def run(call: access.Call, _: Any) -> Answer:
+        return Answer(result=Result(), count=1)
+
+    base = server.TOOLS["list_folders"]
+    values: dict[str, Any] = {"name": "list_filters", "filters": True, "run": run, "result": Result}
+    return dataclasses.replace(base, **values | changes)
+
+
+async def filter_tokens(site: McpSite, filters: bool) -> str:
+    """Like issue_tokens(), which cannot ask for filters. Return the access token."""
+    client = Documents().clients[CLIENT_URL]
+    verifier = "v" * 43
+    digest = hashlib.sha256(verifier.encode()).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    started = await site.provider.authorize(client, CALLBACK, None, challenge)
+    signin = (started.pending_id, started.secret, MAILBOX, PASSWORD)
+    url = await site.provider.finish_signin(*signin, Grant(Permission.READ, filters))
+    code = query(url)["code"]
+    tokens = await site.provider.exchange_code(CLIENT_URL, code, verifier, CALLBACK)
+    return str(tokens["access_token"])
+
+
+@pytest.mark.parametrize("granted", [False, True])
+def test_filter_tool_needs_its_permission(
+    granted: bool, tmp_path: Path, mailbox: Any, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    monkeypatch.setitem(server.TOOLS, "list_filters", filter_tool())
+    site = McpSite(make_settings(tmp_path), mailbox)
+    token = asyncio.run(filter_tokens(site, granted))
+    with site.serve():
+        listed = site.client(lambda client: client.list_tools(), MODES[0], token)
+        answer = site.call(token, "list_filters")
+    site.store.close()
+    assert [tool.name for tool in listed.tools] == READ + ["list_filters"] * granted
+    (event,) = tool_calls(capsys)
+    assert event["outcome"] == ("ok" if granted else "permission_denied")
+    if not granted:
+        text = error(answer)
+        assert "'Manage filters'" in text and "connect it again" in text
+        assert "administrator" not in text
+
+
+def test_filters_switched_off_by_the_administrator(
+    tmp_path: Path, mailbox: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(server.TOOLS, "list_filters", filter_tool())
+    before = McpSite(make_settings(tmp_path), mailbox)
+    token = asyncio.run(filter_tokens(before, True))
+    after = McpSite(make_settings(tmp_path, MCP_ALLOW_FILTERS="false"), mailbox)
+    with after.serve():
+        listed = after.client(lambda client: client.list_tools(), MODES[0], token)
+        text = error(after.call(token, "list_filters"))
+    before.store.close()
+    assert [tool.name for tool in listed.tools] == READ
+    assert "'Manage filters'" in text and "administrator" in text
+    assert "MCP_ALLOW_FILTERS" in text
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_metadata_of_the_resource_lists_filters_if_allowed(
+    allowed: bool, tmp_path: Path, mailbox: Any
+) -> None:
+    settings = make_settings(tmp_path, MCP_ALLOW_FILTERS="true" if allowed else "false")
+    site = McpSite(settings, mailbox)
+    with site.serve():
+        document = site.request("GET", "/.well-known/oauth-protected-resource/mcp").json()
+    site.store.close()
+    scopes = ["mail:read", "mail:organise", "mail:send"]
+    assert document["scopes_supported"] == scopes + ["mail:filters"] * allowed
+
+
+@pytest.mark.parametrize("changes", [False, True])
+def test_change_by_a_read_tool_is_finished_without_its_client(
+    changes: bool, tmp_path: Path, mailbox: Any, capsys: Capture
+) -> None:
+    site = McpSite(make_settings(tmp_path), mailbox)
+    begun, gate = asyncio.Event(), asyncio.Event()
+
+    async def run(call: access.Call, _: Any) -> Answer:
+        begun.set()
+        await gate.wait()
+        return Answer(result=Result(), count=1)
+
+    tool = filter_tool(run=run, changes=changes)
+
+    async def leave() -> None:
+        token = await filter_tokens(site, True)
+        call = access.call_tool(
+            *(site.services, {tool.name: tool}, tool.name, {}, token),
+            *(MAILBOX, Grant(Permission.READ, True), site.services.memory.room()),
+        )
+        waiting = asyncio.create_task(call)
+        await asyncio.wait_for(begun.wait(), 10)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        gate.set()
+        await site.services.unfinished.wait(10)
+
+    asyncio.run(leave())
+    site.store.close()
+    (event,) = tool_calls(capsys)
+    assert event["outcome"] == ("ok" if changes else "cancelled")
+
+
+@pytest.mark.parametrize("changes", [False, True])
+def test_internal_error_of_a_change_says_that_it_is_not_known(changes: bool) -> None:
+    text = access._describe(RuntimeError("secret"), filter_tool(changes=changes))[1]
+    assert ("not known" in text) is changes and "secret" not in text
