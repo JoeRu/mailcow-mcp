@@ -128,8 +128,11 @@ def test_version_is_the_same_everywhere() -> None:
     assert f"\n## {version} - " in (REPO / "CHANGELOG.md").read_text()
     for name in ("README.md", "docs/pilot.md", "deploy/docker-compose.override.yml"):
         text = (REPO / name).read_text()
-        named = re.findall(r"(?:ghcr\.io/joeru/mailcow-mcp:|--branch v)(\d[\w.]*)", text)
+        named = re.findall(
+            r"(?:ghcr\.io/joeru/mailcow-mcp:|--branch v|checkout v|-qxF v)(\d[\w.]*)", text
+        )
         assert set(named) == {version}, name
+    assert "/opt/mailcow-mcp is not at v" + version in (REPO / "README.md").read_text()
     short = version.rpartition(".")[0]
     assert f"**Early version {short}, " in (REPO / "README.md").read_text()
     assert f"This is an early version, {short}. " in (REPO / "SECURITY.md").read_text()

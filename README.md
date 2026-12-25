@@ -18,12 +18,14 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 
 ## Quickstart
 
-For a standard mailcow in `/opt/mailcow-dockerized` that has no `docker-compose.override.yml` and no `data/conf/dovecot/extra.conf`. The commands check this first. If they print `STOP`, use the [full installation](#installation), which also covers mailcow together with other add-ons such as CrowdSec.
+You need mailcow 2026-12a, the tested version, a valid HTTPS certificate for its name, and port 443 reachable from the internet, see the [prerequisites](#prerequisites).
+
+The commands are for a standard mailcow in `/opt/mailcow-dockerized` that has no `docker-compose.override.yml` and no `data/conf/dovecot/extra.conf`. They check this first. If they print `STOP`, use the [full installation](#installation), which also covers mailcow together with other add-ons such as CrowdSec. Its commands need the variables from its step 1, also if you begin at a later step.
 
 **1. Start the add-on.** Run this as root:
 
 ```bash
-git clone --branch v0.3.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+[ -e /opt/mailcow-mcp ] || git clone --branch v0.3.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 cd /opt/mailcow-dockerized && (
   SRC=/opt/mailcow-mcp/deploy
   IMAGE=ghcr.io/joeru/mailcow-mcp:latest
@@ -31,17 +33,17 @@ cd /opt/mailcow-dockerized && (
   NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
   stop() { echo "STOP: $1"; exit 1; }
   [ -d "$SRC" ] || stop "the files of the add-on are missing"
+  git -C "$SRC" tag --points-at HEAD | grep -qxF v0.3.0 || stop "/opt/mailcow-mcp is not at v0.3.0. Get that version there, or move the directory away"
   [ "${NET:-172.22.1}" = 172.22.1 ] || stop "mailcow uses another network"
-  for f in docker-compose.override.yml data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom; do
+  for f in docker-compose.override.yml data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf; do
     if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
   done
   docker pull "$IMAGE" || stop "no image"
   docker run --rm --network "${PROJECT}_mailcow-network" --ip 172.22.1.211 --entrypoint true "$IMAGE" || stop "the address 172.22.1.211 is not free"
-  cp "$SRC/docker-compose.override.yml" . || stop "not copied"
-  if docker compose up -d --wait mailcow-mcp; then echo "OK, go on with step 2"
+  if cp "$SRC/docker-compose.override.yml" . && docker compose up -d --wait mailcow-mcp; then echo "OK, go on with step 2"
   else
     docker compose rm -sf mailcow-mcp
-    rm docker-compose.override.yml
+    rm -f docker-compose.override.yml
     stop "the add-on did not start and was removed again"
   fi
 )
@@ -54,20 +56,23 @@ cd /opt/mailcow-dockerized && (
   SRC=/opt/mailcow-mcp/deploy
   stop() { echo "STOP: $1"; exit 1; }
   grep -q 'mailcow-mcp:' docker-compose.override.yml || stop "do step 1 first"
-  [ ! -e data/conf/dovecot/extra.conf ] || stop "data/conf/dovecot/extra.conf exists already"
-  cp "$SRC/data/conf/dovecot/extra.conf" data/conf/dovecot/
-  if docker compose exec -T dovecot-mailcow doveconf login_trusted_networks | grep -wF 172.22.1.211; then
-    docker compose exec -T dovecot-mailcow doveadm reload
+  for f in data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf; do
+    if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
+  done
+  if cp "$SRC/data/conf/dovecot/extra.conf" data/conf/dovecot/ &&
+    docker compose exec -T dovecot-mailcow doveconf login_trusted_networks | grep -wF 172.22.1.211; then
+    docker compose exec -T dovecot-mailcow doveadm reload || stop "Dovecot was not reloaded. The service and extra.conf remain. Go on with the reload in step 5 of the full installation"
   else
-    rm data/conf/dovecot/extra.conf
+    rm -f data/conf/dovecot/extra.conf
     stop "Dovecot does not accept the setting, it was removed again"
   fi
-  cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/
-  if docker compose exec -T nginx-mailcow nginx -t; then
-    docker compose exec -T nginx-mailcow nginx -s reload && echo "OK, go on with step 3"
+  if cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/ &&
+    docker compose exec -T nginx-mailcow nginx -t; then
+    docker compose exec -T nginx-mailcow nginx -s reload || stop "nginx was not reloaded. All files remain. Go on with the reload in step 6 of the full installation"
+    echo "OK, go on with step 3"
   else
-    rm data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf
-    stop "nginx does not accept the files, they were removed again"
+    rm -f data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf
+    stop "nginx does not accept the files, they were removed again. The service and extra.conf remain. Go on with step 6 of the full installation"
   fi
 )
 ```
@@ -76,7 +81,7 @@ cd /opt/mailcow-dockerized && (
 
 **4. Connect your AI client** to `https://<your mailcow>/mcp`, for example in Claude as a custom connector. Sign in with the mailbox and the app password, and tick what the AI may do. Then ask it: "List my mail folders."
 
-**Before others use it,** do the [checks of step 7](#7-verify): they show whether netfilter can really ban attackers. More about [clients](#connect-an-ai-client), [settings](#settings), for example to forbid sending, and [uninstalling](#uninstalling).
+**Before others use it,** do the [checks of step 7](#7-verify): they show whether netfilter can really ban attackers. More about [clients](#connect-an-ai-client), [settings](#settings), for example `MCP_MAX_PERMISSION=organise` to forbid sending and `MCP_ALLOW_FILTERS=false` to forbid filters, and [uninstalling](#uninstalling).
 
 ## Architecture
 
@@ -588,6 +593,7 @@ A filter is stronger than the other tools: it works for every future mail, witho
 
 - real bans by netfilter or CrowdSec. Tested: the log lines, against mailcow's own rules and in an offline CrowdSec
 - real AI applications for more than a few hours. In a first pilot with version 0.1.0, Claude Code used all tools of that time, ChatGPT read and sent mail, and claude.ai signed in
+- the [Quickstart](#quickstart) in its present form. Its version for 0.2.0 was run in the test mailcow on 2026-12-25, with other paths, another network and a private certificate. The later changes were tested only with a stand-in for `docker`
 - claude.ai and ChatGPT with the tools for folders and filters
 - filters together with a real SOGo
 - the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
