@@ -34,8 +34,9 @@
 - **The new tools belong to "Organise".** Connections that have this permission get them with the update,
   without a new sign-in. To prevent that, disconnect first, or set `MCP_MAX_PERMISSION=read`.
   *Corrected after the release:* the permission takes effect at once, but AI applications can keep the list
-  of tools that they loaded before, as seen with Claude (claude.ai) and ChatGPT. First try to refresh the list in
-  the application. If that does not help, disconnect and connect again
+  of tools that they loaded before. First try to refresh the list in the application, or disconnect and connect
+  again. If that does not help, delete the connector there and create it again: ChatGPT loaded the new tools only
+  then. claude.ai loaded them over the existing connection, perhaps after its user had refreshed the list
 - The button on the sign-in page names what is allowed, for example "Allow: read and organise"
 - Still an early version, not production ready
 - The guide for the pilot explains what caused questions in the first one

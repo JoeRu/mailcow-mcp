@@ -23,7 +23,7 @@ For a standard mailcow in `/opt/mailcow-dockerized` that has no `docker-compose.
 **1. Start the add-on.** Run this as root:
 
 ```bash
-git clone --branch v0.2.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.3.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 cd /opt/mailcow-dockerized && (
   SRC=/opt/mailcow-mcp/deploy
   IMAGE=ghcr.io/joeru/mailcow-mcp:latest
@@ -72,7 +72,7 @@ cd /opt/mailcow-dockerized && (
 )
 ```
 
-**3. Create an app password** in mailcow, signed in with the mailbox, under **App passwords**. Allow only **IMAP**, and **SMTP** if the AI may send.
+**3. Create an app password** in mailcow, signed in with the mailbox, under **App passwords**. Allow only **IMAP**, plus **SMTP** if the AI may send, plus **Sieve** if it may manage mail filters. With Sieve, also tick **Manage filters** in step 4, or the password is refused.
 
 **4. Connect your AI client** to `https://<your mailcow>/mcp`, for example in Claude as a custom connector. Sign in with the mailbox and the app password, and tick what the AI may do. Then ask it: "List my mail folders."
 
@@ -411,7 +411,7 @@ Read the [changelog](CHANGELOG.md) first. It says what changes for your users. T
 
 In the first update on a live mailcow, from 0.1.0 to 0.2.0, `/mcp` answered with 503 for one to two seconds. No other container was restarted, and Claude Code went on without a new sign-in.
 
-**The AI does not find the new tools?** A permission takes effect with the update, but AI applications can keep the list of tools that they loaded before. This was seen with Claude (claude.ai) and ChatGPT after the update to 0.2.0. After an update that brings new tools, first try to refresh the list in the AI application; it is not confirmed yet that this is enough. If it does not help, or there is no such function, disconnect and connect again. Tools for a permission that is new, such as **Manage filters**, need a new sign-in in any case.
+**The AI does not find the new tools?** A permission takes effect with the update, but AI applications can keep the list of tools that they loaded before. First try to refresh the list in the application, or disconnect and connect again. If that does not help, **delete the connector in the application and create it again.** Seen after the update to 0.2.0: ChatGPT did not load the new tools after a new sign-in, only after the connector had been created again. claude.ai loaded them over the existing connection; it is not known whether its user had refreshed the list by hand. Tools for a permission that is new, such as **Manage filters**, need a new sign-in in any case.
 
 **Files from this repository:** if files in `deploy/` have changed, copy them again as above. For that, or to use the pilot guide of the new version, get the new tag in your clone:
 
@@ -564,7 +564,7 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - What a tool overwrites or deletes is returned to the AI application, so the text is not lost at once. The add-on keeps no copy.
 - A script may have 64 KB, its name 128 characters and 200 bytes. Umlauts take two bytes, emoji four.
 - All that a script looks for in the text of mails (`body`) may have 500 bytes together, and each term counts one more: about 30 terms of 15 letters. More would keep Dovecot busy for a long time with a large mail. There is no such limit for sender, recipient and subject.
-- Regular expressions (`:regex`) are allowed in the POSIX syntax, for example `^\[?(invoice|rechnung)[ #:-]*[0-9]{4,10}`. `\d`, `\w` and references such as `\1` are not: write `[0-9]` and `[[:alnum:]_]`. Very complex ones are refused, because some of 30 bytes already use up the memory of Dovecot, and in the text of mails only simple ones are allowed. Dovecot reads a letter such as `ä` as two characters, so write `(u|ü)` instead of `[uü]`. [The spec](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) has the details.
+- Regular expressions (`:regex`) are allowed in the POSIX syntax, for example `^\[?(invoice|rechnung)[ #:-]*[0-9]{4,10}`. `\d`, `\w` and references such as `\1` are not: write `[0-9]` and `[[:alnum:]_]`. `^` and `$` mean the beginning and end of the whole text, not of a line. Very complex ones are refused, because some of 30 bytes already use up the memory of Dovecot, and in the text of mails only simple ones are allowed. Dovecot reads a letter such as `ä` as two characters, so write `(u|ü)` instead of `[uü]`. [The spec](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) has the details.
 - If the AI application leaves before a change was sent to Dovecot, the change is given up. After that, it is finished, and nobody sees the result.
 
 **For admins:** do not add `variables` or `encoded-character` to `sieve_implicit_extensions` in Dovecot. mailcow does not. Scripts could then use them without naming them, and a folder name could become another one after the add-on's check.
@@ -590,10 +590,10 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - real AI applications for more than a few hours. In a first pilot with version 0.1.0, Claude Code used all tools of that time, ChatGPT read and sent mail, and claude.ai signed in
 - claude.ai and ChatGPT with the tools for folders and filters
 - filters together with a real SOGo
-- the sign-in page in Safari on a real device. Tested: WebKit, on which Safari is based
+- the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
 - going back to an older version. The update from 0.1.0 to 0.2.0 was done on a live mailcow
 - IPv6, apart from signing in and netfilter's count of wrong passwords in that pilot
-- the hook together with mailcow's real `update.sh`
+- mailcow's real `update.sh` with the add-on, also together with the hook. Tested: a full `down` and `up -d` of mailcow with version 0.2.0. The connection survived
 - a long time in operation
 
 ## Security notes

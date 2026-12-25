@@ -64,7 +64,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | Problem | Likely cause and solution |
 |---|---|
 | A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION` or `MCP_ALLOW_FILTERS` forbids it. Disconnect and connect again |
-| The AI does not find a new tool after an update | The application can keep the list of tools that it loaded before. This was seen with Claude (claude.ai) and ChatGPT. First try to refresh the list in the application. If that does not help, or there is no such function, disconnect and connect again. The tools for filters always need a new sign-in with **Manage filters** ticked |
+| The AI does not find a new tool after an update | The application can keep the list of tools that it loaded before. First try to refresh the list in the application, or disconnect and connect again. If that does not help, delete the connector in the application and create it again. ChatGPT needed this after the update to 0.2.0, claude.ai did not. The tools for filters always need a new sign-in with **Manage filters** ticked |
 | The client has to sign in again | The app password was deleted, the connection was unused for 90 days, or a refresh token was used twice (`refresh_reused`) |
 | "Too many requests for this mailbox are running" | About ten slow requests at once. Try again |
 | "The server is processing other large messages" | The memory for large mail is in use. Try again in a minute |

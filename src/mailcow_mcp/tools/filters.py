@@ -67,8 +67,10 @@ _RULES = (
     ":regex takes POSIX extended expressions without regard to ASCII case: . ^ $ ( | ) * + ? "
     r"{n,m} [a-z] [^a-z] [[:alnum:]], and \ only before punctuation. Not \d \w \s \b, (?...), "
     "a+? or \\1. In a script in quotation marks, write each \\ twice. Letters that are not ASCII "
-    "are several characters there: write (u|ü) instead of [uü]. Prefer :contains or :matches "
-    "for simple searches."
+    "are several characters there: write (u|ü) instead of [uü]; [äöüß]+ also finds other "
+    "letters, such as é. ^ and $ are the beginning and end of the whole text, not of a line: in a "
+    "body, look for (^|[[:space:]])word. Write \\$ for a dollar sign. Prefer :contains or "
+    ":matches for simple searches."
 )
 _REPLIES = 'vacation needs ":days" with at least 1.'
 _NO_REPLIES = "vacation, an automatic reply, needs the permission 'Send', too."
@@ -194,7 +196,7 @@ ScriptText = Annotated[
         max_length=500_000,
         description=(
             f"The whole Sieve script (RFC 5228), at most {MAX_SCRIPT // 1024} KB. :regex takes "
-            r"POSIX extended expressions with [0-9] and [[:alpha:]] instead of \d and \w, without "
+            r"POSIX extended expressions with [0-9] and [[:alnum:]_] instead of \d and \w, without "
             "references such as \\1 and without a+?."
         ),
     ),
