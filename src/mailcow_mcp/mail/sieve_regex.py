@@ -36,6 +36,7 @@ _ADVICE = {
     "W": "[^[:alnum:]_]",
     "s": "[[:space:]]",
     "S": "[^[:space:]]",
+    **dict.fromkeys("nrtfv", "[[:space:]]"),
     "b": "(^|[^[:alnum:]]) before a word and ([^[:alnum:]]|$) after it",
 }
 
@@ -50,8 +51,8 @@ def _refuse(reason: str) -> NoReturn:
 
 def _refuse_cost() -> NoReturn:
     _refuse(
-        "is too complex for Dovecot. Use fewer or smaller repetitions, above all of something "
-        'that is optional, or ":contains"'
+        "is too complex for Dovecot. Use + or * instead of large numbers in {n,m}, fewer "
+        'repetitions, above all of something that is optional, or ":contains"'
     )
 
 
@@ -66,6 +67,8 @@ class _Size(NamedTuple):
     last: int  # positions that can match the last letter
     empty: bool  # whether it matches the empty text
     steps: int  # from one position to a next one
+    anchor: bool = False  # whether it contains "^" or "$"
+    empty_anchor: bool = False  # whether one of them can match alone
 
     def then(self, other: "_Size") -> "_Size":
         return _Size(
@@ -74,6 +77,8 @@ class _Size(NamedTuple):
             other.last + (self.last if other.empty else 0),
             self.empty and other.empty,
             self.steps + other.steps + self.last * other.first,
+            self.anchor or other.anchor,
+            self.empty and other.empty and (self.empty_anchor or other.empty_anchor),
         )
 
     def or_(self, other: "_Size") -> "_Size":
@@ -83,6 +88,8 @@ class _Size(NamedTuple):
             self.last + other.last,
             self.empty or other.empty,
             self.steps + other.steps,
+            self.anchor or other.anchor,
+            self.empty_anchor or other.empty_anchor,
         )
 
     def optional(self) -> "_Size":
@@ -95,6 +102,7 @@ class _Size(NamedTuple):
 _NOTHING = _Size(0, 0, 0, True, 0)
 # What matches no letter, such as "^" or an empty group. When repeated, it takes memory, too.
 _EMPTY = _Size(1, 0, 0, True, 0)
+_ANCHOR = _EMPTY._replace(anchor=True, empty_anchor=True)
 
 
 def _letter(ranges: int, cost: int = 1) -> _Size:
@@ -139,16 +147,28 @@ class _Reader:
         size = self._read_sequence(depth)
         while self._at("|"):
             self._take()
-            size = size.or_(self._read_sequence(depth))
+            other = self._read_sequence(depth)
+            # The library then asks for "^" in (^|)a, too.
+            if size.empty and other.empty and (size.empty_anchor or other.empty_anchor):
+                _refuse(
+                    'has "^" or "$" as an alternative to nothing. Leave the character out there, '
+                    "because it has no effect"
+                )
+            size = size.or_(other)
         return size
 
     def _read_sequence(self, depth: int) -> _Size:
         size = _EMPTY
-        while self._position < len(self._text) and not self._at("|") and not self._at(")"):
-            size = size.then(self._read_repeated(depth))
+        begin = self._position
+        while not self._at_end():
+            size = size.then(self._read_repeated(depth, self._position == begin))
         return size
 
-    def _read_repeated(self, depth: int) -> _Size:
+    def _at_end(self) -> bool:
+        """Whether a sequence ends here."""
+        return self._position == len(self._text) or self._at("|") or self._at(")")
+
+    def _read_repeated(self, depth: int, first: bool) -> _Size:
         char = self._take()
         is_ascii = char.isascii()
         if char in _QUANTIFIERS:
@@ -156,8 +176,17 @@ class _Reader:
         if char in "^$":
             if self._at_quantifier():
                 _refuse(f'repeats "{char}". Write \\{char} for the character')
-            return _EMPTY
+            is_right = first if char == "^" else self._at_end()
+            if not is_right:
+                place = "beginning" if char == "^" else "end"
+                _refuse(
+                    f'has a "{char}" that is not at the {place}, where it never matches. '
+                    f"Write \\{char} for the character"
+                )
+            return _ANCHOR
         if char == "(":
+            if self._at("?i"):
+                _refuse('has "(?i". Leave it out: the case of ASCII letters is ignored already')
             if self._at("?"):
                 _refuse('has "(?", which Dovecot does not know. Use a group without it')
             if depth == _MAX_DEPTH:
@@ -170,7 +199,7 @@ class _Reader:
             if not is_ascii and not self._at("*") and not self._at("+"):
                 _refuse(
                     "has a letter that is not ASCII in brackets without * or + after them. "
-                    "Dovecot would never find it. Use a group, for example (u|ü)"
+                    "Dovecot would not find it correctly. Use a group, for example (u|ü)"
                 )
             is_ascii = True
         elif char == ".":
@@ -210,6 +239,12 @@ class _Reader:
         return _letter(1)
 
     def _repeat(self, size: _Size) -> _Size:
+        # The library then asks for "^" in (^)?a, too, but not every time in (^a|b*)+.
+        if size.anchor:
+            _refuse(
+                'has "^" or "$" in a group that is repeated or optional. Dovecot does not find it '
+                "correctly. Put the character outside the group, or leave it out"
+            )
         match self._take():
             case "*":
                 return size.repeated().optional()

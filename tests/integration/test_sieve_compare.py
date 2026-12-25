@@ -47,6 +47,28 @@ with tempfile.TemporaryDirectory(prefix="mcptest-sieve-") as name:
         results.append(dump.stdout.decode("latin-1"))
 print(json.dumps(results))
 """
+# Reads pairs of a script and a mail and returns what sieve-test shows of each. It runs nothing.
+_TRY = r"""
+import json, os, resource, subprocess, sys, tempfile
+from pathlib import Path
+
+def limit():
+    resource.setrlimit(resource.RLIMIT_AS, (400 << 20,) * 2)
+    resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
+
+results = []
+with tempfile.TemporaryDirectory(prefix="mcptest-sieve-") as name:
+    os.chmod(name, 0o755)
+    script, mail = Path(name, "script.sieve"), Path(name, "mail")
+    for texts in json.load(sys.stdin):
+        for path, text in zip((script, mail), texts):
+            path.write_bytes(text.encode())
+            path.chmod(0o644)
+        command = ["sieve-test", "-u", "alice@mcptest.example", script, mail]
+        done = subprocess.run(command, capture_output=True, timeout=20, preexec_fn=limit)
+        results.append([done.returncode, done.stdout.decode("latin-1")])
+print(json.dumps(results))
+"""
 _INSTRUCTION = re.compile(r"[0-9a-f]{8}: +\d+: ([A-Z\[].*)")
 _STRING = re.compile(r'STR\[(\d+)\] "(.*)"')
 # All that may be in a script that we accept. Something new must be looked at first.
@@ -84,14 +106,19 @@ def understand(dump: str) -> Compiled:
     return found
 
 
-def compile_all(scripts: list[str]) -> list[Compiled | None]:
-    command = ["docker", "exec", "-i", DOVECOT, "python3", "-I", "-c", _COMPILE]
+def in_dovecot(program: str, given: list[Any]) -> list[Any]:
+    command = ["docker", "exec", "-i", DOVECOT, "python3", "-I", "-c", program]
     done = subprocess.run(
-        command, input=json.dumps(scripts), capture_output=True, text=True, timeout=600
+        command, input=json.dumps(given), capture_output=True, text=True, timeout=600
     )
     assert done.returncode == 0, done.stderr
-    dumps = json.loads(done.stdout)
-    assert len(dumps) == len(scripts)
+    results: list[Any] = json.loads(done.stdout)
+    assert len(results) == len(given)
+    return results
+
+
+def compile_all(scripts: list[str]) -> list[Compiled | None]:
+    dumps = in_dovecot(_COMPILE, scripts)
     return [None if dump is None else understand(dump) for dump in dumps]
 
 
@@ -336,6 +363,74 @@ def test_regular_expressions() -> None:
         both += 1
     print(f"\n[measured] accepted by both {both}, by Dovecot only {too_strict}, by none {neither}")
     assert both > 300 and neither > 20
+
+
+def finds(test: str, pairs: list[tuple[str, str]], mail: str) -> list[bool]:
+    """Whether each expression finds its text, which is put into the mail."""
+    given = []
+    for expression, text in pairs:
+        quoted = re.sub(r'(["\\])', r"\\\1", expression)
+        script = (
+            f'require ["body", "fileinto", "regex"]; if {test} "{quoted}" {{ fileinto "found"; }}'
+        )
+        given.append((script, mail.format(text)))
+    found = []
+    for (status, shown), pair in zip(in_dovecot(_TRY, given), pairs, strict=True):
+        assert status == 0, pair
+        found.append("store message in folder: found" in shown)
+        assert found[-1] != ("store message in folder: INBOX" in shown), pair
+    return found
+
+
+def test_meaning_of_regular_expressions() -> None:
+    """Our parser must understand an expression as Dovecot does."""
+    expected = [
+        (r"\$[0-9]+", "$100", True),
+        ("[äöüß]+", "é", True),  # bytes
+        ("[]-a]", "^", True),
+        ("[a-]]", "a]", True),
+        ("[a-]]", "a", False),
+        ("[+--]", ",", True),
+        ("[^^]", "^", False),
+        ("^(a|)$", "", True),
+        ("(^a|)c", "xc", True),
+        ("a(b$|)", "ac", True),
+        ("(^|x)a", "yxa", True),
+        ("(^|x)a", "ya", False),
+        ("(a?|b?)*c", "xabc", True),
+        ("^(a{0,3}){0,2}$", "aaaaaa", True),
+        ("^(a{0,3}){0,2}$", "aaaaaaa", False),
+        (r"^\{\}\]$", "{}]", True),
+        ("^gr(ü|u)n$", "grün", True),
+        ("^gr(ü)?n$", "GRN", True),
+        ("^[A-Za-zäöüß]+$", "Größe", True),
+    ]
+    # Dovecot finds none of these, although one could expect it. So we refuse them.
+    refused = [
+        ("$[0-9]+", "$100", False),
+        ("a^", "a^", False),
+        ("gr[uü]n", "grün", False),
+        ("(^)*a", "xa", False),
+        ("(^|)a", "xa", False),
+        ("(^|b)?a", "xa", False),
+        ("a($|b)?", "ax", False),
+        ("a($|)", "ax", False),
+    ]
+    pairs = [(expression, text) for expression, text, _ in [*expected, *refused]]
+    found = finds('header :regex "subject"', pairs, "Subject: {}\r\n\r\ntext\r\n")
+    assert found == [result for *_, result in [*expected, *refused]]
+    for expression, *_ in expected:
+        expressions.cost(expression)
+    for expression, *_ in refused:
+        expressions.refusal(expression)
+
+
+def test_lines_in_regular_expressions() -> None:
+    lines = "Hello\r\nInvoice\r\n"
+    asked = ["^Hello", "^Invoice", "Hello$", "Invoice$", "Invoice[[:space:]]*$", "Hello.+Invoice"]
+    asked.append("(^|[[:space:]])Invoice")
+    found = finds("body :text :regex", [(each, lines) for each in asked], "Subject: a\r\n\r\n{}")
+    print("\n[measured]", dict(zip(asked, found, strict=True)))
 
 
 def test_what_the_spec_allows_is_accepted() -> None:

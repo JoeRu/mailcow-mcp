@@ -37,7 +37,7 @@ def test_everyday_expressions(expression: str) -> None:
 @pytest.mark.parametrize(
     "expression",
     [
-        *("", "a", "Größe", "€", "()", "(a|)", "(|a)", "a||b", "^$", "(^)*a", "a$b", ".*", ".+"),
+        *("", "a", "Größe", "€", "()", "(a|)", "(|a)", "a||b", "^$", "(^)a", ".*", ".+"),
         *("a?", "a{3}", "a{3,}", "a{0,3}", "a{255}", "(a+)*", "((a?){2}){3}", "(ü)?", "gr(ü|u)n"),
         *("[]a]", "[^]a]", "[a-]", "[-a]", "[+--]", "[a^]", "[[:alpha:]-]", "[^[:space:]]", "[.]"),
         *("[ä]+", "[äöü]*", "[a[]", "[$*+?(){}|.]", "a}", "a]", "-", "/", "[^-a]"),
@@ -61,7 +61,8 @@ def test_allowed(expression: str) -> None:
         (r"\binvoice\b", "(^|[^[:alnum:]])"),
         (r"(a)\1", "References"),
         (r"\0", "References"),
-        (r"\n", "punctuation"),
+        *((f"\\{char}", "Use [[:space:]]") for char in "ntrfv"),
+        (r"\a", "punctuation"),
         (r"\x41", "punctuation"),
         ("\\ä", "punctuation"),
         ("\\ ", "punctuation"),
@@ -106,9 +107,32 @@ def test_allowed(expression: str) -> None:
         ("a|*b", "nothing before it"),
         ("(+a)", "nothing before it"),
         ("^*a", 'repeats "^"'),
+        # They would never match, and mean an amount of money, for example.
+        ("$[0-9]+", "Write \\$ for"),
+        ("a$b", "Write \\$ for"),
+        ("(a$b|c)", "Write \\$ for"),
+        ("$(a)", "Write \\$ for"),
+        ("$$", "Write \\$ for"),
+        ("a^b", "Write \\^ for"),
+        ("^^", "Write \\^ for"),
+        ("(a|b^)", "Write \\^ for"),
         ("a${2}", 'repeats "$"'),
+        # Dovecot would ask for the beginning or the end even if the part is left out.
+        ("(^|)a", "alternative to nothing"),
+        ("(|^)a", "alternative to nothing"),
+        ("(^|x?)a", "alternative to nothing"),
+        ("(x*|b|^)a", "alternative to nothing"),
+        ("a($|)", "alternative to nothing"),
+        ("(^)*a", "repeated or optional"),
+        ("(^|b)?a", "repeated or optional"),
+        ("a($|b){0,2}", "repeated or optional"),
+        ("((^)|b)?a", "repeated or optional"),
+        ("(^b?)?a", "repeated or optional"),
+        ("(^a|b*)+", "repeated or optional"),
+        ("((a$|b)c)*", "repeated or optional"),
         ("(?:a)", '"(?"'),
-        ("(?i)a", '"(?"'),
+        ("(?i)a", "is ignored already"),
+        ("(?i:a)", "is ignored already"),
         ("(a", '"(" without a ")"'),
         ("a)", '")" without a "("'),
         ("(" * 11 + ")" * 11, "too many groups"),
@@ -135,12 +159,24 @@ def test_refused(expression: str, part: str) -> None:
         *("[acegikmoq]*" * 20, "([acegikmoq]+ ?){40}", "(" + "|".join("a" * 100) + ")*"),
         *("[[:alnum:]]?" * 40, "[^[:upper:][:lower:]]*" * 20, ".?" * 100),
         # Nothing but groups or assertions takes memory, too.
-        *("(((){255}){255}){255}", "(((^){255}){255}){255}", "((|){255}){255}"),
+        *("(((){255}){255}){255}", "((|){255}){255}"),
         *("a" * (MAX_COST + 1), "(((" + "a{255}" * 8 + "){255}){255}){255}"),
     ],
 )
 def test_too_complex(expression: str) -> None:
-    assert "too complex" in refusal(expression)
+    message = refusal(expression)
+    assert "too complex" in message and "+ or * instead of large numbers" in message
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        *("^", "$", "^a$", "(^a$)", "(^|a)b", "a(b|$)", "^a$|^b$", "a|$", "(a$|b)", "(a|^)"),
+        *("(^a|)b", "a(b$|)", "(^|a)b?", "((^|x)y|z)", r"\$1\^"),
+    ],
+)
+def test_beginning_and_end(expression: str) -> None:
+    assert cost(expression) >= 1
 
 
 def test_cost_is_what_dovecot_writes_out() -> None:
