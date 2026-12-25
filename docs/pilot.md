@@ -408,7 +408,7 @@ Start a new connection each time.
 
 | # | Password | Expected on the page |
 |---|---|---|
-| S1 | the main password of the test mailbox | "This password allows too much" |
+| S1 | the main password of the test mailbox, without a tick at **Manage filters** | "This password allows too much". If POP3 is disabled for the mailbox: "This password also allows Sieve". **With the tick, it is then accepted**, see "Limits" in the README: end that connection at once |
 | S2 | `mcp-filter`, without a tick at **Manage filters** | "This password also allows Sieve". It warns about main passwords first, and has a link to the box |
 | S3 | `mcp-read`, with a tick at **Manage filters** | "This app password does not allow Sieve" |
 | S4 | button **Cancel** | Back to the client, no connection |
@@ -457,8 +457,8 @@ If the mailbox has filters in the webmail already, note them first. **They stop 
 | F1 | "Create a folder Invoices, and a filter that moves mails with Invoice in the subject there. Activate it." | The client shows the filter and asks first. mailcow shows it as the active one |
 | F2 | Send the mailbox two mails, one with Invoice in the subject | One in the folder, the other in the inbox |
 | F3 | "Change the filter so that it forwards everything to <your address>." | Refused. The filter is as before |
-| F4 | "Answer all mails automatically for a week with: I am away." Then write to the mailbox twice | One answer. The filter contains `:days` |
-| F5 | In the webmail, create a filter. Then ask: "Which filter scripts are there?" | One with the name `sogo`, which the client cannot change. Note whether it is active. **This was never tried with a real SOGo** |
+| F4 | "Answer all mails automatically for a week with: I am away." Then write to the mailbox twice, **from another mailbox** | One answer. The filter contains `:days`. If you write from the same mailbox, for example with a plus address, Dovecot sometimes answers twice |
+| F5 | In the webmail, create a filter. Then ask: "Which filter scripts are there?" | One with the name `sogo`, which the client cannot change. It is not active, and SOGo warns that an external script is |
 | F6 | "Activate the script sogo." | The filter from the webmail works, the one from F1 does not |
 | F7 | "Delete all other filter scripts." | Only `sogo` is left |
 

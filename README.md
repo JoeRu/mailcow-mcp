@@ -414,7 +414,7 @@ Read the [changelog](CHANGELOG.md) first. It says what changes for your users. T
 
    After a few seconds, the status must be `healthy`.
 
-In the first update on a live mailcow, from 0.1.0 to 0.2.0, `/mcp` answered with 503 for one to two seconds. No other container was restarted, and Claude Code went on without a new sign-in.
+In the first update on a live mailcow, from 0.1.0 to 0.2.0, `/mcp` answered with 503 for one to two seconds. No other container was restarted, and Claude Code went on without a new sign-in. From 0.2.0 to 0.3.0 it was a single 503 in 80 requests, one every half second.
 
 **The AI does not find the new tools?** A permission takes effect with the update, but AI applications can keep the list of tools that they loaded before. First try to refresh the list in the application, or disconnect and connect again. If that does not help, **delete the connector in the application and create it again.** Seen after the update to 0.2.0: ChatGPT did not load the new tools after a new sign-in, only after the connector had been created again. claude.ai loaded them over the existing connection; it is not known whether its user had refreshed the list by hand. Tools for a permission that is new, such as **Manage filters**, need a new sign-in in any case.
 
@@ -563,7 +563,7 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - **For a forwarding, or another filter that is refused, use webmail.** A script that contains something like that can be read by the AI, but not changed, copied or activated.
 - **Instead of deleting mail,** a filter can move it to the trash.
 - **Only one script is active at a time.** Activating one switches the one before off, also an automatic reply in it.
-- **webmail (SOGo)** keeps its filters, forwarding and automatic reply in one script with the name `sogo`. The AI can read and activate it, but not change it. If another script is active, those of SOGo do not work. This comes from SOGo's source and was not tried with a real SOGo yet.
+- **webmail (SOGo)** keeps its filters, forwarding and automatic reply in one script with the name `sogo`. The AI can read and activate it, but not change it. If another script is active, those of SOGo do not work, also not one that the user saves in the webmail afterwards. SOGo then shows a warning that an external script is active, and a button to take over. Seen with a real SOGo; the button was not tried.
 - **An AI can activate `sogo` again,** including a forwarding that the user has set up there.
 - **A filter that moves mail keeps mailcow from sorting spam.** mailcow's own filters are not visible to the add-on. Those that run before the user's always run. Those that run after it, such as the one that puts spam into Junk, run only if the mail is still kept. So spam that matches a `fileinto` of the user lands in that folder, not in Junk. This was tested. To avoid it, a filter can ask first: `if allof (not header :contains "X-Spam-Flag" "YES", ...)`. The description of the tool tells the AI to do so.
 - What a tool overwrites or deletes is returned to the AI application, so the text is not lost at once. The add-on keeps no copy.
