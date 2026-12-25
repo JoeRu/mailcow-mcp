@@ -399,8 +399,24 @@ def test_automatic_replies_are_recognised() -> None:
         'vacation :days 7 :subject "Away" :addresses ["a@x.example"] :handle "h" text:\nBye\n.\n;'
     )
     assert read_script(reply).replies
-    assert read_script('if true { VACATION "x"; }').replies
+    assert read_script('if true { VACATION :days 1 "x"; }').replies
     assert not read_script('fileinto "vacation"; # vacation').replies
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'keep;\nvacation "x";',
+        'keep;\nvacation\n"x";',
+        'keep;\nvacation :subject "days" :handle ":days 7" "x";',
+        "keep;\nvacation;",
+    ],
+)
+def test_replies_need_an_interval(text: str) -> None:
+    # Without one, mailcow would answer the same sender every minute.
+    message = refusal(text)
+    assert message.startswith("Line 2: ")
+    assert 'add ":days 7" to "vacation"' in message
 
 
 def test_limits() -> None:
@@ -512,7 +528,7 @@ def test_a_text_block_never_names_a_folder() -> None:
 
 
 def test_replies_need_send() -> None:
-    script = 'keep;\nvacation "x";'
+    script = 'keep;\nvacation :days 1 "x";'
     check_script(script, (), may_send=True)
     with pytest.raises(ScriptRefused, match=r"^Line 2: .*vacation.*Send"):
         check_script(script, (), may_send=False)

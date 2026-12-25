@@ -90,11 +90,15 @@ A script is checked by a parser of our own before it is stored **and** before it
 | Tests | `address`, `allof`, `anyof`, `body`, `currentdate`, `date`, `duplicate`, `envelope`, `exists`, `false`, `hasflag`, `header`, `not`, `size`, `true` |
 | `fileinto` | Only into the user's own folders. The folder must exist. Not with `:create` |
 | `setflag`, `addflag`, `removeflag`, `:flags` | Not `\Deleted` |
-| `vacation` | Only if the connection also has Send. Not with `:mime`, `:from` or `:seconds` |
+| `vacation` | Only if the connection also has Send. `:days` with at least 1 is required, because mailcow would otherwise answer the same sender every minute. Not with `:mime`, `:from` or `:seconds` |
 
 **So these are refused, among others:** `redirect`, `notify`, `reject`, `ereject`, `discard`, `include`, `addheader`, `deleteheader`, `pipe`, `execute`.
 
 **The extensions `variables` and `encoded-character` are refused, too.** With them, the server would replace parts of a text after the check, so a folder name could become another one.
+
+**`:days 0` is refused,** because Dovecot would turn it into mailcow's shortest interval, 5 seconds.
+
+**`:create` and the test `mailboxexists` are not allowed,** although `mailbox` may be declared.
 
 **The parser is stricter than Dovecot.** Where the two could read a script differently, the parser refuses it. A test compares both with the same scripts.
 

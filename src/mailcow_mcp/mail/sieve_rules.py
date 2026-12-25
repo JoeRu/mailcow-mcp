@@ -78,6 +78,7 @@ class _Rule(NamedTuple):
     arguments: tuple[_Value, ...] = ()
     tags: dict[str, _Tag] = {}
     needs: str | None = None  # a group of which one tag must be there
+    missing: str = ""  # what to say if it is not
 
 
 _MATCH = {
@@ -116,6 +117,9 @@ _COMMANDS = {
             ":addresses": _Tag("addresses", _Value.STRINGS),
             ":handle": _Tag("handle", _Value.STRING),
         },
+        # Without :days, mailcow answers the same sender every minute.
+        "days",
+        'add ":days 7" to "vacation", or another number of days between two replies.',
     ),
 }
 
@@ -128,7 +132,10 @@ _TESTS = {
     "header": _Rule((_Value.STRINGS, _Value.STRINGS), _MATCH),
     "exists": _Rule((_Value.STRINGS,)),
     "size": _Rule(
-        (), {":over": _Tag("limit", _Value.NUMBER), ":under": _Tag("limit", _Value.NUMBER)}, "limit"
+        (),
+        {":over": _Tag("limit", _Value.NUMBER), ":under": _Tag("limit", _Value.NUMBER)},
+        "limit",
+        'add ":over" or ":under" to "size".',
     ),
     "body": _Rule(
         (_Value.STRINGS,),
@@ -355,7 +362,7 @@ class _Parser:
             rule = _COMMANDS.get(command.text)
             if not rule:
                 self._refuse_word(command, "command")
-            arguments = self._read_arguments(rule)
+            arguments = self._read_arguments(rule, command.line)
             self._expect(";")
             if command.text == "fileinto":
                 self.targets.append((command.line, arguments[0]))
@@ -377,7 +384,7 @@ class _Parser:
                 self._read_test(depth)
             self._expect(")")
         elif rule := _TESTS.get(test.text):
-            self._read_arguments(rule)
+            self._read_arguments(rule, test.line)
         else:
             self._refuse_word(test, "test")
 
@@ -386,8 +393,8 @@ class _Parser:
             _refuse(self._next.line, "the filter is nested too deeply.")
         return depth + 1
 
-    def _read_arguments(self, rule: _Rule) -> list[str]:
-        """Read tags and arguments. Return the strings that do not belong to a tag."""
+    def _read_arguments(self, rule: _Rule, line: int) -> list[str]:
+        """Read what follows a word in this line. Return the strings that do not belong to a tag."""
         used: set[str] = set()
         while self._next.kind is _Kind.TAG:
             token = self._take()
@@ -400,7 +407,7 @@ class _Parser:
             if tag.value:
                 self._read_value(tag.value)
         if rule.needs and rule.needs not in used:
-            _refuse(self._next.line, "a tag is missing here.")
+            _refuse(line, rule.missing)
         return [text for value in rule.arguments for text in self._read_value(value)]
 
     def _read_value(self, value: _Value) -> list[str]:
