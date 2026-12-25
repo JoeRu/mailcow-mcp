@@ -1,15 +1,21 @@
 import asyncio
+import base64
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
+from sieve_server import Server as SieveServer
+from sieve_server import make_settings
 from starlette.requests import Request
+from test_mail_pop3 import Server as Pop3Server
 
 from mailcow_mcp.config import ConfigError, Grant, Permission, Settings
+from mailcow_mcp.mail import pop3, sieve
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
     CredentialsRejected,
@@ -21,6 +27,7 @@ from mailcow_mcp.signin import method
 from mailcow_mcp.signin.address import canonical_mailbox, client_ip
 from mailcow_mcp.signin.method import AppPasswordMethod, SignInFailed, SignInForm
 
+REAL_POP3 = pop3.login_refused
 MAILBOX = "user@example.org"
 PASSWORD = "correct horse"
 IP = "203.0.113.7"
@@ -464,3 +471,54 @@ def test_waiting_imap_logins_do_not_use_the_threads_of_others(
 def test_passwords_do_not_show_in_repr() -> None:
     assert PASSWORD not in repr(SignInForm(MAILBOX, PASSWORD, Grant(Permission.READ)))
     assert PASSWORD not in repr(method.VerifiedMailbox(MAILBOX, PASSWORD))
+
+
+# --- with the real checks of ManageSieve and POP3
+
+
+@pytest.fixture
+def servers(
+    certificate: Path, mailcow: Mailcow, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[SieveServer, Pop3Server]]:
+    """Scripted servers, which accept the password in ManageSieve. IMAP and SMTP stay faked."""
+    monkeypatch.setattr(method, "login_refused", sieve.login_refused)
+    monkeypatch.setattr(method.pop3, "login_refused", REAL_POP3)
+    managesieve, post = SieveServer(certificate), Pop3Server(certificate)
+    managesieve.answers["AUTHENTICATE"] = b'OK "Logged in."\r\n'
+    monkeypatch.setattr(sieve, "SIEVE_PORT", managesieve.listener.getsockname()[1])
+    monkeypatch.setattr(pop3, "POP3_PORT", post.listener.getsockname()[1])
+    yield managesieve, post
+    managesieve.listener.close()
+    post.listener.close()
+
+
+@pytest.mark.parametrize(
+    ("filters", "answer", "result"),
+    [
+        (True, b"+OK Logged in.\r\n", "main_password"),
+        (True, b"-ERR [AUTH] Authentication failed.\r\n", "ok"),
+        (True, b"-ERR [SYS/TEMP] Try later.\r\n", "temporary"),
+        (False, b"+OK Logged in.\r\n", "main_password"),
+        (False, b"-ERR [AUTH] Authentication failed.\r\n", "sieve_not_ticked"),
+        (False, b"-ERR [SYS/TEMP] Try later.\r\n", "main_password"),
+        (False, b"", "main_password"),
+    ],
+)
+def test_sign_in_against_both_servers(
+    filters: bool,
+    answer: bytes,
+    result: str,
+    servers: tuple[SieveServer, Pop3Server],
+    certificate: Path,
+) -> None:
+    managesieve, post = servers
+    post.answers["credentials"] = answer
+    settings = make_settings(certificate)
+    if result == "ok":
+        assert verify(settings, filters=filters).password == PASSWORD
+    else:
+        assert reason(settings, filters=filters) == result
+    # Both were really asked, with the password.
+    credentials = base64.b64encode(f"\0{MAILBOX}\0{PASSWORD}".encode()).decode()
+    assert f'AUTHENTICATE "PLAIN" "{credentials}"' in managesieve.commands
+    assert post.commands[-1] == credentials

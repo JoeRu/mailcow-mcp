@@ -8,7 +8,6 @@ in sieve_rules.py.
 import base64
 import re
 import ssl
-import time
 import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -66,51 +65,27 @@ class _TooLong(TemporaryFailure):
     """The answer is longer than we read."""
 
 
-class _Connection:
-    """A connection with one deadline. Unclear answers raise TemporaryFailure."""
+class _Connection(tls.StartTlsConnection):
+    """Unclear answers raise TemporaryFailure."""
 
     limit = _MAX_RESPONSE  # bytes of one line with its literals
+    capabilities: list[bytes]  # those named after the switch to TLS
 
     def __init__(self, settings: Settings, timeout: float) -> None:
-        """Connect and switch to TLS. Nothing else is said before that."""
-        self._deadline = time.monotonic() + timeout
-        self._buffer = b""
-        context = tls.make_context(settings.tls_ca_file)
-        self._sock = tls.connect(settings.imap_host, SIEVE_PORT, self._remaining())
-        try:
-            self._read_capabilities()
-            if not self.command(b"STARTTLS"):
-                raise TemporaryFailure
-            # Whatever came with the answer was not protected: somebody may have added it.
-            if self._buffer:
-                raise TemporaryFailure
-            self._sock.settimeout(self._remaining())
-            self._sock = context.wrap_socket(self._sock, server_hostname=settings.mail_hostname)
-            capabilities = self._read_capabilities()
-        except BaseException:
-            self._sock.close()
-            raise
-        self.capabilities = capabilities
-        sasl = _SASL.search(b"".join(capabilities))
+        super().__init__(settings, SIEVE_PORT, timeout)
+        sasl = _SASL.search(b"".join(self.capabilities))
         self.offers_plain = bool(sasl and b"PLAIN" in sasl[1].upper().split())
 
-    def __enter__(self) -> Self:
-        return self
+    def _ask_for_tls(self) -> None:
+        self._read_capabilities()
+        if not self.command(b"STARTTLS"):
+            raise TemporaryFailure
 
-    def __exit__(self, *_: object) -> None:
-        self._sock.close()
-
-    def _remaining(self) -> float:
-        remaining = self._deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        return remaining
+    def _greeted_over_tls(self) -> None:
+        self.capabilities = self._read_capabilities()
 
     def _receive(self) -> None:
-        self._sock.settimeout(self._remaining())
-        data = self._sock.recv(4096)
-        if not data:
-            raise TemporaryFailure
+        data = self._recv(4096)
         if len(self._buffer) + len(data) > self.limit:
             raise _TooLong
         self._buffer += data
@@ -170,14 +145,6 @@ class _Connection:
         if not self._accepted(line):
             raise TemporaryFailure
         return lines
-
-    def _ready(self) -> None:
-        if self._buffer:  # nothing was asked, so this cannot be an answer
-            raise TemporaryFailure
-        self._sock.settimeout(self._remaining())
-
-    def _send(self, line: bytes) -> None:
-        self._sock.sendall(line + b"\r\n")
 
     def _check_silence(self) -> None:
         """Raise if the server has hung up, or has said something that nobody asked for.

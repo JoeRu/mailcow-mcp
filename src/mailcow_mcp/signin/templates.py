@@ -120,7 +120,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "sieve_not_ticked_help_off": "Sieve is the protocol for mail filters, which this server "
         "does not let applications manage. Nothing was stored. Create an app password without "
         "Sieve in mailcow: under “Allowed protocols”, select only IMAP, plus SMTP for sending.",
-        "sieve_not_ticked_link": "Enter the app password again",
+        "sieve_not_ticked_link": "Go to “Manage filters”",
+        "sieve_not_ticked_link_off": "Enter the app password again",
         "sieve_not_allowed": "This app password does not allow Sieve",
         "sieve_not_allowed_help": "“Manage filters” needs it. Nothing was stored. In mailcow, "
         "select Sieve under “Allowed protocols” of the app password, or remove the tick at "
@@ -198,7 +199,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "filters": "Filter verwalten",
         "filters_help": "Ihre E-Mail-Filter lesen, anlegen, ändern und löschen. Benötigt ein "
         "App-Passwort mit Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet "
-        "ist.</strong> Sie können keine E-Mails weiterleiten, abweisen oder löschen.",
+        "ist.</strong> Die Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
         "lasting": "Der Zugriff gilt, bis er beendet wird. Das App-Passwort wird auf diesem "
         "Server verschlüsselt gespeichert. Um den Zugriff zu beenden, müssen Sie das "
         "App-Passwort in mailcow löschen.",
@@ -240,7 +241,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "auf diesem Server nicht verwalten dürfen. Es wurde nichts gespeichert. Erstellen Sie in "
         "mailcow ein App-Passwort ohne Sieve: Wählen Sie bei „Zugelassene Protokolle“ nur IMAP "
         "und zum Senden zusätzlich SMTP.",
-        "sieve_not_ticked_link": "App-Passwort erneut eingeben",
+        "sieve_not_ticked_link": "Zu „Filter verwalten“",
+        "sieve_not_ticked_link_off": "App-Passwort erneut eingeben",
         "sieve_not_allowed": "Dieses App-Passwort erlaubt kein Sieve",
         "sieve_not_allowed_help": "„Filter verwalten“ benötigt es. Es wurde nichts gespeichert. "
         "Wählen Sie in mailcow beim App-Passwort unter „Zugelassene Protokolle“ Sieve aus, oder "
@@ -308,6 +310,7 @@ color:var(--text);background:var(--card);border:1px solid var(--line);border-rad
 .choice{display:flex;gap:.75rem;margin:.75rem 0}
 .choice input{flex:none;width:1.25rem;height:1.25rem;margin:.15rem 0 0}
 .choice p{margin:0}
+.choice input[aria-invalid]:not(:focus-visible){outline:2px solid var(--error);outline-offset:1px}
 button{width:100%;margin:.5rem 0 0;padding:.7rem;font:inherit;font-weight:600;cursor:pointer;
 color:var(--link);background:transparent;border:1px solid var(--line);border-radius:.3rem}
 button.main{color:var(--buttontext);background:var(--button);border-color:var(--button)}
@@ -531,21 +534,28 @@ class SignInPage:
             script=_SCRIPT,
         )
 
+    def _box_is_wrong(self) -> bool:
+        """Whether the error is a missing tick for filters, not the app password."""
+        return self.reason == "sieve_not_ticked" and self.allow_filters
+
     def _hidden(self) -> str:
         return f'<input type="hidden" name="csrf" value="{escape(self.csrf)}">\n'
 
     def _error(self, text: dict[str, str]) -> str:
         if self.reason is None:
             return ""
+        help_key, link_key = f"{self.reason}_help", f"{self.reason}_link"
+        if self.reason == "sieve_not_ticked" and not self.allow_filters:
+            help_key += "_off"  # there is no box to tick
+            link_key += "_off"
+        elif self.filters and self.reason in ("smtp_not_allowed", "main_password"):
+            help_key += "_filters"
         link = ""
         if self.reason not in _NOT_ABOUT_FIELDS:
             field = "mailbox" if self.reason == "bad_credentials" else "password"
-            link = f'<p><a href="#{field}">{text[f"{self.reason}_link"]}</a></p>\n'
-        help_key = f"{self.reason}_help"
-        if self.reason == "sieve_not_ticked" and not self.allow_filters:
-            help_key += "_off"  # there is no box to tick
-        elif self.filters and self.reason in ("smtp_not_allowed", "main_password"):
-            help_key += "_filters"
+            if self._box_is_wrong():
+                field = "filters"
+            link = f'<p><a href="#{field}">{text[link_key]}</a></p>\n'
         return (
             '<div class="error" id="error" role="alert" tabindex="-1" autofocus>\n'
             f"<h2>{text[self.reason]}</h2>\n<p>{text[help_key]}</p>\n{link}</div>\n"
@@ -579,7 +589,7 @@ class SignInPage:
         described = "password-help"
         if self.reason == "bad_credentials":
             mailbox_state = f'{wrong} aria-describedby="error"'
-        if self.reason is not None and self.reason not in _NOT_ABOUT_FIELDS:
+        if self.reason not in (None, *_NOT_ABOUT_FIELDS) and not self._box_is_wrong():
             password_state = wrong
             described = "error password-help"
         password_help = "password_help"
@@ -615,12 +625,16 @@ class SignInPage:
             choices += self._choice(text, name, state)
         if self.allow_filters:
             state = ' name="permission" value="filters"' + (" checked" if self.filters else "")
-            choices += self._choice(text, "filters", state)
+            if self._box_is_wrong():
+                choices += self._choice(text, "filters", f'{state} aria-invalid="true"', "error ")
+            else:
+                choices += self._choice(text, "filters", state)
         return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"
 
-    def _choice(self, text: dict[str, str], name: str, state: str) -> str:
+    def _choice(self, text: dict[str, str], name: str, state: str, error: str = "") -> str:
         return (
             f'<div class="choice">\n<input type="checkbox" id="{name}"{state} '
-            f'aria-describedby="{name}-help">\n<div><label for="{name}">{text[name]}</label>\n'
+            f'aria-describedby="{error}{name}-help">\n'
+            f'<div><label for="{name}">{text[name]}</label>\n'
             f'<p class="help" id="{name}-help">{text[f"{name}_help"]}</p></div>\n</div>\n'
         )

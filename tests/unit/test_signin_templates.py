@@ -381,8 +381,8 @@ FILTERS = {
     "de": (
         "Filter verwalten",
         "Ihre E-Mail-Filter lesen, anlegen, ändern und löschen. Benötigt ein App-Passwort mit "
-        "Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet ist.</strong> Sie "
-        "können keine E-Mails weiterleiten, abweisen oder löschen.",
+        "Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet ist.</strong> Die "
+        "Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
     ),
 }
 
@@ -470,3 +470,32 @@ def test_app_password_for_sending_with_filters_needs_sieve(
     html, _ = render(language, reason="smtp_not_allowed", allow_filters=True)
     [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
     assert without in summary and "Sieve" not in summary
+
+
+@pytest.mark.parametrize(
+    ("language", "to_box", "to_password"),
+    [
+        ("en", "Go to “Manage filters”", "Enter the app password again"),
+        ("de", "Zu „Filter verwalten“", "App-Passwort erneut eingeben"),
+    ],
+)
+def test_a_missing_tick_is_marked_at_the_box(language: str, to_box: str, to_password: str) -> None:
+    html, _ = render(language, reason="sieve_not_ticked", allow_filters=True)
+    outline = Outline(html)
+    assert f'<a href="#filters">{to_box}</a>' in html and 'href="#password"' not in html
+    [box] = outline.find("input", id="filters")
+    assert box["aria-invalid"] == "true"
+    assert box["aria-describedby"] == "error filters-help"
+    [password] = outline.find("input", id="password")
+    assert "aria-invalid" not in password and password["aria-describedby"] == "password-help"
+    # Without the box, the password is what has to change.
+    html, _ = render(language, reason="sieve_not_ticked")
+    [password] = Outline(html).find("input", id="password")
+    assert f'<a href="#password">{to_password}</a>' in html
+    assert password["aria-invalid"] == "true"
+
+
+@pytest.mark.parametrize("reason", ["sieve_not_allowed", "main_password", "temporary", None])
+def test_the_box_is_marked_only_for_a_missing_tick(reason: str | None) -> None:
+    [box] = Outline(render(reason=reason, allow_filters=True)[0]).find("input", id="filters")
+    assert "aria-invalid" not in box and box["aria-describedby"] == "filters-help"

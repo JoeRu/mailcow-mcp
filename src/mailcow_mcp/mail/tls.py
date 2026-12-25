@@ -7,8 +7,9 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Self
 
-from mailcow_mcp.config import ConfigError
+from mailcow_mcp.config import ConfigError, Settings
 from mailcow_mcp.mail.errors import CertificateInvalid, MailError, TemporaryFailure
 
 
@@ -54,6 +55,66 @@ def connect(host: str, port: int, timeout: float) -> socket.socket:
         else:
             return sock
     raise TemporaryFailure
+
+
+class StartTlsConnection:
+    """A connection with one deadline that switches to TLS after a greeting in plain text.
+
+    Subclasses say in _ask_for_tls() how, and read what they are told. Nothing else may be
+    said before TLS, above all no password.
+    """
+
+    def __init__(self, settings: Settings, port: int, timeout: float) -> None:
+        self._deadline = time.monotonic() + timeout
+        self._buffer = b""
+        context = make_context(settings.tls_ca_file)
+        self._sock = connect(settings.imap_host, port, self._remaining())
+        try:
+            self._ask_for_tls()
+            # Whatever came with the answer was not protected: somebody may have added it.
+            if self._buffer:
+                raise TemporaryFailure
+            self._sock.settimeout(self._remaining())
+            self._sock = context.wrap_socket(self._sock, server_hostname=settings.mail_hostname)
+            self._greeted_over_tls()
+        except BaseException:
+            self._sock.close()
+            raise
+
+    def _ask_for_tls(self) -> None:
+        """Read the greeting and ask for TLS. Raise unless the server agrees."""
+        raise NotImplementedError
+
+    def _greeted_over_tls(self) -> None:
+        """Read what the server says on its own after the switch, if it does."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._sock.close()
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        return remaining
+
+    def _recv(self, size: int) -> bytes:
+        """Return what has come, for the buffer."""
+        self._sock.settimeout(self._remaining())
+        data = self._sock.recv(size)
+        if not data:
+            raise TemporaryFailure
+        return data
+
+    def _ready(self) -> None:
+        if self._buffer:  # nothing was asked, so this cannot be an answer
+            raise TemporaryFailure
+        self._sock.settimeout(self._remaining())
+
+    def _send(self, line: bytes) -> None:
+        self._sock.sendall(line + b"\r\n")
 
 
 async def in_thread[T](
