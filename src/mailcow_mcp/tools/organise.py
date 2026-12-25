@@ -11,9 +11,9 @@ from mailcow_mcp.config import Permission
 from mailcow_mcp.logging import Outcome
 from mailcow_mcp.mail import compose, ids
 from mailcow_mcp.mail.compose import Outgoing
-from mailcow_mcp.mail.errors import InvalidInput
+from mailcow_mcp.mail.errors import InvalidInput, Uncertain
 from mailcow_mcp.mail.ids import MessageId
-from mailcow_mcp.mail.imap import ImapSession, ItemResult
+from mailcow_mcp.mail.imap import FolderChange, ImapSession, ItemResult
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.access import Call, Tool
 from mailcow_mcp.tools.results import Answer, Arguments, MessageRef, MessageRefs
@@ -178,6 +178,112 @@ async def save_draft(call: Call, arguments: SaveDraft) -> Answer:
     return Answer(result=results.Draft(notes=notes), count=1)
 
 
+_FOLDER_UNKNOWN = (
+    "The connection ended before the mail server confirmed the change. Call list_folders to see "
+    "whether it was made before trying again."
+)
+_NEW_IDS = (
+    "Messages in this folder and in folders inside it have new IDs. Search again to get them."
+)
+_OLD_NAME = (
+    "Filter rules and mail programs that use the old name were not changed. The user may have to "
+    "adapt them."
+)
+_IN_TRASH = (
+    "Nothing was deleted: the folder is in the trash with everything in it. To bring it back, "
+    "use rename_folder. Only the user can delete it for good, in a mail program."
+)
+_SUBSCRIPTIONS = (
+    "The folder was changed, but not every subscription. Mail programs may not show the folder, "
+    "or still show its old name. subscribe_folder may help."
+)
+
+
+async def _change_folder(
+    call: Call, change: Callable[[ImapSession], FolderChange], *notes: str
+) -> Answer:
+    unknown = results.ChangedFolder(status="uncertain", notes=[_FOLDER_UNKNOWN])
+    call.known.answer = Answer(result=unknown, count=0, outcome="uncertain")
+    try:
+        changed = await call.mailbox(change)
+    except Uncertain:
+        return call.known.answer
+    shown = [*notes] if changed.complete else [*notes, _SUBSCRIPTIONS]
+    result = results.ChangedFolder(status="done", untrusted_name=changed.name, notes=shown)
+    return Answer(result=result, count=1, outcome="ok" if changed.complete else "partial")
+
+
+FolderName = Annotated[
+    str,
+    Field(min_length=1, max_length=4096, description="Name of the folder, as in list_folders."),
+]
+NewFolderName = Annotated[
+    str,
+    Field(
+        min_length=1,
+        max_length=4096,
+        description="Full name, such as Projects/2026 for the folder 2026 in Projects.",
+    ),
+]
+
+
+class CreateFolder(Arguments):
+    folder: NewFolderName
+
+
+async def create_folder(call: Call, arguments: CreateFolder) -> Answer:
+    return await _change_folder(call, lambda session: session.create_folder(arguments.folder))
+
+
+class RenameFolder(Arguments):
+    folder: FolderName
+    new_name: NewFolderName
+
+
+async def rename_folder(call: Call, arguments: RenameFolder) -> Answer:
+    return await _change_folder(
+        call,
+        lambda session: session.rename_folder(arguments.folder, arguments.new_name),
+        _NEW_IDS,
+        _OLD_NAME,
+    )
+
+
+class OneFolder(Arguments):
+    folder: FolderName
+
+
+async def delete_folder(call: Call, arguments: OneFolder) -> Answer:
+    return await _change_folder(
+        call,
+        lambda session: session.trash_folder(arguments.folder),
+        _IN_TRASH,
+        _NEW_IDS,
+        _OLD_NAME,
+    )
+
+
+async def subscribe_folder(call: Call, arguments: OneFolder) -> Answer:
+    return await _change_folder(
+        call, lambda session: session.subscribe_folder(arguments.folder, True)
+    )
+
+
+async def unsubscribe_folder(call: Call, arguments: OneFolder) -> Answer:
+    return await _change_folder(
+        call, lambda session: session.subscribe_folder(arguments.folder, False)
+    )
+
+
+def _hints(*, destructive: bool = False, idempotent: bool = False) -> ToolAnnotations:
+    return ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=destructive,
+        idempotent_hint=idempotent,
+        open_world_hint=False,
+    )
+
+
 _MOVES = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
 )
@@ -251,5 +357,77 @@ TOOLS: list[Tool[Any]] = [
             open_world_hint=False,
         ),
         not_done="The draft was not saved.",
+    ),
+    Tool(
+        name="create_folder",
+        title="Create a folder",
+        description=(
+            "Create a folder in the user's own mailbox and subscribe to it, so that mail programs "
+            "show it. Missing folders above it are created, too."
+        ),
+        permission=Permission.ORGANISE,
+        arguments=CreateFolder,
+        result=results.ChangedFolder,
+        run=create_folder,
+        annotations=_hints(),
+        not_done=_NOTHING,
+    ),
+    Tool(
+        name="rename_folder",
+        title="Rename or move a folder",
+        description=(
+            "Rename a folder, or move it into another one by giving its new full name. Everything "
+            "in it moves along. Special folders, such as the inbox or Sent, and folders that other "
+            "people share cannot be renamed."
+        ),
+        permission=Permission.ORGANISE,
+        arguments=RenameFolder,
+        result=results.ChangedFolder,
+        run=rename_folder,
+        annotations=_hints(destructive=True),
+        not_done=_NOTHING,
+    ),
+    Tool(
+        name="delete_folder",
+        title="Move a folder to the trash",
+        description=(
+            "Move a folder with all its messages and the folders inside it to the trash. Nothing "
+            "is deleted for good. Special folders, such as the inbox or Sent, and folders "
+            "that other people share cannot be deleted."
+        ),
+        permission=Permission.ORGANISE,
+        arguments=OneFolder,
+        result=results.ChangedFolder,
+        run=delete_folder,
+        annotations=_hints(destructive=True),
+        not_done=_NOTHING,
+    ),
+    Tool(
+        name="subscribe_folder",
+        title="Subscribe to a folder",
+        description=(
+            "Subscribe to one of the user's own folders. Many mail programs show only subscribed "
+            "folders."
+        ),
+        permission=Permission.ORGANISE,
+        arguments=OneFolder,
+        result=results.ChangedFolder,
+        run=subscribe_folder,
+        annotations=_hints(idempotent=True),
+        not_done=_NOTHING,
+    ),
+    Tool(
+        name="unsubscribe_folder",
+        title="Unsubscribe from a folder",
+        description=(
+            "End the subscription to one of the user's own folders. The folder and its messages "
+            "stay, but many mail programs no longer show it."
+        ),
+        permission=Permission.ORGANISE,
+        arguments=OneFolder,
+        result=results.ChangedFolder,
+        run=unsubscribe_folder,
+        annotations=_hints(idempotent=True),
+        not_done=_NOTHING,
     ),
 ]

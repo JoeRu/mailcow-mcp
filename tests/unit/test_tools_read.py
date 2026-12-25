@@ -31,13 +31,20 @@ def logged(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
 @pytest.mark.parametrize("mode", MODES)
 def test_list_folders(mode: str, mcp: McpSite, token: str, capsys: Any) -> None:
     mcp.mailbox.answers["folders"] = [
-        Folder("INBOX", "inbox", 3, 1),
+        Folder("INBOX", "inbox", 3, 1, subscribed=True),
         Folder("Shared/bob/Größe", None, None, None, False),
     ]
     result = data(mcp.call(token, "list_folders", mode=mode))
     assert result["folders"] == [
-        {"untrusted_name": "INBOX", "role": "inbox", "total": 3, "unread": 1, "selectable": True},
-        {"untrusted_name": "Shared/bob/Größe", "selectable": False},
+        {
+            "untrusted_name": "INBOX",
+            "role": "inbox",
+            "total": 3,
+            "unread": 1,
+            "selectable": True,
+            "subscribed": True,
+        },
+        {"untrusted_name": "Shared/bob/Größe", "selectable": False, "subscribed": False},
     ]
     event = logged(capsys)
     assert (event["tool"], event["count"], event["outcome"]) == ("list_folders", 2, "ok")

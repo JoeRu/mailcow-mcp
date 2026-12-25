@@ -38,6 +38,7 @@ from mailcow_mcp.mail.imap import (
     Address,
     Attachment,
     Folder,
+    FolderChange,
     ItemResult,
     Message,
     MessageSummary,
@@ -155,6 +156,10 @@ class Mailbox:
                 ItemResult(i, True, None, MessageId("Trash", 9, i.uid)) for i in ids
             ],
             "append": None,
+            "create_folder": lambda _, name: FolderChange(name, True),
+            "rename_folder": lambda _, name, new_name: FolderChange(new_name, True),
+            "trash_folder": lambda _, name: FolderChange(f"Trash/{name}", True),
+            "subscribe_folder": lambda _, name, wanted: FolderChange(name, True),
         }
 
     def login(self, settings: Settings, mailbox: str, password: str, ip: Any = None) -> Session:

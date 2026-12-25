@@ -56,7 +56,7 @@ def test_from_discovery_to_tool_calls(
 
     async def use(client: Any) -> Any:
         assert client.protocol_version == ("2025-11-25" if mode == "legacy" else mode)
-        assert len((await client.list_tools()).tools) == 9
+        assert len((await client.list_tools()).tools) == 14
         return await client.call_tool("list_folders", {})
 
     auth = oauth(mcp, storage, client_url, MAILBOX, PASSWORD, "organise")

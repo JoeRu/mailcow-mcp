@@ -42,6 +42,16 @@ class SharedFolder(InvalidInput):
     )
 
 
+class FolderExists(InvalidInput):
+    default = "A folder with this name exists already. Nothing was changed."
+
+
+class Uncertain(TemporaryFailure):
+    """The connection was lost before the server confirmed a change."""
+
+    default = "It is not known whether the folder was changed. Look before trying again."
+
+
 class Busy(TemporaryFailure):
     """This server has no room for the request now. Nothing was done."""
 

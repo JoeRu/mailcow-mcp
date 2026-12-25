@@ -24,10 +24,12 @@ from mailcow_mcp.mail.errors import (
     InvalidInput,
     MailError,
     NotFound,
+    OverQuota,
     SharedFolder,
     StaleId,
     TemporaryFailure,
     TooLarge,
+    Uncertain,
 )
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import ImapSession, NeedsRoom, SearchQuery
@@ -669,7 +671,7 @@ def test_folders(server: Server, session: ImapSession) -> None:
         b'* LIST () "/" inbox\r\n',
     )
     folders = {folder.name: folder for folder in session.folders()}
-    assert folders["Trash"] == imap.Folder("Trash", "trash", 4, 1)
+    assert folders["Trash"] == imap.Folder("Trash", "trash", 4, 1, subscribed=True)
     assert folders["Papierkorb"] == imap.Folder("Papierkorb", "trash", 0, 0)
     assert folders["Sent"].role == "sent"  # by name, because no folder has the flag
     assert folders["a b"] == imap.Folder("a b", None, None, None, selectable=False)
@@ -1305,6 +1307,7 @@ class Store:
             "Trash": {7: set()},
         }
         self.roles = {"Trash": b"\\Trash", "Archive": b"\\Archive"}
+        self.subscribed = {"Trash"}
         self.open = ""
         self.announce(b"MOVE UIDPLUS")
         server.on(b"LIST", self.listing)
@@ -1317,10 +1320,12 @@ class Store:
         self.server.login = b"OK [CAPABILITY %s %s] Logged in" % (CAPABILITIES, capabilities)
 
     def listing(self, _: bytes) -> bytes:
-        return b"".join(
-            b'* LIST (%s) "/" "%s"\r\n' % (self.roles.get(name, b""), name.encode())
-            for name in self.folders
-        )
+        lines = []
+        for name in self.folders:
+            flags = [self.roles.get(name, b"")]
+            flags += [b"\\Subscribed"] * (name in self.subscribed)
+            lines.append(b'* LIST (%s) "/" "%s"\r\n' % (b" ".join(flags), name.encode()))
+        return b"".join(lines)
 
     def select(self, command: bytes) -> bytes:
         name = command.split(b" ", 1)[1].strip(b'"').decode()
@@ -1854,6 +1859,246 @@ def test_append_limit(server: Server, settings: Settings, store: Store, announce
                 session.append("drafts", MESSAGE)
             assert not any(command.startswith(b"APPEND ") for command in server.commands)
         session.close()
+
+
+# --- folders
+
+
+class Tree(Store):
+    """Also creates, renames and subscribes to folders as Dovecot does."""
+
+    def __init__(self, server: Server) -> None:
+        super().__init__(server)
+        self.announce(b"MOVE UIDPLUS UNSELECT")
+        self.folders |= {"Work": {1: set()}, "Work/2026": {2: set()}, "Workshop": {}}
+        self.subscribed |= {"Work", "Work/2026"}
+        server.on(b"CREATE", self.create)
+        server.on(b"RENAME", self.rename)
+        server.on(b"(UN)?SUBSCRIBE", self.subscribe)
+        server.on(b"UNSELECT", self.unselect)
+
+    @staticmethod
+    def names(command: bytes) -> list[str]:
+        found = re.findall(rb'"([^"]*)"|(\S+)', command)
+        return [(quoted or plain).decode() for quoted, plain in found][1:]
+
+    def create(self, command: bytes) -> bytes:
+        (name,) = self.names(command)
+        if name in self.folders:
+            return b"NO [ALREADYEXISTS] Mailbox already exists"
+        self.folders[name] = {}
+        return b""
+
+    def rename(self, command: bytes) -> bytes:
+        old, new = self.names(command)
+        if self.open == old or self.open.startswith(f"{old}/"):
+            return b"close"  # Dovecot ends the session soon after
+        self.folders = {
+            new + name[len(old) :] if name == old or name.startswith(f"{old}/") else name: messages
+            for name, messages in self.folders.items()
+        }
+        return b""
+
+    def subscribe(self, command: bytes) -> bytes:
+        (name,) = self.names(command)
+        if command.startswith(b"UN"):
+            self.subscribed.discard(name)
+        elif name not in self.folders:
+            return b"NO Mailbox doesn't exist: " + name.encode()
+        else:
+            self.subscribed.add(name)
+        return b""
+
+    def unselect(self, _: bytes) -> bytes:
+        self.open = ""
+        return b""
+
+
+@pytest.fixture
+def tree(server: Server) -> Tree:
+    return Tree(server)
+
+
+@pytest.fixture
+def keeper(server: Server, settings: Settings, tree: Tree) -> Iterator[ImapSession]:
+    session = ImapSession.login(settings, MAILBOX, PASSWORD)
+    server.commands.clear()
+    yield session
+    session.close()
+    assert not any(
+        re.match(rb"(UID )?(EXPUNGE|CLOSE|DELETE)", command) for command in server.commands
+    )
+
+
+def changes(server: Server) -> list[bytes]:
+    return [c for c in server.commands if re.match(rb"CREATE|RENAME|(UN)?SUBSCRIBE", c)]
+
+
+def test_folders_tell_whether_they_are_subscribed(keeper: ImapSession) -> None:
+    found = {folder.name: folder.subscribed for folder in keeper.folders()}
+    assert (found["Work"], found["Workshop"]) == (True, False)
+
+
+def test_create_folder(keeper: ImapSession, tree: Tree) -> None:
+    assert keeper.create_folder("Work/2027") == imap.FolderChange("Work/2027", True)
+    assert "Work/2027" in tree.folders and "Work/2027" in tree.subscribed
+
+
+def test_created_folder_that_cannot_be_subscribed(
+    keeper: ImapSession, tree: Tree, server: Server
+) -> None:
+    server.on(b"SUBSCRIBE", b"NO no")
+    assert keeper.create_folder("New") == imap.FolderChange("New", False)
+    server.on(b"SUBSCRIBE", b"close")
+    assert keeper.create_folder("New 2") == imap.FolderChange("New 2", False)
+    assert keeper.broken and "New 2" in tree.folders
+
+
+@pytest.mark.parametrize("name", ["Work", "inbox", "Trash"])
+def test_create_a_folder_that_exists(keeper: ImapSession, server: Server, name: str) -> None:
+    with pytest.raises(InvalidInput, match="exists already"):
+        keeper.create_folder(name)
+    assert changes(server) == []
+
+
+@pytest.mark.parametrize(
+    "name", ["", "/a", "a/", "a//b", "..", "../a", "a/./b", "~a", "a*", "a%b", "a\r\nb", "a\tb"]
+)
+def test_impossible_names_for_folders(keeper: ImapSession, server: Server, name: str) -> None:
+    with pytest.raises(InvalidInput, match="name"):
+        keeper.create_folder(name)
+    with pytest.raises(InvalidInput, match="name"):
+        keeper.rename_folder("Work", name)
+    assert changes(server) == []
+
+
+def test_rename_folder_with_subfolders_and_subscriptions(keeper: ImapSession, tree: Tree) -> None:
+    assert keeper.rename_folder("Work", "Job") == imap.FolderChange("Job", True)
+    assert tree.folders["Job"] == {1: set()} and tree.folders["Job/2026"] == {2: set()}
+    assert not {"Work", "Work/2026"} & tree.folders.keys() and "Workshop" in tree.folders
+    assert tree.subscribed == {"Trash", "Job", "Job/2026"}
+
+
+def test_rename_the_folder_that_is_open(keeper: ImapSession, tree: Tree) -> None:
+    keeper.set_flags(ids("Work/2026", 2), read=True, flagged=None)
+    assert tree.open == "Work/2026"
+    assert keeper.rename_folder("Work", "Job").complete
+    assert not keeper.broken
+
+
+def test_renamed_but_subscriptions_failed(keeper: ImapSession, tree: Tree, server: Server) -> None:
+    server.on(b"UNSUBSCRIBE", b"NO no")
+    assert keeper.rename_folder("Work", "Job") == imap.FolderChange("Job", False)
+    assert "Job" in tree.subscribed and "Job/2026" in tree.subscribed
+
+
+@pytest.mark.parametrize(
+    ("name", "new", "error", "text"),
+    [
+        ("missing", "x", NotFound, "exist"),
+        ("Work", "Archive", InvalidInput, "exists already"),
+        ("Work", "Work", InvalidInput, "exists already"),
+        ("Work", "Work/inside", InvalidInput, "itself"),
+        ("Trash", "x", InvalidInput, "special"),
+        ("inbox", "x", InvalidInput, "special"),
+        ("Papierkorb", "x", InvalidInput, "special"),
+        ("Drafts", "x", InvalidInput, "special"),  # only by its name
+        ("Old", "x", InvalidInput, "special"),  # contains one
+        ("Shared/bob/x", "x", SharedFolder, "own"),
+        ("Work", "Shared/bob/y", SharedFolder, "own"),
+        ("Shared", "x", SharedFolder, "own"),
+    ],
+)
+def test_impossible_renames(
+    keeper: ImapSession,
+    tree: Tree,
+    server: Server,
+    name: str,
+    new: str,
+    error: type[MailError],
+    text: str,
+) -> None:
+    more = ("Papierkorb", "Drafts", "Old", "Old/Sent", "Shared", "Shared/bob/x")
+    tree.folders |= {folder: {} for folder in more}
+    tree.roles |= {"Papierkorb": b"\\Trash", "Old/Sent": b"\\Sent"}
+    with pytest.raises(error, match=text):
+        keeper.rename_folder(name, new)
+    if name not in ("missing",) and new == "x":
+        with pytest.raises(error, match=text):
+            keeper.trash_folder(name)
+    assert changes(server) == []
+
+
+def test_create_in_a_folder_of_another_person(keeper: ImapSession, server: Server) -> None:
+    with pytest.raises(SharedFolder, match="own"):
+        keeper.create_folder("Shared/bob/y")
+    assert changes(server) == []
+
+
+def test_trash_folder_keeps_everything(keeper: ImapSession, tree: Tree) -> None:
+    assert keeper.trash_folder("Work") == imap.FolderChange("Trash/Work", True)
+    assert tree.folders["Trash/Work"] == {1: set()}
+    assert tree.folders["Trash/Work/2026"] == {2: set()}
+    assert tree.subscribed == {"Trash", "Trash/Work", "Trash/Work/2026"}
+
+
+def test_trash_folder_finds_a_free_name(keeper: ImapSession, tree: Tree) -> None:
+    tree.folders |= {"Trash/2026": {}, "Trash/2026 (2)": {}}
+    assert keeper.trash_folder("Work/2026").name == "Trash/2026 (3)"
+    assert "Work" in tree.folders
+
+
+def test_trash_folder_that_is_in_the_trash(keeper: ImapSession, tree: Tree, server: Server) -> None:
+    tree.folders |= {"Trash/x": {}, "Papierkorb": {}, "Papierkorb/y": {}}
+    tree.roles["Papierkorb"] = b"\\Trash"
+    for name in ("Trash/x", "Papierkorb/y"):
+        with pytest.raises(InvalidInput, match="already in the trash"):
+            keeper.trash_folder(name)
+    assert changes(server) == []
+
+
+def test_trash_folder_without_a_trash(keeper: ImapSession, tree: Tree, server: Server) -> None:
+    del tree.folders["Trash"]
+    with pytest.raises(NotFound, match="no Trash"):
+        keeper.trash_folder("Work")
+    assert changes(server) == []
+
+
+def test_subscribe_and_unsubscribe(keeper: ImapSession, tree: Tree) -> None:
+    assert keeper.subscribe_folder("Workshop", True) == imap.FolderChange("Workshop", True)
+    assert "Workshop" in tree.subscribed
+    keeper.subscribe_folder("Workshop", False)
+    assert "Workshop" not in tree.subscribed
+
+
+def test_impossible_subscriptions(keeper: ImapSession, tree: Tree, server: Server) -> None:
+    tree.folders["Shared/bob/x"] = {}
+    for wanted in (True, False):
+        with pytest.raises(NotFound):
+            keeper.subscribe_folder("missing", wanted)
+        with pytest.raises(SharedFolder, match="own"):
+            keeper.subscribe_folder("Shared/bob/x", wanted)
+    assert changes(server) == []
+
+
+@pytest.mark.parametrize("answer", [b"close", b"BAD x"])
+def test_lost_connection_leaves_a_folder_change_unknown(
+    keeper: ImapSession, server: Server, answer: bytes
+) -> None:
+    server.on(b"CREATE", answer)
+    with pytest.raises(Uncertain, match="not known") as caught:
+        keeper.create_folder("New")
+    assert caught.value.__context__ is None and keeper.broken
+
+
+def test_refused_folder_change(keeper: ImapSession, server: Server) -> None:
+    server.on(b"CREATE", b"NO [OVERQUOTA] x")
+    with pytest.raises(OverQuota):
+        keeper.create_folder("New")
+    server.on(b"CREATE", b"NO [ALREADYEXISTS] x")
+    with pytest.raises(InvalidInput, match="exists already"):
+        keeper.create_folder("New")
+    assert not keeper.broken
 
 
 # --- originals for replies and forwards

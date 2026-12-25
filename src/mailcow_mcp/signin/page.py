@@ -103,8 +103,14 @@ def signin_routes(
     own_origin = re.sub(r"/mcp$", "", settings.public_url)
     attempts = Attempts(clock)
 
-    def go_back(request: Request, url: str, pending_id: str, view: PendingView) -> Response:
-        response = return_page(request, url, view.redirect_host, view.loopback)
+    def go_back(
+        request: Request,
+        url: str,
+        pending_id: str,
+        view: PendingView,
+        permission: Permission | None = None,
+    ) -> Response:
+        response = return_page(request, url, view.redirect_host, view.loopback, permission)
         delete_signin_cookie(response, pending_id)
         return response
 
@@ -183,7 +189,7 @@ def signin_routes(
         if outcome is None:  # too many checks at once
             outcome = _failed("temporary", ip, canonical_mailbox(entered))
         if outcome.url is not None:
-            return go_back(request, outcome.url, pending_id, view)
+            return go_back(request, outcome.url, pending_id, view, permission)
         reason = outcome.failure
         if reason in ("invalid_address", "invalid_password"):
             reason = "bad_credentials"

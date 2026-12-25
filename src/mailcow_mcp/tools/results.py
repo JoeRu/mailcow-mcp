@@ -145,6 +145,9 @@ class FolderItem(BaseModel):
     total: int | None = None
     unread: int | None = None
     selectable: Annotated[bool, Field(description="False: contains only other folders.")]
+    subscribed: Annotated[
+        bool, Field(description="Many mail programs show only subscribed folders.")
+    ]
 
 
 class Folders(Result):
@@ -212,6 +215,16 @@ class Change(BaseModel):
 
 class Changes(Result):
     results: list[Change]
+
+
+class ChangedFolder(Result):
+    status: Annotated[
+        Literal["done", "uncertain"],
+        Field(description="uncertain: it may have been changed. Call list_folders to see."),
+    ]
+    untrusted_name: Annotated[
+        str | None, Field(description="The folder's name now. Use it as given in other tools.")
+    ] = None
 
 
 class Draft(Result):

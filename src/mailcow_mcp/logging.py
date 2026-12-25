@@ -40,6 +40,7 @@ Outcome = Literal[
     "permission_denied",
     "invalid_input",
     "shared_folder_refused",
+    "folder_exists",
     "signed_out",
     "not_found",
     "stale_id",

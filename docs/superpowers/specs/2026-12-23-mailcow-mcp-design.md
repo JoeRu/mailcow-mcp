@@ -190,7 +190,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 
 | Permission | Tool | Behaviour |
 |---|---|---|
-| Read | `list_folders` | Folders with role, total and unread counts |
+| Read | `list_folders` | Folders with role, total and unread counts, and whether they are subscribed |
 | Read | `search_messages` | Filter by folder, sender, recipient, subject, dates, unread, flagged; paginated, newest first. Body text search is a separate, explicit filter that requires a date range, because full-text search may be off (`SKIP_FTS=y`) |
 | Read | `read_message` | Headers, text body and attachment list; does not mark as read |
 | Read | `read_thread` | Messages of one conversation in the folder of the given message, at most 50. Searches the 1,000 messages of the folder nearest to it: 500 on each side, or more on one side if there are fewer on the other. If the folder is larger, the result says that older or newer messages may be missing (`incomplete`). Messages belong together by `Message-ID`, `References` and `In-Reply-To`, not by subject. The IMAP command `THREAD` is not used, because Dovecot reads the whole folder for it, however few messages it is asked for: more than two minutes for 20,000 messages it has not read before |
@@ -199,6 +199,10 @@ The database alone, or the database plus the server secret, cannot reveal an app
 | Organise | `move_messages` | Move between folders, including Archive; Junk trains the spam filter |
 | Organise | `trash_messages` | Move to Trash; refuses messages already there |
 | Organise | `save_draft` | New draft or reply draft; does not send |
+| Organise | `create_folder` | Creates a folder and subscribes to it (0.2) |
+| Organise | `rename_folder` | Renames or moves a folder with everything in it, and its subscriptions, which Dovecot does not rename (0.2) |
+| Organise | `delete_folder` | Moves a folder with everything in it to Trash. The IMAP command `DELETE` is never used, because it destroys the messages at once (0.2) |
+| Organise | `subscribe_folder`, `unsubscribe_folder` | Change whether mail programs show a folder (0.2) |
 | Send | `send_message` | New, reply or forward; forwards can include the original attachments |
 
 ### 5.2 Rules
@@ -207,6 +211,7 @@ The database alone, or the database plus the server secret, cannot reveal an app
 - Tools carry MCP read-only and destructive annotations.
 - Message IDs are opaque and encode folder, UIDVALIDITY and UID. Stale IDs produce a clear error, never an action on a different message.
 - Organise tools accept at most 50 messages per call and report results per message.
+- Folder tools change only folders of the user's personal namespace, and none that has a role or contains one that has. New names must not have empty levels, `.` or `..` as a level, `~` at the beginning, or `*`, `%` or control characters. If the connection ends before the server has confirmed a change, the result is `uncertain`.
 - Failures and timeouts are always reported as errors, never as an empty result.
 - Folder roles come from IMAP special-use flags, with mailcow's default names as fallback.
 - Shared folders can be read. Messages, drafts and copies are put only into folders of the user's personal namespace (`NAMESPACE`), because the owner of a shared folder would get them. Drafts, Sent and Trash are never a shared folder. mailcow always announces its namespace `Shared/`, also to users with whom nobody shares anything. A server that listed shared folders without announcing a namespace for them would be misconfigured: IMAP has no other reliable sign of who owns a folder, so its shared folders would count as the user's own.
@@ -292,7 +297,7 @@ Reasons of `storage_limit_reached`: `registrations`, `signins`.
 
 Reasons of `purge_incomplete`: `blocked`, `failed`.
 
-Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `shared_folder_refused`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `certificate`, `storage_unavailable`, `internal_error`.
+Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `shared_folder_refused`, `folder_exists`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `certificate`, `storage_unavailable`, `internal_error`.
 
 Events that may carry an AI provider's address must not lead to bans by default; the README says so.
 

@@ -38,7 +38,8 @@ def use_every_tool(
     call: Call, folder: str, target: str, subject: str, recipient: str, mode: str
 ) -> str:
     """Use all tools but trash_messages on the conversation. One call must fail, the one with
-    a stale ID. target must be empty. Return the current ID of the first message."""
+    a stale ID. target must be empty. Leaves an empty folder in Trash, whose name begins with
+    that of folder. Return the current ID of the first message."""
     folders = data(call("list_folders", {}, mode))["folders"]
     found = next(each for each in folders if each["untrusted_name"] == target)
     assert (found["total"], found["selectable"]) == (0, True)
@@ -82,4 +83,16 @@ def use_every_tool(
     assert "exist" in error(call("read_message", {"id": mid}, mode))
     back = data(call("move_messages", {"ids": [item["new_id"]], "folder": folder}, mode))
     current: str = back["results"][0]["new_id"]
+
+    name = f"{folder} {secrets.token_hex(4)}"
+    made = data(call("create_folder", {"folder": name}, mode))
+    assert made == {"notes": [], "status": "done", "untrusted_name": name}
+    renamed = {"folder": name, "new_name": f"{name} neu"}
+    assert data(call("rename_folder", renamed, mode))["untrusted_name"] == f"{name} neu"
+    for tool, state in (("unsubscribe_folder", False), ("subscribe_folder", True)):
+        assert data(call(tool, {"folder": f"{name} neu"}, mode))["status"] == "done"
+        listed = data(call("list_folders", {}, mode))["folders"]
+        assert [f["subscribed"] for f in listed if f["untrusted_name"] == f"{name} neu"] == [state]
+    gone = data(call("delete_folder", {"folder": f"{name} neu"}, mode))
+    assert gone["untrusted_name"] == f"Trash/{name} neu"
     return current

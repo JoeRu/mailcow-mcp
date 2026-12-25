@@ -1,6 +1,6 @@
 [project]
 name = "mailcow-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Remote MCP server that gives AI clients access to a mailcow mailbox"
 license = "MIT"
 license-files = ["LICENSE"]

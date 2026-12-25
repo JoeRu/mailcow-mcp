@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 - not released yet
+
+- **Folders:** five new tools create, rename, delete, subscribe to and unsubscribe from folders of the user's own.
+  Deleting moves the folder to the trash with everything in it, so nothing is lost. Special and shared folders
+  are refused. `list_folders` also says which folders are subscribed
+- **The new tools belong to "Organise".** Connections that have this permission get them with the update,
+  without a new sign-in. To prevent that, disconnect first, or set `MCP_MAX_PERMISSION=read`
+- The button on the sign-in page names what is allowed, for example "Allow: read and organise"
+- The guide for the pilot explains what caused questions in the first one
+- New outcome in the log: `folder_exists`
+
 ## 0.1.0 - 2026-12-25
 
 First version, for tests. Not production ready.

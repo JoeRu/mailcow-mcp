@@ -120,9 +120,12 @@ def main() -> None:
         state = start(page, LOOPBACK)
         assert page.is_checked("#read") and page.is_disabled("#read")
         assert page.is_checked("#organise") and not page.is_checked("#send")
+        assert page.inner_text("#allow") == "Allow: read and organise"
         page.uncheck("#organise")
+        assert page.inner_text("#allow") == "Allow: only read"
         page.check("#send")
         assert page.is_checked("#organise")  # done by the script of the page
+        assert page.inner_text("#allow") == "Allow: read, organise and send"
         fill(page, TASK["wrong"])
         page.click("#allow")
         page.wait_for_selector("#error")

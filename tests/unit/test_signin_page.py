@@ -520,3 +520,14 @@ def test_reasons_are_those_of_the_spec() -> None:
     listed = re.findall(r"`(\w+)`", sentence)
     assert len(listed) == len(set(listed))
     assert set(listed) == set(get_args(FailureReason))
+
+
+def test_page_after_the_signin_names_the_permission(site: Site) -> None:
+    path, token, _ = site.open()
+    answer = site.submit(path, token, permission=["organise"])
+    assert "Allowed: read and organise" in answer.text
+    returned(answer)
+    path, token, _ = site.open()
+    answer = site.submit(path, token, cancel="1")
+    assert "Allowed" not in answer.text
+    returned(answer)

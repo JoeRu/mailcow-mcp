@@ -2,14 +2,14 @@
 
 Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-dockerized) server connect their own AI client to their mailbox, over the Model Context Protocol (MCP). It is one more container, added through `docker-compose.override.yml`. No file that mailcow tracks is changed.
 
-> **Early version 0.1, not production ready.** Test it with a separate mailbox first, and read [what has not been tested](#not-tested-yet).
+> **Early version 0.2, not production ready.** Test it with a separate mailbox first, and read [what has not been tested](#not-tested-yet).
 
 > **What the AI reads leaves your server.** The text and attachments of every mail that an AI client opens go to the provider of that AI. Tell your users.
 
 ## What this does
 
 - **Read:** list folders, search and read mail, show conversations, get attachments
-- **Organise:** mark, move, move to the trash, save drafts
+- **Organise:** mark, move, move to the trash, save drafts, manage folders
 - **Send:** send, reply and forward. Off unless the user ticks it, and admins can forbid it
 - **App passwords only:** users sign in on a page of your own server with an [app password](#create-an-app-password). Main passwords are refused
 - **No new open port, no DNS record, no API key:** everything goes through mailcow's nginx, at `https://<your mailcow>/mcp`
@@ -49,7 +49,7 @@ bash
 ```
 
 ```bash
-git clone --branch v0.1.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.2.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
 Go to your mailcow directory. Change the path if yours is different:
@@ -274,12 +274,12 @@ Then enter `/mcp` in Claude Code and sign in.
 
 1. Check **Who gets access** and **Access is sent to**. Continue only if you have just started this yourself.
 2. Enter the mailbox and the app password.
-3. Choose what the application may do:
+3. Choose what the application may do. **Organise is ticked already**; remove the tick for read only. The button names your choice:
 
 | Permission | Allows | Default |
 |---|---|---|
 | Read | everything that changes nothing. Mail stays unread | always on |
-| Organise | mark, move, trash, drafts | on |
+| Organise | mark, move, trash, drafts, folders | on |
 | Send | send, reply, forward. Includes Organise | **off** |
 
 The check takes 3 to 5 seconds, longer during an attack. The page is valid for 10 minutes and only in the browser that opened it. To change the permission later, disconnect and connect again.
@@ -313,7 +313,7 @@ docker compose pull mailcow-mcp && docker compose up -d mailcow-mcp
 Read the [changelog](CHANGELOG.md) first. If files in `deploy/` have changed, copy them again as above.
 
 - mailcow's `update.sh` also fetches the image that your Compose file names.
-- **`latest` installs whatever the project publishes, unchecked.** To decide yourself, name a version, such as `ghcr.io/joeru/mailcow-mcp:0.1.0`, or, safest, the digest of the image that you have tested. Then updates happen only when you change the line:
+- **`latest` installs whatever the project publishes, unchecked.** To decide yourself, name a version, such as `ghcr.io/joeru/mailcow-mcp:0.2.0`, or, safest, the digest of the image that you have tested. Then updates happen only when you change the line:
 
   ```bash
   docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
@@ -399,6 +399,9 @@ Then delete `/opt/mailcow-mcp` and your backup.
 ### Limits
 
 - Moving mail works only within a user's own folders. Shared folders can be read.
+- Folders can be created, renamed and deleted only among a user's own ones, and not the special ones, such as Inbox and Sent. **Deleting moves a folder to the trash** with everything in it. Only the user can delete it for good, in webmail or a mail program.
+- After renaming or deleting a folder, filter rules and mail programs still use its old name.
+- A new folder inside one that you share with others is shared with them, too.
 - Conversations are searched in one folder, among the 1,000 messages nearest to the given one. Messages with only the same subject are not joined.
 - Searching by sender or subject in a very large folder can take longer than the limit of 30 seconds. This is an estimate. A shorter date range helps, and so does a second attempt.
 - About ten slow requests at once over one connection can get "Too many requests for this mailbox are running". Nothing is lost; try again.
@@ -411,10 +414,9 @@ Then delete `/opt/mailcow-mcp` and your backup.
 ### Not tested yet
 
 - real bans by netfilter or CrowdSec. Tested: the log lines, against mailcow's own rules and in an offline CrowdSec
-- real AI applications, such as Claude and ChatGPT. Tested: the official MCP client library and three browsers
-- IPv6. The test server had only IPv4
+- real AI applications for more than a few hours. In a first pilot with version 0.1.0, Claude Code used all tools of that time, ChatGPT read and sent mail, and claude.ai signed in
+- IPv6, apart from signing in and netfilter's count of wrong passwords in that pilot
 - the hook together with mailcow's real `update.sh`
-- the complete sign-in of a client that identifies itself with a metadata document
 - a long time in operation
 
 ## Security notes

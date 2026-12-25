@@ -66,13 +66,19 @@ TEXTS: dict[Language, dict[str, str]] = {
         "read_help": "See folders, messages and attachments, and search your mail. Always "
         "included.",
         "organise": "Organise",
-        "organise_help": "Mark messages, move them to other folders of yours or to the trash, and "
-        "save drafts. Cannot delete anything permanently.",
+        "organise_help": "Mark messages, move them to other folders of yours or to the trash, "
+        "create, rename and subscribe to folders, move folders to the trash, and save drafts. "
+        "Cannot delete anything permanently.",
         "send": "Send",
         "send_help": "Send, answer and forward mail in your name. Includes “Organise”.",
         "lasting": "The access lasts until it is ended. This server keeps the app password "
         "stored encrypted. To end the access, delete the app password in mailcow.",
         "allow": "Allow access",
+        "allow_what": "Allow: {may}",
+        "allowed": "Allowed: {may}",
+        "may_read": "only read",
+        "may_organise": "read and organise",
+        "may_send": "read, organise and send",
         "checking": "Checking…",
         "cancel": "Cancel",
         "bad_credentials": "Sign-in failed",
@@ -145,7 +151,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Immer enthalten.",
         "organise": "Organisieren",
         "organise_help": "Nachrichten markieren, in andere eigene Ordner oder in den Papierkorb "
-        "verschieben und Entwürfe speichern. Kann nichts endgültig löschen.",
+        "verschieben, Ordner anlegen, umbenennen, abonnieren und in den Papierkorb verschieben "
+        "und Entwürfe speichern. Kann nichts endgültig löschen.",
         "send": "Senden",
         "send_help": "E-Mails in Ihrem Namen senden, beantworten und weiterleiten. Schließt "
         "„Organisieren“ ein.",
@@ -153,6 +160,11 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Server verschlüsselt gespeichert. Um den Zugriff zu beenden, müssen Sie das "
         "App-Passwort in mailcow löschen.",
         "allow": "Zugriff erlauben",
+        "allow_what": "Erlauben: {may}",
+        "allowed": "Erlaubt: {may}",
+        "may_read": "nur lesen",
+        "may_organise": "lesen und organisieren",
+        "may_send": "lesen, organisieren und senden",
         "checking": "Wird geprüft…",
         "cancel": "Abbrechen",
         "bad_credentials": "Anmeldung fehlgeschlagen",
@@ -241,15 +253,19 @@ button:disabled{opacity:.7;cursor:progress}
 # Only a convenience: the server treats "send" as including "organise" and shares the check
 # between two clicks anyway. "pageshow" also comes when the user goes back to the page.
 # Nothing tells the page that the user stopped loading, so the button also returns by itself.
+# It names what is ticked. Without the script it cannot, and then says only "Allow access".
 _SCRIPT = """
 const o=document.getElementById("organise"),s=document.getElementById("send");
+const b=document.getElementById("allow");
+const name=()=>{b.textContent=b.dataset[s&&s.checked?"send":o&&o.checked?"organise":"read"]};
 if(s){
 s.addEventListener("change",()=>{if(s.checked)o.checked=true});
 o.addEventListener("change",()=>{if(!o.checked)s.checked=false});
 }
-const b=document.getElementById("allow"),t=b.textContent;
+b.form.addEventListener("change",name);
 let timer;
-const ready=()=>{clearTimeout(timer);b.disabled=false;b.textContent=t};
+const ready=()=>{clearTimeout(timer);b.disabled=false;name()};
+ready();
 b.form.addEventListener("submit",()=>{
 b.disabled=true;b.textContent=b.dataset.busy;timer=setTimeout(ready,60000)});
 addEventListener("pageshow",ready);
@@ -347,16 +363,25 @@ def _target(text: dict[str, str], host: str, loopback: bool) -> str:
     return f"<strong>{escape(host)}</strong>"
 
 
-def return_page(request: Request, url: str, host: str, loopback: bool) -> Response:
-    """Return a page that goes on to url, on host, by itself.
+def _may(text: dict[str, str], permission: Permission) -> str:
+    return text[f"may_{permission.name.lower()}"]
+
+
+def return_page(
+    request: Request, url: str, host: str, loopback: bool, permission: Permission | None = None
+) -> Response:
+    """Return a page that goes on to url, on host, by itself. permission: what was allowed.
 
     This is no redirect, because Chromium applies the form-action of the sign-in page to all
     redirects that follow the form, also to those of the application itself.
     """
     language = choose_language(request)
     text = TEXTS[language]
+    allowed = ""
+    if permission is not None:
+        allowed = f"<p>{text['allowed'].format(may=_may(text, permission))}</p>\n"
     body = (
-        f"<h1>{text['done_title']}</h1>\n"
+        f"<h1>{text['done_title']}</h1>\n{allowed}"
         f"<p>{text['done'].format(target=_target(text, host, loopback))}</p>\n"
         f'<p><a href="{escape(url)}" rel="noreferrer">{text["continue"]}</a></p>\n'
     )
@@ -398,6 +423,10 @@ class SignInPage:
         language = choose_language(request)
         text = TEXTS[language]
         title = text["title"]
+        labels = "".join(
+            f' data-{level.name.lower()}="{text["allow_what"].format(may=_may(text, level))}"'
+            for level in Permission
+        )
         body = "".join(
             [
                 f"<h1>{title}</h1>\n",
@@ -408,7 +437,7 @@ class SignInPage:
                 self._fields(text),
                 self._permissions(text),
                 f'<p class="help">{text["lasting"]}</p>\n',
-                f'<button class="main" id="allow" data-busy="{text["checking"]}">'
+                f'<button class="main" id="allow" data-busy="{text["checking"]}"{labels}>'
                 f"{text['allow']}</button>\n</form>\n",
                 # A form of its own, so that cancelling does not send the password.
                 f'<form method="post" action="{escape(self.action)}">\n{self._hidden()}',

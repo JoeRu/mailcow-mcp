@@ -10,6 +10,7 @@ import secrets
 import signal
 import tempfile
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +90,10 @@ def test_every_tool(
     target = make_folder(f"mcptest-{secrets.token_hex(4)} Größe")
     put_conversation(session, folder, subject)
 
-    with running(server.env) as process:
+    # Read the log all the time: the server waits if the pipe, which can be small, is full.
+    with ThreadPoolExecutor(1) as reader, running(server.env) as process:
+        assert process.stdout and process.stderr
+        log = reader.submit(process.stdout.read)
         token = server.sign_in(ALICE, credentials["ALICE_NARROW"], "organise", "send")
         at_rest = resident(process.pid)
         calls = 0
@@ -101,6 +105,11 @@ def test_every_tool(
 
         for mode in MODES:
             mid = use_every_tool(call, folder, target, subject, BOB, mode)
+        for each in session.folders():
+            if each.name.startswith(f"Trash/{folder} "):
+                session._imap.start(30)
+                session._client.unsubscribe_folder(each.name)
+                session._client.delete_folder(each.name)
         trashed = data(call("trash_messages", {"ids": [mid]}, MODES[0]))
         assert trashed["results"][0]["status"] == "done"
 
@@ -110,7 +119,8 @@ def test_every_tool(
         print(f"memory: {at_rest} MiB after the sign-in, {resident(process.pid)} MiB at the end")
 
         process.send_signal(signal.SIGTERM)
-        out, err = process.communicate(timeout=40)
+        process.wait(40)
+        out, err = log.result(5), process.stderr.read()
     assert process.returncode == 0 and err == ""
     events = [json.loads(line) for line in out.splitlines()]
     tools = [event for event in events if event["event"] == "tool_call"]

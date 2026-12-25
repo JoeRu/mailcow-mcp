@@ -2,11 +2,14 @@
 
 Plans, not promises. There are no dates.
 
+## Next: filter rules (Sieve)
+
+Reading and changing filter rules, only if the user allows it and the app password has Sieve. The sign-in must recognise main passwords in another way first.
+
 ## Version 2: organising mail (high priority)
 
 - Moving mail into shared folders, if the user has agreed to that folder explicitly. Version 0.1 refuses it, because a hostile mail could make the AI give messages to another person.
 - Moving and marking many messages at once, not only 50 per call
-- Filter rules (Sieve). They need an app password with more rights, or another way to sign in
 - Labels
 - Faster search and conversations in large folders
 

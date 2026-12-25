@@ -29,7 +29,7 @@
 services:
 
     mailcow-mcp:
-      # Another tag than "latest" pins a version, for example ghcr.io/joeru/mailcow-mcp:0.1.0
+      # Another tag than "latest" pins a version, for example ghcr.io/joeru/mailcow-mcp:0.2.0
       image: ghcr.io/joeru/mailcow-mcp:latest
       # Start with the image that is there, even if the registry cannot be reached. To update:
       # docker compose pull mailcow-mcp && docker compose up -d mailcow-mcp

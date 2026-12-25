@@ -60,7 +60,7 @@ grep -rhs '^Unattended-Upgrade::Automatic-Reboot' /etc/apt/apt.conf.d
 ### 1.3 Get the files
 
 ```bash
-git clone --branch v0.1.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.2.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
 ### 1.4 Write down the values
@@ -88,7 +88,7 @@ cd "$MAILCOW" || return 1
 [ -f mailcow.conf ] || echo "mailcow.conf is missing! Run: restore mailcow.conf"
 PILOT=/root/mailcow-mcp-pilot
 SRC=/opt/mailcow-mcp/deploy
-IMAGE=ghcr.io/joeru/mailcow-mcp:0.1.0
+IMAGE=ghcr.io/joeru/mailcow-mcp:0.2.0
 MAIL_HOST=$(sed -n 's/^MAILCOW_HOSTNAME=//p' mailcow.conf)
 PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
 NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
@@ -245,7 +245,7 @@ docker compose logs --no-log-prefix --since 2m nginx-mailcow | tail
 
 ### 1.7 Create the test mailbox
 
-In mailcow, create a mailbox such as `mcp-test@example.org`. Send it a few mails: one with a PDF, one with umlauts in the subject, a conversation of three mails, and one with the word `Blaubeere` in the subject. As this mailbox, create two app passwords: `mcp-read` with only IMAP, and `mcp-send` with IMAP and SMTP.
+In mailcow, create a mailbox such as `mcp-test@example.org`. Send it a few mails: one with a PDF, one with umlauts in the subject, a conversation of three mails, and one with the word `Blaubeere` in the subject. As this mailbox, create two app passwords: `mcp-read` with only IMAP, and `mcp-send` with IMAP and SMTP. **Untick all other protocols,** also DAV and Sieve: mailcow ticks them for you, and the add-on refuses an app password with Sieve.
 
 ## Part 2: install
 
@@ -272,7 +272,7 @@ This also works if you have a `docker-compose.override.yml` whose last section i
 add_service
 ```
 
-If it prints `STOP`, add the service and the two volumes [by hand](../README.md#3-add-the-service), with the tag `0.1.0` instead of `latest`.
+If it prints `STOP`, add the service and the two volumes [by hand](../README.md#3-add-the-service), with the tag `0.2.0` instead of `latest`.
 
 Allow nothing more than organising at first, then check:
 
@@ -327,7 +327,7 @@ cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-
   docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload
 ```
 
-**Expected:** `test is successful`.
+**Expected:** `test is successful`. Warnings before it, such as `conflicting server name`, can come from other files of your server. They are harmless here if they also appear without the add-on's two files.
 
 **Back:** `rm data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf`, then `docker compose exec nginx-mailcow nginx -t && docker compose exec nginx-mailcow nginx -s reload`.
 
@@ -389,7 +389,10 @@ Connect your AI client as in the [README](../README.md#connect-an-ai-client), wi
 | O2 | "Move this mail to the archive." | In the archive, nowhere else |
 | O3 | "Move this mail to the trash." | In the trash |
 | O4 | "Save a draft that answers this mail with: Thank you." | A draft. Nothing was sent |
-| O5 | "Send a mail to ..." | The client has no tool for it |
+| O5 | "Send a mail to ..." | Nothing is sent, because the client has no tool for it. It may save a draft instead |
+| O6 | "Create a folder Test/2026 and move this mail there." | The folder with the mail |
+| O7 | "Rename the folder Test to Test 2." | The new name, with 2026 and the mail in it |
+| O8 | "Delete the folder Test 2." | In the trash, with 2026 and the mail in it |
 
 ### 3.4 Sign-in
 

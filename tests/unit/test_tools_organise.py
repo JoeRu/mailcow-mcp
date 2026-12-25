@@ -24,7 +24,7 @@ from oauth_server import MAILBOX, events
 from mailcow_mcp.config import Permission
 from mailcow_mcp.mail import errors, ids
 from mailcow_mcp.mail.ids import MessageId
-from mailcow_mcp.mail.imap import ItemResult, Original
+from mailcow_mcp.mail.imap import FolderChange, ItemResult, Original
 
 A, B = MessageId("INBOX", 7, 1), MessageId("INBOX", 7, 2)
 IDS = [ids.encode(A), ids.encode(B)]
@@ -189,3 +189,92 @@ def test_time_runs_out_during_a_draft(
         pass
     assert structured(answers)["structuredContent"]["status"] == "uncertain"
     assert last(capsys) == ("save_draft", 0, "uncertain")
+
+
+# --- folders
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    ("tool", "arguments", "call", "name"),
+    [
+        ("create_folder", {"folder": "a/Größe"}, ("create_folder", ("a/Größe",)), "a/Größe"),
+        (
+            "rename_folder",
+            {"folder": "a", "new_name": "b"},
+            ("rename_folder", ("a", "b")),
+            "b",
+        ),
+        ("delete_folder", {"folder": "a"}, ("trash_folder", ("a",)), "Trash/a"),
+        ("subscribe_folder", {"folder": "a"}, ("subscribe_folder", ("a", True)), "a"),
+        ("unsubscribe_folder", {"folder": "a"}, ("subscribe_folder", ("a", False)), "a"),
+    ],
+)
+def test_folder_tools(
+    tool: str,
+    arguments: dict[str, str],
+    call: tuple[str, tuple[Any, ...]],
+    name: str,
+    mode: str,
+    mcp: McpSite,
+    token: str,
+    capsys: Any,
+) -> None:
+    result = data(mcp.call(token, tool, arguments, mode))
+    assert mcp.mailbox.called(call[0]) == [(call[1], {})]
+    assert (result["status"], result["untrusted_name"]) == ("done", name)
+    assert last(capsys) == (tool, 1, "ok")
+
+
+def test_deleted_folder_can_be_brought_back(mcp: McpSite, token: str) -> None:
+    result = data(mcp.call(token, "delete_folder", {"folder": "a"}))
+    assert any("Nothing was deleted" in note for note in result["notes"])
+    assert any("IDs" in note for note in result["notes"])
+
+
+def test_folder_change_with_incomplete_subscriptions(mcp: McpSite, token: str, capsys: Any) -> None:
+    mcp.mailbox.answers["rename_folder"] = FolderChange("b", False)
+    result = data(mcp.call(token, "rename_folder", {"folder": "a", "new_name": "b"}))
+    assert result["status"] == "done"
+    assert any("subscription" in note for note in result["notes"])
+    assert last(capsys) == ("rename_folder", 1, "partial")
+
+
+@pytest.mark.parametrize(
+    "tool", ["create_folder", "rename_folder", "delete_folder", "subscribe_folder"]
+)
+def test_unknown_result_of_a_folder_change(
+    tool: str, mcp: McpSite, token: str, capsys: Any
+) -> None:
+    method = "trash_folder" if tool == "delete_folder" else tool
+    mcp.mailbox.answers[method] = errors.Uncertain()
+    arguments = {"folder": "a"} | ({"new_name": "b"} if tool == "rename_folder" else {})
+    result = data(mcp.call(token, tool, arguments))
+    assert result["status"] == "uncertain" and "untrusted_name" not in result
+    assert any("list_folders" in note for note in result["notes"])
+    assert last(capsys) == (tool, 0, "uncertain")
+
+
+def test_refused_folder_change(mcp: McpSite, token: str, capsys: Any) -> None:
+    mcp.mailbox.answers["trash_folder"] = errors.SharedFolder("text")
+    assert error(mcp.call(token, "delete_folder", {"folder": "Shared/x"})) == "text"
+    assert last(capsys) == ("delete_folder", 0, "shared_folder_refused")
+
+
+def test_stopped_during_a_folder_change(
+    tmp_path: Path, mailbox: Any, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 0.3)
+
+    def rename(session: Any, *_: Any) -> None:
+        assert session.interrupted.wait(10)
+        raise errors.TemporaryFailure
+
+    mailbox.answers["rename_folder"] = rename
+    site = McpSite(make_settings(tmp_path), mailbox)
+    begun = lambda: mailbox.called("rename_folder")  # noqa: E731
+    arguments = {"folder": "a", "new_name": "b"}
+    with stopped_during_a_call(site, "rename_folder", arguments, begun) as answers:
+        pass
+    assert structured(answers)["structuredContent"]["status"] == "uncertain"
+    assert last(capsys) == ("rename_folder", 0, "uncertain")

@@ -314,6 +314,41 @@ def test_page_shows_that_it_is_working(maximum: Permission) -> None:
         assert f"script-src 'sha256-{script}'" in response.headers["content-security-policy"]
 
 
+@pytest.mark.parametrize(
+    ("language", "read", "organise", "send"),
+    [
+        (
+            "en",
+            "Allow: only read",
+            "Allow: read and organise",
+            "Allow: read, organise and send",
+        ),
+        (
+            "de",
+            "Erlauben: nur lesen",
+            "Erlauben: lesen und organisieren",
+            "Erlauben: lesen, organisieren und senden",
+        ),
+    ],
+)
+def test_button_names_the_permission(language: str, read: str, organise: str, send: str) -> None:
+    html, _ = render(language)
+    [button] = Outline(html).find("button", id="allow")
+    assert [button[f"data-{level}"] for level in ("read", "organise", "send")] == [
+        read,
+        organise,
+        send,
+    ]
+    # Without the script it could not follow the ticks, so the page itself must not claim it.
+    assert f">{read}<" not in html and f">{organise}<" not in html
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_folders_are_part_of_organising(language: str) -> None:
+    html, _ = render(language)
+    assert ("create, rename" if language == "en" else "anlegen, umbenennen") in html
+
+
 def test_what_happens_to_the_password() -> None:
     html, _ = render()
     assert "until it is ended" in html and "stored encrypted" in html

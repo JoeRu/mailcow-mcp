@@ -82,7 +82,14 @@ LEVELS: dict[str, tuple[str, ...]] = {
     "send": ("organise", "send"),
 }
 READ = ["list_folders", "search_messages", "read_message", "read_thread", "get_attachment"]
-ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft"]
+FOLDERS = [
+    "create_folder",
+    "rename_folder",
+    "delete_folder",
+    "subscribe_folder",
+    "unsubscribe_folder",
+]
+ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft", *FOLDERS]
 TOOLS = {"read": READ, "organise": READ + ORGANISE, "send": [*READ, *ORGANISE, "send_message"]}
 
 
@@ -381,6 +388,11 @@ ARGUMENTS: dict[str, Callable[[str], dict[str, Any]]] = {
     "trash_messages": lambda mid: {"ids": [mid]},
     "save_draft": lambda mid: {"text": "a forbidden draft", "reply_to_id": mid},
     "send_message": lambda mid: {"to": [RECIPIENT], "text": "a forbidden mail", "forward_id": mid},
+    "create_folder": lambda _: {"folder": "forbidden"},
+    "rename_folder": lambda _: {"folder": "Archive", "new_name": "forbidden"},
+    "delete_folder": lambda _: {"folder": "Archive"},
+    "subscribe_folder": lambda _: {"folder": "Archive"},
+    "unsubscribe_folder": lambda _: {"folder": "Archive"},
 }
 
 

@@ -1,4 +1,4 @@
-"""Reading and organising mail over IMAP. Nothing here can delete a message.
+"""Reading and organising mail over IMAP. Nothing here can delete a message or a folder.
 
 Everything blocks; the server calls it through anyio.to_thread. One session is used by
 one thread at a time, which ImapPool ensures.
@@ -37,6 +37,7 @@ from mailcow_mcp.mail import parse, tls
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
     CredentialsRejected,
+    FolderExists,
     InvalidInput,
     MailError,
     NotFound,
@@ -45,6 +46,7 @@ from mailcow_mcp.mail.errors import (
     StaleId,
     TemporaryFailure,
     TooLarge,
+    Uncertain,
 )
 from mailcow_mcp.mail.ids import MessageId, folder_bytes, from_text, to_text
 from mailcow_mcp.mail.parse import Address, Part, Plan, Structure
@@ -105,6 +107,18 @@ class Folder:
     total: int | None
     unread: int | None
     selectable: bool = True
+    subscribed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FolderChange:
+    """A folder that was changed, with its name now.
+
+    `complete` is False if the folder was changed, but not all subscriptions.
+    """
+
+    name: str = field(repr=False)
+    complete: bool
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -382,6 +396,18 @@ _SLOW_THREAD_TEXT = (
     "The mail server took too long to read the messages around this one. A second attempt "
     "often works, because the server remembers what it has read."
 )
+_OWN_FOLDERS_TEXT = (
+    "This folder is shared or belongs to another person. Only the user's own folders can be "
+    "changed. Nothing was changed."
+)
+_FOLDER_NAME_TEXT = (
+    "The folder name is not valid. No level of it may be empty, '.' or '..', and it may not "
+    "begin with ~ or contain *, % or control characters."
+)
+_SPECIAL_FOLDER_TEXT = (
+    "This is a special folder, such as the inbox, Sent, Drafts, Junk, Archive or Trash, or it "
+    "contains one. These cannot be renamed or deleted. Nothing was changed."
+)
 _UNKNOWN_TEXT = (
     "It is not known whether this message was changed, because the mail server did not "
     "confirm it. Check before trying again."
@@ -391,6 +417,7 @@ _CODES: dict[str, type[MailError]] = {
     "NOPERM": NotFound,
     "CANNOT": NotFound,  # an impossible folder name
     "TRYCREATE": NotFound,
+    "ALREADYEXISTS": FolderExists,
     "OVERQUOTA": OverQuota,
     "TOOBIG": TooLarge,
     "UNAVAILABLE": TemporaryFailure,
@@ -790,9 +817,9 @@ class ImapSession:
 
     @_guarded
     def folders(self) -> list[Folder]:
-        return self._folders("SPECIAL-USE STATUS (MESSAGES UNSEEN)")
+        return self._folders("SPECIAL-USE SUBSCRIBED STATUS (MESSAGES UNSEEN)")
 
-    def _folders(self, options: str = "SPECIAL-USE") -> list[Folder]:
+    def _folders(self, options: str = "SPECIAL-USE SUBSCRIBED") -> list[Folder]:
         self._imap.allow(MAX_FOLDER_LIST_BYTES)
         untagged = self._imap.untagged_responses
         for name in ("LIST", "STATUS"):
@@ -822,11 +849,18 @@ class ImapSession:
                 role = "inbox"
             count = counts.get(raw, {})
             folders.append(
-                Folder(name, role, count.get(b"MESSAGES"), count.get(b"UNSEEN"), selectable)
+                Folder(
+                    name,
+                    role,
+                    count.get(b"MESSAGES"),
+                    count.get(b"UNSEEN"),
+                    selectable,
+                    b"\\subscribed" in flags,
+                )
             )
         flagged = {folder.role for folder in folders}
         return [
-            Folder(f.name, _DEFAULT_NAMES[f.name], f.total, f.unread, f.selectable)
+            replace(f, role=_DEFAULT_NAMES[f.name])
             if f.role is None and f.name in _DEFAULT_NAMES and _DEFAULT_NAMES[f.name] not in flagged
             else f
             for f in folders
@@ -1239,6 +1273,130 @@ class ImapSession:
             return Thread(tuple(messages), truncated, incomplete)
         self.broken = True
         raise TemporaryFailure(_SLOW_THREAD_TEXT)
+
+    # Folders
+
+    def _separator(self) -> str:
+        """Return what separates the levels of the user's own folders. Call _own() before."""
+        return next((sep for _, sep, own in self._namespaces or () if own and sep), "/")
+
+    def _check_own(self, name: str) -> None:
+        if not self._own([Folder(name, None, None, None)]):
+            raise SharedFolder(_OWN_FOLDERS_TEXT)
+
+    def _check_new_name(self, name: str, folders: list[Folder]) -> None:
+        """Refuse names that are taken, belong to others or cause trouble in mail programs."""
+        folder_bytes(name)
+        self._check_own(name)
+        levels = name.split(self._separator())
+        if (
+            any(level in ("", ".", "..") for level in levels)
+            or name.startswith("~")
+            or re.search(r"[*%\x00-\x1f\x7f]", name)
+        ):
+            raise InvalidInput(_FOLDER_NAME_TEXT)
+        if any(_canonical(folder.name) == _canonical(name) for folder in folders):
+            raise FolderExists
+
+    def _find_own(self, name: str, folders: list[Folder]) -> Folder:
+        folder_bytes(name)
+        name = _canonical(name)
+        self._check_own(name)
+        found = next((folder for folder in folders if _canonical(folder.name) == name), None)
+        if found is None:
+            raise NotFound("The folder does not exist.")
+        return found
+
+    def _change_folder(self, command: Callable[[], object]) -> None:
+        """Run a command that changes a folder. Raise Uncertain if its result is not known."""
+        try:
+            refused = self._attempt(command)
+        except Exception:
+            self.broken = True
+        else:
+            if refused:
+                raise refused
+            return
+        raise Uncertain  # outside the handler, so that __context__ stays empty
+
+    def _subscribe(self, names: Sequence[str], wanted: bool) -> bool:
+        """Change subscriptions after another change, which stays valid if this fails."""
+        change = self._client.subscribe_folder if wanted else self._client.unsubscribe_folder
+        done = True
+        for name in names:
+            if self.broken:
+                return False
+            try:
+                done = self._attempt(functools.partial(change, name)) is None and done
+            except Exception:
+                self.broken = True
+                done = False
+        return done
+
+    @_guarded
+    def create_folder(self, name: str) -> FolderChange:
+        """Create a folder and subscribe to it, because many programs show only such folders."""
+        self._check_new_name(name, self._folders())
+        self._change_folder(lambda: self._client.create_folder(name))
+        return FolderChange(name, self._subscribe([name], True))
+
+    def _movable(self, name: str, folders: list[Folder]) -> list[Folder]:
+        """Return a folder and those in it. Refuse if one of them has a role."""
+        found = self._find_own(name, folders)
+        inside = found.name + self._separator()
+        tree = [found, *(folder for folder in folders if folder.name.startswith(inside))]
+        if any(folder.role or folder.name in _DEFAULT_NAMES for folder in tree):
+            raise InvalidInput(_SPECIAL_FOLDER_TEXT)
+        return tree
+
+    def _rename(self, tree: list[Folder], new_name: str) -> FolderChange:
+        old_name = tree[0].name
+        if self._imap.state == "SELECTED":
+            # Dovecot ends the session if the open folder gets another name.
+            self._client.unselect_folder()
+        self._change_folder(lambda: self._client.rename_folder(old_name, new_name))
+        # The server keeps subscriptions by name and does not rename them.
+        old = [folder.name for folder in tree if folder.subscribed]
+        added = self._subscribe([new_name + name[len(old_name) :] for name in old], True)
+        return FolderChange(new_name, self._subscribe(old, False) and added)
+
+    @_guarded
+    def rename_folder(self, name: str, new_name: str) -> FolderChange:
+        """Rename or move a folder with everything in it."""
+        folders = self._folders()
+        tree = self._movable(name, folders)
+        self._check_new_name(new_name, folders)
+        if new_name.startswith(tree[0].name + self._separator()):
+            raise InvalidInput("A folder cannot be moved into itself. Nothing was changed.")
+        return self._rename(tree, new_name)
+
+    @_guarded
+    def trash_folder(self, name: str) -> FolderChange:
+        """Move a folder with everything in it to Trash. DELETE would destroy its messages."""
+        folders = self._folders()
+        tree = self._movable(name, folders)
+        separator = self._separator()
+        source = tree[0].name
+        if any(source.startswith(f.name + separator) for f in folders if f.role == "trash"):
+            raise InvalidInput("The folder is already in the trash. Nothing was changed.")
+        trash = self._role_folder(folders, "trash")
+        if trash is None:
+            raise NotFound("This mailbox has no Trash folder. Nothing was changed.")
+        taken = {folder.name for folder in folders}
+        target = free = trash + separator + source.rpartition(separator)[2]
+        number = 2
+        while free in taken:
+            free = f"{target} ({number})"
+            number += 1
+        return self._rename(tree, free)
+
+    @_guarded
+    def subscribe_folder(self, name: str, wanted: bool) -> FolderChange:
+        """Subscribe to a folder, or end that. Many programs show only subscribed folders."""
+        found = self._find_own(name, self._folders())
+        change = self._client.subscribe_folder if wanted else self._client.unsubscribe_folder
+        self._change_folder(lambda: change(found.name))
+        return FolderChange(found.name, True)
 
     # Organising
 

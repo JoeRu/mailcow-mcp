@@ -48,6 +48,7 @@ async def list_folders(call: Call, _: NoArguments) -> Answer:
             total=folder.total,
             unread=folder.unread,
             selectable=folder.selectable,
+            subscribed=folder.subscribed,
         )
         for folder in found
     ]
@@ -294,7 +295,7 @@ TOOLS: list[Tool[Any]] = [
         title="List folders",
         description=(
             "List the mailbox's folders with their role (such as inbox, sent, archive, junk or "
-            "trash) and the number of all and of unread messages."
+            "trash), the number of all and of unread messages, and whether they are subscribed."
         ),
         permission=Permission.READ,
         arguments=NoArguments,
