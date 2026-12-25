@@ -104,7 +104,10 @@ def test_nothing_is_published_twice(
     """An empty message: the command succeeds, so there is one."""
     for name, message in (("gh", release), ("docker", image)):
         script = tmp_path / name
-        script.write_text(f"#!/bin/sh\necho \"$@\" >'{script}.args'\necho '{message}' >&2\nexit {1 if message else 0}\n")
+        script.write_text(
+            f"#!/bin/sh\necho \"$@\" >'{script}.args'\n"
+            f"echo '{message}' >&2\nexit {1 if message else 0}\n"
+        )
         script.chmod(0o755)
     done = subprocess.run(
         ["sh", str(REPO / ".github/check-unpublished.sh"), "0.1.0", "ghcr.io/x/y"],
