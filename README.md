@@ -15,6 +15,68 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 - **No new open port, no DNS record, no API key:** everything goes through mailcow's nginx, at `https://<your mailcow>/mcp`
 - **Works with mailcow's protection:** netfilter can ban whoever guesses passwords. Files for CrowdSec are included
 
+## Quickstart
+
+For a standard mailcow in `/opt/mailcow-dockerized` that has no `docker-compose.override.yml` and no `data/conf/dovecot/extra.conf`. The commands check this first. If they print `STOP`, use the [full installation](#installation), which also covers mailcow together with other add-ons such as CrowdSec.
+
+**1. Start the add-on.** Run this as root:
+
+```bash
+git clone --branch v0.2.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+cd /opt/mailcow-dockerized && (
+  SRC=/opt/mailcow-mcp/deploy
+  IMAGE=ghcr.io/joeru/mailcow-mcp:latest
+  PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
+  NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
+  stop() { echo "STOP: $1"; exit 1; }
+  [ -d "$SRC" ] || stop "the files of the add-on are missing"
+  [ "${NET:-172.22.1}" = 172.22.1 ] || stop "mailcow uses another network"
+  for f in docker-compose.override.yml data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom; do
+    if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
+  done
+  docker pull "$IMAGE" || stop "no image"
+  docker run --rm --network "${PROJECT}_mailcow-network" --ip 172.22.1.211 --entrypoint true "$IMAGE" || stop "the address 172.22.1.211 is not free"
+  cp "$SRC/docker-compose.override.yml" . || stop "not copied"
+  if docker compose up -d --wait mailcow-mcp; then echo "OK, go on with step 2"
+  else
+    docker compose rm -sf mailcow-mcp
+    rm docker-compose.override.yml
+    stop "the add-on did not start and was removed again"
+  fi
+)
+```
+
+**2. Connect it to mailcow,** only after `OK`. Dovecot then sees who signs in, so that netfilter can ban whoever guesses passwords, and nginx opens the address `/mcp`:
+
+```bash
+cd /opt/mailcow-dockerized && (
+  SRC=/opt/mailcow-mcp/deploy
+  stop() { echo "STOP: $1"; exit 1; }
+  grep -q 'mailcow-mcp:' docker-compose.override.yml || stop "do step 1 first"
+  [ ! -e data/conf/dovecot/extra.conf ] || stop "data/conf/dovecot/extra.conf exists already"
+  cp "$SRC/data/conf/dovecot/extra.conf" data/conf/dovecot/
+  if docker compose exec -T dovecot-mailcow doveconf login_trusted_networks | grep -wF 172.22.1.211; then
+    docker compose exec -T dovecot-mailcow doveadm reload
+  else
+    rm data/conf/dovecot/extra.conf
+    stop "Dovecot does not accept the setting, it was removed again"
+  fi
+  cp "$SRC/data/conf/nginx/site.mailcow-mcp.custom" "$SRC/data/conf/nginx/mailcow-mcp.conf" data/conf/nginx/
+  if docker compose exec -T nginx-mailcow nginx -t; then
+    docker compose exec -T nginx-mailcow nginx -s reload && echo "OK, go on with step 3"
+  else
+    rm data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf
+    stop "nginx does not accept the files, they were removed again"
+  fi
+)
+```
+
+**3. Create an app password** in mailcow, signed in with the mailbox, under **App passwords**. Allow only **IMAP**, and **SMTP** if the AI may send.
+
+**4. Connect your AI client** to `https://<your mailcow>/mcp`, for example in Claude as a custom connector. Sign in with the mailbox and the app password, and tick what the AI may do. Then ask it: "List my mail folders."
+
+**Before others use it,** do the [checks of step 7](#7-verify): they show whether netfilter can really ban attackers. More about [clients](#connect-an-ai-client), [settings](#settings), for example to forbid sending, and [uninstalling](#uninstalling).
+
 ## Architecture
 
 ```
