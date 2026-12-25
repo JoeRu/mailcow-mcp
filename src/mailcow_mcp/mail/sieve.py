@@ -45,6 +45,7 @@ _PROBE_ADDRESS = "192.0.2.1"  # reserved for documentation, so nobody can be ban
 _MAX_RESPONSE = 16 * 1024
 _MAX_LISTED = 100  # scripts
 _MAX_NAME = 128  # characters
+_MAX_NAME_BYTES = 240  # Dovecot makes a file name of it, with something added
 
 _STRING = rb'"(?:[^"\\\r\n]|\\[^\r\n])*"'
 _STATUS = re.compile(
@@ -250,6 +251,7 @@ def _name(name: str) -> bytes:
     if (
         data is None
         or not 1 <= len(name) <= _MAX_NAME
+        or len(data) > _MAX_NAME_BYTES
         or any(char == "/" or unicodedata.category(char) == "Cc" for char in name)
     ):
         raise InvalidInput(

@@ -12,6 +12,7 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 
 from mailcow_mcp.config import Permission
+from mailcow_mcp.logging import log_internal_error
 from mailcow_mcp.mail.errors import (
     InvalidInput,
     MailError,
@@ -29,7 +30,7 @@ from mailcow_mcp.mail.sieve_rules import (
     read_script,
 )
 from mailcow_mcp.tools import results
-from mailcow_mcp.tools.access import Call, Tool
+from mailcow_mcp.tools.access import Call, ConnectionEnded, Tool
 from mailcow_mcp.tools.results import Answer, Arguments, ChangedScript
 
 _NOTHING = "Nothing was changed."
@@ -41,6 +42,7 @@ _UNKNOWN = (
     "The connection ended before the mail server confirmed the change. Call list_sieve_scripts and "
     "get_sieve_script to see whether it was made before trying again."
 )
+_IF_MADE = "The following applies if the change was made."
 _MORE = "Only 100 scripts are listed, the active one among them. There are more."
 _NOT_ACTIVE = "The script is stored but not active. To use it, call activate_sieve_script."
 _AT_ONCE = "This is the active script, so the change takes effect at once, for all new mail."
@@ -123,10 +125,10 @@ def _refuse_foreign(call: Call, text: str) -> None:
 def _uncertain(call: Call, result: ChangedScript) -> None:
     """Say what to answer if the result of the change that is sent next remains unknown.
 
-    To be called right before that: until then, a call that is given up changes nothing any more
-    (ScriptSession.interrupt), and from then on, its answer has the old text.
+    To be called right before that: until then, a call that is given up changes nothing any more,
+    and from then on, its answer has the old text.
     """
-    call.known.answer = Answer(result=result, count=0, outcome="uncertain")
+    call.begin(Answer(result=result, count=0, outcome="uncertain"))
 
 
 async def _change(call: Call, change: Callable[[ScriptSession], ChangedScript]) -> Answer:
@@ -136,6 +138,13 @@ async def _change(call: Call, change: Callable[[ScriptSession], ChangedScript]) 
         if call.known.answer is None:
             raise
         return call.known.answer
+    except (MailError, ConnectionEnded):  # nothing was changed
+        raise
+    except Exception as error:
+        if call.known.answer is None:
+            raise
+        log_internal_error(error)
+        return call.known.answer  # an error would lose the old text
     return Answer(result=result, count=1)
 
 
@@ -254,13 +263,16 @@ async def put_sieve_script(call: Call, arguments: PutScript) -> Answer:
                 )
             _refuse_foreign(call, previous)
         active = _active(session) == name
+        notes = [_AT_ONCE, _STAYS] if active else [_STAYS]
+        if previous is not None:
+            notes += [_KEEP_TEXT, results.UNTRUSTED]
         _uncertain(
             call,
             results.StoredScript(
                 status="uncertain",
                 active=active,
                 untrusted_previous_script=previous,
-                notes=[_UNKNOWN] if previous is None else [_UNKNOWN, _KEEP_TEXT, results.UNTRUSTED],
+                notes=[_UNKNOWN, _IF_MADE, *notes],
             ),
         )
         # Another program could still store a script with this name now. ManageSieve has no
@@ -271,11 +283,11 @@ async def put_sieve_script(call: Call, arguments: PutScript) -> Answer:
             if type(error) is not MailError:
                 raise
         else:
-            notes = [_AT_ONCE if active else _NOT_ACTIVE, _STAYS]
-            if previous is not None:
-                notes += [_KEEP_TEXT, results.UNTRUSTED]
             return results.StoredScript(
-                status="done", active=active, untrusted_previous_script=previous, notes=notes
+                status="done",
+                active=active,
+                untrusted_previous_script=previous,
+                notes=notes if active else [_NOT_ACTIVE, *notes],
             )
         raise MailError(
             "The mail server refused the script, so nothing was stored. check_sieve_script returns "
@@ -298,23 +310,23 @@ async def activate_sieve_script(call: Call, arguments: OneScript) -> Answer:
         previous = None if active is None else results.cut(active, _MAX_NAME)
         if not is_sogos:
             check_script(session.get(name), folders, may_send=_may_send(call))
+        notes = [_STAYS]
+        if active is not None and active != name:
+            notes += [_SWITCHED, results.UNTRUSTED]
+            if _is_sogo(active):
+                notes.insert(0, _SOGO_OFF)
         _uncertain(
             call,
             results.ActivatedScript(
                 status="uncertain",
                 untrusted_previous_name=previous,
-                notes=[_UNKNOWN, results.UNTRUSTED],
+                notes=[_UNKNOWN, _IF_MADE, *notes],
             ),
         )
         # What remains: another program with a password of the user could replace the script
         # between our check and this command, because ManageSieve activates by name. Our own
         # calls cannot, because those for one mailbox take turns.
         session.activate(name)
-        notes = [_STAYS]
-        if active is not None and active != name:
-            notes += [_SWITCHED, results.UNTRUSTED]
-            if _is_sogo(active):
-                notes.insert(0, _SOGO_OFF)
         return results.ActivatedScript(status="done", untrusted_previous_name=previous, notes=notes)
 
     return await _change(call, activate)
@@ -443,7 +455,8 @@ TOOLS: list[Tool[Any]] = [
         title="Store a filter script",
         description=(
             "Store a filter script under a name. Show it to the user before. A new script does "
-            "nothing until it is activated; overwriting the active one takes effect at once. "
+            "nothing until it is activated; overwriting the active one takes effect at once, and "
+            "the filter keeps working after the access of this AI application has ended. "
             "An existing script is overwritten only with replace = true, and its old text is "
             "returned. Forwarding, rejecting and deleting mail are not allowed. The script sogo "
             "cannot be overwritten."
@@ -461,7 +474,8 @@ TOOLS: list[Tool[Any]] = [
         name="activate_sieve_script",
         title="Activate a filter script",
         description=(
-            "Make a stored script the active one, for all new mail. Show it to the user before. "
+            "Make a stored script the active one, for all new mail. It keeps working after the "
+            "access of this AI application has ended: say so when you show it to the user before. "
             "Only one script is active at a time: the one that was active before is switched off, "
             "including an automatic reply in it, and its name is returned. If that was sogo, the "
             "filters, forwarding and vacation message set up in SOGo stop working."

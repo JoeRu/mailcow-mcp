@@ -5,8 +5,8 @@ import math
 import sqlite3
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,6 +40,8 @@ SIEVE_THREADS = 8
 SIEVE_REFUSED_SECONDS = 600.0
 """How long no login to ManageSieve is tried for a connection after one was refused. Each counts
 towards a ban of this server's address."""
+FILTER_SECONDS = 30.0
+"""How long a whole call of a filter tool may take, with all waiting."""
 MAX_CALLS = 10
 """At the same time for one mailbox, so that it cannot use up threads or memory. A call lasts
 until its answer is sent."""
@@ -150,12 +152,19 @@ class Unfinished:
     def __init__(self) -> None:
         self.tasks: set[asyncio.Task[Any]] = set()
 
-    async def run[T](self, work: Coroutine[Any, Any, T]) -> T:
-        """Wait for work. If the caller is cancelled, work goes on."""
+    async def run[T](
+        self, work: Coroutine[Any, Any, T], give_up: Callable[[], bool] = lambda: False
+    ) -> T:
+        """Wait for work. If the caller is cancelled, work goes on, unless give_up says no."""
         task = asyncio.create_task(work)
         self.tasks.add(task)
         task.add_done_callback(self._done)
-        return await asyncio.shield(task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if give_up():
+                task.cancel()
+            raise
 
     def _done(self, task: asyncio.Task[Any]) -> None:
         self.tasks.discard(task)
@@ -227,12 +236,26 @@ class _Lent:
         self._lock = threading.Lock()
         self._session: ImapSession | ScriptSession | None = None
         self._abandoned = False
+        self.begun = False
+        """Whether a thread works on it. Before that, the call only waits."""
 
     def use(self, session: ImapSession | ScriptSession | None) -> None:
         with self._lock:
+            self.begun = True
             self._session = session
             if self._abandoned:
                 raise _Abandoned
+
+    def lend[S: (ImapSession, ScriptSession), T](self, session: S, use: Callable[[S], T]) -> T:
+        """Call use with a session that abandon() can cut meanwhile."""
+        self.use(session)
+        try:
+            return use(session)
+        except BaseException as error:
+            forget(error)
+            raise
+        finally:
+            self.use(None)
 
     def abandon(self) -> None:
         with self._lock:
@@ -276,6 +299,9 @@ class Mailboxes:
         """Connections whose password was rejected for a copy. Their next call ends them."""
         self.sieve_refused: dict[str, float] = {}
         """Connections whose password ManageSieve refused, and when."""
+        self._filtering: dict[str, set[_Lent]] = {}
+        """Running ManageSieve sessions by connection. The pool does the same for IMAP."""
+        self._filtering_lock = threading.Lock()
 
     def _check_connected(self, credentials: Credentials) -> None:
         if not self._provider.is_connected(credentials.connection_id):
@@ -296,10 +322,13 @@ class Mailboxes:
         credentials: Credentials,
         use: Callable[[ImapSession], T],
         room: Room,
+        deadline: float | None = None,
     ) -> T:
         """Call use with a session. Cancelling this cuts the session, which is not reused.
 
-        The memory in room stays reserved until the thread is done.
+        The memory in room stays reserved until the thread is done. The deadline is one of
+        time.monotonic(). After it, this raises Busy if the call only waited, or else
+        TemporaryFailure.
         """
 
         async def in_turn() -> T:
@@ -310,7 +339,7 @@ class Mailboxes:
 
         lent = _Lent()
         self._count(credentials.mailbox, room)
-        return await self._watched(in_turn(), lent)
+        return await self._watched(in_turn(), lent, deadline)
 
     def _count(self, mailbox: str, room: Room) -> None:
         if not room.is_counted and self.running.get(mailbox, 0) >= MAX_CALLS:
@@ -332,10 +361,18 @@ class Mailboxes:
             turns.give(key)
 
     async def run_sieve[T](
-        self, credentials: Credentials, use: Callable[[ScriptSession], T], room: Room
+        self,
+        credentials: Credentials,
+        use: Callable[[ScriptSession], T],
+        room: Room,
+        known: "Known",
+        deadline: float,
     ) -> T:
-        """Call use with a new ManageSieve session. Cancelling this cuts the session, and
-        nothing is sent from then on.
+        """Call use with a new ManageSieve session. use calls known.begin() before a change.
+
+        If this is cancelled, the deadline passes or the connection ends, the session is cut and
+        no change is begun any more. If one was, this raises Uncertain, or else what run() does,
+        or ConnectionEnded.
 
         ManageSieve does not say whether a password is wrong or lacks Sieve, so IMAP is asked
         after a refusal. This raises CredentialsRejected if the password is wrong, and otherwise
@@ -346,22 +383,20 @@ class Mailboxes:
         def work() -> T:
             lent.use(None)
             self._check_connected(credentials)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise errors.TemporaryFailure
             try:
-                session = ScriptSession(self._settings, credentials.mailbox, credentials.password)
+                session = ScriptSession(
+                    self._settings, credentials.mailbox, credentials.password, left
+                )
             except errors.SieveNotAllowed:
                 self.sieve_refused[connection_id] = self._clock()
                 self._forget_if_ended(connection_id)
                 raise
             with session:
                 self._check_connected(credentials)
-                lent.use(session)
-                try:
-                    return use(session)
-                except BaseException as error:
-                    forget(error)
-                    raise
-                finally:
-                    lent.use(None)
+                return lent.lend(session, use)
 
         async def in_turn() -> T:
             with room.used():
@@ -369,23 +404,48 @@ class Mailboxes:
                     refused = self.sieve_refused.get(connection_id, -math.inf)
                     # Not if the clock was set back, which could make this last for long.
                     if 0 <= self._clock() - refused < SIEVE_REFUSED_SECONDS:
-                        raise errors.SieveNotAllowed(_SIEVE_REFUSED)
-                    try:
-                        return await to_thread.run_sync(work, limiter=self._sieve_threads)
-                    except errors.SieveNotAllowed:
-                        pass
-                    await self._look_at_password(credentials, room)
-                    raise errors.SieveNotAllowed(_SIEVE_REFUSED)
+                        raise errors.SieveNotAllowed
+                    return await to_thread.run_sync(work, limiter=self._sieve_threads)
 
         lent = _Lent()
         self._count(credentials.mailbox, room)
-        return await self._watched(in_turn(), lent)
+        with self._filtered(connection_id, lent):
+            try:
+                return await self._watched(in_turn(), lent, deadline, known)
+            except _Abandoned:  # by end(), because in all other cases nobody waits any more
+                if known.give_up():
+                    raise ConnectionEnded from None
+                raise errors.Uncertain from None
+            except errors.SieveNotAllowed:
+                pass
+        if lent.begun:  # it was refused now and not some time ago
+            await self._look_at_password(credentials, room, deadline)
+        raise errors.SieveNotAllowed(_SIEVE_REFUSED)
 
-    async def _look_at_password(self, credentials: Credentials, room: Room) -> None:
+    @contextmanager
+    def _filtered(self, connection_id: str, lent: _Lent) -> Iterator[None]:
+        """Let end() find a call while it runs."""
+        with self._filtering_lock:
+            self._filtering.setdefault(connection_id, set()).add(lent)
+        try:
+            yield
+        finally:
+            with self._filtering_lock:
+                running = self._filtering[connection_id]
+                running.remove(lent)
+                if not running:
+                    del self._filtering[connection_id]
+
+    async def _look_at_password(
+        self, credentials: Credentials, room: Room, deadline: float
+    ) -> None:
         """Raise CredentialsRejected if IMAP refuses the password."""
         try:
-            # A new session, because one from the pool may be older than the end of the password.
-            await self.run_apart(credentials, lambda session: session.folders(), room)
+            async with asyncio.timeout(deadline - time.monotonic()):
+                # A new session: one from the pool may be older than the end of the password.
+                await self.run_apart(credentials, lambda session: session.folders(), room)
+        except TimeoutError:
+            raise errors.TemporaryFailure from None
         except errors.CredentialsRejected:
             raise
         except errors.MailError:
@@ -434,6 +494,14 @@ class Mailboxes:
         self.rejected.discard(connection_id)
         self.sieve_refused.pop(connection_id, None)
 
+    def end(self, connection_id: str) -> None:
+        """Forget a connection that has ended, and cut its filter calls. From any thread."""
+        self.forget(connection_id)
+        with self._filtering_lock:
+            running = list(self._filtering.get(connection_id, ()))
+        for lent in running:
+            lent.abandon()
+
     def _forget_if_ended(self, connection_id: str) -> None:
         connected = False
         try:
@@ -442,12 +510,24 @@ class Mailboxes:
             if not connected:  # it ended before, so nothing else would remove the entry
                 self.forget(connection_id)
 
-    async def _watched[T](self, work: Coroutine[Any, Any, T], lent: _Lent) -> T:
+    async def _watched[T](
+        self,
+        work: Coroutine[Any, Any, T],
+        lent: _Lent,
+        deadline: float | None = None,
+        known: "Known | None" = None,
+    ) -> T:
         try:
-            return await self._calls.run(work)
-        except asyncio.CancelledError:
-            lent.abandon()
-            raise
+            async with asyncio.timeout(None if deadline is None else deadline - time.monotonic()):
+                try:
+                    return await self._calls.run(work)
+                except asyncio.CancelledError:
+                    lent.abandon()
+                    raise
+        except TimeoutError:
+            if known and not known.give_up():
+                raise errors.Uncertain from None
+            raise (errors.TemporaryFailure if lent.begun else errors.Busy) from None
 
     async def _run[T](
         self,
@@ -461,14 +541,7 @@ class Mailboxes:
         def work() -> T:
             lent.use(None)
             with pool.session(credentials.connection_id, login) as session:
-                lent.use(session)
-                try:
-                    return use(session)
-                except BaseException as error:
-                    forget(error)
-                    raise
-                finally:
-                    lent.use(None)
+                return lent.lend(session, use)
 
         return await to_thread.run_sync(work, limiter=threads)
 
@@ -501,12 +574,28 @@ class Services:
 
 @dataclass(slots=True)
 class Known:
-    """What to answer and log if a call is cut off now.
-
-    None as long as it is certain that nothing has happened.
-    """
+    """What to answer and log if a call is cut off now."""
 
     answer: Answer | None = None
+    """None as long as it is certain that nothing has happened."""
+    _given_up: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def begin(self, answer: Answer) -> None:
+        """Set the answer in a thread, right before a change is sent.
+
+        Raises if the call was given up. Whichever comes first, begin() or give_up(), decides.
+        """
+        with self._lock:
+            if self._given_up:
+                raise _Abandoned
+            self.answer = answer
+
+    def give_up(self) -> bool:
+        """Return whether nothing has happened. Then begin() lets nothing happen any more."""
+        with self._lock:
+            self._given_up = self._given_up or self.answer is None
+            return self._given_up
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,17 +608,32 @@ class Call:
     grant: Grant
     """What the connection may do now, limited by the administrator's maximum."""
     known: Known = field(default_factory=Known, repr=False)
+    deadline: float | None = None
+    """Of time.monotonic(). Only filter tools have one."""
 
     @property
     def settings(self) -> Settings:
         return self.services.settings
 
     async def mailbox[T](self, use: Callable[[ImapSession], T]) -> T:
-        return await self.services.mailboxes.run(self.credentials, use, self.room)
+        return await self.services.mailboxes.run(self.credentials, use, self.room, self.deadline)
 
     async def sieve[T](self, use: Callable[[ScriptSession], T]) -> T:
         """Call use with a new ManageSieve session."""
-        return await self.services.mailboxes.run_sieve(self.credentials, use, self.room)
+        assert self.deadline is not None
+        return await self.services.mailboxes.run_sieve(
+            self.credentials, use, self.room, self.known, self.deadline
+        )
+
+    def begin(self, answer: Answer) -> None:
+        """To be called in a thread right before a change of a filter is sent.
+
+        answer is for the case that its result remains unknown. Raises if the access has ended
+        or the call was given up. Then nothing may be sent.
+        """
+        if not self.services.provider.is_connected(self.credentials.connection_id):
+            raise ConnectionEnded
+        self.known.begin(answer)
 
     async def roomy[T](self, use: Callable[[ImapSession, int], T]) -> T:
         """Like mailbox(), for what may take much memory. use also gets the number of bytes.
@@ -572,8 +676,11 @@ class Tool[A: Arguments]:
         return self.permission <= grant.permission and (grant.filters or not self.filters)
 
 
-def _describe(error: Exception, tool: Tool[Any] | None) -> tuple[Outcome, str]:
-    """Return outcome and text for whatever ended a call. tool is None for an unknown name."""
+def _describe(error: Exception, tool: Tool[Any] | None, begun: bool = True) -> tuple[Outcome, str]:
+    """Return outcome and text for whatever ended a call. tool is None for an unknown name.
+
+    begun: whether a filter tool has begun its change. Other tools do not tell.
+    """
     not_done = tool.not_done if tool else ""
     changes = tool is not None and tool.changes
     match error:
@@ -583,6 +690,9 @@ def _describe(error: Exception, tool: Tool[Any] | None) -> tuple[Outcome, str]:
             text = error.user_message
             # Everything after which a message may have been sent is no error but a result.
             if tool and tool.permission is Permission.SEND and "not sent" not in text:
+                text = f"{text} {not_done}"
+            # The same applies to changes of filters.
+            if tool and tool.filters and not_done not in text:
                 text = f"{text} {not_done}"
             return outcome_of(error), text
         case Stopped():
@@ -594,6 +704,8 @@ def _describe(error: Exception, tool: Tool[Any] | None) -> tuple[Outcome, str]:
     log_internal_error(error)
     if not changes:
         return "internal_error", _INTERNAL
+    if tool and tool.filters and not begun:
+        return "internal_error", f"{_INTERNAL} {not_done}"
     return "internal_error", (
         f"{_INTERNAL} It is not known whether the action was carried out. Check the mailbox "
         "before trying again."
@@ -619,6 +731,7 @@ async def call_tool(
     tool = tools.get(name)
     connection: str | None = None
     known = Known()
+    deadline = started + FILTER_SECONDS if tool and tool.filters else None
 
     async def run() -> Answer:
         nonlocal connection
@@ -635,10 +748,16 @@ async def call_tool(
         grant = require(tool, granted, services.settings.max_grant)
         parsed = results.parse_arguments(tool.arguments, arguments)
         try:
-            return await tool.run(Call(services, credentials, room, grant, known), parsed)
+            return await tool.run(Call(services, credentials, room, grant, known, deadline), parsed)
         except errors.CredentialsRejected:
             outcome, text = await services.end(credentials)
             raise ToolError(outcome, f"{text} {tool.not_done}".strip()) from None
+        except (errors.TemporaryFailure, errors.SieveNotAllowed):
+            # The end of the connection cuts its sessions, which looks like a failure.
+            is_connected = services.provider.is_connected
+            if tool.filters and not await run_in_threadpool(is_connected, connection):
+                raise ConnectionEnded from None
+            raise
 
     async def finish() -> CallToolResult:
         count = size = 0
@@ -648,7 +767,7 @@ async def call_tool(
             try:
                 answer = await services.stopping.guard(run())
             except Stopped:
-                if known.answer is None:
+                if known.give_up() or known.answer is None:
                     raise
                 answer = known.answer
             result = results.success(answer)
@@ -663,7 +782,7 @@ async def call_tool(
                 size = answer.size or 0
             raise
         except Exception as error:
-            outcome, text = _describe(error, tool)
+            outcome, text = _describe(error, tool, known.answer is not None)
             forget(error)
             return results.failure(text)
         finally:
@@ -682,9 +801,11 @@ async def call_tool(
     if tool is None or not tool.changes:
         return await finish()
 
-    # A change that was begun is finished and logged, even if nobody waits for it.
+    # A change that was begun is finished and logged, even if nobody waits for it. A change of a
+    # filter is not begun any more then: nobody would get the text that it replaces or deletes.
     async def finish_with_memory() -> CallToolResult:
         with room.used():
             return await finish()
 
-    return await services.unfinished.run(finish_with_memory())
+    give_up = known.give_up if tool.filters else lambda: False
+    return await services.unfinished.run(finish_with_memory(), give_up)

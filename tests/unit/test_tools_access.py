@@ -5,12 +5,10 @@ import dataclasses
 import gc
 import json
 import re
-import socket
 import sqlite3
 import threading
 import weakref
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any, get_args
 
@@ -26,6 +24,7 @@ from mcp_site import (
     issue_tokens,
     make_settings,
     message,
+    unread,
     wait_until,
 )
 from oauth_server import MAILBOX, PASSWORD, events
@@ -514,28 +513,6 @@ def test_one_mailbox_reads_two_attachments_at_a_time(
     data(mcp.call(tokens[2], "get_attachment", arguments))
 
 
-@contextmanager
-def unread(
-    mcp: McpSite, token: str, tool: str, arguments: dict[str, Any]
-) -> Iterator[socket.socket]:
-    """Call a tool and read only the status line of the answer."""
-    params = {"name": tool, "arguments": arguments}
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
-    head = (
-        "POST /mcp HTTP/1.1\r\nHost: mail.example.org\r\nX-Real-IP: 203.0.113.7\r\n"
-        f"Accept: application/json, text/event-stream\r\nAuthorization: Bearer {token}\r\n"
-        "MCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\n"
-        f"Content-Length: {len(body)}\r\n\r\n"
-    )
-    with socket.socket() as sock:
-        # Before connecting, so that not much fits into the kernel's buffers on any machine.
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
-        sock.settimeout(30)
-        sock.connect(("127.0.0.1", mcp.port))
-        sock.sendall((head + body).encode())
-        yield sock
-
-
 SIZE = 12 * MIB
 PDF = {"id": ids.encode(MID), "part": "2"}
 
@@ -873,14 +850,19 @@ def test_metadata_of_the_resource_lists_filters_if_allowed(
     assert document["scopes_supported"] == scopes + ["mail:filters"] * allowed
 
 
-@pytest.mark.parametrize("changes", [False, True])
-def test_change_by_a_read_tool_is_finished_without_its_client(
-    changes: bool, tmp_path: Path, mailbox: Any, capsys: Capture
+@pytest.mark.parametrize(
+    ("changes", "sent", "outcome"),
+    [(False, False, "cancelled"), (True, False, "cancelled"), (True, True, "ok")],
+)
+def test_only_a_change_that_was_sent_is_finished_without_its_client(
+    changes: bool, sent: bool, outcome: str, tmp_path: Path, mailbox: Any, capsys: Capture
 ) -> None:
     site = McpSite(make_settings(tmp_path), mailbox)
     begun, gate = asyncio.Event(), asyncio.Event()
 
     async def run(call: access.Call, _: Any) -> Answer:
+        if sent:
+            call.begin(Answer(result=Result(), count=0, outcome="uncertain"))
         begun.set()
         await gate.wait()
         return Answer(result=Result(), count=1)
@@ -904,7 +886,19 @@ def test_change_by_a_read_tool_is_finished_without_its_client(
     asyncio.run(leave())
     site.store.close()
     (event,) = tool_calls(capsys)
-    assert event["outcome"] == ("ok" if changes else "cancelled")
+    assert event["outcome"] == outcome
+
+
+def test_change_and_giving_up_exclude_each_other() -> None:
+    answer = Answer(result=Result(), count=0, outcome="uncertain")
+    known = access.Known()
+    known.begin(answer)
+    assert not known.give_up() and known.answer is answer
+    known = access.Known()
+    assert known.give_up()
+    with pytest.raises(access._Abandoned):
+        known.begin(answer)
+    assert known.answer is None and known.give_up()
 
 
 @pytest.mark.parametrize("changes", [False, True])

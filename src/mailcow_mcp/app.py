@@ -162,7 +162,7 @@ def create_app(
     copies = ImapPool(max_sessions=access.COPY_THREADS, max_idle=0)
 
     def on_end(connection_id: str) -> None:
-        mailboxes.forget(connection_id)
+        mailboxes.end(connection_id)
         pool.close(connection_id)
         copies.close(connection_id)
 

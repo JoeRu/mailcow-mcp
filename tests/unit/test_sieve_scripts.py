@@ -321,16 +321,18 @@ def test_commands_of_the_changes(server: Server, settings: Settings) -> None:
         session.activate("Ärger")
         session.delete("x\u00a0y")
         session.rename("old", "n" * 128)
+        session.delete("ü" * 120)
     assert server.commands[1:] == [
         f"PUTSCRIPT {sent('a ' + chr(34) + 'b' + chr(34) + ' ' + chr(92))} {sent(SCRIPT)}",
         f"SETACTIVE {sent('Ärger')}",
         f"DELETESCRIPT {sent('x' + chr(160) + 'y')}",
         f"RENAMESCRIPT {sent('old')} {sent('n' * 128)}",
+        f"DELETESCRIPT {sent('ü' * 120)}",
     ]
 
 
 @pytest.mark.parametrize(
-    "name", ["", "n" * 129, "a\r\nb", "a\0", "a\x7f", "a\x85", "a/b", "secret\ud800"]
+    "name", ["", "n" * 129, "a\r\nb", "a\0", "a\x7f", "a\x85", "a/b", "ü" * 121, "secret\ud800"]
 )
 def test_bad_name_is_not_sent(server: Server, settings: Settings, name: str) -> None:
     uses: list[Use] = [

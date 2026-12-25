@@ -2,11 +2,13 @@
 
 import re
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
+from anyio import CapacityLimiter
 from mcp_site import (
     MODES,
     McpSite,
@@ -16,6 +18,7 @@ from mcp_site import (
     make_settings,
     stopped_during_a_call,
     structured,
+    unread,
     wait_until,
 )
 from oauth_server import MAILBOX, PASSWORD, events
@@ -23,7 +26,7 @@ from oauth_server import MAILBOX, PASSWORD, events
 from mailcow_mcp.config import Permission
 from mailcow_mcp.mail import errors
 from mailcow_mcp.mail.sieve_rules import MAX_SCRIPT
-from mailcow_mcp.tools import access
+from mailcow_mcp.tools import access, filters
 
 FILE = 'require "fileinto"; fileinto "Invoices";'
 OTHER = 'require "fileinto"; if header :is "subject" "x" { fileinto "Trash"; }'
@@ -102,7 +105,7 @@ def test_list_that_is_cut(mcp: McpSite, sieve: Scripts, token: str) -> None:
     assert result["scripts"][-1]["active"]
 
 
-@pytest.mark.parametrize("name", ["n" * 5000, "n" * 129, "a\x07b", "a/b"])
+@pytest.mark.parametrize("name", ["n" * 5000, "n" * 129, "ü" * 121, "a\x07b", "a/b"])
 @pytest.mark.parametrize("tool", ["get_sieve_script", *CHANGES])
 def test_listed_name_that_cannot_be_used(
     tool: str, name: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
@@ -461,6 +464,50 @@ def test_uncertain_change(tool: str, mcp: McpSite, sieve: Scripts, token: str, c
     assert last(capsys) == (tool, 0, "uncertain")
 
 
+def test_uncertain_change_has_the_notes_of_a_certain_one(
+    mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.after["activate"] = sieve.after["put"] = raising(errors.Uncertain())
+    result = data(mcp.call(token, "activate_sieve_script", {"name": "work"}))
+    assert noted(result, "SOGo", "do not work") and noted(result, "after the access")
+    assert noted(result, "Only one script") and noted(result, "if the change was made")
+    assert sieve.active == "work"
+    result = data(mcp.call(token, "put_sieve_script", CHANGES["put_sieve_script"]))
+    assert noted(result, "at once") and noted(result, "after the access")
+    assert noted(result, "only copy")
+
+
+@pytest.mark.parametrize("tool", CHANGES)
+def test_unexpected_error_after_a_change_was_sent(
+    tool: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    sieve.after[COMMANDS[tool]] = raising(RuntimeError("secret"))
+    result = data(mcp.call(token, tool, CHANGES[tool]))
+    assert result == {"status": "uncertain", "notes": result["notes"]} | UNCERTAIN[tool]
+    logged = events(capsys)
+    assert logged[-2]["event"] == "internal_error" and logged[-1]["outcome"] == "uncertain"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [errors.TemporaryFailure(), errors.MailError(), RuntimeError("secret"), errors.TooLarge()],
+)
+@pytest.mark.parametrize("tool", CHANGES)
+def test_error_before_the_change_says_that_nothing_was_changed(
+    tool: str, failure: Exception, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.before["get"] = raising(failure)
+    text = error(mcp.call(token, tool, CHANGES[tool]))
+    assert text.count("Nothing was changed.") == 1 and "not known" not in text
+    assert "secret" not in text and sieve.changes == []
+
+
+def test_descriptions_say_that_filters_stay() -> None:
+    for tool in filters.TOOLS:
+        if tool.name in ("put_sieve_script", "activate_sieve_script"):
+            assert "after the access" in tool.description
+
+
 @pytest.mark.parametrize("tool", CHANGES)
 def test_server_that_stops_during_a_change(
     tool: str,
@@ -515,6 +562,252 @@ def test_nothing_is_changed_after_the_call_was_given_up(
     assert answer["isError"] and "Nothing was changed" in answer["content"][0]["text"]
     assert sieve.changes == [] and sieve.stored["work"] == FILE
     assert last(capsys) == ("put_sieve_script", 0, "cancelled")
+
+
+# --- a client that leaves
+
+
+@pytest.mark.parametrize("moment", ["own_folders", "login", "get"])
+@pytest.mark.parametrize("tool", CHANGES)
+def test_change_is_given_up_if_the_client_leaves_before_it(
+    tool: str, moment: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    """Nobody would get the old text."""
+    if moment == "own_folders" and tool in ("delete_sieve_script", "rename_sieve_script"):
+        pytest.skip("it needs no folders")
+    begun, gate = threading.Event(), threading.Event()
+
+    def wait(_: object) -> frozenset[str]:
+        begun.set()
+        assert gate.wait(10)
+        return frozenset({"Invoices", "Trash"})
+
+    sieve.before[moment] = wait
+    if moment == "own_folders":
+        mcp.mailbox.answers[moment] = wait
+    try:
+        with unread(mcp, token, tool, CHANGES[tool]):
+            assert begun.wait(10)
+        wait_until(lambda: not mcp.services.unfinished.tasks)
+    finally:
+        gate.set()
+    wait_until(lambda: not mcp.services.mailboxes.running)
+    assert sieve.changes == [] and last(capsys) == (tool, 0, "cancelled")
+
+
+@pytest.mark.parametrize("tool", CHANGES)
+def test_change_that_was_sent_is_finished_without_the_client(
+    tool: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    begun, gate = threading.Event(), threading.Event()
+
+    def wait(session: Any) -> None:
+        begun.set()
+        assert gate.wait(10) and not session.interrupted.is_set()
+
+    sieve.before[COMMANDS[tool]] = wait
+    with unread(mcp, token, tool, CHANGES[tool]):
+        assert begun.wait(10)
+    time.sleep(0.2)  # the server notices
+    assert len(mcp.services.unfinished.tasks) == 1
+    gate.set()
+    wait_until(lambda: not mcp.services.unfinished.tasks)
+    assert last(capsys) == (tool, 1, "ok")
+
+
+# --- a connection that ends
+
+
+@pytest.mark.parametrize("moment", ["login", "get"])
+@pytest.mark.parametrize("tool", CHANGES)
+def test_connection_that_ends_before_the_change(
+    tool: str, moment: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    connection = mcp.connection(token)
+
+    def end(session: Any) -> None:
+        mcp.provider.drop_connection(connection)
+        assert moment == "login" or session.interrupted.is_set()
+
+    sieve.before[moment] = end
+    result = mcp.post_call(token, tool, CHANGES[tool]).json()["result"]
+    text = result["content"][0]["text"]
+    assert result["isError"] and "sign in again" in text and "Nothing was changed" in text
+    assert sieve.changes == [] and last(capsys) == (tool, 0, "signed_out")
+    assert mcp.services.mailboxes._filtering == {}
+
+
+@pytest.mark.parametrize("tool", CHANGES)
+def test_connection_is_checked_right_before_the_change(
+    tool: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    """Also if nothing has cut the session."""
+    connection = mcp.connection(token)
+    sieve.before["get"] = lambda _: mcp.store.delete_connection(connection)
+    assert mcp.post_call(token, tool, CHANGES[tool]).json()["result"]["isError"]
+    assert sieve.changes == [] and last(capsys) == (tool, 0, "signed_out")
+
+
+@pytest.mark.parametrize("tool", ["put_sieve_script", "activate_sieve_script"])
+def test_connection_that_ends_while_folders_are_read(
+    tool: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    connection = mcp.connection(token)
+
+    def end(session: Any) -> None:
+        mcp.provider.drop_connection(connection)
+        assert session.interrupted.is_set()
+        raise errors.TemporaryFailure
+
+    mcp.mailbox.answers["own_folders"] = end
+    assert mcp.post_call(token, tool, CHANGES[tool]).json()["result"]["isError"]
+    assert sieve.logins == [] and last(capsys) == (tool, 0, "signed_out")
+
+
+@pytest.mark.parametrize("tool", CHANGES)
+def test_connection_that_ends_during_the_change(
+    tool: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    connection = mcp.connection(token)
+
+    def end(session: Any) -> None:
+        mcp.provider.drop_connection(connection)
+        assert session.interrupted.is_set()
+        raise errors.Uncertain
+
+    sieve.before[COMMANDS[tool]] = end
+    answer = mcp.post_call(token, tool, CHANGES[tool]).json()["result"]["structuredContent"]
+    assert answer == {"status": "uncertain", "notes": answer["notes"]} | UNCERTAIN[tool]
+    assert last(capsys) == (tool, 0, "uncertain")
+
+
+# --- the time limit
+
+
+def test_session_gets_the_time_that_is_left(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    def own_folders(_: object) -> frozenset[str]:
+        time.sleep(0.2)
+        return frozenset({"Trash"})
+
+    mcp.mailbox.answers["own_folders"] = own_folders
+    data(mcp.call(token, "put_sieve_script", CHANGES["put_sieve_script"]))
+    data(mcp.call(token, "list_sieve_scripts"))
+    after_folders, at_once = sieve.timeouts
+    assert access.FILTER_SECONDS == 30 and 20 < after_folders <= 29.8 and 20 < at_once <= 30
+
+
+@pytest.mark.parametrize("moment", ["own_folders", "login", "get"])
+@pytest.mark.parametrize("tool", CHANGES)
+def test_time_is_up_before_the_change(
+    tool: str,
+    moment: str,
+    mcp: McpSite,
+    sieve: Scripts,
+    token: str,
+    capsys: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if moment == "own_folders" and tool in ("delete_sieve_script", "rename_sieve_script"):
+        pytest.skip("it needs no folders")
+    monkeypatch.setattr(access, "FILTER_SECONDS", 0.5)
+    gate = threading.Event()
+
+    def wait(_: object) -> frozenset[str]:
+        assert gate.wait(10)
+        return frozenset({"Invoices", "Trash"})
+
+    sieve.before[moment] = wait
+    if moment == "own_folders":
+        mcp.mailbox.answers[moment] = wait
+    try:
+        text = error(mcp.call(token, tool, CHANGES[tool]))
+    finally:
+        gate.set()
+    assert "Try again later" in text and "Nothing was changed" in text
+    assert last(capsys) == (tool, 0, "temporary")
+    wait_until(lambda: not mcp.services.mailboxes.running)
+    assert sieve.changes == []
+
+
+@pytest.mark.parametrize("tool", CHANGES)
+def test_time_is_up_during_the_change(
+    tool: str,
+    mcp: McpSite,
+    sieve: Scripts,
+    token: str,
+    capsys: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(access, "FILTER_SECONDS", 0.5)
+
+    def wait(session: Any) -> None:
+        assert session.interrupted.wait(10)
+        raise errors.Uncertain
+
+    sieve.before[COMMANDS[tool]] = wait
+    result = data(mcp.call(token, tool, CHANGES[tool]))
+    assert result == {"status": "uncertain", "notes": result["notes"]} | UNCERTAIN[tool]
+    assert last(capsys) == (tool, 0, "uncertain")
+
+
+@pytest.mark.parametrize("scarce", ["turn", "thread"])
+@pytest.mark.parametrize("tool", CHANGES)
+def test_time_is_up_while_waiting(
+    tool: str,
+    scarce: str,
+    mcp: McpSite,
+    sieve: Scripts,
+    token: str,
+    capsys: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mcp.services.mailboxes, "_sieve_threads", CapacityLimiter(1))
+    gate = threading.Event()
+    sieve.before["extensions"] = sieve.before["scripts"] = lambda _: gate.wait(10)
+    other = token if scarce == "turn" else mcp.token(mailbox="other@example.org", filters=True)
+    thread = threading.Thread(target=mcp.call, args=(other, "list_sieve_scripts"))
+    thread.start()
+    wait_until(lambda: sieve.calls)
+    monkeypatch.setattr(access, "FILTER_SECONDS", 0.5)
+    try:
+        assert "Too many requests" in error(mcp.call(token, tool, CHANGES[tool]))
+        assert last(capsys) == (tool, 0, "busy")
+    finally:
+        gate.set()
+    thread.join(30)
+    wait_until(lambda: not mcp.services.mailboxes.running)
+    assert len(sieve.logins) == 1
+
+
+def test_time_is_up_while_imap_is_asked(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    sieve.refused = True
+    mcp.mailbox.on_login = lambda: gate.wait(10) and None
+    monkeypatch.setattr(access, "FILTER_SECONDS", 0.5)
+    try:
+        error(mcp.call(token, "list_sieve_scripts"))
+        assert last(capsys)[2] == "temporary"
+        error(mcp.call(token, "list_sieve_scripts"))
+        assert last(capsys)[2] == "sieve_not_allowed" and len(sieve.logins) == 1
+    finally:
+        gate.set()
+
+
+def test_turn_is_given_back_before_imap_is_asked(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    gate = threading.Event()
+    sieve.refused = True
+    mcp.mailbox.on_login = lambda: gate.wait(10) and None
+    thread = threading.Thread(target=mcp.call, args=(token, "list_sieve_scripts"))
+    thread.start()
+    try:
+        wait_until(lambda: mcp.mailbox.logins)
+        assert mcp.services.mailboxes._sieve_turns.queues == {}
+        assert list(mcp.services.mailboxes.sieve_refused) == [mcp.connection(token)]
+    finally:
+        gate.set()
+        thread.join(30)
 
 
 # --- a login that is refused
@@ -702,7 +995,7 @@ def test_no_name_or_text_in_the_log(mcp: McpSite, sieve: Scripts, capsys: Any) -
     for tool, arguments in steps:
         mcp.call(token, tool, arguments)
     sieve.before["put"] = raising(RuntimeError("secret"))
-    assert "not known" in error(mcp.call(token, "put_sieve_script", new))
+    assert data(mcp.call(token, "put_sieve_script", new))["status"] == "uncertain"
     output = capsys.readouterr()
     assert output.out.count('"tool_call"') == len(steps) + 1
     assert "internal_error" in output.out

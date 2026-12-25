@@ -147,14 +147,18 @@ class Scripts:
         self.problem: str | None = None
         """What the server finds wrong with every script."""
         self.logins: list[tuple[str, str]] = []
+        self.timeouts: list[float] = []
         self.calls: list[tuple[str, ...]] = []
         self.before: dict[str, Callable[[ScriptsSession], object]] = {}
         """Called by method, before it does anything."""
         self.after: dict[str, Callable[[ScriptsSession], object]] = {}
         self.sessions: list[ScriptsSession] = []
 
-    def login(self, settings: Settings, mailbox: str, password: str) -> "ScriptsSession":
+    def login(
+        self, settings: Settings, mailbox: str, password: str, timeout: float = 30.0
+    ) -> "ScriptsSession":
         self.logins.append((mailbox, password))
+        self.timeouts.append(timeout)
         self.before.get("login", lambda _: None)(ScriptsSession(self))
         if self.refused:
             raise errors.SieveNotAllowed
@@ -604,3 +608,25 @@ def structured(answers: list[Any]) -> Any:
     (answer,) = answers
     assert answer.status_code == 200, answer.text
     return answer.json()["result"]
+
+
+@contextmanager
+def unread(
+    mcp: McpSite, token: str, tool: str, arguments: dict[str, Any]
+) -> Iterator[socket.socket]:
+    """Call a tool and read only the status line of the answer."""
+    params = {"name": tool, "arguments": arguments}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+    head = (
+        "POST /mcp HTTP/1.1\r\nHost: mail.example.org\r\nX-Real-IP: 203.0.113.7\r\n"
+        f"Accept: application/json, text/event-stream\r\nAuthorization: Bearer {token}\r\n"
+        "MCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    )
+    with socket.socket() as sock:
+        # Before connecting, so that not much fits into the kernel's buffers on any machine.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+        sock.settimeout(30)
+        sock.connect(("127.0.0.1", mcp.port))
+        sock.sendall((head + body).encode())
+        yield sock
