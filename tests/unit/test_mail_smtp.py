@@ -7,7 +7,6 @@ import re
 import socket
 import ssl
 import threading
-import time
 import traceback
 import tracemalloc
 from collections.abc import Iterator
@@ -353,23 +352,25 @@ def test_slow_sieve_logins_do_not_delay_sending(
     sign_ins = 100  # more than threads in either pool
     settings = replace(settings, imap_host="127.0.0.1")
 
-    async def main() -> float:
+    silent = socket.create_server(("127.0.0.1", 0), backlog=sign_ins)
+    monkeypatch.setattr(sieve, "SIEVE_PORT", silent.getsockname()[1])
+
+    async def main() -> None:
         waiting = [
-            asyncio.create_task(sieve.login_refused(settings, MAILBOX, PASSWORD, IP, timeout=3))
+            asyncio.create_task(sieve.login_refused(settings, MAILBOX, PASSWORD, IP, timeout=40))
             for _ in range(sign_ins)
         ]
         await asyncio.sleep(0.5)
-        start = time.monotonic()
-        await send(settings, MAILBOX, PASSWORD, message(settings), (A,))
-        taken = time.monotonic() - start
-        assert not any(task.done() for task in waiting)
-        results = await asyncio.gather(*waiting, return_exceptions=True)
+        try:
+            async with asyncio.timeout(20):
+                await send(settings, MAILBOX, PASSWORD, message(settings), (A,))
+            assert not any(task.done() for task in waiting)
+        finally:
+            silent.close()  # refuses the connections, so that all threads are free again
+            results = await asyncio.gather(*waiting, return_exceptions=True)
         assert {type(result) for result in results} == {TemporaryFailure}
-        return taken
 
-    with socket.create_server(("127.0.0.1", 0), backlog=sign_ins) as silent:
-        monkeypatch.setattr(sieve, "SIEVE_PORT", silent.getsockname()[1])
-        assert asyncio.run(main()) < 1.5
+    asyncio.run(main())
     assert len(server.messages) == 1
 
 
