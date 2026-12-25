@@ -1,0 +1,551 @@
+"""sieve_rules: what a filter script may contain. Dovecot must not see more than we do."""
+
+import random
+import re
+import time
+
+import pytest
+
+from mailcow_mcp.mail.errors import InvalidInput
+from mailcow_mcp.mail.sieve_rules import (
+    ALLOWED_EXTENSIONS,
+    MAX_SCRIPT,
+    Script,
+    ScriptRefused,
+    check_script,
+    read_script,
+)
+
+OK = 'require ["fileinto", "imap4flags"];\n'
+SECRET = "geheim"
+
+
+def refusal(text: str) -> str:
+    with pytest.raises(ScriptRefused) as caught:
+        read_script(text)
+    assert caught.value.__context__ is None
+    return caught.value.user_message
+
+
+@pytest.mark.parametrize(
+    ("text", "folders"),
+    [
+        ("", ()),
+        ("keep;", ()),
+        (
+            OK + 'if header :contains "Subject" "Rechnung" { fileinto "Größe/2026"; stop; }',
+            ("Größe/2026",),
+        ),
+        (
+            OK + 'IF anyof (not exists "x", size :over 1M) '
+            '{ FileInto :copy "a\\"b"; } else { keep; }',
+            ('a"b',),
+        ),
+        (
+            OK + '/* redirect "x"; */ # discard;\nfileinto text:\nA\n..b\n.\n;',
+            ("A\r\n.b\r\n",),
+        ),
+        (
+            OK + 'if address :domain :is "from" ["a.example", "b.example"] '
+            '{ addflag "\\\\Flagged"; }',
+            (),
+        ),
+    ],
+)
+def test_allowed(text: str, folders: tuple[str, ...]) -> None:
+    assert read_script(text).folders == folders
+
+
+@pytest.mark.parametrize(
+    ("text", "named"),
+    [
+        ('redirect "a@x.example";', "redirect"),
+        ('ReDiReCt "a@x.example";', "redirect"),
+        ('if true { if true { redirect "a@x.example"; } }', "redirect"),
+        ("/* a */ /* b */ discard;", "discard"),
+        ('require "reject"; reject "x";', "reject"),
+        ('require "ereject"; ereject "x";', "ereject"),
+        ('require "enotify"; notify "mailto:a@x.example";', "enotify"),
+        ('require "include"; include "sogo";', "include"),
+        ('require "variables"; set "a" "b";', "variables"),
+        ('require "encoded-character"; keep;', "encoded-character"),
+        ('require "editheader"; addheader "a" "b";', "editheader"),
+        ('require "vnd.dovecot.pipe"; pipe "x";', "vnd.dovecot.pipe"),
+        ('require ["fileinto", "mailbox"]; fileinto :create "a";', ":create"),
+        ('require "imap4flags"; addflag "\\\\deleted";', "Deleted"),
+        ('require "imap4flags"; setflag ["\\\\Seen \\\\DELETED"];', "Deleted"),
+        ('require ["fileinto", "imap4flags"]; fileinto :flags "\\\\Deleted" "a";', "Deleted"),
+        ('require "vacation"; vacation :mime "x";', ":mime"),
+        ('require "vacation"; vacation :from "b@x.example" "x";', ":from"),
+        ('keep; require "fileinto";', "require"),
+        # The same without a declaration, and in places that only look harmless.
+        ('reject "x";', "reject"),
+        ('ereject "x";', "ereject"),
+        ('notify "mailto:a@x.example";', "notify"),
+        ('include "sogo";', "include"),
+        ('set "a" "b";', "set"),
+        ('addheader "a" "b";', "addheader"),
+        ('deleteheader "a";', "deleteheader"),
+        ('pipe "x";', "pipe"),
+        ('execute "x";', "execute"),
+        ('report "abuse" "x" "a@x.example";', "report"),
+        ('if false { redirect "a@x.example"; }', "redirect"),
+        ('if true { stop; } else { redirect "a@x.example"; }', "redirect"),
+        ('stop; redirect "a@x.example";', "redirect"),
+        ("if discard { keep; }", "discard"),
+        ('require "vnd.dovecot.execute";', "vnd.dovecot.execute"),
+        ('require "imapflags"; mark;', "imapflags"),
+        ('require "vacation-seconds";', "vacation-seconds"),
+        ('require "Variables";', "variables"),
+        ('require ["fileinto", "copy", "var\\iables"];', "variables"),
+        ('vacation :seconds 1 "x";', ":seconds"),
+        ('fileinto :CREATE "a";', ":create"),
+        ('fileinto :specialuse "\\\\Trash" "a";', ":specialuse"),
+        ('if header :mime "a" "b" { keep; }', ":mime"),
+        ('if header :index 1 "a" "b" { keep; }', ":index"),
+        ('if true { require "fileinto"; }', "require"),
+        # The flag is "\Deleted" for Dovecot, however it is written.
+        ('keep :flags ["a", "\\\\Deleted"];', "Deleted"),
+        ('removeflag "\\\\Deleted";', "Deleted"),
+        ('addflag "  \\\\Deleted  ";', "Deleted"),
+        ('addflag "\\\\\\D\\eleted";', "Deleted"),
+        ('addflag "\\\\Seen\t\\\\Deleted";', "Deleted"),
+        ("addflag text:\n\\Seen \\Deleted \n.\n;", "Deleted"),
+    ],
+)
+def test_forbidden(text: str, named: str) -> None:
+    with pytest.raises(ScriptRefused, match=re.escape(named)):
+        read_script(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "keep",
+        "{",
+        "if true {",
+        'fileinto "a',
+        "text:\nx",
+        "/* x",
+        "keep;;",
+        "kеep;",  # Cyrillic e  # noqa: RUF001
+        "keep\x00;",
+        "keep;\rredirect;",
+        '"x";',
+        "if { keep; }",
+        "if true keep;",
+        "else { keep; }",
+        "if true " + "{ if true " * 20 + "{ keep; }" + "}" * 20,
+        "keep;" * 6000,
+        "#" + "x" * MAX_SCRIPT,
+    ],
+)
+def test_broken_or_too_large(text: str) -> None:
+    with pytest.raises(ScriptRefused):
+        read_script(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Comments
+        '/* /* */ */ redirect "x";',
+        "/*/ keep;",
+        "keep; /* *",
+        "/ keep;",
+        "// keep;",
+        "keep; */",
+        # Characters
+        "\ufeffkeep;",
+        "keep\u00a0;",
+        "keep\x0b;",
+        "keep\x0c;",
+        "# a\x00\nkeep;",
+        "/* \x1b */ keep;",
+        "/* \x7f */ keep;",
+        'fileinto "a\x85b";',
+        'fileinto "a\x00";',
+        'fileinto "a\rb";',
+        'fileinto "a\\\rb";',
+        "# a\rredirect;\nkeep;",
+        "keep;\r\r\n",
+        'fileinto "\ud800";',
+        "size :over ٣;",
+        # Strings
+        'fileinto "a\\";',
+        'fileinto "a\\\\"b";',
+        "fileinto 'a';",
+        'fileinto "a" "b";',
+        'fileinto ["a"];',
+        "fileinto [];",
+        "fileinto 1;",
+        "fileinto;",
+        "fileinto a;",
+        "fileinto :copy;",
+        'fileinto "a" :copy;',
+        'fileinto :copy :COPY "a";',
+        ': "a";',
+        'fileinto : copy "a";',
+        'fileinto :1copy "a";',
+        'if header "a" ["b",] { keep; }',
+        'if header "a" [,"b"] { keep; }',
+        'if header "a" ["b" "c"] { keep; }',
+        'if header "a" [["b"]] { keep; }',
+        'if header "a" ["b"; } keep;',
+        'if header "a" [1] { keep; }',
+        'if header "a" [] { keep; }',
+        'if header ("a") "b" { keep; }',
+        # Text blocks
+        "fileinto text:a\n.\n;",
+        "fileinto text: /* a */\nb\n.\n;",
+        "fileinto text :\nb\n.\n;",
+        "fileinto text:",
+        "fileinto text:\n.",
+        "fileinto text:\n.;",
+        "fileinto text:\na\n. \n;",
+        "fileinto text:\na\n..\n;",
+        "fileinto text:\n\n;",
+        "fileinto xtext:\na\n.\n;",
+        # Numbers
+        "if size :over 1T { keep; }",
+        "if size :over 1KK { keep; }",
+        "if size :over 1Ka { keep; }",
+        "if size :over 1a { keep; }",
+        "if size :over 1_ { keep; }",
+        "if size :over -1 { keep; }",
+        "if size :over 1.5M { keep; }",
+        "if size :over 18446744073709551617 { keep; }",
+        "if size :over " + "9" * 5000 + " { keep; }",
+        'if size :over "1" { keep; }',
+        "if size 1 { keep; }",
+        "if size :over :under 1 { keep; }",
+        "if size :over 1 :under 2 { keep; }",
+        # Tests and blocks
+        "if (true) { keep; }",
+        "if true, false { keep; }",
+        "if true false { keep; }",
+        "if not { keep; }",
+        "if not (true) { keep; }",
+        "if anyof true { keep; }",
+        "if anyof () { keep; }",
+        "if anyof (true,) { keep; }",
+        "if anyof (true { keep; }",
+        "if anyof (true); { keep; }",
+        "if allof (true) (false) { keep; }",
+        "if true (false) { keep; }",
+        "if true { keep; };",
+        "if true { keep }",
+        "if true { keep; ",
+        "if true { keep; ]",
+        "if true { keep; }}",
+        "if true { { keep; } }",
+        "{ keep; }",
+        "keep { stop; }",
+        "keep true;",
+        "keep (true);",
+        'keep "a";',
+        "stop :copy;",
+        "true;",
+        "if keep { stop; }",
+        "if if true { stop; } { stop; }",
+        "if true { keep; } keep; else { stop; }",
+        "if true { keep; } else { stop; } else { stop; }",
+        "if true { keep; } else { stop; } elsif true { stop; }",
+        "if true { keep; } else true { stop; }",
+        "if true { else { stop; } }",
+        "elsif true { keep; }",
+        "if not " + "not " * 20 + "true { keep; }",
+        "if " + "anyof (" * 20 + "true" + ")" * 20 + " { keep; }",
+        "if " + "not " * 50_000 + "true { keep; }",
+        "keep" + "a" * 60 + ";",
+        # Arguments
+        "require;",
+        "require [];",
+        'require "fileinto" "copy";',
+        'require "unknown";',
+        'require "fileinto ";',
+        'require "FileInto";',
+        'require "@fileinto";',
+        "require text:\nfileinto\n.\n;",
+        "require fileinto;",
+        'if header :is :contains "a" "b" { keep; }',
+        'if header :value "xx" "a" "b" { keep; }',
+        'if header :value "GT" "a" "b" { keep; }',
+        'if header :value "a" "b" { keep; }',
+        'if header :comparator "i;other" "a" "b" { keep; }',
+        'if header :comparator ["i;octet"] "a" "b" { keep; }',
+        'if header :domain "a" "b" { keep; }',
+        'if header "a" { keep; }',
+        'if header "a" "b" "c" { keep; }',
+        'if address :domain :user "a" "b" { keep; }',
+        'if exists :is "a" { keep; }',
+        'if body :raw :text "a" { keep; }',
+        'if date :zone "+0100" :originalzone "a" "b" "c" { keep; }',
+        'if currentdate :originalzone "a" "b" { keep; }',
+        'if currentdate ["hour"] "09" { keep; }',
+        'if duplicate :header "a" :uniqueid "b" { keep; }',
+        'if duplicate :value "a" { keep; }',
+        'if duplicate "a" { keep; }',
+        # Flags. With a variable name in front, the extension "variables" is needed.
+        "addflag;",
+        "addflag :flags;",
+        'addflag "x" "\\\\Seen";',
+        'setflag "x" ["\\\\Seen"];',
+        'removeflag "x" "\\\\Seen";',
+        'if hasflag "x" "\\\\Seen" { keep; }',
+        'if hasflag ["x", "y"] ["\\\\Seen"] { keep; }',
+        'addflag "\\\\Recent";',
+        'addflag "\\\\*";',
+        'addflag "a\\\\Seen";',
+        'addflag "a\nb";',
+        'addflag "größe";',
+        'addflag "${a}";',
+        # Automatic replies. mailcow allows 5 seconds between two of them.
+        "vacation;",
+        'vacation ["x"];',
+        'vacation :days 0 "x";',
+        'vacation :days "1" "x";',
+        'vacation :days 213503982334602 "x";',  # 2**64 seconds and a little
+        'vacation :days 1 :days 2 "x";',
+        'vacation :subject ["a"] "x";',
+    ],
+)
+def test_refused_where_dovecot_could_read_something_else(text: str) -> None:
+    message = refusal(text)
+    assert message
+    assert len(message) < 300
+
+
+@pytest.mark.parametrize(
+    ("text", "folders"),
+    [
+        ('fileinto "#a";', ("#a",)),
+        ('fileinto "/* a";# */', ("/* a",)),
+        ('fileinto "a;} redirect \\"b";', ('a;} redirect "b',)),
+        ('# "\nfileinto "a"; # "', ("a",)),
+        ('/* " */ fileinto "a"; /* " */', ("a",)),
+        ('/***/fileinto/**/"a"/* * / **/;', ("a",)),
+        ('/*/*/ fileinto "a";', ("a",)),
+        ('# /*\nfileinto "a"; # */', ("a",)),
+        ('/* # */ fileinto "a";', ("a",)),
+        ('fileinto "a\\b\\\\c\\nd";', ("ab\\cnd",)),
+        ('fileinto "a\\\\";', ("a\\",)),
+        ('fileinto "a\nb\r\nc\\\nd\\\r\ne";', ("a\r\nb\r\nc\r\nd\r\ne",)),
+        ('fileinto "";', ("",)),
+        ('fileinto "${a}";', ("${a}",)),  # without "variables" this is only text
+        ("fileinto TeXt: \t# a\r\n#b\r\n/* c\r\n.\r\n;", ("#b\r\n/* c\r\n",)),
+        ("fileinto text:#\n.\n;", ("",)),
+        ("fileinto text:\n\n.\n;", ("\r\n",)),
+        ('fileinto text:\n"\n...\n.a\n .\n.\n;', ('"\r\n..\r\n.a\r\n .\r\n',)),
+        ('fileinto text:\n"\\a\n.\n;', ('"\\a\r\n',)),
+        ('fileinto:copy"a";', ("a",)),
+        ('fileinto "a"; if true { fileinto "b"; } elsif false { fileinto "c"; }', ("a", "b", "c")),
+        ('if anyof(true){fileinto"a";}else{fileinto"b";}', ("a", "b")),
+    ],
+)
+def test_strings_and_comments_as_dovecot_reads_them(text: str, folders: tuple[str, ...]) -> None:
+    assert read_script(text) == Script(folders, replies=False)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'require "fileinto"; require ["copy", "fileinto"];',
+        "require [" + ",".join(f'"{name}"' for name in sorted(ALLOWED_EXTENSIONS)) + "];",
+        'keep :flags "\\\\Seen $Label1";',
+        'setflag "";',
+        'setflag ["\\\\SEEN", "\\\\answered \\\\draft", "Work"]; removeflag "Work";',
+        'if hasflag :contains ["Work", "\\\\Deleted"] { stop; }',
+        'if header :comparator "i;ascii-numeric" :value "ge" ["x", "y"] "5" { stop; }',
+        'if header :count "eq" "x" "1" { stop; }',
+        'if header :regex "subject" "^a.*b$" { stop; }',
+        'if header :matches :comparator "i;octet" "subject" "a*" { stop; }',
+        'if address :all :comparator "i;ascii-casemap" "from" "a@x.example" { stop; }',
+        'if address :localpart "from" "a" { stop; }',
+        'if address :user "from" "a" { stop; }',
+        'if envelope :detail :is ["from", "to"] "a" { stop; }',
+        'if exists ["a", "b"] { stop; }',
+        'if body "a" { stop; }',
+        'if body :content ["text", "image/png"] :contains "a" { stop; }',
+        'if body :raw :contains "a" { stop; }',
+        'if date :originalzone :value "ge" "date" "hour" "09" { stop; }',
+        'if date :zone "+0100" "date" "weekday" ["0", "6"] { stop; }',
+        'if currentdate :zone "+0100" "hour" "09" { stop; }',
+        "if duplicate { stop; }",
+        'if duplicate :header "x" :handle "a" :seconds 60 :last { stop; }',
+        'if duplicate :uniqueid "x" { stop; }',
+        "if size :under 5G { stop; }",
+        "if size :over 0010k { stop; }",
+        "if allof (true, not false, anyof (true, allof (false))) { stop; }",
+        "if true {} elsif false {} elsif true {} else {} if true {}",
+        "if " + "not " * 15 + "true { stop; }",
+        "if true { " * 15 + "stop; " + "}" * 15,
+    ],
+)
+def test_everything_the_spec_allows(text: str) -> None:
+    assert read_script(text) == Script((), replies=False)
+
+
+def test_the_extensions_are_those_of_the_spec() -> None:
+    expected = {
+        "fileinto", "copy", "mailbox", "imap4flags", "envelope", "body", "date", "relational",
+        "regex", "subaddress", "duplicate", "vacation", "comparator-i;ascii-numeric",
+    }  # fmt: skip
+    assert expected == ALLOWED_EXTENSIONS
+
+
+def test_automatic_replies_are_recognised() -> None:
+    reply = (
+        'vacation :days 7 :subject "Away" :addresses ["a@x.example"] :handle "h" text:\nBye\n.\n;'
+    )
+    assert read_script(reply).replies
+    assert read_script('if true { VACATION "x"; }').replies
+    assert not read_script('fileinto "vacation"; # vacation').replies
+
+
+def test_limits() -> None:
+    assert read_script("#" + "x" * (MAX_SCRIPT - 1)) == Script((), replies=False)
+    refusal("#" + "ä" * (MAX_SCRIPT // 2))  # bytes count, not characters
+    assert read_script("keep;" * 2500) == Script((), replies=False)
+    refusal("keep;" * 2501)
+    refusal("if true { " * 16 + "stop; " + "}" * 16)
+    refusal("if " + "not " * 16 + "true { stop; }")
+    refusal("if true { " * 10 + "if " + "not " * 6 + "true { stop; }" + "}" * 10)
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ("discard;", 1),
+        ("keep;\r\nkeep;\r\ndiscard;", 3),
+        ("/* a\n\n*/ # b\ndiscard;", 4),
+        ('fileinto "a\nb"; discard;', 2),
+        ("fileinto text:\na\n.\n; discard;", 4),
+        ('fileinto\n:create\n"a";', 2),
+        ("keep;\n\n\x00", 3),
+        ('keep;\nfileinto "a\n\n', 2),
+        ("keep\n\n", 3),
+    ],
+)
+def test_the_line_is_named(text: str, line: int) -> None:
+    assert refusal(text).startswith(f"Line {line}: ")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{SECRET};",
+        f"if {SECRET} {{ keep; }}",
+        f"if true {SECRET};",
+        f"keep :{SECRET};",
+        f"keep {SECRET};",
+        f'keep "{SECRET}";',
+        f'require "{SECRET}";',
+        f'addflag "\\\\{SECRET}";',
+        f'if header :comparator "{SECRET}" "a" "b" {{ keep; }}',
+        f'if header :value "{SECRET}" "a" "b" {{ keep; }}',
+        f'redirect "{SECRET}";',
+        f"/* {SECRET}",
+        f'"{SECRET}',
+        f"fileinto text:{SECRET}",
+        f"\x00{SECRET}",
+        f"\ud800{SECRET}",
+        SECRET * MAX_SCRIPT,
+    ],
+)
+def test_nothing_from_the_script_gets_into_the_error(text: str) -> None:
+    with pytest.raises(ScriptRefused) as caught:
+        read_script(text)
+    error = caught.value
+    assert SECRET not in f"{error} {error!r} {error.user_message} {error.args}"
+    assert error.__context__ is None
+    assert error.__cause__ is None
+
+
+def test_the_result_does_not_show_folders() -> None:
+    assert SECRET not in repr(read_script(f'fileinto "{SECRET}";'))
+
+
+def test_unknown_words_are_called_unknown() -> None:
+    assert "unknown command" in refusal(f"{SECRET};")
+    assert issubclass(ScriptRefused, InvalidInput)
+
+
+def test_discard_suggests_the_trash() -> None:
+    assert 'fileinto "Trash"' in refusal("discard;")
+    assert "Trash" not in refusal('redirect "a@x.example";')
+
+
+def test_only_known_folders() -> None:
+    script = 'keep;\nfileinto "Größe/2026";\nif true { fileinto "inBOX"; }'
+    check_script(script, ["Größe/2026"], may_send=False)
+    with pytest.raises(ScriptRefused, match=r"^Line 2: ") as caught:
+        check_script(script, {"Trash"}, may_send=True)
+    assert "2026" not in caught.value.user_message
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        "",
+        "trash",
+        "Trash ",
+        "Trash/",
+        "/Trash",
+        "INBOX/",
+        "INBOX ",
+        "ınbox",  # its upper case is INBOX  # noqa: RUF001
+        "Gro\u0308\u00dfe",  # the same letters, composed differently
+        "&AOQ-",  # "ä" as IMAP writes it
+        "ä/../Trash",
+    ],
+)
+def test_similar_folders_are_unknown(folder: str) -> None:
+    with pytest.raises(ScriptRefused):
+        check_script(f'fileinto "{folder}";', ["Trash", "Gr\u00f6\u00dfe", "ä"], may_send=True)
+
+
+def test_a_text_block_never_names_a_folder() -> None:
+    with pytest.raises(ScriptRefused):  # its last line ends, too
+        check_script("fileinto text:\nTrash\n.\n;", ["Trash"], may_send=True)
+
+
+def test_replies_need_send() -> None:
+    script = 'keep;\nvacation "x";'
+    check_script(script, (), may_send=True)
+    with pytest.raises(ScriptRefused, match=r"^Line 2: .*vacation.*Send"):
+        check_script(script, (), may_send=False)
+
+
+def test_check_script_applies_the_rules_too() -> None:
+    with pytest.raises(ScriptRefused, match="redirect"):
+        check_script('redirect "a@x.example";', (), may_send=True)
+
+
+def test_random_scripts_never_break_the_parser() -> None:
+    tokens = [
+        *("require", "if", "elsif", "else", "keep", "stop", "fileinto", "addflag", "vacation"),
+        *("redirect", "discard", "reject", "text:", "TEXT: \n", "\n.\n", "..", "."),
+        *("not", "anyof", "allof", "true", "false", "size", "header", "address", "exists"),
+        *(":over", ":contains", ":copy", ":flags", ":create", ":days", ":", ":is", ":value"),
+        *('"', '"a"', '"fileinto"', '"\\\\Deleted"', '"gt"', "\\", "'", '["a", "b"]', "ä", "е"),
+        *("{", "}", "(", ")", "[", "]", ";", ",", "1M", "0", "9" * 30, "1x"),
+        *("/*", "*/", "/", "*", "#", "\n", "\r\n", "\r", " ", "\t", "\0", "\ufeff", "\ud800"),
+        *("keep;", "if true {", 'fileinto "a";', "stop; }", 'if header "a" "b" {', "/* x */"),
+    ]
+    chooser = random.Random(20261225)
+    accepted = 0
+    started = time.monotonic()
+    for _ in range(20_000):
+        separator = chooser.choice(("", " "))
+        # Short ones, too, so that some are correct.
+        text = separator.join(chooser.choices(tokens, k=chooser.randint(1, 30)))
+        try:
+            result = read_script(text)
+        except ScriptRefused:
+            continue
+        assert isinstance(result, Script)
+        accepted += 1
+    assert time.monotonic() - started < 10
+    assert accepted > 100
