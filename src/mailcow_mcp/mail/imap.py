@@ -874,6 +874,12 @@ class ImapSession:
             for f in folders
         ]
 
+    @_guarded
+    def own_folders(self) -> frozenset[str]:
+        """Return the user's own folders that can hold mail, named as the server lists them."""
+        folders = [folder for folder in self._folders() if folder.selectable]
+        return frozenset(folder.name for folder in self._own(folders))
+
     def _own(self, folders: list[Folder]) -> list[Folder]:
         """Return the folders in the user's personal namespace (RFC 2342).
 

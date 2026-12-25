@@ -116,7 +116,7 @@ SOGo's behaviour was read in its source on 2026-12-25 (`SoObjects/SOGo/SOGoSieve
 
 ## 7. Log
 
-Each call gives a `tool_call`, as with the other tools, with the name of the tool and the mailbox but without names or texts of scripts. New outcomes: `filter_refused`, `script_exists`. The sign-in gives a new reason if Sieve is missing. `docs/logs.md` explains how to list all changes to filters.
+Each call gives a `tool_call`, as with the other tools, with the name of the tool and the mailbox but without names or texts of scripts. New outcomes: `filter_refused`, `script_exists`, `sieve_not_allowed`. The sign-in gives a new reason if Sieve is missing. `docs/logs.md` explains how to list all changes to filters.
 
 ## 8. Ending access
 

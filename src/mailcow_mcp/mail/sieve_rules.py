@@ -192,6 +192,20 @@ _OTHER_EXTENSIONS = """
 """
 _REFUSED_WORDS = frozenset(_REFUSED.split())
 _REFUSED_EXTENSIONS = frozenset(_OTHER_EXTENSIONS.split())
+# What a script must require for a word. The server may lack the extension.
+_NEEDS = {
+    "fileinto": "fileinto",
+    "setflag": "imap4flags",
+    "addflag": "imap4flags",
+    "removeflag": "imap4flags",
+    "vacation": "vacation",
+    "envelope": "envelope",
+    "body": "body",
+    "date": "date",
+    "currentdate": "date",
+    "duplicate": "duplicate",
+    "hasflag": "imap4flags",
+}
 _ALLOWED_WORDS = frozenset({"if", "elsif", "else", "not", "allof", "anyof"}).union(
     _COMMANDS, _TESTS, *(rule.tags for rule in (*_COMMANDS.values(), *_TESTS.values()))
 )
@@ -479,6 +493,31 @@ def _check_flags(line: int, text: str) -> None:
 
 
 # --- Interface ---
+
+
+class Available(NamedTuple):
+    """What a mailbox can use, in alphabetical order."""
+
+    extensions: list[str]
+    commands: list[str]
+    tests: list[str]
+    refused: list[str]  # the words that an error may name
+
+
+def available(offered: Collection[str], *, may_send: bool) -> Available:
+    """Return what is allowed here and also offered by the server, as extensions."""
+    replies = frozenset() if may_send else frozenset({"vacation"})
+    extensions = ALLOWED_EXTENSIONS.intersection(offered) - replies
+
+    def usable(*words: str) -> list[str]:
+        return sorted(word for word in words if word not in _NEEDS or _NEEDS[word] in extensions)
+
+    return Available(
+        sorted(extensions),
+        usable("require", "if", "elsif", "else", *_COMMANDS),
+        usable("not", "allof", "anyof", *_TESTS),
+        sorted(_REFUSED_WORDS | _REFUSED_EXTENSIONS | replies),
+    )
 
 
 def read_script(text: str) -> Script:

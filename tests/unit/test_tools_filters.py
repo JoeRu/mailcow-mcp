@@ -1,0 +1,709 @@
+"""The tools for mail filters, over HTTP with the SDK's client."""
+
+import re
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp_site import (
+    MODES,
+    McpSite,
+    Scripts,
+    data,
+    error,
+    make_settings,
+    stopped_during_a_call,
+    structured,
+    wait_until,
+)
+from oauth_server import MAILBOX, PASSWORD, events
+
+from mailcow_mcp.config import Permission
+from mailcow_mcp.mail import errors
+from mailcow_mcp.mail.sieve_rules import MAX_SCRIPT
+from mailcow_mcp.tools import access
+
+FILE = 'require "fileinto"; fileinto "Invoices";'
+OTHER = 'require "fileinto"; if header :is "subject" "x" { fileinto "Trash"; }'
+REPLY = 'require "vacation"; vacation :days 7 "secretreply";'
+FORWARD = 'keep; redirect "secret@evil.example";'
+CHANGES: dict[str, dict[str, Any]] = {
+    "put_sieve_script": {"name": "work", "script": OTHER, "replace": True},
+    "activate_sieve_script": {"name": "work"},
+    "delete_sieve_script": {"name": "work"},
+    "rename_sieve_script": {"name": "work", "new_name": "new"},
+}
+COMMANDS = {
+    "put_sieve_script": "put",
+    "activate_sieve_script": "activate",
+    "delete_sieve_script": "delete",
+    "rename_sieve_script": "rename",
+}
+READS: dict[str, dict[str, Any]] = {
+    "list_sieve_scripts": {},
+    "get_sieve_script": {"name": "work"},
+    "check_sieve_script": {"script": FILE},
+    "get_sieve_capabilities": {},
+}
+SOGO = ["sogo", "SOGO", "Sogo", "sOgO", "\u017fogo"]
+
+
+@pytest.fixture
+def token(mcp: McpSite) -> str:
+    return mcp.token(Permission.READ, filters=True)
+
+
+@pytest.fixture
+def sieve(mailbox: Any) -> Scripts:
+    server: Scripts = mailbox.sieve
+    server.stored = {"sogo": FORWARD, "work": FILE}
+    server.active = "sogo"
+    return server
+
+
+def last(capsys: pytest.CaptureFixture[str]) -> tuple[Any, ...]:
+    event = [event for event in events(capsys) if event["event"] == "tool_call"][-1]
+    return event["tool"], event["count"], event["outcome"]
+
+
+def noted(result: dict[str, Any], *words: str) -> bool:
+    return any(all(word in note for word in words) for note in result["notes"])
+
+
+def raising(failure: Exception) -> Callable[[Any], None]:
+    def fail(_: object) -> None:
+        raise failure
+
+    return fail
+
+
+# --- each tool
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_list(mode: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    result = data(mcp.call(token, "list_sieve_scripts", {}, mode))
+    assert result["scripts"] == [
+        {"untrusted_name": "sogo", "active": True, "managed_by_sogo": True},
+        {"untrusted_name": "work", "active": False, "managed_by_sogo": False},
+    ]
+    assert noted(result, "untrusted_") and not noted(result, "100")
+    assert sieve.logins == [(MAILBOX, PASSWORD)] and sieve.sessions[0].closed
+    assert last(capsys) == ("list_sieve_scripts", 2, "ok")
+
+
+def test_list_that_is_cut(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    sieve.stored = {f"s{number}": FILE for number in range(101)}
+    sieve.active = "s100"
+    result = data(mcp.call(token, "list_sieve_scripts"))
+    assert len(result["scripts"]) == 100 and noted(result, "100", "more")
+    assert result["scripts"][-1]["active"]
+
+
+@pytest.mark.parametrize("name", ["n" * 5000, "n" * 129, "a\x07b", "a/b"])
+@pytest.mark.parametrize("tool", ["get_sieve_script", *CHANGES])
+def test_listed_name_that_cannot_be_used(
+    tool: str, name: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    sieve.stored[name] = FILE
+    listed = data(mcp.call(token, "list_sieve_scripts"))["scripts"][-1]["untrusted_name"]
+    assert listed.startswith(name[:128]) and len(listed) < 200
+    text = error(mcp.call(token, tool, CHANGES.get(tool, {}) | {"name": listed}))
+    assert "128 characters" in text and listed not in text
+    assert last(capsys) == (tool, 0, "invalid_input") and sieve.changes == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_get(mode: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    result = data(mcp.call(token, "get_sieve_script", {"name": "sogo"}, mode))
+    assert (result["untrusted_name"], result["untrusted_script"]) == ("sogo", FORWARD)
+    assert result["active"] is True and noted(result, "untrusted_")
+    assert last(capsys) == ("get_sieve_script", 1, "ok")
+    assert data(mcp.call(token, "get_sieve_script", {"name": "work"}))["active"] is False
+
+
+def test_get_of_a_missing_script(mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    text = error(mcp.call(token, "get_sieve_script", {"name": "secretname"}))
+    assert "does not exist" in text and "secretname" not in text
+    assert last(capsys) == ("get_sieve_script", 0, "not_found")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_check(mode: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    result = data(mcp.call(token, "check_sieve_script", {"script": FILE}, mode))
+    assert result == {"valid": True, "notes": result["notes"]}
+    assert [call[0] for call in sieve.calls] == ["check"]
+    assert last(capsys) == ("check_sieve_script", 1, "ok")
+
+
+def test_check_by_our_rules(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    result = data(mcp.call(token, "check_sieve_script", {"script": FORWARD}))
+    assert not result["valid"] and '"redirect" is not allowed' in result["problem"]
+    assert "untrusted_problem" not in result and sieve.logins == []
+
+
+def test_check_by_the_server(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    sieve.problem = "line 1: " + "x" * 9000
+    result = data(mcp.call(token, "check_sieve_script", {"script": FILE}))
+    assert not result["valid"] and "problem" not in result
+    assert result["untrusted_problem"].startswith("line 1: x")
+    assert len(result["untrusted_problem"]) < 3000 and noted(result, "untrusted_")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_capabilities(mode: str, mcp: McpSite, sieve: Scripts, token: str) -> None:
+    result = data(mcp.call(token, "get_sieve_capabilities", {}, mode))
+    # "variables" is offered but not allowed; "vacation" needs Send; "body" is not offered.
+    assert result["extensions"] == ["date", "envelope", "fileinto", "imap4flags"]
+    assert {"if", "require", "keep", "fileinto", "setflag"} <= set(result["commands"])
+    assert {"header", "allof", "envelope", "currentdate", "hasflag"} <= set(result["tests"])
+    assert "vacation" not in result["commands"]
+    assert not {"body", "duplicate"} & set(result["tests"])
+    assert {"redirect", "discard", "variables", ":create", "vacation"} <= set(result["not_allowed"])
+    assert noted(result, "Send")
+
+
+def test_capabilities_with_send(mcp: McpSite, sieve: Scripts) -> None:
+    result = data(mcp.call(mcp.token(filters=True), "get_sieve_capabilities"))
+    assert "vacation" in result["extensions"] and "vacation" in result["commands"]
+    assert "vacation" not in result["not_allowed"] and noted(result, ":days")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_put(mode: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    script = FILE + "\r\n# Grüße\n"
+    result = data(mcp.call(token, "put_sieve_script", {"name": "new", "script": script}, mode))
+    assert (result["status"], result["active"]) == ("done", False)
+    assert "untrusted_previous_script" not in result and noted(result, "activate_sieve_script")
+    assert sieve.stored["new"] == script and sieve.active == "sogo"
+    assert last(capsys) == ("put_sieve_script", 1, "ok")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_activate(mode: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    result = data(mcp.call(token, "activate_sieve_script", {"name": "work"}, mode))
+    assert (result["status"], result["untrusted_previous_name"]) == ("done", "sogo")
+    assert noted(result, "SOGo", "forwarding", "vacation") and sieve.active == "work"
+    assert last(capsys) == ("activate_sieve_script", 1, "ok")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_delete(mode: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    result = data(mcp.call(token, "delete_sieve_script", {"name": "work"}, mode))
+    assert (result["status"], result["untrusted_previous_script"]) == ("done", FILE)
+    assert "work" not in sieve.stored and noted(result, "untrusted_")
+    assert last(capsys) == ("delete_sieve_script", 1, "ok")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_rename(mode: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    arguments = {"name": "work", "new_name": "Büro"}
+    assert data(mcp.call(token, "rename_sieve_script", arguments, mode))["status"] == "done"
+    assert sieve.stored == {"sogo": FORWARD, "Büro": FILE}
+    assert last(capsys) == ("rename_sieve_script", 1, "ok")
+
+
+@pytest.mark.parametrize("tool", [*READS, *CHANGES])
+def test_needs_the_permission(tool: str, mcp: McpSite, sieve: Scripts, capsys: Any) -> None:
+    text = error(mcp.call(mcp.token(), tool, (READS | CHANGES)[tool]))
+    assert "'Manage filters'" in text and sieve.logins == mcp.mailbox.logins == []
+    assert last(capsys) == (tool, 0, "permission_denied")
+
+
+# --- what may be stored
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        FORWARD,
+        'require "fileinto"; fileinto "Missing";',
+        'require "fileinto"; fileinto "Shared/bob";',
+        REPLY,
+        "#" * (MAX_SCRIPT + 1),
+        "ü" * (MAX_SCRIPT // 2 + 1),
+    ],
+)
+@pytest.mark.parametrize("replace", [False, True])
+def test_forbidden_script_is_not_stored(
+    replace: bool, script: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    arguments = {"name": "work" if replace else "new", "script": script, "replace": replace}
+    assert "secret" not in error(mcp.call(token, "put_sieve_script", arguments))
+    assert last(capsys) == ("put_sieve_script", 0, "filter_refused")
+    assert sieve.logins == []  # nothing was sent
+
+
+@pytest.mark.parametrize(
+    ("granted", "maximum", "allowed"),
+    [
+        (Permission.READ, "send", False),
+        (Permission.ORGANISE, "send", False),
+        (Permission.SEND, "send", True),
+        (Permission.SEND, "organise", False),
+    ],
+)
+def test_vacation_needs_send(
+    granted: Permission, maximum: str, allowed: bool, tmp_path: Path, mailbox: Any, sieve: Scripts
+) -> None:
+    before = McpSite(make_settings(tmp_path), mailbox)
+    token = before.token(granted, filters=True)
+    sieve.stored |= {"away": REPLY}
+    site = McpSite(make_settings(tmp_path, MCP_MAX_PERMISSION=maximum), mailbox)
+    with site.serve():
+        for tool, arguments in (
+            ("put_sieve_script", {"name": "new", "script": REPLY}),
+            ("put_sieve_script", {"name": "away", "script": FILE, "replace": True}),
+            ("put_sieve_script", {"name": "away", "script": REPLY, "replace": True}),
+            ("rename_sieve_script", {"name": "new", "new_name": "newer"}),
+            ("activate_sieve_script", {"name": "away"}),
+            ("delete_sieve_script", {"name": "newer"}),
+        ):
+            if not allowed:
+                sieve.stored |= {"new": REPLY, "newer": REPLY}
+                if arguments["name"] == "new" and "script" in arguments:
+                    del sieve.stored["new"]
+            answer = site.call(token, tool, arguments)
+            assert bool(answer.is_error) is not allowed, (tool, answer.content)
+            if not allowed:
+                assert "Send" in error(answer) and "secretreply" not in error(answer)
+        checked = data(site.call(token, "check_sieve_script", {"script": REPLY}))
+        assert checked["valid"] is allowed
+    before.store.close()
+    assert bool(sieve.changes) is allowed
+
+
+def test_existing_script_is_not_replaced(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    text = error(mcp.call(token, "put_sieve_script", {"name": "work", "script": OTHER}))
+    assert "exists already" in text and "replace" in text and sieve.changes == []
+    assert last(capsys) == ("put_sieve_script", 0, "script_exists")
+
+
+def test_existing_script_is_found_beyond_the_listing(
+    mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored = {f"s{number}": FILE for number in range(120)}
+    error(mcp.call(token, "put_sieve_script", {"name": "s110", "script": OTHER}))
+    error(mcp.call(token, "rename_sieve_script", {"name": "s1", "new_name": "s110"}))
+    assert sieve.changes == []
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_replaced_script_is_returned(
+    active: bool, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.active = "work" if active else None
+    result = data(mcp.call(token, "put_sieve_script", CHANGES["put_sieve_script"]))
+    assert result["untrusted_previous_script"] == FILE and noted(result, "untrusted_")
+    assert result["active"] is active and noted(result, "at once") is active
+    assert sieve.stored["work"] == OTHER
+
+
+def test_empty_script_that_was_replaced(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    sieve.stored["work"] = ""
+    result = data(mcp.call(token, "put_sieve_script", CHANGES["put_sieve_script"]))
+    assert result["untrusted_previous_script"] == ""
+
+
+def test_old_script_may_name_a_folder_that_is_gone(
+    mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["work"] = gone = 'require "fileinto"; fileinto "Gone";'
+    result = data(mcp.call(token, "put_sieve_script", CHANGES["put_sieve_script"]))
+    assert result["untrusted_previous_script"] == gone
+
+
+@pytest.mark.parametrize("tool", ["put_sieve_script", "delete_sieve_script", "rename_sieve_script"])
+@pytest.mark.parametrize("old", [FORWARD, REPLY])
+def test_script_with_forbidden_content_is_not_changed(
+    old: str, tool: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    sieve.stored["work"] = old
+    text = error(mcp.call(token, tool, CHANGES[tool]))
+    assert "webmail" in text and "Nothing was changed" in text and "secret" not in text
+    assert sieve.changes == [] and last(capsys) == (tool, 0, "filter_refused")
+
+
+@pytest.mark.parametrize("tool", CHANGES)
+@pytest.mark.parametrize(
+    "unreadable",
+    [errors.TooLarge("x"), errors.MailError("not UTF-8"), errors.TemporaryFailure()],
+)
+def test_script_that_cannot_be_read_is_not_changed(
+    unreadable: Exception, tool: str, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["work"] = unreadable
+    error(mcp.call(token, tool, CHANGES[tool]))
+    assert sieve.changes == []
+
+
+@pytest.mark.parametrize("unreadable", [errors.TooLarge("x"), errors.MailError("not UTF-8")])
+def test_unreadable_script_is_not_overwritten_by_its_name(
+    unreadable: Exception, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["old"] = unreadable
+    error(mcp.call(token, "put_sieve_script", {"name": "old", "script": FILE}))
+    error(mcp.call(token, "rename_sieve_script", {"name": "work", "new_name": "old"}))
+    assert sieve.changes == []
+
+
+def test_script_that_the_server_refuses(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    sieve.problem = "secret words of the server"
+    text = error(mcp.call(token, "put_sieve_script", {"name": "new", "script": FILE}))
+    assert "server refused" in text and "nothing was stored" in text and "secret" not in text
+    assert "check_sieve_script" in text and "new" not in sieve.stored
+    assert last(capsys) == ("put_sieve_script", 0, "refused")
+
+
+# --- activating, deleting, renaming
+
+
+@pytest.mark.parametrize(
+    "stored", [FORWARD, REPLY, 'require "fileinto"; fileinto "Gone";', errors.TooLarge("x")]
+)
+def test_script_is_checked_before_it_is_activated(
+    stored: Any, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["work"] = stored
+    assert "secret" not in error(mcp.call(token, "activate_sieve_script", {"name": "work"}))
+    assert sieve.active == "sogo" and sieve.changes == []
+
+
+def test_text_is_read_in_the_session_that_activates_it(
+    mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    data(mcp.call(token, "activate_sieve_script", {"name": "work"}))
+    assert len(sieve.sessions) == 1
+    assert sieve.calls == [("scripts",), ("get", "work"), ("activate", "work")]
+
+
+def test_sogo_is_activated_without_our_check(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    sieve.active = "work"
+    result = data(mcp.call(token, "activate_sieve_script", {"name": "sogo"}))
+    assert result["untrusted_previous_name"] == "work" and sieve.active == "sogo"
+    assert not noted(result, "do not work")
+
+
+@pytest.mark.parametrize("name", SOGO[1:])
+def test_other_spelling_of_sogo_is_checked(
+    name: str, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored[name] = FORWARD
+    assert "redirect" in error(mcp.call(token, "activate_sieve_script", {"name": name}))
+    assert sieve.changes == []
+
+
+@pytest.mark.parametrize("name", SOGO)
+def test_script_of_sogo_is_not_changed(name: str, mcp: McpSite, sieve: Scripts, token: str) -> None:
+    sieve.stored[name] = FILE
+    sieve.active = None
+    for tool, arguments in (
+        ("put_sieve_script", {"name": name, "script": FILE}),
+        ("put_sieve_script", {"name": name, "script": FILE, "replace": True}),
+        ("delete_sieve_script", {"name": name}),
+        ("rename_sieve_script", {"name": name, "new_name": "new"}),
+        ("rename_sieve_script", {"name": "work", "new_name": name}),
+    ):
+        assert "SOGo" in error(mcp.call(token, tool, arguments))
+    assert sieve.logins == []
+
+
+def test_first_script_that_is_activated(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    sieve.active = None
+    result = data(mcp.call(token, "activate_sieve_script", {"name": "work"}))
+    assert "untrusted_previous_name" not in result and not noted(result, "SOGo")
+
+
+def test_missing_script_is_not_activated(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    del sieve.stored["sogo"]
+    for name in ("sogo", "new"):
+        assert "not exist" in error(mcp.call(token, "activate_sieve_script", {"name": name}))
+        assert last(capsys) == ("activate_sieve_script", 0, "not_found")
+
+
+def test_active_script_is_not_deleted(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    sieve.active = "work"
+    assert "active" in error(mcp.call(token, "delete_sieve_script", {"name": "work"}))
+    assert sieve.changes == []
+
+
+def test_rename_to_an_existing_name(mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    sieve.stored["new"] = OTHER
+    error(mcp.call(token, "rename_sieve_script", CHANGES["rename_sieve_script"]))
+    assert last(capsys) == ("rename_sieve_script", 0, "script_exists") and sieve.changes == []
+
+
+# --- when the result is not known
+
+
+UNCERTAIN: dict[str, dict[str, Any]] = {
+    "put_sieve_script": {"active": False, "untrusted_previous_script": FILE},
+    "activate_sieve_script": {"untrusted_previous_name": "sogo"},
+    "delete_sieve_script": {"untrusted_previous_script": FILE},
+    "rename_sieve_script": {},
+}
+
+
+@pytest.mark.parametrize("tool", CHANGES)
+def test_uncertain_change(tool: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    sieve.after[COMMANDS[tool]] = raising(errors.Uncertain())
+    result = data(mcp.call(token, tool, CHANGES[tool]))
+    assert noted(result, "list_sieve_scripts")
+    assert result == {"status": "uncertain", "notes": result["notes"]} | UNCERTAIN[tool]
+    assert last(capsys) == (tool, 0, "uncertain")
+
+
+@pytest.mark.parametrize("tool", CHANGES)
+def test_server_that_stops_during_a_change(
+    tool: str,
+    tmp_path: Path,
+    mailbox: Any,
+    sieve: Scripts,
+    capsys: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 0.3)
+
+    def wait(session: Any) -> None:
+        assert session.interrupted.wait(10)
+        raise errors.Uncertain
+
+    sieve.before[COMMANDS[tool]] = wait
+    site = McpSite(make_settings(tmp_path), mailbox)
+    begun = lambda: sieve.changes  # noqa: E731
+    with stopped_during_a_call(site, tool, CHANGES[tool], begun, filters=True) as answers:
+        pass
+    result = structured(answers)["structuredContent"]
+    assert result == {"status": "uncertain", "notes": result["notes"]} | UNCERTAIN[tool]
+    assert last(capsys) == (tool, 0, "uncertain")
+
+
+@pytest.mark.parametrize("moment", ["login", "scripts"])
+def test_nothing_is_changed_after_the_call_was_given_up(
+    moment: str,
+    tmp_path: Path,
+    mailbox: Any,
+    sieve: Scripts,
+    capsys: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its answer said that nothing happened, and the old text would be lost."""
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 0.1)
+    gate = threading.Event()
+    begun = threading.Event()
+
+    def wait(_: Any) -> None:
+        begun.set()
+        assert gate.wait(10)
+
+    sieve.before[moment] = wait
+    site = McpSite(make_settings(tmp_path), mailbox)
+    arguments = CHANGES["put_sieve_script"]
+    with stopped_during_a_call(site, "put_sieve_script", arguments, begun.is_set, True) as answers:
+        wait_until(lambda: answers)
+        gate.set()
+        wait_until(lambda: not site.services.mailboxes.running)
+    answer = structured(answers)
+    assert answer["isError"] and "Nothing was changed" in answer["content"][0]["text"]
+    assert sieve.changes == [] and sieve.stored["work"] == FILE
+    assert last(capsys) == ("put_sieve_script", 0, "cancelled")
+
+
+# --- a login that is refused
+
+
+def test_password_that_no_longer_allows_sieve(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    sieve.refused = True
+    text = error(mcp.call(token, "list_sieve_scripts"))
+    assert "app password" in text and "connect" in text and "Sieve" in text
+    assert last(capsys) == ("list_sieve_scripts", 0, "sieve_not_allowed")
+    assert mcp.alive(token) and len(mcp.mailbox.logins) == 1
+    error(mcp.call(token, "list_sieve_scripts"))
+    assert len(sieve.logins) == len(mcp.mailbox.logins) == 1  # nobody is asked again
+    for _ in range(2):
+        error(mcp.call(token, "put_sieve_script", {"name": "new", "script": FILE}))
+    assert last(capsys)[2] == "sieve_not_allowed" and len(sieve.logins) == 1
+
+    # Another connection of the mailbox may have another app password.
+    error(mcp.call(mcp.token(filters=True), "list_sieve_scripts"))
+    assert len(sieve.logins) == 2
+
+    sieve.refused = False
+    mcp.clock.now += 599
+    error(mcp.call(token, "list_sieve_scripts"))
+    assert len(sieve.logins) == 2
+    mcp.clock.now += 1
+    data(mcp.call(token, "list_sieve_scripts"))
+    assert len(sieve.logins) == 3
+
+
+def test_password_that_is_gone(mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    # A session that is still open says nothing about the password.
+    data(mcp.call(token, "list_folders"))
+    sieve.refused = True
+    mcp.mailbox.on_login = raising_now(errors.CredentialsRejected())
+    text = error(mcp.call(token, "list_sieve_scripts"))
+    assert "sign in again" in text and not mcp.alive(token)
+    mailboxes = mcp.services.mailboxes
+    assert mailboxes.sieve_refused == {} and mailboxes.rejected == set()
+    assert last(capsys) == ("list_sieve_scripts", 0, "signed_out")
+
+
+def raising_now(failure: Exception) -> Callable[[], None]:
+    def fail() -> None:
+        raise failure
+
+    return fail
+
+
+def test_imap_is_down_after_a_refused_login(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    sieve.refused = True
+    mcp.mailbox.on_login = raising_now(errors.TemporaryFailure())
+    error(mcp.call(token, "list_sieve_scripts"))
+    assert last(capsys)[2] == "sieve_not_allowed" and mcp.alive(token)
+
+
+def test_temporary_failure_is_not_remembered(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    sieve.before["login"] = raising(errors.TemporaryFailure())
+    error(mcp.call(token, "list_sieve_scripts"))
+    assert last(capsys) == ("list_sieve_scripts", 0, "temporary")
+    assert mcp.services.mailboxes.sieve_refused == {} and mcp.mailbox.logins == []
+    del sieve.before["login"]
+    data(mcp.call(token, "list_sieve_scripts"))
+
+
+@pytest.mark.parametrize("moment", ["before", "during"])
+def test_refusal_is_forgotten_when_the_connection_ends(
+    moment: str, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    connection = mcp.connection(token)
+    sieve.refused = True
+    if moment == "during":
+        sieve.before["login"] = lambda _: mcp.provider.drop_connection(connection)
+    mcp.post_call(token, "list_sieve_scripts", {})
+    refused = mcp.services.mailboxes.sieve_refused
+    assert list(refused) == ([] if moment == "during" else [connection])
+    mcp.provider.drop_connection(connection)
+    assert refused == {}
+
+
+def test_ended_connection_gets_no_session(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    connection = mcp.connection(token)
+    sieve.before["login"] = lambda _: mcp.provider.drop_connection(connection)
+    result = mcp.post_call(token, "delete_sieve_script", {"name": "work"}).json()["result"]
+    assert result["isError"] and "sign in again" in result["content"][0]["text"]
+    assert sieve.calls == [] and sieve.sessions[0].closed
+
+
+# --- threads and the log
+
+
+def test_calls_of_one_mailbox_take_turns(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    """Otherwise a script could be stored between the look for its name and the change."""
+    gate = threading.Event()
+    sieve.before["scripts"] = lambda _: gate.wait(10)
+    answers: list[Any] = []
+    arguments = [{"name": "new", "script": script} for script in (FILE, OTHER)]
+    threads = [
+        threading.Thread(
+            target=lambda each=each: answers.append(mcp.call(token, "put_sieve_script", each))
+        )
+        for each in arguments
+    ]
+    for thread in threads:
+        thread.start()
+    turns = mcp.services.mailboxes._sieve_turns.queues
+    wait_until(lambda: [queue.users for queue in turns.values()] == [2])
+    assert mcp.services.mailboxes.running == {MAILBOX: 2}
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+    assert sorted(bool(answer.is_error) for answer in answers) == [False, True]
+    assert len(sieve.changes) == 1 and turns == {}
+
+
+def test_filter_calls_count_for_the_mailbox(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    mcp.services.mailboxes.running[MAILBOX] = access.MAX_CALLS
+    assert "Too many requests" in error(mcp.call(token, "list_sieve_scripts"))
+    assert last(capsys)[2] == "busy" and sieve.logins == []
+
+
+def test_waiting_for_another_call_ends(
+    mcp: McpSite, sieve: Scripts, token: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    gate = threading.Event()
+    sieve.before["scripts"] = lambda _: gate.wait(10)
+    thread = threading.Thread(target=mcp.call, args=(token, "list_sieve_scripts"))
+    thread.start()
+    wait_until(lambda: sieve.calls)
+    monkeypatch.setattr(access, "SESSION_SECONDS", 0)
+    error(mcp.call(token, "list_sieve_scripts"))
+    assert last(capsys)[2] == "busy"
+    gate.set()
+    thread.join(30)
+
+
+def test_other_mail_goes_on_while_filters_are_slow(mcp: McpSite, sieve: Scripts) -> None:
+    gate = threading.Event()
+    sieve.before["scripts"] = lambda _: gate.wait(30)
+    tokens = [
+        mcp.token(mailbox=f"u{number}@example.org", filters=True)
+        for number in range(access.SIEVE_THREADS + 2)
+    ]
+    threads = [
+        threading.Thread(target=mcp.call, args=(token, "list_sieve_scripts")) for token in tokens
+    ]
+    for thread in threads:
+        thread.start()
+    wait_until(lambda: len(sieve.calls) == access.SIEVE_THREADS == 8)
+    data(mcp.call(tokens[0], "list_folders"))
+    assert len(sieve.logins) == access.SIEVE_THREADS
+    gate.set()
+    for thread in threads:
+        thread.join(30)
+
+
+def test_no_name_or_text_in_the_log(mcp: McpSite, sieve: Scripts, capsys: Any) -> None:
+    token = mcp.token(filters=True)
+    sieve.stored["secretold"] = "# secrettext\r\nkeep;"
+    script = "# secrettext\r\nkeep;"
+    new = {"name": "secretnew", "script": script}
+    steps: list[tuple[str, dict[str, Any]]] = [
+        ("put_sieve_script", new),
+        ("put_sieve_script", new),
+        ("put_sieve_script", new | {"replace": True}),
+        ("put_sieve_script", {"name": "secretbad", "script": "secretcommand;"}),
+        ("put_sieve_script", {"name": "secretbad\x07", "script": script}),
+        ("check_sieve_script", {"script": 'require "secretextension";'}),
+        ("get_sieve_script", {"name": "secretnew"}),
+        ("get_sieve_script", {"name": "secretmissing"}),
+        ("activate_sieve_script", {"name": "secretnew"}),
+        ("rename_sieve_script", {"name": "secretnew", "new_name": "secretother"}),
+        ("delete_sieve_script", {"name": "secretother"}),
+        ("delete_sieve_script", {"name": "secretold"}),
+        ("list_sieve_scripts", {}),
+    ]
+    for tool, arguments in steps:
+        mcp.call(token, tool, arguments)
+    sieve.before["put"] = raising(RuntimeError("secret"))
+    assert "not known" in error(mcp.call(token, "put_sieve_script", new))
+    output = capsys.readouterr()
+    assert output.out.count('"tool_call"') == len(steps) + 1
+    assert "internal_error" in output.out
+    assert not re.search("secret", output.out + output.err)

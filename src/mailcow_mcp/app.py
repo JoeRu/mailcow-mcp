@@ -162,12 +162,12 @@ def create_app(
     copies = ImapPool(max_sessions=access.COPY_THREADS, max_idle=0)
 
     def on_end(connection_id: str) -> None:
-        mailboxes.rejected.discard(connection_id)
+        mailboxes.forget(connection_id)
         pool.close(connection_id)
         copies.close(connection_id)
 
     provider = Provider(settings, store, secret, fetcher, clock, on_end=on_end)
-    mailboxes = access.Mailboxes(settings, provider, pool, copies)
+    mailboxes = access.Mailboxes(settings, provider, pool, copies, clock)
     services = Services(
         settings=settings,
         provider=provider,

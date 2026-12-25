@@ -1,6 +1,8 @@
 """ScriptSession against a scripted ManageSieve server on localhost."""
 
 import base64
+import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -456,3 +458,27 @@ def test_no_time_left_before_a_change(server: Server, settings: Settings) -> Non
             session.delete("x")
     assert type(caught.value) is TemporaryFailure
     assert len(server.commands) == 1
+
+
+@pytest.mark.parametrize("command", CHANGES)
+def test_interrupted_change(server: Server, settings: Settings, command: str) -> None:
+    server.answers[command] = SILENCE
+    with connect(settings, timeout=30) as session:
+        timer = threading.Timer(0.3, session.interrupt)
+        timer.start()
+        started = time.monotonic()
+        with pytest.raises(Uncertain) as caught:
+            CHANGES[command](session)
+        assert time.monotonic() - started < 10
+    assert_clean(caught.value)
+
+
+@pytest.mark.parametrize("command", ALL)
+def test_nothing_is_sent_after_an_interruption(
+    server: Server, settings: Settings, command: str
+) -> None:
+    with connect(settings) as session:
+        session.interrupt()
+        with pytest.raises(TemporaryFailure) as caught:
+            ALL[command](session)
+    assert type(caught.value) is TemporaryFailure and len(server.commands) == 1

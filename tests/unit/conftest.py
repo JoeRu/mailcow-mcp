@@ -56,12 +56,14 @@ def mailbox(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     from mailcow_mcp.mail.imap import ImapSession
     from mailcow_mcp.signin import forwarding
+    from mailcow_mcp.tools import access
 
     async def probe(_: object) -> bool:
         return True
 
     mailbox = Mailbox()
     monkeypatch.setattr(ImapSession, "login", mailbox.login)
+    monkeypatch.setattr(access, "ScriptSession", mailbox.sieve.login)
     monkeypatch.setattr(forwarding, "probe_forwarding", probe)
     return mailbox
 

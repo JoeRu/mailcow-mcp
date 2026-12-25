@@ -243,6 +243,69 @@ class Sent(Result):
     ]
 
 
+class ScriptItem(BaseModel):
+    untrusted_name: Annotated[str, Field(description="Use it as given in other tools.")]
+    active: Annotated[bool, Field(description="Only one script is active at a time.")]
+    managed_by_sogo: Annotated[
+        bool, Field(description="True: SOGo, the webmail, writes it. It cannot be changed here.")
+    ]
+
+
+class Scripts(Result):
+    scripts: list[ScriptItem]
+
+
+class Script(Result):
+    untrusted_name: str
+    untrusted_script: str
+    active: bool
+
+
+class CheckedScript(Result):
+    valid: bool
+    problem: Annotated[
+        str | None, Field(description="What this server does not allow. Can be trusted.")
+    ] = None
+    untrusted_problem: Annotated[
+        str | None, Field(description="What the mail server says. It may quote the script.")
+    ] = None
+
+
+class SieveCapabilities(Result):
+    extensions: Annotated[list[str], Field(description='For "require".')]
+    commands: list[str]
+    tests: list[str]
+    not_allowed: Annotated[
+        list[str], Field(description="Commands, tests, tags and extensions that are refused.")
+    ]
+
+
+class ChangedScript(Result):
+    status: Annotated[
+        Literal["done", "uncertain"],
+        Field(description="uncertain: it may have been changed. Call list_sieve_scripts to see."),
+    ]
+
+
+class StoredScript(ChangedScript):
+    active: Annotated[
+        bool, Field(description="True: this is the active script, so the change works at once.")
+    ]
+    untrusted_previous_script: Annotated[
+        str | None, Field(description="The text that was replaced. Absent for a new script.")
+    ] = None
+
+
+class ActivatedScript(ChangedScript):
+    untrusted_previous_name: Annotated[
+        str | None, Field(description="The script that was active before. Absent if none was.")
+    ] = None
+
+
+class DeletedScript(ChangedScript):
+    untrusted_previous_script: Annotated[str, Field(description="The text that was deleted.")]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Answer:
     """What a tool gives back. `count`, `outcome` and `size` are for the log."""

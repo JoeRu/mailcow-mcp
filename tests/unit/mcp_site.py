@@ -33,6 +33,7 @@ from signin_site import Method, returned, token_in
 
 from mailcow_mcp.app import HttpServer, create_app
 from mailcow_mcp.config import Grant, Permission, Settings
+from mailcow_mcp.mail import errors, sieve
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import (
     Address,
@@ -47,6 +48,7 @@ from mailcow_mcp.mail.imap import (
     SearchPage,
     Thread,
 )
+from mailcow_mcp.mail.sieve import ScriptName
 
 MODES = ["2026-07-28", "legacy"]  # legacy: the newest version with a handshake, 2025-11-25
 NOW = datetime(2026, 12, 24, 10, 0, tzinfo=UTC)
@@ -133,8 +135,122 @@ class Session:
         return method
 
 
+class Scripts:
+    """Stands in for the ManageSieve server. Sessions behave like ScriptSession."""
+
+    def __init__(self) -> None:
+        self.stored: dict[str, str | Exception] = {}
+        """By name. An error stands for a text that cannot be read."""
+        self.active: str | None = None
+        self.offered = {"fileinto", "imap4flags", "vacation", "envelope", "date", "variables"}
+        self.refused = False
+        self.problem: str | None = None
+        """What the server finds wrong with every script."""
+        self.logins: list[tuple[str, str]] = []
+        self.calls: list[tuple[str, ...]] = []
+        self.before: dict[str, Callable[[ScriptsSession], object]] = {}
+        """Called by method, before it does anything."""
+        self.after: dict[str, Callable[[ScriptsSession], object]] = {}
+        self.sessions: list[ScriptsSession] = []
+
+    def login(self, settings: Settings, mailbox: str, password: str) -> "ScriptsSession":
+        self.logins.append((mailbox, password))
+        self.before.get("login", lambda _: None)(ScriptsSession(self))
+        if self.refused:
+            raise errors.SieveNotAllowed
+        self.sessions.append(ScriptsSession(self))
+        return self.sessions[-1]
+
+    @property
+    def changes(self) -> list[tuple[str, ...]]:
+        return [call for call in self.calls if call[0] in ("put", "activate", "delete", "rename")]
+
+
+class ScriptsSession:
+    def __init__(self, server: Scripts) -> None:
+        self.server = server
+        self.more_scripts = False
+        self.closed = False
+        self.interrupted = threading.Event()
+
+    def __enter__(self) -> "ScriptsSession":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.closed = True
+
+    def interrupt(self) -> None:
+        self.interrupted.set()
+
+    @contextmanager
+    def _command(self, method: str, *names: str, text: str = "") -> Iterator[None]:
+        for name in names:
+            sieve._name(name)
+        sieve._text(text)
+        if self.interrupted.is_set():
+            raise errors.TemporaryFailure
+        self.server.calls.append((method, *names))
+        self.server.before.get(method, lambda _: None)(self)
+        yield
+        self.server.after.get(method, lambda _: None)(self)
+
+    def _existing(self, name: str) -> None:
+        if name not in self.server.stored:
+            raise errors.NotFound("The filter script does not exist (any more).")
+
+    def extensions(self) -> frozenset[str]:
+        return frozenset(self.server.offered)
+
+    def scripts(self) -> list[ScriptName]:
+        with self._command("scripts"):
+            found = [ScriptName(name, name == self.server.active) for name in self.server.stored]
+            self.more_scripts = len(found) > 100
+            rest = [script for script in found[100:] if script.active]
+            return found[: 100 - len(rest)] + rest
+
+    def get(self, name: str) -> str:
+        with self._command("get", name):
+            self._existing(name)
+            text = self.server.stored[name]
+            if isinstance(text, Exception):
+                raise text
+            return text
+
+    def check(self, text: str) -> str | None:
+        with self._command("check", text=text):
+            return self.server.problem
+
+    def put(self, name: str, text: str) -> None:
+        with self._command("put", name, text=text):
+            if self.server.problem:
+                raise errors.MailError("The mail server refused the filter request.")
+            self.server.stored[name] = text
+
+    def activate(self, name: str) -> None:
+        with self._command("activate", name):
+            self._existing(name)
+            self.server.active = name
+
+    def delete(self, name: str) -> None:
+        with self._command("delete", name):
+            self._existing(name)
+            if name == self.server.active:
+                raise errors.InvalidInput("This is not possible with the active filter script.")
+            del self.server.stored[name]
+
+    def rename(self, name: str, new_name: str) -> None:
+        with self._command("rename", name, new_name):
+            self._existing(name)
+            if new_name in self.server.stored:
+                raise errors.ScriptExists
+            self.server.stored[new_name] = self.server.stored.pop(name)
+            if self.server.active == name:
+                self.server.active = new_name
+
+
 class Mailbox:
     def __init__(self) -> None:
+        self.sieve = Scripts()
         self.logins: list[tuple[str, str, str | None]] = []
         self.sessions: list[Session] = []
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
@@ -143,6 +259,7 @@ class Mailbox:
         self.on_login: Callable[[], None] = lambda: None
         self.answers: dict[str, Any] = {
             "folders": [Folder("INBOX", "inbox", 3, 1), Folder("Entwürfe", "drafts", 0, 0)],
+            "own_folders": frozenset({"INBOX", "Entwürfe", "Invoices", "Trash"}),
             "search": SearchPage((summary(),), None, 1),
             "message": message(),
             "thread": Thread((summary(1), summary()), False, False),
@@ -462,12 +579,16 @@ def accepts(port: int) -> bool:
 
 @contextmanager
 def stopped_during_a_call(
-    site: McpSite, tool: str, arguments: dict[str, Any], begun: Callable[[], object]
+    site: McpSite,
+    tool: str,
+    arguments: dict[str, Any],
+    begun: Callable[[], object],
+    filters: bool = False,
 ) -> Iterator[list[Any]]:
     """Stop the server while a client waits for a call. Afterwards, the list has the answer."""
     answers: list[Any] = []
     with site.serve():
-        token = site.token()
+        token = site.token(filters=filters)
         thread = threading.Thread(
             target=lambda: answers.append(site.post_call(token, tool, arguments))
         )

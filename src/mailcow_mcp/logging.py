@@ -41,6 +41,9 @@ Outcome = Literal[
     "invalid_input",
     "shared_folder_refused",
     "folder_exists",
+    "filter_refused",  # the script contains something that is not allowed
+    "script_exists",
+    "sieve_not_allowed",  # by the app password
     "signed_out",
     "not_found",
     "stale_id",

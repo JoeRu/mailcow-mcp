@@ -1553,6 +1553,15 @@ def test_server_without_namespaces(server: Server, settings: Settings, store: St
     session.close()
 
 
+def test_own_folders(organiser: ImapSession, store: Store, server: Server) -> None:
+    """As the server lists them, without those that belong to others or hold no mail."""
+    store.folders = {"INBOX": {}, "Archive": {}, "Gr&APY-/x": {}, "Shared/bob/Inbox": {}}
+    server.on(b"NAMESPACE", NAMESPACE)
+    assert organiser.own_folders() == {"INBOX", "Archive", "Grö/x"}
+    store.roles["Archive"] = b"\\Noselect"
+    assert organiser.own_folders() == {"INBOX", "Grö/x"}
+
+
 def test_shared_folders_have_no_role_for_the_user(
     organiser: ImapSession, store: Store, server: Server
 ) -> None:

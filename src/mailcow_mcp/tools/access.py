@@ -1,10 +1,12 @@
 """What applies to every tool call: permission, credentials, threads, errors and the log."""
 
 import asyncio
+import math
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,6 +19,8 @@ from mailcow_mcp.limits import Limits
 from mailcow_mcp.logging import Outcome, log_event, log_internal_error
 from mailcow_mcp.mail import errors
 from mailcow_mcp.mail.imap import ImapPool, ImapSession, NeedsRoom
+from mailcow_mcp.mail.sieve import ScriptSession
+from mailcow_mcp.mail.sieve_rules import ScriptRefused
 from mailcow_mcp.memory import Memory, Room, Turns, forget
 from mailcow_mcp.oauth.errors import Rejected
 from mailcow_mcp.oauth.provider import Credentials, InvalidToken, Provider
@@ -31,6 +35,11 @@ COPIES_PER_CONNECTION = 2
 """How many of these threads one connection can use. Its other copies wait."""
 ABORT_SECONDS = 3.0
 """How long a call may take to end after it was cancelled, before it is answered."""
+SIEVE_THREADS = 8
+"""For filters, so that a slow ManageSieve server cannot hold up mail."""
+SIEVE_REFUSED_SECONDS = 600.0
+"""How long no login to ManageSieve is tried for a connection after one was refused. Each counts
+towards a ban of this server's address."""
 MAX_CALLS = 10
 """At the same time for one mailbox, so that it cannot use up threads or memory. A call lasts
 until its answer is sent."""
@@ -44,6 +53,12 @@ SIGN_IN_AGAIN = (
 _NOT_ENDED = (
     "The mail server rejected the app password of this connection, but the connection could "
     "not be ended because this server's storage failed. The administrator needs to look at it."
+)
+_SIEVE_REFUSED = (
+    "The app password of this connection does not allow managing filters (any more). The user has "
+    "to allow Sieve for an app password in mailcow and then connect this server again in the AI "
+    "application, with 'Manage filters'. Without a new connection, this server tries again only "
+    "after 10 minutes. Nothing was changed."
 )
 _STORAGE = "This server's storage is not available at the moment. Try again later."
 _INTERNAL = "An internal error occurred. The administrator can find it in the log."
@@ -61,7 +76,10 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.TemporaryFailure, "temporary"),
     (errors.SharedFolder, "shared_folder_refused"),
     (errors.FolderExists, "folder_exists"),
+    (errors.ScriptExists, "script_exists"),
+    (ScriptRefused, "filter_refused"),
     (errors.InvalidInput, "invalid_input"),
+    (errors.SieveNotAllowed, "sieve_not_allowed"),
     (errors.CredentialsRejected, "signed_out"),
     (errors.StaleId, "stale_id"),
     (errors.NotFound, "not_found"),
@@ -108,10 +126,10 @@ def _denied(name: str, allowed: bool, setting: str) -> ToolError:
     return ToolError("permission_denied", text)
 
 
-def require(tool: "Tool[Any]", granted: Grant | None, maximum: Grant) -> None:
-    """Raise ToolError if a connection may not use a tool."""
+def require(tool: "Tool[Any]", granted: Grant | None, maximum: Grant) -> Grant:
+    """Return what a connection may do. Raise ToolError if that does not include a tool."""
     if granted is not None and tool.allowed(granted):
-        return
+        return granted.limited(maximum)
     level = tool.permission
     if granted is None or granted.permission < level:
         raise _denied(_PERMISSIONS[level], level <= maximum.permission, "MCP_MAX_PERMISSION")
@@ -207,10 +225,10 @@ class _Lent:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._session: ImapSession | None = None
+        self._session: ImapSession | ScriptSession | None = None
         self._abandoned = False
 
-    def use(self, session: ImapSession | None) -> None:
+    def use(self, session: ImapSession | ScriptSession | None) -> None:
         with self._lock:
             self._session = session
             if self._abandoned:
@@ -224,21 +242,31 @@ class _Lent:
 
 
 class Mailboxes:
-    """Runs blocking work with an IMAP session in threads of its own."""
+    """Runs blocking work with an IMAP or ManageSieve session in threads of its own."""
 
     def __init__(
-        self, settings: Settings, provider: Provider, pool: ImapPool, copies: ImapPool
+        self,
+        settings: Settings,
+        provider: Provider,
+        pool: ImapPool,
+        copies: ImapPool,
+        clock: Callable[[], float],
     ) -> None:
         self._settings = settings
         self._provider = provider
         self._pool = pool
         self._copies = copies
+        self._clock = clock
         self._threads = CapacityLimiter(THREADS)
         self._copy_threads = CapacityLimiter(COPY_THREADS)
+        self._sieve_threads = CapacityLimiter(SIEVE_THREADS)
         self._calls = Unfinished()
         self._sessions = Turns(pool.max_sessions)
         """By connection. Calls wait here and not in the pool, where they would need a thread."""
         self._copying = Turns(COPIES_PER_CONNECTION)
+        self._sieve_turns = Turns(1)
+        """By mailbox. A tool looks before it changes something, and no other call of ours may
+        change it in between."""
         self.running: dict[str, int] = {}
         """Number of calls by mailbox, also of those that nobody waits for or whose answer is
         still being sent."""
@@ -246,16 +274,18 @@ class Mailboxes:
         """By connection, only while it has copies to save."""
         self.rejected: set[str] = set()
         """Connections whose password was rejected for a copy. Their next call ends them."""
+        self.sieve_refused: dict[str, float] = {}
+        """Connections whose password ManageSieve refused, and when."""
+
+    def _check_connected(self, credentials: Credentials) -> None:
+        if not self._provider.is_connected(credentials.connection_id):
+            raise ConnectionEnded
 
     def _login(self, credentials: Credentials) -> ImapSession:
-        def check() -> None:
-            if not self._provider.is_connected(credentials.connection_id):
-                raise ConnectionEnded
-
-        check()
+        self._check_connected(credentials)
         session = ImapSession.login(self._settings, credentials.mailbox, credentials.password)
         try:
-            check()
+            self._check_connected(credentials)
         except BaseException:
             session.close()
             raise
@@ -271,26 +301,95 @@ class Mailboxes:
 
         The memory in room stays reserved until the thread is done.
         """
-        connection_id, mailbox = credentials.connection_id, credentials.mailbox
-        if not room.is_counted and self.running.get(mailbox, 0) >= MAX_CALLS:
-            raise errors.Busy
 
         async def in_turn() -> T:
             with room.used():
-                try:
-                    async with asyncio.timeout(SESSION_SECONDS):
-                        await self._sessions.take(connection_id)
-                except TimeoutError:
-                    raise errors.Busy from None
-                try:
+                async with self._soon(self._sessions, credentials.connection_id):
                     login = lambda: self._login(credentials)  # noqa: E731
                     return await self._run(credentials, use, self._pool, self._threads, lent, login)
-                finally:
-                    self._sessions.give(connection_id)
 
         lent = _Lent()
-        room.count_in(self.running, mailbox)
+        self._count(credentials.mailbox, room)
         return await self._watched(in_turn(), lent)
+
+    def _count(self, mailbox: str, room: Room) -> None:
+        if not room.is_counted and self.running.get(mailbox, 0) >= MAX_CALLS:
+            raise errors.Busy
+        room.count_in(self.running, mailbox)
+
+    @staticmethod
+    @asynccontextmanager
+    async def _soon(turns: Turns, key: str) -> AsyncIterator[None]:
+        """Like Turns.turn(), but raise Busy if that takes too long."""
+        try:
+            async with asyncio.timeout(SESSION_SECONDS):
+                await turns.take(key)
+        except TimeoutError:
+            raise errors.Busy from None
+        try:
+            yield
+        finally:
+            turns.give(key)
+
+    async def run_sieve[T](
+        self, credentials: Credentials, use: Callable[[ScriptSession], T], room: Room
+    ) -> T:
+        """Call use with a new ManageSieve session. Cancelling this cuts the session, and
+        nothing is sent from then on.
+
+        ManageSieve does not say whether a password is wrong or lacks Sieve, so IMAP is asked
+        after a refusal. This raises CredentialsRejected if the password is wrong, and otherwise
+        SieveNotAllowed, for some time without another login.
+        """
+        connection_id = credentials.connection_id
+
+        def work() -> T:
+            lent.use(None)
+            self._check_connected(credentials)
+            try:
+                session = ScriptSession(self._settings, credentials.mailbox, credentials.password)
+            except errors.SieveNotAllowed:
+                self.sieve_refused[connection_id] = self._clock()
+                self._forget_if_ended(connection_id)
+                raise
+            with session:
+                self._check_connected(credentials)
+                lent.use(session)
+                try:
+                    return use(session)
+                except BaseException as error:
+                    forget(error)
+                    raise
+                finally:
+                    lent.use(None)
+
+        async def in_turn() -> T:
+            with room.used():
+                async with self._soon(self._sieve_turns, credentials.mailbox):
+                    refused = self.sieve_refused.get(connection_id, -math.inf)
+                    # Not if the clock was set back, which could make this last for long.
+                    if 0 <= self._clock() - refused < SIEVE_REFUSED_SECONDS:
+                        raise errors.SieveNotAllowed(_SIEVE_REFUSED)
+                    try:
+                        return await to_thread.run_sync(work, limiter=self._sieve_threads)
+                    except errors.SieveNotAllowed:
+                        pass
+                    await self._look_at_password(credentials, room)
+                    raise errors.SieveNotAllowed(_SIEVE_REFUSED)
+
+        lent = _Lent()
+        self._count(credentials.mailbox, room)
+        return await self._watched(in_turn(), lent)
+
+    async def _look_at_password(self, credentials: Credentials, room: Room) -> None:
+        """Raise CredentialsRejected if IMAP refuses the password."""
+        try:
+            # A new session, because one from the pool may be older than the end of the password.
+            await self.run_apart(credentials, lambda session: session.folders(), room)
+        except errors.CredentialsRejected:
+            raise
+        except errors.MailError:
+            pass  # that says nothing about the password, so the connection stays
 
     async def run_apart[T](
         self,
@@ -328,12 +427,20 @@ class Mailboxes:
     def _remember_rejected(self, connection_id: str) -> None:
         """Let the next call end the connection. Forgotten when the connection ends."""
         self.rejected.add(connection_id)
+        self._forget_if_ended(connection_id)
+
+    def forget(self, connection_id: str) -> None:
+        """Remove what is remembered about a connection that has ended."""
+        self.rejected.discard(connection_id)
+        self.sieve_refused.pop(connection_id, None)
+
+    def _forget_if_ended(self, connection_id: str) -> None:
         connected = False
         try:
             connected = self._provider.is_connected(connection_id)
         finally:
             if not connected:  # it ended before, so nothing else would remove the entry
-                self.rejected.discard(connection_id)
+                self.forget(connection_id)
 
     async def _watched[T](self, work: Coroutine[Any, Any, T], lent: _Lent) -> T:
         try:
@@ -409,6 +516,8 @@ class Call:
     services: Services
     credentials: Credentials = field(repr=False)
     room: Room = field(repr=False)
+    grant: Grant
+    """What the connection may do now, limited by the administrator's maximum."""
     known: Known = field(default_factory=Known, repr=False)
 
     @property
@@ -417,6 +526,10 @@ class Call:
 
     async def mailbox[T](self, use: Callable[[ImapSession], T]) -> T:
         return await self.services.mailboxes.run(self.credentials, use, self.room)
+
+    async def sieve[T](self, use: Callable[[ScriptSession], T]) -> T:
+        """Call use with a new ManageSieve session."""
+        return await self.services.mailboxes.run_sieve(self.credentials, use, self.room)
 
     async def roomy[T](self, use: Callable[[ImapSession, int], T]) -> T:
         """Like mailbox(), for what may take much memory. use also gets the number of bytes.
@@ -519,10 +632,10 @@ async def call_tool(
             raise ToolError(outcome, f"{text} {tool.not_done if tool else ''}".strip())
         if tool is None:
             raise ToolError("unknown_tool", "There is no tool with this name.")
-        require(tool, granted, services.settings.max_grant)
+        grant = require(tool, granted, services.settings.max_grant)
         parsed = results.parse_arguments(tool.arguments, arguments)
         try:
-            return await tool.run(Call(services, credentials, room, known), parsed)
+            return await tool.run(Call(services, credentials, room, grant, known), parsed)
         except errors.CredentialsRejected:
             outcome, text = await services.end(credentials)
             raise ToolError(outcome, f"{text} {tool.not_done}".strip()) from None

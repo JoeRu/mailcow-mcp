@@ -7,10 +7,12 @@ in sieve_rules.py.
 
 import base64
 import re
+import socket
 import ssl
 import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Self
 
@@ -315,6 +317,7 @@ class ScriptSession:
         check_credentials(mailbox, password)
         self.more_scripts = False  # whether the last scripts() left some out
         self._broken = False
+        self._interrupted = False
         failure: MailError = TemporaryFailure()
         try:
             connection = _Connection(settings, timeout)
@@ -342,6 +345,13 @@ class ScriptSession:
     def __exit__(self, *_: object) -> None:
         self._connection.__exit__()
 
+    def interrupt(self) -> None:
+        """Cut the connection from another thread. Nothing is sent after that."""
+        self._interrupted = True
+        with suppress(OSError):
+            # Not SSLSocket.shutdown(), which would switch the running call to plain text.
+            socket.socket.shutdown(self._connection._sock, socket.SHUT_RDWR)
+
     def _ask(
         self,
         command: bytes,
@@ -353,6 +363,8 @@ class ScriptSession:
 
         `string` gets the lines before it, which only some commands have.
         """
+        if self._interrupted:
+            raise TemporaryFailure
         if self._broken:  # the next answer could belong to the previous command
             raise TemporaryFailure
         self._broken = True  # until the whole answer is here

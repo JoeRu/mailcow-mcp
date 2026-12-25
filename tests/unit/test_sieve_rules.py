@@ -12,6 +12,7 @@ from mailcow_mcp.mail.sieve_rules import (
     MAX_SCRIPT,
     Script,
     ScriptRefused,
+    available,
     check_script,
     read_script,
 )
@@ -565,3 +566,43 @@ def test_random_scripts_never_break_the_parser() -> None:
         accepted += 1
     assert time.monotonic() - started < 10
     assert accepted > 100
+
+
+# --- what a client is told
+
+
+def test_available_is_what_the_rules_allow() -> None:
+    found = available(ALLOWED_EXTENSIONS | {"variables", "enotify"}, may_send=True)
+    assert set(found.extensions) == ALLOWED_EXTENSIONS
+    read_script('require "fileinto"; if true { stop; } elsif false { keep; } else { keep; }')
+    assert {"require", "if", "elsif", "else", "stop", "keep", "vacation"} <= set(found.commands)
+    assert {"not", "allof", "anyof", "true", "size", "duplicate"} <= set(found.tests)
+    named = {*found.extensions, *found.commands, *found.tests}
+    assert not named & set(found.refused)
+    assert {"redirect", "discard", "include", "variables", ":create"} <= set(found.refused)
+
+
+@pytest.mark.parametrize(
+    ("extension", "missing"),
+    [
+        ("fileinto", {"fileinto"}),
+        ("imap4flags", {"setflag", "addflag", "removeflag", "hasflag"}),
+        ("vacation", {"vacation"}),
+        ("envelope", {"envelope"}),
+        ("body", {"body"}),
+        ("date", {"date", "currentdate"}),
+        ("duplicate", {"duplicate"}),
+        ("copy", set()),
+    ],
+)
+def test_words_of_an_extension_that_the_server_lacks(extension: str, missing: set[str]) -> None:
+    everything = available(ALLOWED_EXTENSIONS, may_send=True)
+    found = available(ALLOWED_EXTENSIONS - {extension}, may_send=True)
+    words = {*everything.commands, *everything.tests} - {*found.commands, *found.tests}
+    assert words == missing and extension not in found.extensions
+    assert found.refused == everything.refused
+
+
+def test_replies_are_available_only_with_send() -> None:
+    found = available(ALLOWED_EXTENSIONS, may_send=False)
+    assert "vacation" not in (*found.extensions, *found.commands) and "vacation" in found.refused
