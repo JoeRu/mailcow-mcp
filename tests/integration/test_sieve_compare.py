@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+import test_sieve_regex as expressions
 import test_sieve_rules as rules
 from test_deploy import DOVECOT
 
@@ -24,8 +25,12 @@ pytestmark = pytest.mark.deploy
 
 # Reads a list of scripts and returns what sieve-dump shows of each, or null if sievec refuses it.
 _COMPILE = r"""
-import json, subprocess, sys, tempfile
+import json, resource, subprocess, sys, tempfile
 from pathlib import Path
+
+def limit():
+    resource.setrlimit(resource.RLIMIT_AS, (400 << 20,) * 2)
+    resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
 
 results = []
 with tempfile.TemporaryDirectory(prefix="mcptest-sieve-") as name:
@@ -33,7 +38,8 @@ with tempfile.TemporaryDirectory(prefix="mcptest-sieve-") as name:
     for script in json.load(sys.stdin):
         binary.unlink(missing_ok=True)
         source.write_bytes(script.encode())
-        done = subprocess.run(["sievec", source, binary], capture_output=True, timeout=20)
+        done = subprocess.run(["sievec", source, binary], capture_output=True, timeout=20,
+                              preexec_fn=limit)
         if done.returncode or not binary.exists():
             results.append(None)
             continue
@@ -178,11 +184,41 @@ class Writer:
             return chosen[0]
         return "[" + ("," + self.one("", " ")).join(chosen) + "]"
 
+    def expression(self, depth: int = 0) -> str:
+        """A regular expression, sometimes a wrong one."""
+        text = ""
+        for _ in range(self.random.randint(1, 4)):
+            kind = self.random.randrange(8 if depth < 3 else 6)
+            if kind < 2:
+                text += self.one("a", "B", "1", " ", "ü", "€", "x@", "]", "-", "^", "$")
+            elif kind == 2:
+                text += self.one(".", "\\.", "\\*", "\\\\", "\\(", "\\]", '\\"', "\\{")
+            elif kind == 3:
+                text += self.one("[a-z]", "[^0-9]", "[]a]", "[^]a-]", "[+--]", "[a^$]", "[[]")
+            elif kind == 4:
+                text += self.one("[[:alpha:]_.-]", "[^[:space:][:punct:]]", "[äöü]+", "[a-z€]*")
+            elif kind == 5 and self.random.random() < 0.15:
+                text += self.one("\\d", "[a-ü]", "(?:a)", "(", ")", "[", "{2}", "a**", "[[:x:]]")
+            elif kind > 5:
+                inner = "|".join(
+                    self.expression(depth + 1) for _ in range(self.random.randint(1, 2))
+                )
+                text += f"({inner})"
+            if text and text[-1] not in "^$+*?ü€" and self.random.random() < 0.4:
+                text += self.one("*", "+", "?", "{2}", "{1,}", "{0,3}", "{20,30}", "{255}")
+        return text
+
     def test(self, depth: int) -> str:
         s = self.space
         kind = self.random.randrange(12 if depth < 4 else 9)
         match kind:
             case 0:
+                if self.random.random() < 0.4:
+                    tag = self.one("", f':comparator{s()}"i;octet"{s()}') + ":regex"
+                    terms = [
+                        self.string(self.expression()) for _ in range(self.random.choice((1, 3)))
+                    ]
+                    return f"header{s()}{tag}{s()}{self.strings('subject')}{s()}[{','.join(terms)}]"
                 match_type = self.one(":is", ":contains", ":matches")
                 return f"header{s()}{match_type}{s()}{self.strings('subject')}{s()}{self.string()}"
             case 1:
@@ -278,9 +314,34 @@ def test_random_scripts() -> None:
     assert {"FILEINTO", "SETFLAG", "ADDFLAG", "VACATION", "HASFLAG", "DUPLICATE"} <= set(seen)
 
 
+def test_regular_expressions() -> None:
+    """What we accept must be right for Dovecot, too, and cost it little."""
+    writer = Writer(20261226)
+    allowed = [*expressions.EVERYDAY, *cases(expressions.test_allowed)]
+    random_ones = [writer.expression() for _ in range(700)]
+    scripts = []
+    for text in [*allowed, *random_ones]:
+        quoted = re.sub(r'(["\\])', r"\\\1", text)
+        scripts.append(declared(f'if header :regex "subject" "{quoted}" {{ stop; }}'))
+    both = neither = too_strict = 0
+    for script, compiled in zip(scripts, compile_all(scripts), strict=True):
+        try:
+            read_script(script)
+        except ScriptRefused:
+            too_strict += compiled is not None
+            neither += compiled is None
+            continue
+        assert compiled, script
+        check(script, compiled)
+        both += 1
+    print(f"\n[measured] accepted by both {both}, by Dovecot only {too_strict}, by none {neither}")
+    assert both > 300 and neither > 20
+
+
 def test_what_the_spec_allows_is_accepted() -> None:
     scripts = [declared(text) for text in cases(rules.test_everything_the_spec_allows)]
     scripts += [declared(text) for text, _ in cases(rules.test_allowed)]
+    scripts += [declared(text) for text in cases(rules.test_regular_expressions)]
     scripts.append(declared("keep;" * 2400))
     refused = []
     for script, compiled in zip(scripts, compile_all(scripts), strict=True):

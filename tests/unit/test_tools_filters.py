@@ -393,9 +393,9 @@ def test_the_description_names_the_order_with_spam() -> None:
     assert 'not header :contains "X-Spam-Flag" "YES"' in put.description
 
 
-def test_existing_script_with_regular_expressions(mcp: McpSite, sieve: Scripts, token: str) -> None:
+def test_existing_script_with_what_is_not_allowed(mcp: McpSite, sieve: Scripts, token: str) -> None:
     """Another program has stored it. It can be read, and all else is up to the user."""
-    old = 'require "regex";\nif header :regex "subject" "a+" { stop; }\n'
+    old = 'require "regex";\nif header :regex "subject" "(a?){200}" { stop; }\n'
     sieve.stored["old"] = old
     read = data(mcp.call(token, "get_sieve_script", {"name": "old"}))
     assert read["untrusted_script"] == old
@@ -406,10 +406,10 @@ def test_existing_script_with_regular_expressions(mcp: McpSite, sieve: Scripts, 
     ):
         text = error(mcp.call(token, tool, arguments))
         assert "set it up elsewhere" in text and "Only the user can change it" in text
-        assert 'Line 1: the extension "regex" is not allowed.' in text
+        assert "Line 2: a regular expression is too complex" in text
         assert text.endswith("Nothing was changed.")
     text = error(mcp.call(token, "activate_sieve_script", {"name": "old"}))
-    assert 'Line 1: the extension "regex" is not allowed.' in text
+    assert "Line 2: a regular expression is too complex" in text
     assert sieve.changes == []
 
 

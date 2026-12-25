@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import NamedTuple, NoReturn
 
+from mailcow_mcp.mail import sieve_regex
 from mailcow_mcp.mail.errors import InvalidInput
 
 MAX_SCRIPT = 64 * 1024  # bytes
@@ -23,6 +24,11 @@ _MAX_NUMBER = 2**40
 # What all "body" tests may look for together, in bytes, with one more for each term. Measured for
 # 1 MB of text: 13 ms for a word, and up to 18 ms for each letter if the mail is made for that.
 _MAX_SEARCHES = 500
+# A regular expression that costs this much takes as long there as one byte of other terms.
+_REGEX_PER_BYTE = 2
+# What all regular expressions may cost together (see sieve_regex), counted once for each header
+# in which one is looked for. Measured for a header of 9,000 characters: 0.7 s.
+_MAX_REGEX_COST = 10_000
 
 ALLOWED_EXTENSIONS = frozenset(
     {
@@ -35,6 +41,7 @@ ALLOWED_EXTENSIONS = frozenset(
         "fileinto",
         "imap4flags",
         "mailbox",
+        "regex",
         "relational",
         "subaddress",
         "vacation",
@@ -88,6 +95,7 @@ _MATCH = {
     ":is": _Tag("match"),
     ":contains": _Tag("match"),
     ":matches": _Tag("match"),
+    ":regex": _Tag("match"),
     ":value": _Tag("match", _Value.RELATION),
     ":count": _Tag("match", _Value.RELATION),
 }
@@ -181,23 +189,19 @@ _REFUSED = """
     servermetadata servermetadataexists spamtest specialuse_exists string valid_ext_list
     valid_notify_method virustest
     :anychild :contenttype :create :first :from :global :importance :index :list :message :mime
-    :name :once :optional :options :param :personal :regex :specialuse :subtype :type
+    :name :once :optional :options :param :personal :specialuse :subtype :type
 """
 _OTHER_EXTENSIONS = """
     editheader enclose encoded-character enotify environment ereject extlists extracttext
-    foreverypart ihave imapflags imapsieve include index mboxmetadata mime notify regex reject
+    foreverypart ihave imapflags imapsieve include index mboxmetadata mime notify reject
     replace servermetadata spamtest spamtestplus special-use vacation-seconds variables virustest
     vnd.dovecot.config vnd.dovecot.debug vnd.dovecot.duplicate vnd.dovecot.environment
     vnd.dovecot.execute vnd.dovecot.filter vnd.dovecot.imapsieve vnd.dovecot.pipe
     vnd.dovecot.report
 """
 _REFUSED_WORDS = frozenset(_REFUSED.split())
-# What an error adds. Dovecot needs hundreds of MB for some regular expressions of 30 bytes.
-_INSTEAD = {
-    "discard": ' Use fileinto "Trash" to put mail into the trash.',
-    "regex": ' Use ":contains", or ":matches" with * and ?.',
-    ":regex": ' Use ":contains", or ":matches" with * and ?.',
-}
+# What an error adds.
+_INSTEAD = {"discard": ' Use fileinto "Trash" to put mail into the trash.'}
 _REFUSED_EXTENSIONS = frozenset(_OTHER_EXTENSIONS.split())
 # What a script must require for a word. The server may lack the extension.
 _NEEDS = {
@@ -322,6 +326,11 @@ def _tokenize(script: str) -> list[_Token]:
 # --- Grammar ---
 
 
+class _Arguments(NamedTuple):
+    tags: set[str]
+    values: list[list[str]]  # the strings of each argument that does not belong to a tag
+
+
 class _Parser:
     """Reads a whole script, also the parts that can never run."""
 
@@ -331,6 +340,7 @@ class _Parser:
         self.targets: list[tuple[int, str]] = []  # line and folder
         self.reply_line: int | None = None
         self._searches = 0  # see _MAX_SEARCHES
+        self._regex_cost = 0  # see _MAX_REGEX_COST
         self._read_requirements()
         self._read_commands(0)
         if self._next.kind is not _Kind.END:
@@ -362,8 +372,7 @@ class _Parser:
                     continue
                 # Dovecot distinguishes capital letters here.
                 if (known := name.lower()) in _REFUSED_EXTENSIONS:
-                    advice = _INSTEAD.get(known, "")
-                    _refuse(line, f'the extension "{known}" is not allowed.{advice}')
+                    _refuse(line, f'the extension "{known}" is not allowed.')
                 _refuse(line, "unknown extension.")
             self._expect(";")
 
@@ -388,7 +397,8 @@ class _Parser:
             arguments = self._read_arguments(rule, command.line)
             self._expect(";")
             if command.text == "fileinto":
-                self.targets.append((command.line, arguments[0]))
+                [[folder]] = arguments.values
+                self.targets.append((command.line, folder))
             elif command.text == "vacation" and self.reply_line is None:
                 self.reply_line = command.line
 
@@ -407,9 +417,7 @@ class _Parser:
                 self._read_test(depth)
             self._expect(")")
         elif rule := _TESTS.get(test.text):
-            terms = self._read_arguments(rule, test.line)
-            if test.text == "body":
-                self._check_searches(test.line, terms)
+            self._check_terms(test, self._read_arguments(rule, test.line))
         else:
             self._refuse_word(test, "test")
 
@@ -418,9 +426,10 @@ class _Parser:
             _refuse(self._next.line, "the filter is nested too deeply.")
         return depth + 1
 
-    def _read_arguments(self, rule: _Rule, line: int) -> list[str]:
-        """Read what follows a word in this line. Return the strings that do not belong to a tag."""
+    def _read_arguments(self, rule: _Rule, line: int) -> _Arguments:
+        """Read what follows a word in this line."""
         used: set[str] = set()
+        tags: set[str] = set()
         while self._next.kind is _Kind.TAG:
             token = self._take()
             tag = rule.tags.get(token.text)
@@ -429,21 +438,47 @@ class _Parser:
             if tag.group in used:
                 _refuse(token.line, f'"{token.text}" is used twice or contradicts another tag.')
             used.add(tag.group)
+            tags.add(token.text)
             if tag.value:
                 self._read_value(tag.value)
         if rule.needs and rule.needs not in used:
             _refuse(line, rule.missing)
-        return [text for value in rule.arguments for text in self._read_value(value)]
+        return _Arguments(tags, [self._read_value(value) for value in rule.arguments])
 
-    def _check_searches(self, line: int, terms: list[str]) -> None:
-        self._searches += sum(len(term.encode()) + 1 for term in terms)
+    def _check_terms(self, test: _Token, arguments: _Arguments) -> None:
+        """Check what a test looks for, which is always its last argument."""
+        if ":regex" in arguments.tags:
+            headers = len(arguments.values[0]) if len(arguments.values) == 2 else 1
+            costs = [self._regex_cost_of(test.line, term) for term in arguments.values[-1]]
+            self._regex_cost += headers * sum(costs)
+            if self._regex_cost > _MAX_REGEX_COST:
+                _refuse(
+                    test.line,
+                    "the regular expressions of the filter are too complex together. Each counts "
+                    "once for every header in which it is looked for. Use fewer or simpler ones, "
+                    'or ":contains".',
+                )
+            searches = sum(cost // _REGEX_PER_BYTE + 1 for cost in costs)
+        elif test.text == "body":
+            searches = sum(len(term.encode()) + 1 for term in arguments.values[-1])
+        if test.text == "body":
+            self._searches += searches
         if self._searches > _MAX_SEARCHES:
             _refuse(
-                line,
+                test.line,
                 f"all that is looked for in the text of mails may have {_MAX_SEARCHES} bytes "
-                "together, and each term counts one more. Use fewer or shorter terms, or look at "
-                "the subject or the sender instead.",
+                "together, and each term counts one more. A regular expression counts more the "
+                "more complex it is. Use fewer, shorter or simpler terms, or look at the subject "
+                "or the sender instead.",
             )
+
+    @staticmethod
+    def _regex_cost_of(line: int, expression: str) -> int:
+        try:
+            return sieve_regex.cost(expression)
+        except sieve_regex.RegexRefused as error:
+            reason = str(error)
+        _refuse(line, f"a regular expression {reason}.")
 
     def _read_value(self, value: _Value) -> list[str]:
         token = self._next

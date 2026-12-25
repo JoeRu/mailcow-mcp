@@ -225,6 +225,24 @@ def test_mail_is_sorted(
     assert len(find(session, subject)) == 1  # the other one
 
 
+def test_regular_expression(
+    use: Use, session: ImapSession, folder: str, subject: str, deliver: Deliver
+) -> None:
+    """Dovecot reads bytes, so letters that are not ASCII need groups (spec, 5)."""
+    expression = r"(^|[^[:alnum:]])gr(ü|u)ne rechnung +#?[0-9]{4,6} [a-zäöüß]+$"
+    use(
+        'require ["fileinto", "regex"];\n'
+        f'if header :regex "subject" {quoted(expression)} {{ fileinto {quoted(folder)}; }}'
+    )
+    deliver(f"{subject} Grüne Rechnung 123 Größe")
+    wait_for(session, f"{subject} Grüne Rechnung 123 Größe")
+    deliver(f"{subject} Grüne Rechnung #12345 Größe")
+    wait_in(session, subject, folder)
+    assert [each.subject for each in find(session, subject, folder)] == [
+        f"{subject} Grüne Rechnung #12345 Größe"
+    ]
+
+
 def test_flags(use: Use, session: ImapSession, folder: str, subject: str, deliver: Deliver) -> None:
     use(
         'require ["fileinto", "imap4flags"];\n'

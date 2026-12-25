@@ -400,18 +400,60 @@ def test_everything_the_spec_allows(text: str) -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        'require "regex";',
-        'require ["fileinto", "regex"]; fileinto "a";',
-        'if header :regex "subject" "a" { stop; }',
-        'if body :Regex "a" { stop; }',
-        'if false { if address :all :regex "from" "a" { stop; } }',
+        'require "regex"; if header :regex "subject" "^a.*b$" { stop; }',
+        'if header :comparator "i;octet" :regex ["to", "cc"] ["a+", "b+"] { stop; }',
+        'if address :domain :Regex "from" "^(a|b)\\\\.example$" { stop; }',
+        'if envelope :regex "from" "a+" { stop; }',
+        'if body :content "text" :regex "a+" { stop; }',
+        'if hasflag :regex "a+" { stop; }',
+        'if currentdate :regex "hour" "^0[1-9]" { stop; }',
+        'if date :regex "date" "hour" "^0[1-9]" { stop; }',
     ],
 )
-def test_regular_expressions_are_refused_with_advice(text: str) -> None:
-    """Dovecot needs hundreds of MB for some of 30 bytes, and no rule could name them all."""
-    message = refusal("keep;\n" + text if "require" not in text else text)
-    assert "regex" in message and '":contains"' in message and '":matches"' in message
-    assert "* and ?" in message
+def test_regular_expressions(text: str) -> None:
+    assert read_script(text) == Script((), replies=False)
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        *('header :regex "subject"', 'header :comparator "i;octet" :regex "subject"'),
+        *('header :regex :comparator "i;octet" "subject"', 'address :all :regex "from"'),
+        *("body :regex", 'body :regex :content "text"', 'date :regex "date" "hour"'),
+        *('envelope :regex "from"', "hasflag :regex", 'currentdate :regex "hour"'),
+    ],
+)
+def test_every_regular_expression_is_checked(test: str) -> None:
+    for terms in (r'"\\d"', r'["a", "\\d"]'):
+        message = refusal(f"keep;\nif false {{ if not {test} {terms} {{ stop; }} }}")
+        assert message.startswith(r'Line 2: a regular expression has "\d", which is not allowed.')
+        assert message.endswith("Use [0-9].")
+    refusal(f'if {test} "{"a?" * 200}" {{ stop; }}')
+    read_script(f'if {test.replace(":regex", ":contains")} "\\\\d" {{ stop; }}')
+
+
+def test_regular_expressions_have_a_limit_together() -> None:
+    one = '"' + "1?" * 80 + '"'  # costs about 3,300
+    read_script(f'if header :regex "a" [{one}, {one}, {one}] {{ stop; }}')
+    read_script(f'if header :regex ["a", "b", "c"] {one} {{ stop; }}')
+    for text in (
+        f'if header :regex "a" [{one}, {one}, {one}, {one}] {{ stop; }}',
+        f'if header :regex ["a", "b", "c", "d"] {one} {{ stop; }}',
+        f'if header :regex "a" {one} {{ stop; }}\n' * 4,
+    ):
+        assert "together" in refusal(text)
+
+
+def test_regular_expressions_in_the_body_have_a_lower_limit() -> None:
+    usual = '"^(invoice|rechnung)[ #:-]*[0-9]{4,10}"'
+    read_script(f"if body :regex {usual} {{ stop; }}")
+    read_script(f'if body :regex [{usual}, "[a-z0-9._%+-]+@example[.]org"] {{ stop; }}')
+    complex_ = "1?" * 50
+    read_script(f'if header :regex "a" "{complex_}" {{ stop; }}')
+    assert "text of mails" in refusal(f'if body :regex "{complex_}" {{ stop; }}')
+    # Together with the other searches
+    read_script(f"if body :regex {usual} {{ stop; }}" + body("x" * 200))
+    assert "text of mails" in refusal(f"if body :regex {usual} {{ stop; }}" + body("x" * 400))
 
 
 def body(*terms: str, test: str = "body :contains") -> str:
@@ -449,7 +491,7 @@ def test_usual_searches() -> None:
 def test_the_extensions_are_those_of_the_spec() -> None:
     expected = {
         "fileinto", "copy", "mailbox", "imap4flags", "envelope", "body", "date", "relational",
-        "subaddress", "duplicate", "vacation", "comparator-i;ascii-numeric",
+        "subaddress", "regex", "duplicate", "vacation", "comparator-i;ascii-numeric",
     }  # fmt: skip
     assert expected == ALLOWED_EXTENSIONS
 
@@ -645,7 +687,6 @@ def test_available_is_what_the_rules_allow() -> None:
     named = {*found.extensions, *found.commands, *found.tests}
     assert not named & set(found.refused)
     assert {"redirect", "discard", "include", "variables", ":create"} <= set(found.refused)
-    assert {"regex", ":regex"} <= set(found.refused)
 
 
 @pytest.mark.parametrize(
