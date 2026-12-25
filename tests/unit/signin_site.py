@@ -28,6 +28,7 @@ SAME = {"Origin": ORIGIN}
 class Method(SignInMethod):
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, Permission, str]] = []
+        self.filters: list[bool] = []
         self.reason: Reason | None = None
         self.reasons: dict[str, Reason] = {}
         """Refusals for certain passwords."""
@@ -36,7 +37,8 @@ class Method(SignInMethod):
         """Checks wait for it."""
 
     async def verify(self, form: SignInForm, client_ip: str) -> VerifiedMailbox:
-        self.calls.append((form.mailbox, form.password, form.permission, client_ip))
+        self.calls.append((form.mailbox, form.password, form.grant.permission, client_ip))
+        self.filters.append(form.grant.filters)
         if self.gate:
             await asyncio.to_thread(self.gate.wait, 10)
         self.meanwhile()

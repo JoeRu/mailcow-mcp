@@ -26,6 +26,8 @@ _LASTING: frozenset[FailureReason] = frozenset(
         "bad_credentials",
         "smtp_not_allowed",
         "main_password",
+        "sieve_not_allowed",
+        "sieve_not_ticked",
         "invalid_address",
         "invalid_password",
     }

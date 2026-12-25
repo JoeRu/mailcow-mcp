@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from starlette.requests import Request
 
-from mailcow_mcp.config import ConfigError, Permission, Settings
+from mailcow_mcp.config import ConfigError, Grant, Permission, Settings
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
     CredentialsRejected,
@@ -116,6 +116,8 @@ class Mailcow:
         self.smtp: Exception | None = None
         self.sieve: Exception | bool = True
         self.sieve_timeout = 0.0
+        self.pop3: Exception | bool = True
+        self.pop3_timeout = 0.0
         self.closed = 0
         self.wait: Callable[[], None] = lambda: None
 
@@ -145,6 +147,15 @@ class Mailcow:
             raise self.sieve
         return self.sieve
 
+    async def pop3_refused(
+        self, settings: Settings, mailbox: str, password: str, ip: str, *, timeout: float
+    ) -> bool:
+        self.calls.append(("pop3", mailbox, password, ip))
+        self.pop3_timeout = timeout
+        if isinstance(self.pop3, Exception):
+            raise self.pop3
+        return self.pop3
+
 
 @pytest.fixture
 def mailcow(monkeypatch: pytest.MonkeyPatch) -> Mailcow:
@@ -152,6 +163,7 @@ def mailcow(monkeypatch: pytest.MonkeyPatch) -> Mailcow:
     monkeypatch.setattr(method, "ImapSession", mailcow)
     monkeypatch.setattr(method, "check_login", mailcow.check_login)
     monkeypatch.setattr(method, "login_refused", mailcow.login_refused)
+    monkeypatch.setattr(method.pop3, "login_refused", mailcow.pop3_refused)
     return mailcow
 
 
@@ -160,14 +172,18 @@ def settings() -> Settings:
     return Settings.from_env({"MAILCOW_HOSTNAME": "mail.example.org"})
 
 
-def verify(settings: Settings, permission: Permission = Permission.SEND) -> Any:
-    form = SignInForm(MAILBOX, PASSWORD, permission)
+def verify(
+    settings: Settings, permission: Permission = Permission.SEND, filters: bool = False
+) -> Any:
+    form = SignInForm(MAILBOX, PASSWORD, Grant(permission, filters))
     return asyncio.run(AppPasswordMethod(settings).verify(form, IP))
 
 
-def reason(settings: Settings, permission: Permission = Permission.SEND) -> str:
+def reason(
+    settings: Settings, permission: Permission = Permission.SEND, filters: bool = False
+) -> str:
     with pytest.raises(SignInFailed) as caught:
-        verify(settings, permission)
+        verify(settings, permission, filters)
     assert PASSWORD not in repr(caught.value)
     return caught.value.reason
 
@@ -175,6 +191,7 @@ def reason(settings: Settings, permission: Permission = Permission.SEND) -> str:
 IMAP = ("imap", MAILBOX, PASSWORD, IP)
 SMTP = ("smtp", MAILBOX, PASSWORD)
 SIEVE = ("sieve", MAILBOX, PASSWORD, IP)
+POP3 = ("pop3", MAILBOX, PASSWORD, IP)
 
 
 def test_order_of_the_checks(mailcow: Mailcow, settings: Settings) -> None:
@@ -211,7 +228,7 @@ def test_main_passwords_may_be_allowed(mailcow: Mailcow, settings: Settings) -> 
         ("smtp", CredentialsRejected(), "smtp_not_allowed", 2),
         ("smtp", TemporaryFailure(), "temporary", 2),
         ("smtp", CertificateInvalid(), "certificate", 2),
-        ("sieve", False, "main_password", 3),
+        ("sieve", False, "sieve_not_ticked", 4),
         ("sieve", TemporaryFailure(), "temporary", 3),
         ("sieve", CertificateInvalid(), "certificate", 3),
     ],
@@ -222,6 +239,85 @@ def test_first_failure_ends_the_attempt(
     setattr(mailcow, step, answer)
     assert reason(settings) == expected
     assert len(mailcow.calls) == calls
+
+
+ACCEPTED, REFUSED = False, True  # what login_refused returns
+
+
+@pytest.mark.parametrize(
+    ("filters", "require", "sieve", "pop3", "result", "asked"),
+    [
+        (False, True, REFUSED, None, "ok", ["sieve"]),
+        (False, True, ACCEPTED, REFUSED, "sieve_not_ticked", ["sieve", "pop3"]),
+        (False, True, ACCEPTED, ACCEPTED, "main_password", ["sieve", "pop3"]),
+        (False, False, None, None, "ok", []),
+        (True, True, REFUSED, None, "sieve_not_allowed", ["sieve"]),
+        (True, True, ACCEPTED, REFUSED, "ok", ["sieve", "pop3"]),
+        (True, True, ACCEPTED, ACCEPTED, "main_password", ["sieve", "pop3"]),
+        (True, False, ACCEPTED, None, "ok", ["sieve"]),
+        # Without the check of main passwords, the password must still open ManageSieve.
+        (True, False, REFUSED, None, "sieve_not_allowed", ["sieve"]),
+    ],
+)
+def test_sieve_and_pop3(
+    filters: bool,
+    require: bool,
+    sieve: bool | None,
+    pop3: bool | None,
+    result: str,
+    asked: list[str],
+    mailcow: Mailcow,
+    settings: Settings,
+) -> None:
+    settings = replace(settings, require_app_password=require)
+    # What must not be asked would give away that it was.
+    mailcow.sieve = AssertionError() if sieve is None else sieve
+    mailcow.pop3 = AssertionError() if pop3 is None else pop3
+    if result == "ok":
+        assert verify(settings, filters=filters).password == PASSWORD
+    else:
+        assert reason(settings, filters=filters) == result
+    assert [call[0] for call in mailcow.calls] == ["imap", "smtp", *asked]
+    assert all(call == (call[0], MAILBOX, PASSWORD, IP) for call in mailcow.calls[2:])
+
+
+@pytest.mark.parametrize(
+    ("step", "answer", "expected"),
+    [
+        ("sieve", TemporaryFailure(), "temporary"),
+        ("sieve", TimeoutError(), "temporary"),
+        ("sieve", CertificateInvalid(), "certificate"),
+        ("pop3", TemporaryFailure(), "temporary"),
+        ("pop3", TimeoutError(), "temporary"),
+        ("pop3", MailError(), "temporary"),
+        ("pop3", CertificateInvalid(), "certificate"),
+        ("pop3", ConfigError("ca"), "certificate"),
+    ],
+)
+def test_unclear_answers_with_filters(
+    step: str, answer: Exception, expected: str, mailcow: Mailcow, settings: Settings
+) -> None:
+    mailcow.sieve = ACCEPTED
+    setattr(mailcow, step, answer)
+    assert reason(settings, filters=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        # It is refused in any case, and only the explanation depends on POP3.
+        (TemporaryFailure(), "main_password"),
+        (TimeoutError(), "main_password"),
+        (MailError(), "main_password"),
+        (CertificateInvalid(), "certificate"),
+        (ConfigError("ca"), "certificate"),
+    ],
+)
+def test_unclear_pop3_without_filters(
+    answer: Exception, expected: str, mailcow: Mailcow, settings: Settings
+) -> None:
+    mailcow.sieve, mailcow.pop3 = ACCEPTED, answer
+    assert reason(settings) == expected
 
 
 def test_main_password_is_not_reported_before_the_password_is_known_to_be_right(
@@ -236,14 +332,55 @@ def test_main_password_is_not_reported_before_the_password_is_known_to_be_right(
 def test_time_limits(mailcow: Mailcow, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
     assert (method.TOTAL_SECONDS, method.IMAP_SECONDS, method.LATER_SECONDS) == (50, 30, 10)
     verify(settings)
-    assert 40 < mailcow.sieve_timeout <= 50  # nothing used so far
-    # Even if IMAP and SMTP use all their time, ManageSieve has the rest.
-    monkeypatch.setattr(method, "TOTAL_SECONDS", 10.2)
+    assert 30 < mailcow.sieve_timeout <= 40  # nothing used so far, and POP3 may follow
+    mailcow.sieve = ACCEPTED
+    verify(settings, filters=True)
+    assert 40 < mailcow.pop3_timeout <= 50
+    mailcow.sieve = REFUSED
+    # Even if IMAP and SMTP use all their time, ManageSieve and POP3 have the rest.
+    monkeypatch.setattr(method, "TOTAL_SECONDS", 7.0)
+    monkeypatch.setattr(method, "LATER_SECONDS", 2.0)
     mailcow.smtp = TimeoutError()
+    mailcow.calls.clear()
     started = time.monotonic()
     assert reason(settings) == "temporary"
     assert time.monotonic() - started < 5
     assert mailcow.calls[-1][0] == "smtp"
+
+
+@pytest.mark.parametrize(
+    ("permission", "require", "filters", "seconds"),
+    [
+        (Permission.READ, False, False, 30),  # nothing else to do
+        (Permission.SEND, False, False, 30),
+        (Permission.SEND, False, True, 30),
+        (Permission.READ, True, False, 30),
+        (Permission.READ, True, True, 30),
+        (Permission.SEND, True, False, 20),  # SMTP, ManageSieve and POP3 follow
+        (Permission.SEND, True, True, 20),
+    ],
+)
+def test_imap_leaves_room_for_the_checks_that_follow(
+    permission: Permission,
+    require: bool,
+    filters: bool,
+    seconds: int,
+    mailcow: Mailcow,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limits: list[float] = []
+    timeout_at = asyncio.timeout_at
+
+    def record(when: float | None) -> asyncio.Timeout:
+        assert when is not None
+        limits.append(when - asyncio.get_running_loop().time())
+        return timeout_at(when)
+
+    monkeypatch.setattr(method.asyncio, "timeout_at", record)
+    mailcow.sieve = ACCEPTED if filters else REFUSED
+    verify(replace(settings, require_app_password=require), permission, filters)
+    assert limits[0] == pytest.approx(seconds, abs=1)
 
 
 def test_slow_imap_is_temporary_and_its_session_is_closed(
@@ -287,5 +424,5 @@ def test_waiting_imap_logins_do_not_use_the_threads_of_others(
 
 
 def test_passwords_do_not_show_in_repr() -> None:
-    assert PASSWORD not in repr(SignInForm(MAILBOX, PASSWORD, Permission.READ))
+    assert PASSWORD not in repr(SignInForm(MAILBOX, PASSWORD, Grant(Permission.READ)))
     assert PASSWORD not in repr(method.VerifiedMailbox(MAILBOX, PASSWORD))

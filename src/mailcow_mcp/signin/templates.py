@@ -14,7 +14,7 @@ from typing import Literal
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, Response
 
-from mailcow_mcp.config import Permission
+from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.signin.method import Reason
 
 Language = Literal["en", "de"]
@@ -60,6 +60,12 @@ TEXTS: dict[Language, dict[str, str]] = {
         "password_help_send": "Do not use your main password. Create an app password for this "
         "application in mailcow. Under “Allowed protocols”, select only IMAP, plus SMTP if the "
         "application may send mail.",
+        "password_help_filters": "Do not use your main password. Create an app password for this "
+        "application in mailcow. Under “Allowed protocols”, select only IMAP, plus Sieve if you "
+        "tick “Manage filters”.",
+        "password_help_send_filters": "Do not use your main password. Create an app password for "
+        "this application in mailcow. Under “Allowed protocols”, select only IMAP, plus SMTP if "
+        "the application may send mail, and Sieve if you tick “Manage filters”.",
         "password_link": "Open app passwords in mailcow (new tab)",
         "permissions": "What the application may do",
         "read": "Read",
@@ -71,6 +77,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Cannot delete anything permanently.",
         "send": "Send",
         "send_help": "Send, answer and forward mail in your name. Includes “Organise”.",
+        "filters": "Manage filters",
+        "filters_help": "Read, create, change and delete your mail filters. Needs an app password "
+        "with Sieve. <strong>Filters keep working after the access has ended.</strong> They cannot "
+        "forward, reject or delete mail.",
         "lasting": "The access lasts until it is ended. This server keeps the app password "
         "stored encrypted. To end the access, delete the app password in mailcow.",
         "allow": "Allow access",
@@ -79,6 +89,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_read": "only read",
         "may_organise": "read and organise",
         "may_send": "read, organise and send",
+        "may_filters": ", manage filters",
         "checking": "Checking…",
         "cancel": "Cancel",
         "bad_credentials": "Sign-in failed",
@@ -94,6 +105,25 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Sieve. Sieve is a protocol for mail filters, which this application does not need. "
         "Nothing was stored. Create an app password with only IMAP, plus SMTP for sending.",
         "main_password_link": "Enter another app password",
+        # With filters, Sieve is wanted, so the text above would mislead.
+        "main_password_help_filters": "It is your main password, or an app password that also "
+        "allows POP3. POP3 is another way to fetch mail, which this application does not need. "
+        "Nothing was stored. Create an app password with only IMAP and Sieve, plus SMTP for "
+        "sending.",
+        "sieve_not_ticked": "This app password also allows Sieve",
+        "sieve_not_ticked_help": "Sieve is the protocol for mail filters. Nothing was stored. "
+        "Tick “Manage filters” if the application may manage your filters. Otherwise create an "
+        "app password without Sieve in mailcow: under “Allowed protocols”, select only IMAP, plus "
+        "SMTP for sending.",
+        "sieve_not_ticked_help_off": "Sieve is the protocol for mail filters, which this server "
+        "does not let applications manage. Nothing was stored. Create an app password without "
+        "Sieve in mailcow: under “Allowed protocols”, select only IMAP, plus SMTP for sending.",
+        "sieve_not_ticked_link": "Enter the app password again",
+        "sieve_not_allowed": "This app password does not allow Sieve",
+        "sieve_not_allowed_help": "“Manage filters” needs it. Nothing was stored. In mailcow, "
+        "select Sieve under “Allowed protocols” of the app password, or remove the tick at "
+        "“Manage filters”.",
+        "sieve_not_allowed_link": "Enter the app password again",
         "temporary": "The mail server did not answer in time",
         "temporary_help": "Your password could not be checked, and nothing was stored. Wait a "
         "moment and try again.",
@@ -144,6 +174,13 @@ TEXTS: dict[Language, dict[str, str]] = {
         "password_help_send": "Verwenden Sie nicht Ihr Hauptpasswort. Erstellen Sie in mailcow "
         "ein App-Passwort für diese Anwendung. Wählen Sie bei „Zugelassene Protokolle“ nur IMAP "
         "und zusätzlich SMTP, wenn die Anwendung E-Mails senden darf.",
+        "password_help_filters": "Verwenden Sie nicht Ihr Hauptpasswort. Erstellen Sie in "
+        "mailcow ein App-Passwort für diese Anwendung. Wählen Sie bei „Zugelassene Protokolle“ "
+        "nur IMAP und zusätzlich Sieve, wenn Sie „Filter verwalten“ ankreuzen.",
+        "password_help_send_filters": "Verwenden Sie nicht Ihr Hauptpasswort. Erstellen Sie in "
+        "mailcow ein App-Passwort für diese Anwendung. Wählen Sie bei „Zugelassene Protokolle“ "
+        "nur IMAP und zusätzlich SMTP, wenn die Anwendung E-Mails senden darf, und Sieve, wenn "
+        "Sie „Filter verwalten“ ankreuzen.",
         "password_link": "App-Passwörter in mailcow öffnen (neuer Tab)",
         "permissions": "Was die Anwendung darf",
         "read": "Lesen",
@@ -156,6 +193,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "send": "Senden",
         "send_help": "E-Mails in Ihrem Namen senden, beantworten und weiterleiten. Schließt "
         "„Organisieren“ ein.",
+        "filters": "Filter verwalten",
+        "filters_help": "Ihre E-Mail-Filter lesen, anlegen, ändern und löschen. Benötigt ein "
+        "App-Passwort mit Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet "
+        "ist.</strong> Sie können keine E-Mails weiterleiten, abweisen oder löschen.",
         "lasting": "Der Zugriff gilt, bis er beendet wird. Das App-Passwort wird auf diesem "
         "Server verschlüsselt gespeichert. Um den Zugriff zu beenden, müssen Sie das "
         "App-Passwort in mailcow löschen.",
@@ -165,6 +206,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_read": "nur lesen",
         "may_organise": "lesen und organisieren",
         "may_send": "lesen, organisieren und senden",
+        "may_filters": ", Filter verwalten",
         "checking": "Wird geprüft…",
         "cancel": "Abbrechen",
         "bad_credentials": "Anmeldung fehlgeschlagen",
@@ -181,6 +223,25 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Es wurde nichts gespeichert. Erstellen Sie ein App-Passwort nur mit IMAP und zum Senden "
         "zusätzlich SMTP.",
         "main_password_link": "Anderes App-Passwort eingeben",
+        "main_password_help_filters": "Es ist Ihr Hauptpasswort oder ein App-Passwort, das auch "
+        "POP3 erlaubt. POP3 ist ein weiterer Weg, E-Mails abzurufen, den diese Anwendung nicht "
+        "braucht. Es wurde nichts gespeichert. Erstellen Sie ein App-Passwort nur mit IMAP und "
+        "Sieve und zum Senden zusätzlich SMTP.",
+        "sieve_not_ticked": "Dieses App-Passwort erlaubt auch Sieve",
+        "sieve_not_ticked_help": "Sieve ist das Protokoll für E-Mail-Filter. Es wurde nichts "
+        "gespeichert. Kreuzen Sie „Filter verwalten“ an, wenn die Anwendung Ihre Filter "
+        "verwalten darf. Andernfalls erstellen Sie in mailcow ein App-Passwort ohne Sieve: Wählen "
+        "Sie bei „Zugelassene Protokolle“ nur IMAP und zum Senden zusätzlich SMTP.",
+        "sieve_not_ticked_help_off": "Sieve ist das Protokoll für E-Mail-Filter, die Anwendungen "
+        "auf diesem Server nicht verwalten dürfen. Es wurde nichts gespeichert. Erstellen Sie in "
+        "mailcow ein App-Passwort ohne Sieve: Wählen Sie bei „Zugelassene Protokolle“ nur IMAP "
+        "und zum Senden zusätzlich SMTP.",
+        "sieve_not_ticked_link": "App-Passwort erneut eingeben",
+        "sieve_not_allowed": "Dieses App-Passwort erlaubt kein Sieve",
+        "sieve_not_allowed_help": "„Filter verwalten“ benötigt es. Es wurde nichts gespeichert. "
+        "Wählen Sie in mailcow beim App-Passwort unter „Zugelassene Protokolle“ Sieve aus, oder "
+        "entfernen Sie das Häkchen bei „Filter verwalten“.",
+        "sieve_not_allowed_link": "App-Passwort erneut eingeben",
         "temporary": "Der Mailserver hat nicht rechtzeitig geantwortet",
         "temporary_help": "Ihr Passwort konnte nicht geprüft werden, und es wurde nichts "
         "gespeichert. Warten Sie einen Moment und versuchen Sie es erneut.",
@@ -258,13 +319,14 @@ button:disabled{opacity:.7;cursor:progress}
 # a click on the button, and WebKit then drops the click.
 _SCRIPT = """
 const o=document.getElementById("organise"),s=document.getElementById("send");
-const b=document.getElementById("allow");
-const name=()=>{b.textContent=b.dataset[s&&s.checked?"send":o&&o.checked?"organise":"read"]};
+const b=document.getElementById("allow"),f=document.getElementById("filters");
+const name=()=>{b.textContent=b.dataset[s&&s.checked?"send":o&&o.checked?"organise":"read"]
++(f&&f.checked?b.dataset.filters:"")};
 if(s){
 s.addEventListener("change",()=>{if(s.checked)o.checked=true});
 o.addEventListener("change",()=>{if(!o.checked)s.checked=false});
 }
-for(const each of [o,s])if(each)each.addEventListener("change",name);
+for(const each of [o,s,f])if(each)each.addEventListener("change",name);
 let timer;
 const ready=()=>{clearTimeout(timer);b.disabled=false;name()};
 ready();
@@ -365,14 +427,15 @@ def _target(text: dict[str, str], host: str, loopback: bool) -> str:
     return f"<strong>{escape(host)}</strong>"
 
 
-def _may(text: dict[str, str], permission: Permission) -> str:
-    return text[f"may_{permission.name.lower()}"]
+def _may(text: dict[str, str], grant: Grant) -> str:
+    may = text[f"may_{grant.permission.name.lower()}"]
+    return may + text["may_filters"] if grant.filters else may
 
 
 def return_page(
-    request: Request, url: str, host: str, loopback: bool, permission: Permission | None = None
+    request: Request, url: str, host: str, loopback: bool, grant: Grant | None = None
 ) -> Response:
-    """Return a page that goes on to url, on host, by itself. permission: what was allowed.
+    """Return a page that goes on to url, on host, by itself. grant: what was allowed.
 
     This is no redirect, because Chromium applies the form-action of the sign-in page to all
     redirects that follow the form, also to those of the application itself.
@@ -380,8 +443,8 @@ def return_page(
     language = choose_language(request)
     text = TEXTS[language]
     allowed = ""
-    if permission is not None:
-        allowed = f"<p>{text['allowed'].format(may=_may(text, permission))}</p>\n"
+    if grant is not None:
+        allowed = f"<p>{text['allowed'].format(may=_may(text, grant))}</p>\n"
     body = (
         f"<h1>{text['done_title']}</h1>\n{allowed}"
         f"<p>{text['done'].format(target=_target(text, host, loopback))}</p>\n"
@@ -418,6 +481,9 @@ class SignInPage:
     permission: Permission = Permission.ORGANISE
     mailbox: str = ""
     reason: Reason | Literal["busy"] | None = None
+    allow_filters: bool = False
+    filters: bool = False
+    """Whether the box for filters is ticked."""
 
     def response(self, request: Request) -> Response:
         if self.reason == "certificate":  # the user cannot do anything about it
@@ -425,10 +491,13 @@ class SignInPage:
         language = choose_language(request)
         text = TEXTS[language]
         title = text["title"]
+        buttons = {level: _may(text, Grant(level)) for level in Permission}
         labels = "".join(
-            f' data-{level.name.lower()}="{text["allow_what"].format(may=_may(text, level))}"'
-            for level in Permission
+            f' data-{level.name.lower()}="{text["allow_what"].format(may=may)}"'
+            for level, may in buttons.items()
         )
+        if self.allow_filters:
+            labels += f' data-filters="{text["may_filters"]}"'
         body = "".join(
             [
                 f"<h1>{title}</h1>\n",
@@ -468,9 +537,14 @@ class SignInPage:
         if self.reason not in _NOT_ABOUT_FIELDS:
             field = "mailbox" if self.reason == "bad_credentials" else "password"
             link = f'<p><a href="#{field}">{text[f"{self.reason}_link"]}</a></p>\n'
+        help_key = f"{self.reason}_help"
+        if self.reason == "sieve_not_ticked" and not self.allow_filters:
+            help_key += "_off"  # there is no box to tick
+        elif self.reason == "main_password" and self.filters:
+            help_key += "_filters"
         return (
             '<div class="error" id="error" role="alert" tabindex="-1" autofocus>\n'
-            f"<h2>{text[self.reason]}</h2>\n<p>{text[f'{self.reason}_help']}</p>\n{link}</div>\n"
+            f"<h2>{text[self.reason]}</h2>\n<p>{text[help_key]}</p>\n{link}</div>\n"
         )
 
     def _client(self, text: dict[str, str]) -> str:
@@ -504,7 +578,11 @@ class SignInPage:
         if self.reason is not None and self.reason not in _NOT_ABOUT_FIELDS:
             password_state = wrong
             described = "error password-help"
-        may_send = self.max_permission >= Permission.SEND
+        password_help = "password_help"
+        if self.max_permission >= Permission.SEND:
+            password_help += "_send"
+        if self.allow_filters:
+            password_help += "_filters"
         return (
             f'<div class="field">\n<label for="mailbox">{text["mailbox"]}</label>\n'
             '<input type="email" id="mailbox" name="mailbox" required maxlength="254" '
@@ -514,7 +592,7 @@ class SignInPage:
             '<input type="password" id="password" name="password" required autocomplete="off" '
             f'aria-describedby="{described}"{password_state}>\n'
             f'<p class="help" id="password-help">'
-            f"{text['password_help_send' if may_send else 'password_help']}</p>\n"
+            f"{text[password_help]}</p>\n"
             f'<p><a href="https://{escape(self.mail_hostname)}/user#AppPasswds" target="_blank" '
             f'rel="noopener noreferrer">{text["password_link"]}</a></p>\n</div>\n'
         )
@@ -530,9 +608,15 @@ class SignInPage:
             else:
                 state = f' name="permission" value="{name}"'
                 state += " checked" if level <= self.permission else ""
-            choices += (
-                f'<div class="choice">\n<input type="checkbox" id="{name}"{state} '
-                f'aria-describedby="{name}-help">\n<div><label for="{name}">{text[name]}</label>\n'
-                f'<p class="help" id="{name}-help">{text[f"{name}_help"]}</p></div>\n</div>\n'
-            )
+            choices += self._choice(text, name, state)
+        if self.allow_filters:
+            state = ' name="permission" value="filters"' + (" checked" if self.filters else "")
+            choices += self._choice(text, "filters", state)
         return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"
+
+    def _choice(self, text: dict[str, str], name: str, state: str) -> str:
+        return (
+            f'<div class="choice">\n<input type="checkbox" id="{name}"{state} '
+            f'aria-describedby="{name}-help">\n<div><label for="{name}">{text[name]}</label>\n'
+            f'<p class="help" id="{name}-help">{text[f"{name}_help"]}</p></div>\n</div>\n'
+        )

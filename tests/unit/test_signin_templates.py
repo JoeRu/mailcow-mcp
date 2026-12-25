@@ -214,19 +214,20 @@ def test_ticks_are_kept(permission: Permission, ticked: set[str]) -> None:
 
 def test_each_reason_has_its_own_message() -> None:
     summaries = set()
-    for reason in ("bad_credentials", "smtp_not_allowed", "main_password", "temporary"):
+    reasons = ("bad_credentials", "smtp_not_allowed", "main_password", "temporary")
+    for reason in (*reasons, "sieve_not_ticked", "sieve_not_allowed"):
         html, response = render(reason=reason)
         [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
         summaries.add(summary)
         assert 'role="alert"' in summary and "autofocus" in summary
         assert (f'href="#{"password"}"' in summary) == (
-            reason in ("smtp_not_allowed", "main_password")
+            reason not in ("bad_credentials", "temporary")
         )
         assert html.count("autofocus") == 1
         assert "<title>Error: " in html
         # Only a wrong password may look like an attack to log readers.
         assert response.status_code == (403 if reason == "bad_credentials" else 200)
-    assert len(summaries) == 4
+    assert len(summaries) == 6
     html, response = render()
     assert 'class="error"' not in html and response.status_code == 200
 
@@ -366,3 +367,88 @@ def test_sieve_is_explained() -> None:
 
 def test_certificate_errors_look_temporary() -> None:
     assert render(reason="certificate")[0] == render(reason="temporary")[0]
+
+
+# --- filters
+
+FILTERS = {
+    "en": (
+        "Manage filters",
+        "Read, create, change and delete your mail filters. Needs an app password with Sieve. "
+        "<strong>Filters keep working after the access has ended.</strong> They cannot forward, "
+        "reject or delete mail.",
+    ),
+    "de": (
+        "Filter verwalten",
+        "Ihre E-Mail-Filter lesen, anlegen, ändern und löschen. Benötigt ein App-Passwort mit "
+        "Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet ist.</strong> Sie "
+        "können keine E-Mails weiterleiten, abweisen oder löschen.",
+    ),
+}
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+@pytest.mark.parametrize("maximum", list(Permission))
+def test_box_for_filters(language: str, maximum: Permission) -> None:
+    html, _ = render(language, allow_filters=True, max_permission=maximum)
+    boxes = Outline(html).find("input", type="checkbox")
+    assert [box["id"] for box in boxes][-1] == "filters"  # after all levels
+    assert len(boxes) == maximum + 1
+    box = boxes[-1]
+    assert (box["name"], box["value"]) == ("permission", "filters")
+    assert "checked" not in box and box["aria-describedby"] == "filters-help"
+    label, help_text = FILTERS[language]
+    assert f'<label for="filters">{label}</label>' in html
+    assert f'<p class="help" id="filters-help">{help_text}</p>' in html
+    [ticked] = Outline(render(allow_filters=True, filters=True)[0]).find("input", id="filters")
+    assert "checked" in ticked
+
+
+def test_without_filters_nothing_names_them() -> None:
+    for language in ("en", "de"):
+        html, _ = render(language)
+        assert Outline(html).find("input", id="filters") == []
+        assert "data-filters" not in html and "Sieve" not in html
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+@pytest.mark.parametrize("maximum", list(Permission))
+def test_help_for_the_password_names_sieve(language: str, maximum: Permission) -> None:
+    html, _ = render(language, allow_filters=True, max_permission=maximum)
+    [help_text] = re.findall(r'id="password-help">(.*?)</p>', html)
+    assert "Sieve" in help_text and FILTERS[language][0] in help_text
+    assert ("SMTP" in help_text) == (maximum is Permission.SEND)
+
+
+@pytest.mark.parametrize(
+    ("language", "suffix"), [("en", ", manage filters"), ("de", ", Filter verwalten")]
+)
+def test_button_names_the_filters(language: str, suffix: str) -> None:
+    html, _ = render(language, allow_filters=True)
+    [button] = Outline(html).find("button", id="allow")
+    assert button["data-filters"] == suffix
+    assert "b.dataset.filters" in html
+    assert 'form.addEventListener("change"' not in html  # WebKit would drop clicks
+    # The box for filters neither ticks a level nor is ticked by one.
+    assert "f.checked=" not in html
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+@pytest.mark.parametrize("allowed", [False, True])
+def test_the_new_refusals_name_the_way_out(language: str, allowed: bool) -> None:
+    html, _ = render(language, reason="sieve_not_ticked", allow_filters=allowed)
+    [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
+    assert "Sieve" in summary and "mailcow" in summary
+    assert (FILTERS[language][0] in summary) == allowed  # no box, no advice to tick it
+    html, _ = render(language, reason="sieve_not_allowed", allow_filters=True)
+    [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
+    assert "Sieve" in summary and "mailcow" in summary and FILTERS[language][0] in summary
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_main_password_with_filters_does_not_advise_against_sieve(language: str) -> None:
+    html, _ = render(language, reason="main_password", allow_filters=True, filters=True)
+    [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
+    assert "POP3" in summary and "Sieve" in summary
+    old = {"en": "with only IMAP, plus SMTP", "de": "nur mit IMAP und zum Senden"}[language]
+    assert old not in summary

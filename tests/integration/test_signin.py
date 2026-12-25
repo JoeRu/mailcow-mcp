@@ -12,7 +12,7 @@ from contextlib import suppress
 import pytest
 from helpers import ALICE, DOMAIN, Password, dovecot_log
 
-from mailcow_mcp.config import Permission, Settings
+from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.mail.errors import TemporaryFailure
 from mailcow_mcp.mail.sieve import login_refused, probe_forwarding
 from mailcow_mcp.mail.smtp import check_login
@@ -45,7 +45,7 @@ def sign_in(
     settings: Settings, mailbox: str, password: str, permission: Permission, ip: str
 ) -> str:
     """Return "ok" or the reason of the refusal."""
-    form = SignInForm(mailbox, Password(password), permission)
+    form = SignInForm(mailbox, Password(password), Grant(permission))
     started = time.monotonic()
     try:
         verified = asyncio.run(AppPasswordMethod(settings).verify(form, ip))

@@ -13,7 +13,7 @@ from oauth_server import CALLBACK, ORIGIN, PASSWORD, URL, events, query
 from signin_site import IP, MAILBOX, SAME, Site, check_headers, returned, ticked, token_in
 from starlette.testclient import TestClient
 
-from mailcow_mcp.config import Permission
+from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.oauth.browser import cookie_name
 from mailcow_mcp.signin.method import FailureReason, Reason
 
@@ -155,6 +155,8 @@ def test_permissions_above_the_maximum(
         ("bad_credentials", 403, "Sign-in failed"),
         ("smtp_not_allowed", 200, "cannot send mail"),
         ("main_password", 200, "allows too much"),
+        ("sieve_not_ticked", 200, "also allows Sieve"),
+        ("sieve_not_allowed", 200, "does not allow Sieve"),
         ("temporary", 200, "did not answer in time"),
         ("certificate", 200, "did not answer in time"),
     ],
@@ -531,3 +533,76 @@ def test_page_after_the_signin_names_the_permission(site: Site) -> None:
     answer = site.submit(path, token, cancel="1")
     assert "Allowed" not in answer.text
     returned(answer)
+
+
+# --- filters
+
+
+@pytest.mark.parametrize(
+    ("ticks", "permission"),
+    [
+        (["filters"], Permission.READ),
+        (["organise", "filters"], Permission.ORGANISE),
+        (["organise", "send", "filters"], Permission.SEND),
+    ],
+)
+def test_filters_can_be_allowed_with_each_level(
+    ticks: list[str], permission: Permission, site: Site
+) -> None:
+    path, token, verifier = site.open()
+    answer = site.submit(path, token, permission=ticks)
+    suffix = ", manage filters</p>"
+    assert suffix in answer.text
+    tokens = site.redeem(query(returned(answer))["code"], verifier).json()
+    assert tokens["scope"] == " ".join(Grant(permission, True).scopes)
+    assert site.method.filters == [True]
+
+
+def test_filters_are_not_allowed_without_the_tick(site: Site) -> None:
+    path, token, _ = site.open()
+    answer = site.submit(path, token, permission=["organise"])
+    assert "manage filters" not in answer.text
+    assert site.method.filters == [False]
+
+
+def test_box_for_filters_keeps_its_state(site: Site) -> None:
+    path, token, _ = site.open()
+    assert 'id="filters"' in site.http.get(path).text
+    site.method.reason = "sieve_not_allowed"
+    answer = site.submit(path, token, permission=["filters"])
+    assert ticked(answer.text) == {"filters"}
+
+
+def test_ticking_the_box_is_checked_again(site: Site) -> None:
+    """The result of a check is shared for 30 s, but not between different ticks."""
+    path, token, _ = site.open()
+    site.method.reason = "sieve_not_ticked"
+    answer = site.submit(path, token)
+    assert "also allows Sieve" in answer.text
+    site.method.reason = None
+    returned(site.submit(path, token, permission=["filters"]))
+    assert site.method.filters == [False, True]
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_filters_that_the_server_does_not_allow(
+    language: str, tmp_path: Path, capsys: Capture
+) -> None:
+    site = Site(tmp_path, allow_filters=False)
+    with site.http:
+        site.http.headers["Accept-Language"] = language
+        path, token, _ = site.open()
+        assert 'id="filters"' not in site.http.get(path).text
+        capsys.readouterr()
+        answer = site.submit(path, token, permission=["filters"])
+        assert answer.status_code == 400
+        assert events(capsys) == [
+            {"event": "request_rejected", "ip": IP, "reason": "permission_refused"}
+        ]
+        assert site.method.calls == [] and site.rows("connections") == 0
+        site.method.reason = "sieve_not_ticked"
+        answer = site.submit(path, token)
+        [summary] = re.findall(r'<div class="error".*?</div>', answer.text, re.S)
+        assert "Sieve" in summary
+        assert "Manage filters" not in summary and "Filter verwalten" not in summary
+    site.store.close()

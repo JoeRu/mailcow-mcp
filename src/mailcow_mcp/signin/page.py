@@ -69,15 +69,19 @@ async def _read(request: Request) -> Parameters:
     return form
 
 
-def _permission(form: Parameters, maximum: Permission) -> Permission:
-    """Return the highest level that was ticked; it includes the others. Raises _Refused."""
-    permission = Permission.READ
+def _grant(form: Parameters, maximum: Grant) -> Grant:
+    """Return what was ticked. The highest level includes the others; filters are apart from
+    the levels. Raises _Refused."""
+    permission, filters = Permission.READ, False
     for value in form.get_all("permission"):
         level = _TICKS.get(value)
-        if level is None or level > maximum:
+        if value == "filters" and maximum.filters:
+            filters = True
+        elif level is not None and level <= maximum.permission:
+            permission = max(permission, level)
+        else:
             raise _Refused("permission_refused", Problem.FOREIGN, 400)
-        permission = max(permission, level)
-    return permission
+    return Grant(permission, filters)
 
 
 def _password_possible(password: str) -> bool:
@@ -108,9 +112,9 @@ def signin_routes(
         url: str,
         pending_id: str,
         view: PendingView,
-        permission: Permission | None = None,
+        grant: Grant | None = None,
     ) -> Response:
-        response = return_page(request, url, view.redirect_host, view.loopback, permission)
+        response = return_page(request, url, view.redirect_host, view.loopback, grant)
         delete_signin_cookie(response, pending_id)
         return response
 
@@ -124,10 +128,11 @@ def signin_routes(
             loopback=view.loopback,
             mail_hostname=settings.mail_hostname,
             max_permission=settings.max_permission,
+            allow_filters=settings.allow_filters,
         )
 
     async def check(
-        pending_id: str, secret: str, entered: str, password: str, permission: Permission, ip: str
+        pending_id: str, secret: str, entered: str, password: str, grant: Grant, ip: str
     ) -> Outcome:
         """Check the credentials, finish the sign-in and log exactly one event."""
         mailbox = canonical_mailbox(entered)
@@ -140,10 +145,10 @@ def signin_routes(
             # It may have ended since the request was looked at.
             if await provider.pending(pending_id, secret) is None:
                 raise SignInExpired
-            verified = await method.verify(SignInForm(mailbox, password, permission), ip)
+            verified = await method.verify(SignInForm(mailbox, password, grant), ip)
             used_up = True
             url = await provider.finish_signin(
-                pending_id, secret, verified.mailbox, verified.password, Grant(permission)
+                pending_id, secret, verified.mailbox, verified.password, grant
             )
         except SignInFailed as error:
             return _failed(error.reason, ip, mailbox)
@@ -163,7 +168,7 @@ def signin_routes(
     async def sign_in(
         request: Request, pending_id: str, secret: str, form: Parameters, view: PendingView
     ) -> Response:
-        permission = _permission(form, settings.max_permission)
+        grant = _grant(form, settings.max_grant)
         ip = client_ip(request)
         if ip is None:
             # mailcow would count a wrong password against us, and nobody could ban the
@@ -171,14 +176,19 @@ def signin_routes(
             _failed("client_address_unknown", None)
             return problem_page(request, Problem.SETUP, 400)
         entered, password = form.get("mailbox") or "", form.get("password") or ""
-        shown = replace(page(pending_id, secret, view), permission=permission, mailbox=entered)
+        shown = replace(
+            page(pending_id, secret, view),
+            permission=grant.permission,
+            filters=grant.filters,
+            mailbox=entered,
+        )
         try:
             outcome = await attempts.run(
                 pending_id,
                 secret,
                 view,
-                (entered, password, permission.name),
-                lambda: check(pending_id, secret, entered, password, permission, ip),
+                (entered, password, *grant.scopes),
+                lambda: check(pending_id, secret, entered, password, grant, ip),
             )
         except Busy:
             busy: RequestReason = "signin_busy"
@@ -189,7 +199,7 @@ def signin_routes(
         if outcome is None:  # too many checks at once
             outcome = _failed("temporary", ip, canonical_mailbox(entered))
         if outcome.url is not None:
-            return go_back(request, outcome.url, pending_id, view, permission)
+            return go_back(request, outcome.url, pending_id, view, grant)
         reason = outcome.failure
         if reason in ("invalid_address", "invalid_password"):
             reason = "bad_credentials"

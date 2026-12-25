@@ -5,7 +5,6 @@ ScriptSession reads and changes scripts. Which scripts are allowed is not decide
 in sieve_rules.py.
 """
 
-import asyncio
 import base64
 import re
 import ssl
@@ -219,28 +218,12 @@ async def _run(
     threads: ThreadPoolExecutor | None = None,
 ) -> bool:
     """Connect and run action in a thread. Only MailError and ConfigError get out."""
-    deadline = time.monotonic() + timeout
 
-    def connected() -> bool:
-        # The time spent waiting for a thread counts, too.
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
+    def connected(remaining: float) -> bool:
         with _Connection(settings, remaining) as connection:
             return action(connection)
 
-    failure = TemporaryFailure()
-    try:
-        # The thread has the same deadline, except for the name lookup.
-        async with asyncio.timeout(timeout):
-            return await asyncio.get_running_loop().run_in_executor(threads, connected)
-    except (MailError, ConfigError):
-        raise
-    except ssl.SSLCertVerificationError:
-        failure = CertificateInvalid()
-    except (OSError, ValueError):  # including TimeoutError and SSLError
-        pass
-    raise failure  # outside the handler, so that __context__ stays empty
+    return await tls.in_thread(connected, timeout, threads)
 
 
 async def probe_forwarding(settings: Settings, *, timeout: float = PROBE_TIMEOUT) -> bool:
