@@ -2004,7 +2004,7 @@ class TestFilters:
 
     @pytest.mark.parametrize("mode", MODES)
     def test_every_tool(
-        self, mode: str, account: Account, recipient: Account, subject: str, running: Addon
+        self, mode: str, account: Account, user: Account, subject: str, running: Addon
     ) -> None:
         client = sign_in(account, "filters", mode=mode)
         assert client.tools(mode) == READ + FILTER_TOOLS
@@ -2018,7 +2018,8 @@ class TestFilters:
 
         left = use_every_filter_tool(call, folder, word, mode)
         try:
-            sender = sign_in(recipient, "organise", "send")
+            # Not from the recipient: the log names who signs in, and that address is private.
+            sender = sign_in(user, "organise", "send")
             for text in (subject, f"other {subject.split()[0][:-1]}"):
                 new = new_message(text) | {"to": [account.mailbox]}
                 assert data(sender.call("send_message", new))["status"] == "sent"
