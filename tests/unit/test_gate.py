@@ -6,9 +6,12 @@ import os
 import resource
 import socket
 import struct
+import subprocess
+import sys
+import threading
 import time
 from asyncio import StreamReader, StreamWriter
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, suppress
 from ipaddress import IPv4Network
 from typing import Any
@@ -16,7 +19,7 @@ from typing import Any
 import pytest
 
 from mailcow_mcp import gate
-from mailcow_mcp.gate import Gate, Route
+from mailcow_mcp.gate import Gate, GateError, Route
 
 # The gate's address in mailcow's network, and the one in the inner network. A client normally
 # comes from 127.0.0.9.
@@ -34,7 +37,8 @@ def new_gate(port: int, **options: Any) -> Gate:
         Route(0, "inner", "dovecot", "127.0.0.1", port),
         Route(0, "inner", "postfix", "127.0.0.1", port, header=True),
     )
-    return Gate(OUTER, **{"routes": routes, "loopback": IPv4Network("127.0.0.1/32"), **options})
+    fixed = {"routes": routes, "loopback": IPv4Network("127.0.0.1/32"), "internet_port": 0}
+    return Gate(OUTER, **{**fixed, **options})
 
 
 @asynccontextmanager
@@ -51,7 +55,7 @@ async def running_gate(handler: Handler, **options: Any) -> AsyncIterator[Gate]:
 
 @asynccontextmanager
 async def gate_to(handler: Handler, **options: Any) -> AsyncIterator[list[int]]:
-    """The ports for web, Dovecot and Postfix. All lead to the handler."""
+    """The ports for web, Dovecot, Postfix and the internet. The first three lead to the handler."""
     async with running_gate(handler, **options) as running:
         yield running.ports()
 
@@ -119,6 +123,9 @@ def test_the_defaults() -> None:
 
     assert defaults(Gate) == {
         "routes": gate.ROUTES,
+        "internet_port": 3128,
+        "resolve": gate.lookup,
+        "dial": gate.dial,
         "loopback": IPv4Network("127.0.0.0/8"),
         "limits": (512, 1024, 16),
         "idle": 900,
@@ -134,7 +141,7 @@ def test_proxy_header(first: bytes) -> None:
     """The add-on cannot change it. What it sends comes after it."""
 
     async def run() -> None:
-        async with gate_to(echo) as (_, dovecot, postfix):
+        async with gate_to(echo) as (_, dovecot, postfix, _):
             reader, writer = await connect(INNER, postfix)
             port = writer.get_extra_info("sockname")[1]
             writer.write(first)
@@ -225,7 +232,7 @@ def test_a_broken_connection_does_not_look_like_a_normal_end(side: str) -> None:
             await reader.readexactly(4)
             writer.write(b"x")
             await writer.drain()
-            await ready.wait()
+            await asyncio.wait_for(ready.wait(), 10)
             if side == "client":
                 reset(writer)
             else:
@@ -261,7 +268,7 @@ def test_a_slow_reader_stops_the_sender() -> None:
     async def run() -> None:
         async with gate_to(flood) as (web, *_):
             _, writer = await gate.dial(OUTER, web)  # with small buffers of its own
-            await started.wait()
+            await asyncio.wait_for(started.wait(), 10)
             await standstill(lambda: sent)
             assert sent < MOST_IN_TRANSIT
             writer.transport.abort()
@@ -289,7 +296,7 @@ def test_a_slow_target_stops_the_client() -> None:
         async with gate_to(ignore) as (web, *_):
             _, writer = await gate.dial(OUTER, web)
             sending = asyncio.create_task(flood(writer))
-            await started.wait()
+            await asyncio.wait_for(started.wait(), 10)
             await standstill(lambda: sent)
             assert sent < MOST_IN_TRANSIT
             sending.cancel()
@@ -302,7 +309,7 @@ def test_a_slow_target_stops_the_client() -> None:
 def test_add_on_is_missing(size: int, capsys: pytest.CaptureFixture[str]) -> None:
     async def run() -> bytes:
         nobody = Route(0, "mailcow", "addon", "127.0.0.1", 1)
-        running = Gate(OUTER, routes=(nobody,), loopback=IPv4Network("127.0.0.1/32"))
+        running = new_gate(1, routes=(nobody,))
         await running.start()
         reader, writer = await connect(OUTER, running.ports()[0])
         writer.write(b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % size)
@@ -345,7 +352,7 @@ def test_wrong_side(capsys: pytest.CaptureFixture[str]) -> None:
         writer.close()
 
     async def run() -> None:
-        async with gate_to(count, summary=5) as (web, dovecot, postfix):
+        async with gate_to(count, summary=5) as (web, dovecot, postfix, _):
             await assert_broken(INNER, web)
             await assert_broken(OUTER, dovecot)
             await assert_broken(OUTER, postfix)
@@ -403,7 +410,7 @@ def test_health_check_of_a_process_that_hangs() -> None:
 
 def test_no_place_left(capsys: pytest.CaptureFixture[str]) -> None:
     async def run() -> None:
-        async with gate_to(echo, limits=(1, 1, 1)) as (web, dovecot, postfix):
+        async with gate_to(echo, limits=(1, 1, 1)) as (web, dovecot, postfix, _):
             _, first_web = await opened(OUTER, web)
             _, first_mail = await opened(INNER, dovecot)  # web and mail are counted apart
             assert await ask(OUTER, web, b"GET / HTTP/1.1\r\n\r\n") == gate.UNAVAILABLE
@@ -429,7 +436,7 @@ def test_no_place_left(capsys: pytest.CaptureFixture[str]) -> None:
 
 def test_silence_ends_a_connection() -> None:
     async def run() -> None:
-        async with gate_to(echo, idle=1) as (_, dovecot, _):
+        async with gate_to(echo, idle=1) as (_, dovecot, *_):
             reader, writer = await opened(INNER, dovecot)
             for _ in range(5):
                 await asyncio.sleep(0.3)
@@ -446,7 +453,7 @@ def test_silence_ends_a_connection() -> None:
 def test_stop() -> None:
     async def run() -> None:
         async with running_gate(echo) as running:
-            web, dovecot, _ = running.ports()
+            web, dovecot, *_ = running.ports()
             reader, writer = await opened(OUTER, web)
             staying, _ = await opened(INNER, dovecot)
             start = time.monotonic()
@@ -496,7 +503,7 @@ def test_a_port_is_in_use() -> None:
                     Route(taken, "inner", "dovecot", "127.0.0.1", 1),
                 ),
             )
-            with pytest.raises(OSError):
+            with pytest.raises(GateError, match=f"port {taken}: "):
                 await running.start()
             assert running.ports() == []
 
@@ -531,7 +538,7 @@ def test_a_target_does_not_answer_in_time(
     monkeypatch.setattr(gate, "CONNECT_SECONDS", 0.2)
 
     async def run() -> None:
-        async with gate_to(echo) as (_, _, postfix):
+        async with gate_to(echo) as (_, _, postfix, _):
             await assert_broken(INNER, postfix)
 
     asyncio.run(run())
@@ -574,7 +581,7 @@ def test_a_mistake_in_our_code(
     monkeypatch.setattr(gate, place, wrong)
 
     async def run() -> None:
-        async with gate_to(echo, limits=(1, 1, 1)) as (_, dovecot, _):
+        async with gate_to(echo, limits=(1, 1, 1)) as (_, dovecot, *_):
             for _ in range(2):  # the place is free again
                 await assert_broken(INNER, dovecot)
 
@@ -645,3 +652,428 @@ def test_summary(capsys: pytest.CaptureFixture[str]) -> None:
         {"event": "gate_refused", "reason": "busy", "count": 2},
         {"event": "gate_refused", "reason": "busy", "count": 1},
     ]
+
+
+def request(host: str) -> bytes:
+    return f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode()
+
+
+GOOD = request("client.example")
+CONNECTED = b"HTTP/1.1 200 OK\r\n\r\n"
+REFUSED = b"HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+MALFORMED = REFUSED % b"400 Bad Request"
+FORBIDDEN = REFUSED % b"403 Forbidden"
+UNREACHABLE = REFUSED % b"502 Bad Gateway"
+BUSY = REFUSED % b"503 Service Unavailable"
+
+
+@asynccontextmanager
+async def internet_to(
+    handler: Handler, *found: str, **options: Any
+) -> AsyncIterator[tuple[int, list[tuple[str, int]]]]:
+    """The port for the internet, and the addresses that the gate has connected to. In truth, all
+    of them lead to the handler."""
+    dialled: list[tuple[str, int]] = []
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+
+    async def dial(address: str, port: int) -> gate.Streams:
+        dialled.append((address, port))
+        return await gate.dial("127.0.0.1", server.sockets[0].getsockname()[1])
+
+    options = {"resolve": lambda _: list(found or ["8.8.8.8"]), "dial": dial, **options}
+    async with gate_to(echo, **options) as (*_, port):
+        yield port, dialled
+    server.close()
+
+
+async def tunnel(port: int) -> tuple[StreamReader, StreamWriter]:
+    """A connection to the internet."""
+    reader, writer = await connect(INNER, port)
+    writer.write(GOOD)
+    assert await asyncio.wait_for(reader.readexactly(len(CONNECTED)), 10) == CONNECTED
+    return reader, writer
+
+
+@pytest.fixture
+def slow_lookup() -> Iterator[Callable[[str], list[str]]]:
+    """A lookup that hangs until the end of the test."""
+    end = threading.Event()
+
+    def resolve(_: str) -> list[str]:
+        end.wait(60)
+        return []
+
+    yield resolve
+    end.set()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: client.example:443\r\n\r\n",
+        GOOD.replace(b":443", b":25"),
+        GOOD.replace(b"Host: client", b"Host: other"),
+        GOOD.replace(b"HTTP/1.1", b"HTTP/1.0"),
+        GOOD.replace(b"\r\n", b"\n"),
+        GOOD[:-2] + b"X: y\r\n\r\n",
+        GOOD + b"\x16",
+        GOOD[:-2] + b"X: " + b"y" * 1024 + b"\r\n\r\n",
+        *map(request, ["CLIENT.example", "dovecot", "client.example.", "a..b", "-a.example"]),
+        *map(request, ["127.0.0.1", "1.0x7f", "a_b.example", "a" * 64 + ".example", "ü.example"]),
+        request(".".join(["a" * 63] * 4)),
+    ],
+)
+def test_malformed(data: bytes, capsys: pytest.CaptureFixture[str]) -> None:
+    async def run() -> bytes:
+        async with gate_to(echo, resolve=lambda _: pytest.fail("looked up")) as (*_, internet):
+            return await ask(INNER, internet, data)
+
+    assert asyncio.run(run()) == MALFORMED
+    assert logged(capsys) == [{"event": "gate_refused", "reason": "request_malformed", "count": 1}]
+
+
+@pytest.mark.parametrize("host", ["client.example", "a.b", "xn--bcher-kva.example", "1.2.3.a4"])
+def test_a_connection_to_the_internet(host: str, capsys: pytest.CaptureFixture[str]) -> None:
+    asked = []
+
+    def resolve(name: str) -> list[str]:
+        asked.append(name)
+        return ["8.8.8.8"]
+
+    async def run() -> None:
+        async with internet_to(echo, resolve=resolve) as (port, dialled):
+            reader, writer = await connect(INNER, port)
+            data = request(host)
+            writer.write(data[:20])
+            await asyncio.sleep(0.05)
+            writer.write(data[20:])
+            assert await reader.readexactly(len(CONNECTED)) == CONNECTED
+            for data in (b"\x16\x03\x01", GOOD):
+                writer.write(data)
+                assert await reader.readexactly(len(data)) == data
+            writer.write_eof()
+            assert await reader.read() == b""
+            assert dialled == [("8.8.8.8", 443)]
+            writer.close()
+
+    asyncio.run(run())
+    assert asked == [host]
+    assert logged(capsys) == [{"event": "gate_connected", "client": host}]
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        ["172.22.1.250"],
+        ["127.0.0.1"],
+        ["::ffff:172.22.1.250"],
+        ["fd00::1"],
+        ["fe80::1%eth0"],
+        ["8.8.8.8", "172.22.1.250"],
+        ["2606:4700::1111", "10.0.0.1"],
+    ],
+)
+def test_an_address_is_not_public(found: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    async def run() -> None:
+        async with internet_to(echo, *found, limits=(1, 1, 1)) as (port, dialled):
+            for _ in range(2):  # the place is free again
+                assert await ask(INNER, port, GOOD) == FORBIDDEN
+            assert dialled == []
+
+    asyncio.run(run())
+    line = {"event": "gate_refused", "reason": "address_refused", "count": 1}
+    assert logged(capsys) == [line, line]
+
+
+@pytest.mark.parametrize("error", [None, socket.gaierror(), UnicodeError()])
+def test_a_name_without_address(
+    error: Exception | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def resolve(_: str) -> list[str]:
+        if error:
+            raise error
+        return []
+
+    async def run() -> None:
+        async with internet_to(echo, resolve=resolve, limits=(1, 1, 1)) as (port, dialled):
+            for _ in range(2):
+                assert await ask(INNER, port, GOOD) == UNREACHABLE
+            assert dialled == []
+
+    asyncio.run(run())
+    line = {"event": "gate_unreachable", "target": "internet", "count": 1}
+    assert logged(capsys) == [line, line]
+
+
+def test_a_lookup_that_hangs(
+    slow_lookup: Callable[[str], list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Its thread stays occupied, but its place is free again."""
+    monkeypatch.setattr(gate, "INTERNET_SECONDS", 0.2)
+
+    async def run() -> None:
+        async with internet_to(echo, resolve=slow_lookup, limits=(1, 1, 1)) as (port, dialled):
+            for _ in range(3):
+                assert await asyncio.wait_for(ask(INNER, port, GOOD), 10) == UNREACHABLE
+            assert dialled == []
+
+    asyncio.run(run())
+    assert {line["event"] for line in logged(capsys)} == {"gate_unreachable"}
+
+
+@pytest.mark.parametrize("hangs", [False, True])
+def test_every_address_is_tried(
+    hangs: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """IPv4 first, and one that does not answer leaves time for the others."""
+    monkeypatch.setattr(gate, "INTERNET_SECONDS", 2)
+    tried = []
+
+    async def dial(*address: Any) -> Any:
+        tried.append(address)
+        if hangs:
+            await hang()
+        raise ConnectionRefusedError
+
+    async def run() -> None:
+        found = ("2606:4700::1111", "8.8.8.8", "1.1.1.1")
+        async with internet_to(echo, *found, dial=dial) as (port, _):
+            assert await asyncio.wait_for(ask(INNER, port, GOOD), 10) == UNREACHABLE
+
+    asyncio.run(run())
+    assert tried == [("1.1.1.1", 443), ("8.8.8.8", 443), ("2606:4700::1111", 443)]
+    assert logged(capsys) == [{"event": "gate_unreachable", "target": "internet", "count": 1}]
+
+
+def test_the_time_limits_for_the_internet() -> None:
+    assert (gate.REQUEST_SECONDS, gate.INTERNET_SECONDS, gate.TUNNEL_SECONDS) == (5, 4, 10)
+
+
+def test_a_request_that_never_ends(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The limit is for the whole request, not for each piece."""
+    monkeypatch.setattr(gate, "REQUEST_SECONDS", 0.5)
+
+    async def run() -> None:
+        async with internet_to(echo) as (port, _):
+            reader, writer = await connect(INNER, port)
+
+            async def drip() -> None:
+                for byte in GOOD[:-1] * 100:
+                    writer.write(bytes([byte]))
+                    await asyncio.sleep(0.05)
+
+            sending = asyncio.create_task(drip())
+            assert await asyncio.wait_for(reader.read(), 10) == MALFORMED
+            sending.cancel()
+            writer.close()
+
+    asyncio.run(run())
+    assert logged(capsys) == [{"event": "gate_refused", "reason": "request_malformed", "count": 1}]
+
+
+def test_data_before_the_answer(capsys: pytest.CaptureFixture[str]) -> None:
+    """The connection was opened, so it is in the log, but nothing is passed on."""
+    arrived: list[bytes] = []
+    ended = asyncio.Event()
+
+    async def note(reader: StreamReader, writer: StreamWriter) -> None:
+        with suppress(ConnectionError):
+            arrived.append(await reader.read())
+        writer.close()
+        ended.set()
+
+    async def run() -> None:
+        dialling, go = asyncio.Event(), asyncio.Event()
+        server = await asyncio.start_server(note, "127.0.0.1", 0)
+
+        async def dial(*_: Any) -> gate.Streams:
+            dialling.set()
+            await go.wait()
+            return await gate.dial("127.0.0.1", server.sockets[0].getsockname()[1])
+
+        async with internet_to(echo, dial=dial) as (port, _):
+            reader, writer = await connect(INNER, port)
+            writer.write(GOOD)
+            await asyncio.wait_for(dialling.wait(), 10)
+            writer.write(b"\x16")
+            await asyncio.sleep(0.1)
+            go.set()
+            assert await asyncio.wait_for(reader.read(), 10) == MALFORMED
+            await asyncio.wait_for(ended.wait(), 10)
+            writer.close()
+        server.close()
+
+    asyncio.run(run())
+    assert b"".join(arrived) == b""
+    assert logged(capsys) == [
+        {"event": "gate_connected", "client": "client.example"},
+        {"event": "gate_refused", "reason": "request_malformed", "count": 1},
+    ]
+
+
+def test_no_place_for_the_internet(
+    slow_lookup: Callable[[str], list[str]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Names that hang take all 16 places, but do not hold up mail."""
+
+    async def run() -> None:
+        async with gate_to(echo, resolve=slow_lookup) as (_, dovecot, _, internet):
+            writers = []
+            for _ in range(16):
+                _, writer = await connect(INNER, internet)
+                writer.write(GOOD)
+                writers.append(writer)
+            assert await asyncio.wait_for(ask(INNER, internet, GOOD), 10) == BUSY
+            assert await asyncio.wait_for(ask(INNER, dovecot, b"mail"), 3) == b"mail"
+            for writer in writers:
+                writer.transport.abort()
+
+    asyncio.run(run())
+    assert logged(capsys)[0] == {"event": "gate_refused", "reason": "busy", "count": 1}
+
+
+@pytest.mark.parametrize("more", [0, 1])
+def test_most_data_to_the_internet(more: int) -> None:
+    async def run() -> None:
+        async with internet_to(echo) as (port, _):
+            reader, writer = await tunnel(port)
+            data = os.urandom(64 * 1024 + more)
+            writer.write(data)
+            writer.write_eof()
+            if more:
+                with pytest.raises(ConnectionResetError):
+                    await asyncio.wait_for(reader.read(), 10)
+            else:
+                assert await asyncio.wait_for(reader.read(), 10) == data
+            writer.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("more", [0, 1])
+def test_most_data_from_the_internet(more: int) -> None:
+    data = os.urandom(256 * 1024 + more)
+
+    async def send(_: StreamReader, writer: StreamWriter) -> None:
+        with suppress(ConnectionError):
+            writer.write(data)
+            await writer.drain()
+        writer.close()
+
+    async def run() -> None:
+        async with internet_to(send) as (port, _):
+            reader, writer = await tunnel(port)
+            writer.write_eof()
+            if more:
+                with pytest.raises(ConnectionResetError):
+                    await asyncio.wait_for(reader.read(), 10)
+            else:
+                assert await asyncio.wait_for(reader.read(), 10) == data
+            writer.close()
+
+    asyncio.run(run())
+
+
+def test_a_connection_to_the_internet_ends_after_its_time(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Also if it is in use."""
+    monkeypatch.setattr(gate, "TUNNEL_SECONDS", 0.5)
+
+    async def run() -> None:
+        async with internet_to(echo, limits=(1, 1, 1)) as (port, _):
+            for _ in range(2):
+                reader, writer = await tunnel(port)
+                async with asyncio.timeout(10):
+                    with pytest.raises(ConnectionError):
+                        while True:
+                            writer.write(b"x")
+                            await reader.readexactly(1)
+                            await asyncio.sleep(0.02)
+                writer.close()
+
+    asyncio.run(run())
+    assert {line["event"] for line in logged(capsys)} == {"gate_connected"}
+
+
+@pytest.mark.parametrize("at", ["request", "lookup", "dial", "tunnel"])
+def test_stop_during_a_connection_to_the_internet(
+    at: str, slow_lookup: Callable[[str], list[str]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    options: dict[str, Any] = {"resolve": lambda _: ["8.8.8.8"], "dial": hang}
+    if at == "lookup":
+        options["resolve"] = slow_lookup
+
+    async def run() -> None:
+        server = await asyncio.start_server(echo, "127.0.0.1", 0)
+        if at == "tunnel":
+            port = server.sockets[0].getsockname()[1]
+            options["dial"] = lambda *_: gate.dial("127.0.0.1", port)
+        async with running_gate(echo, **options) as running:
+            reader, writer = await connect(INNER, running.ports()[-1])
+            writer.write(GOOD[:20] if at == "request" else GOOD)
+            await asyncio.sleep(0.2)
+            await asyncio.wait_for(running.stop(0), 5)
+            with pytest.raises(ConnectionResetError):
+                await asyncio.wait_for(reader.read(), 10)
+            assert running._free == [512, 1024, 16]
+        server.close()
+
+    asyncio.run(run())
+    events = [line["event"] for line in logged(capsys)]
+    assert events == (["gate_connected"] if at == "tunnel" else [])
+
+
+def test_wrong_side_for_the_internet(capsys: pytest.CaptureFixture[str]) -> None:
+    async def run() -> None:
+        async with internet_to(echo) as (port, dialled):
+            await assert_broken(OUTER, port)
+            assert dialled == []
+
+    asyncio.run(run())
+    assert logged(capsys) == [{"event": "gate_refused", "reason": "wrong_side", "count": 1}]
+
+
+def test_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    def two(host: str, port: int, **_: Any) -> Any:
+        assert (host, port) == ("client.example", 443)
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1111", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", two)
+    assert gate.lookup("client.example") == ["2606:4700::1111", "8.8.8.8"]
+
+
+def test_dial_ipv6() -> None:
+    async def run() -> None:
+        try:
+            server = await asyncio.start_server(echo, "::1", 0)
+        except OSError:
+            pytest.skip("no IPv6 here")
+        reader, writer = await gate.dial("::1", server.sockets[0].getsockname()[1])
+        writer.write(b"x")
+        assert await reader.readexactly(1) == b"x"
+        writer.close()
+        server.close()
+
+    asyncio.run(run())
+
+
+def test_only_the_standard_library() -> None:
+    script = (
+        "import sys; before = set(sys.modules); import mailcow_mcp.gate;"
+        "print(*set(sys.modules) - before)"
+    )
+    command = [sys.executable, "-c", script]
+    names = subprocess.run(command, capture_output=True, text=True, check=True).stdout.split()
+    ours = {name for name in names if name.startswith("mailcow_mcp.")}
+    assert ours == {f"mailcow_mcp.{name}" for name in ("gate", "logging", "public_address")}
+    assert {n.partition(".")[0] for n in names} - {"mailcow_mcp"} <= sys.stdlib_module_names

@@ -1,22 +1,31 @@
 """The gate between the add-on's own network and mailcow's.
 
-It passes connections on to fixed targets and does not read them. It uses only Python's standard
-library and our log, so that a flaw in another library is not in here, too.
+It passes connections on to fixed targets and does not read them. Only for the internet, it reads a
+short request with the name of the host. It uses only Python's standard library, our log and our
+check of addresses, so that a flaw in another library is not in here, too.
 """
 
 import asyncio
+import os
+import re
+import resource
+import signal
 import socket
 import struct
+import sys
 import time
 from asyncio import StreamReader, StreamWriter
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from ipaddress import IPv4Address, IPv4Network
 from typing import Any, Literal
 
-from mailcow_mcp.logging import GateTarget, log_event, log_internal_error
+from mailcow_mcp import __version__
+from mailcow_mcp.logging import GateReason, GateTarget, log_event, log_internal_error
+from mailcow_mcp.public_address import NotPublic, check_addresses
 
 Side = Literal["mailcow", "inner"]
 Streams = tuple[StreamReader, StreamWriter]
@@ -25,11 +34,40 @@ PIECE = 24 * 1024
 CONNECT_SECONDS = 5.0
 CHECK_SECONDS = 4.0
 
+INTERNET_PORT = 3128
+REQUEST_SECONDS = 5.0
+INTERNET_SECONDS = 4.0  # to look up the name and connect
+TUNNEL_SECONDS = 10.0
+_MAX_REQUEST = 1024
+_MAX_UP = 64 * 1024
+_MAX_DOWN = 256 * 1024
+
+LIMITS = (512, 1024, 16)
+"""Connections at the same time: web, mail, internet."""
+OPEN_FILES = 2 * sum(LIMITS) + 96
+"""Two for each connection, and some for what else is open."""
+
 UNAVAILABLE = (
     b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nCache-Control: no-store\r\n"
     b"Content-Length: 0\r\nConnection: close\r\n\r\n"
 )
 """Nothing was passed on. nginx would answer 504, which means that something may have happened."""
+
+_REQUEST = re.compile(rb"CONNECT ([a-z0-9.-]{1,253}):443 HTTP/1\.1\r\nHost: \1:443\r\n\r\n")
+_LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+# The last part does not begin with a digit, so this is no IPv4 address in any spelling.
+_HOST = re.compile(rf"({_LABEL}\.)+(?![0-9]){_LABEL}")
+
+_CONNECTED = b"HTTP/1.1 200 OK\r\n\r\n"
+_REFUSED = "HTTP/1.1 {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+_MALFORMED = _REFUSED.format("400 Bad Request").encode()
+_FORBIDDEN = _REFUSED.format("403 Forbidden").encode()
+_UNREACHABLE = _REFUSED.format("502 Bad Gateway").encode()
+_BUSY = _REFUSED.format("503 Service Unavailable").encode()
+
+
+class GateError(Exception):
+    """The gate cannot start. The text is for the administrator."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +172,8 @@ async def answer(streams: Streams, data: bytes) -> None:
 
 async def dial(address: str, port: int) -> Streams:
     """Connect to an address, not a name."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         sock.setblocking(False)
         _limit_buffers(sock)
@@ -143,6 +182,36 @@ async def dial(address: str, port: int) -> Streams:
     except BaseException:
         sock.close()
         raise
+
+
+def lookup(host: str) -> list[str]:
+    """Return all addresses of a public host. Runs in a thread."""
+    found = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    return [str(address[0]) for *_, address in found]
+
+
+async def _read_host(reader: StreamReader) -> str | None:
+    """Return the host of a request for the internet, or None if it is not exactly as it must be."""
+    data = b""
+    try:
+        async with asyncio.timeout(REQUEST_SECONDS):
+            while b"\r\n\r\n" not in data and len(data) <= _MAX_REQUEST:
+                if not (piece := await reader.read(_MAX_REQUEST + 1 - len(data))):
+                    return None
+                data += piece
+    except TimeoutError:
+        return None
+    match = _REQUEST.fullmatch(data)
+    host = match[1].decode("ascii") if match else ""
+    return host if _HOST.fullmatch(host) else None
+
+
+async def _has_more(reader: StreamReader) -> bool:
+    """Whether something has arrived. Does not wait for it."""
+    with suppress(TimeoutError):
+        async with asyncio.timeout(0):
+            return await reader.read(1) != b""
+    return False
 
 
 def proxy_header(source: tuple[str, int], target: tuple[str, int]) -> bytes:
@@ -203,14 +272,23 @@ class Gate:
         address: str,
         *,
         routes: tuple[Route, ...] = ROUTES,
+        internet_port: int = INTERNET_PORT,
+        resolve: Callable[[str], list[str]] = lookup,  # these two only for the internet
+        dial: Callable[[str, int], Awaitable[Streams]] = dial,
         loopback: IPv4Network = LOOPBACK,
-        limits: tuple[int, int, int] = (512, 1024, 16),  # web, mail, internet
+        limits: tuple[int, int, int] = LIMITS,
         idle: float = 900.0,
         summary: float = 60,
     ) -> None:
         """The address is the gate's own in mailcow's network."""
         self._address = address
         self._routes = routes
+        self._internet_port = internet_port
+        self._resolve = resolve
+        self._dial = dial
+        # The add-on chooses these names. A lookup cannot be interrupted, so slow ones have
+        # their own threads and do not hold up the lookup of Dovecot.
+        self._threads = ThreadPoolExecutor(limits[2], thread_name_prefix="internet-lookup")
         self._loopback = loopback
         self._free = list(limits)
         self._idle = idle
@@ -223,23 +301,29 @@ class Gate:
         asyncio.get_running_loop().set_exception_handler(self._asyncio_error)
         try:
             for route in self._routes:
-                await self._listen(route)
+                await self._listen(route.port, route)
+            await self._listen(self._internet_port, None)
         except BaseException:
             await self.stop(0)
             raise
 
-    async def _listen(self, route: Route) -> None:
+    async def _listen(self, port: int, route: Route | None) -> None:
+        """Without a route, the port leads to the internet."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._listening.append(sock)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         _limit_buffers(sock)  # accepted connections inherit it
-        sock.bind(("0.0.0.0", route.port))  # both networks. _serve() checks the side
-        await asyncio.start_server(
-            partial(self._accept, route), sock=sock, limit=PIECE // 2, backlog=512
-        )
+        try:
+            sock.bind(("0.0.0.0", port))  # both networks. _serve() checks the side
+            await asyncio.start_server(
+                partial(self._accept, route), sock=sock, limit=PIECE // 2, backlog=512
+            )
+        except OSError as error:
+            reason = os.strerror(error.errno) if error.errno else type(error).__name__
+            raise GateError(f"cannot listen on port {port}: {reason}") from None
 
     def ports(self) -> list[int]:
-        """Those in use, in the order of the routes."""
+        """Those in use, in the order of the routes. The one for the internet is the last."""
         return [sock.getsockname()[1] for sock in self._listening]
 
     async def stop(self, seconds: float = 40.0) -> None:
@@ -260,9 +344,10 @@ class Gate:
                 task.cancel()
             if self._open:
                 await asyncio.wait(self._open)
+            self._threads.shutdown(wait=False, cancel_futures=True)
             self._summary.end()
 
-    def _accept(self, route: Route, reader: StreamReader, writer: StreamWriter) -> None:
+    def _accept(self, route: Route | None, reader: StreamReader, writer: StreamWriter) -> None:
         if self._stopping:  # it was accepted just before
             _reset(writer)
             return
@@ -288,7 +373,7 @@ class Gate:
             return  # it tries to accept again, but stop() has closed the socket
         _report(error or RuntimeError())
 
-    async def _serve(self, route: Route, client: Streams) -> None:
+    async def _serve(self, route: Route | None, client: Streams) -> None:
         writer = client[1]
         local: tuple[str, int] = writer.get_extra_info("sockname")
         peer: tuple[str, int] = writer.get_extra_info("peername")
@@ -296,22 +381,34 @@ class Gate:
             writer.close()
             return
         side: Side = "mailcow" if local[0] == self._address else "inner"
-        if side != route.side:
+        if side != (route.side if route else "inner"):
             self._refuse_side(writer)
             return
-        kind = 0 if side == "mailcow" else 1
+        kind = 2 if route is None else 0 if side == "mailcow" else 1
         if not self._free[kind]:
-            self._summary.add("gate_refused", "reason", "busy")
-            await self._unavailable(route, client)
+            self._refused("busy")
+            if route:
+                await self._unavailable(route, client)
+            else:
+                await answer(client, _BUSY)
             return
+        refusal = None
         self._free[kind] -= 1
         try:
-            await self._pass_on(route, client, local, peer)
+            if route:
+                await self._pass_on(route, client, local, peer)
+            else:
+                refusal = await self._to_internet(client)
         finally:
             self._free[kind] += 1
+        if refusal:  # without a place: whoever has this answer may already need the next one
+            await answer(client, refusal)
+
+    def _refused(self, reason: GateReason) -> None:
+        self._summary.add("gate_refused", "reason", reason)
 
     def _refuse_side(self, writer: StreamWriter) -> None:
-        self._summary.add("gate_refused", "reason", "wrong_side")
+        self._refused("wrong_side")
         _reset(writer)
 
     async def _unavailable(self, route: Route, client: Streams) -> None:
@@ -338,6 +435,47 @@ class Gate:
             target[1].write(proxy_header(peer, local))
         await relay(client, target, self._idle)
 
+    async def _to_internet(self, client: Streams) -> bytes | None:
+        """Pass on a connection to a public host. Returns the answer if it is refused."""
+        host = await _read_host(client[0])
+        if host is None:
+            self._refused("request_malformed")
+            return _MALFORMED
+        try:
+            target = await self._reach_public(host)
+        except NotPublic:
+            self._refused("address_refused")
+            return _FORBIDDEN
+        except (OSError, UnicodeError):  # includes TimeoutError
+            self._summary.add("gate_unreachable", "target", "internet")
+            return _UNREACHABLE
+        try:
+            log_event("gate_connected", client=host)
+            if await _has_more(client[0]):
+                self._refused("request_malformed")
+                return _MALFORMED
+            client[1].write(_CONNECTED)
+            async with asyncio.timeout(TUNNEL_SECONDS):
+                await relay(client, target, TUNNEL_SECONDS, up=_MAX_UP, down=_MAX_DOWN)
+        finally:
+            _reset(target[1])  # does nothing after a normal end
+        return None
+
+    async def _reach_public(self, host: str) -> Streams:
+        """Look the name up once and connect to the first of these addresses that answers. Raises
+        NotPublic, OSError or UnicodeError."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + INTERNET_SECONDS
+        async with asyncio.timeout_at(end):
+            found = await loop.run_in_executor(self._threads, self._resolve, host)
+            addresses = check_addresses(found)
+            for index, address in enumerate(addresses):
+                share = (end - loop.time()) / (len(addresses) - index)
+                with suppress(OSError):
+                    async with asyncio.timeout(share):
+                        return await self._dial(address, 443)
+        raise ConnectionError
+
 
 async def _reach(host: str, port: int) -> Streams | None:
     """Connect to the first address of a name that answers."""
@@ -363,3 +501,71 @@ def check(port: int = 8080) -> int:
             return 0 if sock.recv(1) == b"" else 1
     except OSError:
         return 1
+
+
+def read_address(env: Mapping[str, str]) -> str:
+    """Return the gate's own address in mailcow's network. Raises GateError.
+
+    With a wrong one, the gate would take mailcow's network for the add-on's."""
+    try:
+        address = IPv4Address(env.get("MCP_GATE_ADDRESS", ""))
+    except ValueError:
+        raise GateError("MCP_GATE_ADDRESS must be the gate's IPv4 address") from None
+    try:
+        if address.is_unspecified or address.is_multicast:  # bind() accepts them
+            raise OSError
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((str(address), 0))
+    except OSError:
+        raise GateError("MCP_GATE_ADDRESS is not an address of this container") from None
+    return str(address)
+
+
+def _allow_open_files() -> None:
+    """Containers usually start with a limit of 1,024. Raises GateError."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft >= OPEN_FILES:
+        return
+    if hard != resource.RLIM_INFINITY and hard < OPEN_FILES:
+        raise GateError(f"the limit of open files is {hard}, but the gate needs {OPEN_FILES}")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (OPEN_FILES, hard))
+
+
+async def _run(address: str) -> None:
+    stopped = asyncio.Event()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(number, stopped.set)
+    gate = Gate(address)
+    await gate.start()
+    log_event("gate_started", version=__version__)
+    await stopped.wait()
+    await gate.stop()
+    log_event("gate_stopped", version=__version__)
+
+
+def main(arguments: list[str]) -> int:
+    """Return the exit code. End the process with os._exit() then: Python would wait for lookups
+    that hang."""
+    if arguments == ["--check"]:
+        return check()
+    try:
+        if arguments:
+            raise GateError("the only argument is --check")
+        address = read_address(os.environ)
+        _allow_open_files()
+        # Not asyncio.run(), which waits for lookups, too
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(_run(address))
+        finally:
+            loop.close()
+    except GateError as error:
+        print(f"mailcow-mcp-gate: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    code = main(sys.argv[1:])
+    sys.stdout.flush()
+    os._exit(code)
