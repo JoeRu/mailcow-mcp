@@ -44,8 +44,9 @@ _MAX_DOWN = 256 * 1024
 
 LIMITS = (512, 1024, 16)
 """Connections at the same time: web, mail, internet."""
-OPEN_FILES = 2 * sum(LIMITS) + 96
-"""Two for each connection, and some for what else is open."""
+OPEN_FILES = 2 * sum(LIMITS) + LIMITS[2] + 96
+"""Two for each connection, one for each refused one that has not ended, and some for what else is
+open."""
 
 UNAVAILABLE = (
     b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nCache-Control: no-store\r\n"
@@ -208,6 +209,8 @@ async def _read_host(reader: StreamReader) -> str | None:
 
 async def _has_more(reader: StreamReader) -> bool:
     """Whether something has arrived. Does not wait for it."""
+    for _ in range(2):  # asyncio reads in the first round what is still in the kernel
+        await asyncio.sleep(0)
     with suppress(TimeoutError):
         async with asyncio.timeout(0):
             return await reader.read(1) != b""
@@ -291,6 +294,7 @@ class Gate:
         self._threads = ThreadPoolExecutor(limits[2], thread_name_prefix="internet-lookup")
         self._loopback = loopback
         self._free = list(limits)
+        self._free_refusals = limits[2]
         self._idle = idle
         self._summary = Summary(summary)
         self._listening: list[socket.socket] = []
@@ -309,11 +313,11 @@ class Gate:
 
     async def _listen(self, port: int, route: Route | None) -> None:
         """Without a route, the port leads to the internet."""
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._listening.append(sock)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        _limit_buffers(sock)  # accepted connections inherit it
         try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._listening.append(sock)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            _limit_buffers(sock)  # accepted connections inherit it
             sock.bind(("0.0.0.0", port))  # both networks. _serve() checks the side
             await asyncio.start_server(
                 partial(self._accept, route), sock=sock, limit=PIECE // 2, backlog=512
@@ -390,7 +394,7 @@ class Gate:
             if route:
                 await self._unavailable(route, client)
             else:
-                await answer(client, _BUSY)
+                await self._refuse(client, _BUSY)
             return
         refusal = None
         self._free[kind] -= 1
@@ -402,7 +406,19 @@ class Gate:
         finally:
             self._free[kind] += 1
         if refusal:  # without a place: whoever has this answer may already need the next one
-            await answer(client, refusal)
+            await self._refuse(client, refusal)
+
+    async def _refuse(self, client: Streams, data: bytes) -> None:
+        """Answer on the port for the internet. The client can keep the connection open for a
+        while, so only a few get an answer at the same time."""
+        if not self._free_refusals:
+            _reset(client[1])
+            return
+        self._free_refusals -= 1
+        try:
+            await answer(client, data)
+        finally:
+            self._free_refusals += 1
 
     def _refused(self, reason: GateReason) -> None:
         self._summary.add("gate_refused", "reason", reason)
@@ -514,8 +530,9 @@ def read_address(env: Mapping[str, str]) -> str:
     try:
         if address.is_unspecified or address.is_multicast:  # bind() accepts them
             raise OSError
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.bind((str(address), 0))
+            sock.connect((str(address), 9))  # fails for a broadcast address. Sends nothing
     except OSError:
         raise GateError("MCP_GATE_ADDRESS is not an address of this container") from None
     return str(address)

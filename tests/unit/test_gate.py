@@ -917,6 +917,61 @@ def test_data_before_the_answer(capsys: pytest.CaptureFixture[str]) -> None:
     ]
 
 
+def test_data_before_the_answer_in_the_kernel(capsys: pytest.CaptureFixture[str]) -> None:
+    """It has arrived, but asyncio has not read it yet, because the loop was busy."""
+
+    async def run() -> None:
+        server = await asyncio.start_server(echo, "127.0.0.1", 0)
+        with socket.socket() as client:
+
+            async def dial(*_: Any) -> gate.Streams:
+                target = await gate.dial("127.0.0.1", server.sockets[0].getsockname()[1])
+                client.sendall(b"EARLY")  # and nothing else runs before the gate goes on
+                time.sleep(0.05)
+                return target
+
+            async with internet_to(echo, dial=dial) as (port, _):
+                client.bind(("127.0.0.9", 0))
+                client.settimeout(10)
+                client.connect((INNER, port))
+                client.sendall(GOOD)
+                assert await asyncio.to_thread(client.recv, 1000) == MALFORMED
+        server.close()
+
+    asyncio.run(run())
+    assert [line["event"] for line in logged(capsys)] == ["gate_connected", "gate_refused"]
+
+
+def test_refused_connections_are_limited(capsys: pytest.CaptureFixture[str]) -> None:
+    """Those that stay open after the answer."""
+
+    async def run() -> None:
+        async with internet_to(echo, limits=(1, 1, 2)) as (port, _):
+            staying = []
+            for _ in range(2):
+                reader, writer = await connect(INNER, port)
+                writer.write(b"\r\n\r\n")
+                assert await asyncio.wait_for(reader.read(), 10) == MALFORMED
+                staying.append(writer)
+            reader, writer = await connect(INNER, port)
+            writer.write(b"\r\n\r\n")
+            with pytest.raises(ConnectionResetError):
+                await asyncio.wait_for(reader.read(), 10)
+            _, open_one = await tunnel(port)  # these have places of their own
+            open_one.transport.abort()
+            for writer in staying:
+                writer.close()
+            async with asyncio.timeout(10):
+                while True:
+                    with suppress(ConnectionError):
+                        if await ask(INNER, port, b"\r\n\r\n") == MALFORMED:
+                            break
+                    await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    assert {line["event"] for line in logged(capsys)} == {"gate_connected", "gate_refused"}
+
+
 def test_no_place_for_the_internet(
     slow_lookup: Callable[[str], list[str]], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1006,19 +1061,31 @@ def test_a_connection_to_the_internet_ends_after_its_time(
 def test_stop_during_a_connection_to_the_internet(
     at: str, slow_lookup: Callable[[str], list[str]], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    options: dict[str, Any] = {"resolve": lambda _: ["8.8.8.8"], "dial": hang}
-    if at == "lookup":
-        options["resolve"] = slow_lookup
+    reached: list[str] = []
+
+    def resolve(host: str) -> list[str]:
+        reached.append("lookup")
+        return slow_lookup(host) if at == "lookup" else ["8.8.8.8"]
 
     async def run() -> None:
         server = await asyncio.start_server(echo, "127.0.0.1", 0)
-        if at == "tunnel":
-            port = server.sockets[0].getsockname()[1]
-            options["dial"] = lambda *_: gate.dial("127.0.0.1", port)
-        async with running_gate(echo, **options) as running:
+
+        async def dial(*_: Any) -> Any:
+            reached.append("dial")
+            if at == "dial":
+                await hang()
+            return await gate.dial("127.0.0.1", server.sockets[0].getsockname()[1])
+
+        async with running_gate(echo, resolve=resolve, dial=dial) as running:
             reader, writer = await connect(INNER, running.ports()[-1])
             writer.write(GOOD[:20] if at == "request" else GOOD)
-            await asyncio.sleep(0.2)
+            async with asyncio.timeout(10):
+                if at == "tunnel":
+                    assert await reader.readexactly(len(CONNECTED)) == CONNECTED
+                while at in ("lookup", "dial") and at not in reached:
+                    await asyncio.sleep(0.01)
+                while running._free[2] == 16:
+                    await asyncio.sleep(0.01)
             await asyncio.wait_for(running.stop(0), 5)
             with pytest.raises(ConnectionResetError):
                 await asyncio.wait_for(reader.read(), 10)

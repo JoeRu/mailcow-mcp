@@ -7,6 +7,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from mcp_site import accepts, free_socket, wait_until
 from mailcow_mcp import __version__, gate
 
 SCRIPT = str(Path(__file__).with_name("gate_process.py"))
-NEEDED = 2 * (512 + 1024 + 16) + 96
+NEEDED = 2 * (512 + 1024 + 16) + 16 + 96
 
 
 @pytest.fixture
@@ -94,12 +95,17 @@ def test_process(
     ]
 
 
-@pytest.mark.parametrize(
-    "address", [None, "", "mail", "fd00::1", "192.0.2.1", "0.0.0.0", "224.0.0.1"]
-)
+@pytest.mark.parametrize("address", [None, "", "mail", "fd00::1", "192.0.2.1"])
 def test_wrong_address(address: str | None) -> None:
     """It ends before it opens a port."""
     assert failure(start(["-m", "mailcow_mcp.gate"], address)).startswith("MCP_GATE_ADDRESS ")
+
+
+@pytest.mark.parametrize("address", ["0.0.0.0", "224.0.0.1", "255.255.255.255", "127.255.255.255"])
+def test_address_that_only_bind_accepts(address: str) -> None:
+    """Not as a process: if this goes wrong, it would open the real ports."""
+    with pytest.raises(gate.GateError, match="^MCP_GATE_ADDRESS is not an address"):
+        gate.read_address({"MCP_GATE_ADDRESS": address})
 
 
 def test_port_in_use(ports: list[int]) -> None:
@@ -150,6 +156,8 @@ def test_a_lookup_that_hangs_does_not_hold_up_the_end(
     processes.append(process)
     wait_until(lambda: process.poll() is not None or accepts(ports[-1]), 30)
     assert process.stderr
+    timer = threading.Timer(30, process.kill)  # readline() has no time limit
+    timer.start()
     with (
         socket.create_connection(("127.0.0.3", ports[1]), 10),
         socket.create_connection(("127.0.0.3", ports[2]), 10) as internet,
@@ -159,6 +167,7 @@ def test_a_lookup_that_hangs_does_not_hold_up_the_end(
         assert process.stderr.readline() == "client.example\n"
         process.terminate()
         process.communicate(timeout=20)
+    timer.cancel()
     assert process.returncode == 0
 
 
