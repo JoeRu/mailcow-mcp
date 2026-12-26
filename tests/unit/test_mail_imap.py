@@ -2383,3 +2383,12 @@ def test_damaged_attachment_stops_forwarding(
     assert session.attachment(MID, "2").damaged
     with pytest.raises(MailError, match="damaged"):
         session.original(MID, attachments=True)
+
+
+def test_a_connection_broken_at_once_is_temporary(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, broken_port: int
+) -> None:
+    """As through the gate if its target does not answer."""
+    monkeypatch.setattr(imap, "IMAP_PORT", broken_port)
+    with pytest.raises(TemporaryFailure):
+        ImapSession.login(settings, MAILBOX, PASSWORD)

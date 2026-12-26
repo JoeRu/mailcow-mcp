@@ -2,7 +2,8 @@
 
 Anyone can make the server fetch a document, so the fetch must not reach anything that is
 not public, and must end soon. The name is looked up once, all its addresses are checked,
-and the connection goes to a checked address.
+and the connection goes to a checked address. Behind the gate, the add-on has no internet:
+then the gate does this, and the add-on starts TLS through it.
 """
 
 import asyncio
@@ -34,6 +35,8 @@ Resolver = Callable[[str], list[str]]
 """Returns all addresses of a name. Runs in a worker thread."""
 Connector = Callable[[str, str], Awaitable[tuple[StreamReader, StreamWriter]]]
 """Connects to an address, with TLS for a host name."""
+Way = Callable[[str], Awaitable[tuple[StreamReader, StreamWriter]]]
+"""Connects to a host by its name, with TLS. It looks up and checks the addresses itself."""
 
 _MAX_URL = 2048
 _MAX_BODY = 10 * 1024
@@ -79,6 +82,39 @@ def tls_connector(context: ssl.SSLContext, port: int = 443) -> Connector:
 
     async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
         return await asyncio.open_connection(address, port, ssl=context, server_hostname=host)
+
+    return connect
+
+
+_GATE_ANSWER = re.compile(rb"HTTP/1\.1 ([0-9]{3}) [^\r\n]*\r\n(?:[^\r\n]+\r\n)*\r\n")
+_GATE_REASONS = {403: "client_address_refused", 503: "client_fetches_busy"}
+
+
+def gate_way(gate: str, context: ssl.SSLContext, port: int = 3128) -> Way:
+    """Return the way through the gate, which connects only to public addresses. TLS begins
+    here, so the gate cannot read the document or change it."""
+
+    async def connect(host: str) -> tuple[StreamReader, StreamWriter]:
+        reader, writer = await asyncio.open_connection(gate, port, family=socket.AF_INET)
+        try:
+            target = f"{host}:443"
+            writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+            try:
+                answer = _GATE_ANSWER.fullmatch(await reader.readuntil(b"\r\n\r\n"))
+            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                answer = None
+            status = int(answer[1]) if answer else 0
+            if status != 200:
+                raise Rejected(_GATE_REASONS.get(status, "client_unreachable"))
+            # What has come with the answer was not protected by TLS, and start_tls() would
+            # leave it to be read before what is.
+            if reader._buffer:  # type: ignore[attr-defined]
+                raise Rejected("client_unreachable")
+            await writer.start_tls(context, server_hostname=host)
+        except BaseException:
+            writer.transport.abort()
+            raise
+        return reader, writer
 
     return connect
 
@@ -190,8 +226,12 @@ class MetadataFetcher:
         resolve: Resolver = _resolve,
         connect: Connector | None = None,
         seconds: float = 5,
+        *,
+        way: Way | None = None,
     ) -> None:
+        """With a way, resolve and connect are not used."""
         self.seconds = seconds
+        self._way = way
         self._resolve = resolve
         self._connect = connect or tls_connector(ssl.create_default_context())
         self._places = asyncio.Semaphore(_MAX_FETCHES)
@@ -238,10 +278,13 @@ class MetadataFetcher:
             # The time limit includes waiting for a place, first for one of the host, so
             # that requests to a slow host do not take the places of others.
             async with asyncio.timeout(self.seconds) as limit, host_places, self._places:
-                loop = asyncio.get_running_loop()
-                found = await loop.run_in_executor(self._threads, self._resolve, host)
-                deadline = limit.when() or loop.time()
-                reader, writer = await self._open(check_addresses(found), host, deadline)
+                if self._way:
+                    reader, writer = await self._way(host)
+                else:
+                    loop = asyncio.get_running_loop()
+                    found = await loop.run_in_executor(self._threads, self._resolve, host)
+                    deadline = limit.when() or loop.time()
+                    reader, writer = await self._open(check_addresses(found), host, deadline)
                 try:
                     body, lifetime = await _request(reader, writer, host, target)
                 finally:

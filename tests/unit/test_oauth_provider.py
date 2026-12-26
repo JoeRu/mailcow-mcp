@@ -1,4 +1,6 @@
+import asyncio
 import json
+import socket
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import replace
@@ -339,3 +341,27 @@ def test_filters_that_are_not_allowed_are_a_programming_error(tmp_path: Path) ->
             server.call(server.provider.finish_signin, *signin, Grant(Permission.READ, True))
         assert server.call(server.provider.pending, pending, server.secret(pending))
     server.store.close()
+
+
+def test_without_a_gate_the_fetcher_connects_itself(server: OAuthServer) -> None:
+    provider = Provider(server.settings, server.store, SERVER_SECRET)
+    assert provider._fetcher._way is None
+
+
+def test_with_a_gate_the_fetcher_goes_through_it(
+    server: OAuthServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It looks up no name itself."""
+    opened: list[tuple[str, int]] = []
+
+    async def open_connection(host: str, port: int, **_: object) -> None:
+        opened.append((host, port))
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: pytest.fail("looked up"))
+    settings = replace(server.settings, gate="mailcow-mcp-gate")
+    provider = Provider(settings, server.store, SERVER_SECRET)
+    with pytest.raises(Rejected, match="client_unreachable"):
+        asyncio.run(provider._fetcher.fetch(CLIENT_URL))
+    assert opened == [("mailcow-mcp-gate", 3128)]

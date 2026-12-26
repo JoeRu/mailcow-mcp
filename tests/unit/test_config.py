@@ -32,6 +32,7 @@ def test_hostname_alone_gives_every_default() -> None:
         secret_dir=Path("/secret"),
         imap_host="dovecot",
         smtp_host="postfix",
+        gate=None,
     )
 
 
@@ -83,6 +84,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         secret_dir=Path("/srv/secret"),
         imap_host="imap.internal",
         smtp_host="smtp.internal",
+        gate=None,
     )
 
 
@@ -106,6 +108,7 @@ def test_empty_strings_count_as_unset() -> None:
         "MCP_SECRET_DIR",
         "MCP_IMAP_HOST",
         "MCP_SMTP_HOST",
+        "MCP_GATE",
     ]
     assert load(**dict.fromkeys(names, "")) == load()
 
@@ -423,3 +426,20 @@ def test_filters_are_allowed_unless_switched_off() -> None:
     assert load(MCP_ALLOW_FILTERS="").allow_filters
     limited = load(MCP_ALLOW_FILTERS="false", MCP_MAX_PERMISSION="read")
     assert limited.max_grant == Grant(Permission.READ, False)
+
+
+def test_mail_goes_to_the_gate() -> None:
+    settings = load(MCP_GATE="mailcow-mcp-gate")
+    assert (settings.gate, settings.imap_host, settings.smtp_host) == ("mailcow-mcp-gate",) * 3
+
+
+def test_a_mail_host_that_is_set_wins_over_the_gate() -> None:
+    settings = load(MCP_GATE="gate", MCP_IMAP_HOST="imap.internal")
+    assert (settings.imap_host, settings.smtp_host) == ("imap.internal", "gate")
+
+
+@pytest.mark.parametrize("value", ["a b", "Gate", "gate:993", "-x", "x.y", "gate\n", "a" * 64])
+def test_bad_gate_name_is_rejected(value: str) -> None:
+    with pytest.raises(ConfigError) as error:
+        load(MCP_GATE=value)
+    assert str(error.value) == "MCP_GATE must be the name of a container"

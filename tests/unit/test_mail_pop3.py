@@ -268,3 +268,12 @@ def test_no_time_left_is_temporary(server: Server, settings: Settings, timeout: 
     with pytest.raises(TemporaryFailure):
         refused(settings, timeout=timeout)
     assert server.commands == []
+
+
+def test_a_connection_broken_at_once_is_temporary(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, broken_port: int
+) -> None:
+    """As through the gate if its target does not answer."""
+    monkeypatch.setattr(pop3, "POP3_PORT", broken_port)
+    with pytest.raises(TemporaryFailure):
+        refused(settings)

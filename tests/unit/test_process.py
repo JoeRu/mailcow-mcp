@@ -87,6 +87,7 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         "attachment_max_mb": 5,
         "forward_max_mb": 25,
         "refresh_token_days": 90,
+        "gate": False,
     }
     assert PASSWORD not in out and token not in out
 
@@ -108,6 +109,13 @@ def test_configuration_errors(changes: dict[str, str], named: str, tmp_path: Pat
     assert process.returncode == 1 and out == ""
     (line,) = err.splitlines()
     assert named in line and "Traceback" not in line
+
+
+def test_started_says_that_there_is_a_gate(tmp_path: Path) -> None:
+    with running(environment(tmp_path, free_port(), MCP_GATE="gate")) as process:
+        assert process.stdout
+        line = json.loads(process.stdout.readline())
+    assert (line["event"], line["gate"]) == ("started", True)
 
 
 def test_port_in_use(tmp_path: Path) -> None:

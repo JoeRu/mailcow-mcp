@@ -84,6 +84,7 @@ def main() -> int:
         attachment_max_mb=settings.attachment_max_bytes // 1024**2,
         forward_max_mb=settings.forward_max_bytes // 1024**2,
         refresh_token_days=settings.refresh_token_days,
+        gate=settings.gate is not None,
     )
     try:
         server.run([sock])

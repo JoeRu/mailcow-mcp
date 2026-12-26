@@ -560,3 +560,12 @@ def test_preparing_does_not_block_the_event_loop(
     monkeypatch.setattr(smtp, "_check", recorded)
     assert run(settings) is SendResult.SENT
     assert len(threads) == 1 and threads[0] is not threading.main_thread()
+
+
+def test_a_connection_broken_at_once_is_temporary(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, broken_port: int
+) -> None:
+    """As through the gate if its target does not answer."""
+    monkeypatch.setattr(smtp, "SMTP_PORT", broken_port)
+    with pytest.raises(TemporaryFailure):
+        run(settings)

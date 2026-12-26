@@ -107,9 +107,12 @@ def test_wrong_address(address: str | None, ports: list[int]) -> None:
 
 
 def test_start_command() -> None:
-    """This one has the real ports. With 6 files it cannot open any, whatever the code does: three
-    are the standard ones, and asyncio needs the others."""
-    line = failure(start(["-m", "mailcow_mcp.gate"], files=(6, 6)))
+    """This one has the real ports, so the process refuses them first. It runs the module as
+    `python -m` does, with a limit of open files that is too low to go on."""
+    launcher = "import real_ports, resource, runpy; "
+    launcher += "resource.setrlimit(resource.RLIMIT_NOFILE, (6, 6)); "
+    launcher += "runpy.run_module('mailcow_mcp.gate', run_name='__main__')"
+    line = failure(start(["-c", launcher]))
     assert line == f"the limit of open files is 6, but the gate needs {NEEDED}"
 
 

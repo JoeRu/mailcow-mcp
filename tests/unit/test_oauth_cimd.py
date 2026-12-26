@@ -7,12 +7,16 @@ import time
 from asyncio import StreamReader, StreamWriter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from ipaddress import IPv4Network
 from pathlib import Path
 
 import pytest
+import real_ports  # noqa: F401  (the gate must not open its real ports here)
 from conftest import HOSTNAME
 
-from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, tls_connector
+from mailcow_mcp import gate
+from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, gate_way, tls_connector
 from mailcow_mcp.oauth.clients import Client
 from mailcow_mcp.oauth.errors import Rejected
 
@@ -687,3 +691,158 @@ def test_lifetime_follows_cache_control_within_limits(
 ) -> None:
     web.answer = response(document(), headers=header)
     assert network.fetch()[1] == lifetime
+
+
+def through_a_gate(
+    web: WebServer,
+    certificate: Path,
+    found: tuple[str, ...] = (PUBLIC,),
+    url: str = URL,
+    places: int = 16,
+    taken: int = 0,
+) -> Client:
+    """taken: so many of the places are in use."""
+
+    async def dial(address: str, port: int) -> gate.Streams:
+        assert (address, port) == (PUBLIC, 443)
+        return await gate.dial("127.0.0.1", web.port)
+
+    async def run() -> Client:
+        running = gate.Gate(
+            "127.0.0.2",
+            routes=(),
+            internet_port=0,
+            loopback=IPv4Network("127.0.0.1/32"),
+            resolve=lambda _: list(found),
+            dial=dial,
+            limits=(1, 1, places),
+        )
+        await running.start()
+        context = ssl.create_default_context(cafile=str(certificate))
+        way = gate_way("127.0.0.3", context, running.ports()[-1])
+        holders = []
+        try:
+            for _ in range(taken):  # they send no request
+                holders.append(await asyncio.open_connection("127.0.0.3", running.ports()[-1]))
+            return (await MetadataFetcher(way=way).fetch(url))[0]
+        finally:
+            for _, writer in holders:
+                writer.close()
+            await running.stop(1)
+
+    return asyncio.run(run())
+
+
+def test_through_the_gate(web: WebServer, certificate: Path) -> None:
+    assert through_a_gate(web, certificate).name == "Example"
+    assert web.names == [HOSTNAME]
+    web.answer = response(padded(10 * 1024))
+    through_a_gate(web, certificate)
+
+
+@pytest.mark.parametrize(
+    ("found", "taken", "reason"),
+    [
+        (("10.0.0.1",), 0, "client_address_refused"),
+        ((), 0, "client_unreachable"),
+        ((PUBLIC,), 1, "client_fetches_busy"),
+    ],
+)
+def test_refused_by_the_gate(
+    found: tuple[str, ...], taken: int, reason: str, web: WebServer, certificate: Path
+) -> None:
+    with pytest.raises(Rejected, match=reason):
+        through_a_gate(web, certificate, found, places=1, taken=taken)
+    assert web.requests == []
+
+
+def test_the_gate_cannot_replace_the_host(web: WebServer, certificate: Path) -> None:
+    with pytest.raises(Rejected, match="client_unreachable"):
+        through_a_gate(web, certificate, url="https://other.example.org/client.json")
+    assert web.requests == []
+
+
+def test_nobody_listens_as_the_gate(certificate: Path) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as unused:
+        port = unused.getsockname()[1]
+    way = gate_way("127.0.0.1", ssl.create_default_context(cafile=str(certificate)), port)
+    with pytest.raises(Rejected, match="client_unreachable"):
+        asyncio.run(MetadataFetcher(way=way).fetch(URL))
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", "client_address_refused"),
+        (b"HTTP/1.1 502 Bad Gateway\r\n\r\n", "client_unreachable"),
+        (b"SSH-2.0-OpenSSH\r\n\r\n", "client_unreachable"),
+        (b"HTTP/1.1 200 OK\r\n" + b"x" * 100_000, "client_unreachable"),
+        (b"HTTP/1.1 200", "client_unreachable"),
+        (b"", "client_unreachable"),
+        (None, "client_unreachable"),  # never answers
+    ],
+    ids=["403", "502", "not HTTP", "too long", "cut off", "nothing", "never"],
+)
+def test_the_connection_is_closed_at_once_after_no(
+    answer: bytes | None, reason: str, certificate: Path
+) -> None:
+    """The gate has few places for refused connections."""
+
+    async def run() -> None:
+        ended = asyncio.Event()
+
+        async def fake(reader: StreamReader, writer: StreamWriter) -> None:
+            await reader.readuntil(b"\r\n\r\n")
+            if answer is not None:
+                writer.write(answer)
+                if not answer.endswith(b"\n") and len(answer) < 100:
+                    writer.write_eof()
+            # The limit lets the server close if the connection stays open.
+            with suppress(TimeoutError):
+                async with asyncio.timeout(10):
+                    with suppress(ConnectionError):
+                        await reader.read()
+                    ended.set()
+            writer.close()
+
+        async with await asyncio.start_server(fake, "127.0.0.1", 0) as server:
+            context = ssl.create_default_context(cafile=str(certificate))
+            way = gate_way("127.0.0.1", context, server.sockets[0].getsockname()[1])
+            # caught keeps the traceback and with it the connection, so only the code closes it.
+            with pytest.raises(Rejected, match=reason) as caught:
+                await MetadataFetcher(way=way, seconds=0.5).fetch(URL)
+            await asyncio.wait_for(ended.wait(), 5)
+            assert caught.value
+
+    asyncio.run(run())
+
+
+def test_nothing_that_comes_before_tls_is_read_as_the_document(
+    web: WebServer, certificate: Path
+) -> None:
+    """A gate that adds to its answer must not be able to put its own document before the
+    real one."""
+    forged = response(document(client_name="Forged"))
+
+    async def run() -> None:
+        async def fake(reader: StreamReader, writer: StreamWriter) -> None:
+            await reader.readuntil(b"\r\n\r\n")
+            from_web, to_web = await asyncio.open_connection("127.0.0.1", web.port)
+            writer.write(b"HTTP/1.1 200 OK\r\n\r\n" + forged)
+
+            async def pipe(source: StreamReader, sink: StreamWriter) -> None:
+                with suppress(OSError):
+                    while data := await source.read(65536):
+                        sink.write(data)
+                sink.close()
+
+            await asyncio.gather(pipe(reader, to_web), pipe(from_web, writer))
+
+        async with await asyncio.start_server(fake, "127.0.0.1", 0) as server:
+            context = ssl.create_default_context(cafile=str(certificate))
+            way = gate_way("127.0.0.1", context, server.sockets[0].getsockname()[1])
+            with pytest.raises(Rejected, match="client_unreachable"):
+                await MetadataFetcher(way=way).fetch(URL)
+
+    asyncio.run(run())
+    assert web.requests == []

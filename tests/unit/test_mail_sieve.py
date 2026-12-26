@@ -260,3 +260,12 @@ def test_searching_a_line_does_not_start_over(monkeypatch: pytest.MonkeyPatch) -
     connection._buffer = Buffer()
     assert len(connection._read_line()) == 16_002
     assert searched < 100_000
+
+
+def test_a_connection_broken_at_once_is_temporary(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, broken_port: int
+) -> None:
+    """As through the gate if its target does not answer."""
+    monkeypatch.setattr(sieve, "SIEVE_PORT", broken_port)
+    with pytest.raises(TemporaryFailure):
+        refused(settings)
