@@ -7,6 +7,9 @@ Plans, not promises. There are no dates.
 - Moving mail into shared folders, if the user has agreed to that folder explicitly. Version 0.1 refuses it, because a hostile mail could make the AI give messages to another person.
 - Moving and marking many messages at once, not only 50 per call
 - Labels
+- Filters together with a forwarding that exists already. Only one script can be active, and scripts with `redirect` are refused. So somebody who forwards mail in the webmail has to choose between that and filters made by the AI. Two ideas, nothing is decided:
+  - Allow `redirect` only to addresses that the user has approved where the AI cannot change anything. The addresses in SOGo's own script could count as approved, because the add-on never writes that script.
+  - Take over the rules of SOGo's script unchanged, and let the AI only add rules to them.
 - A limit for filters that look for many long terms in many headers at once
 - Recognising main passwords also if Sieve or POP3 is disabled for a mailbox
 - Faster search and conversations in large folders
