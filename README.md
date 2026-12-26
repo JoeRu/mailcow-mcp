@@ -416,6 +416,8 @@ Read the [changelog](CHANGELOG.md) first. It says what changes for your users. T
 
 In the first update on a live mailcow, from 0.1.0 to 0.2.0, `/mcp` answered with 503 for one to two seconds. No other container was restarted, and Claude Code went on without a new sign-in. From 0.2.0 to 0.3.0 it was a single 503 in 80 requests, one every half second.
 
+**To go back to the version before,** put its number after the colon in the line `image:`, instead of `latest` or the present one, and run `docker compose up -d mailcow-mcp`. Tested from 0.3.0 to 0.2.0 and forward again: the AI applications stay connected, and those with **Manage filters** lose only the tools for filters until 0.3.0 runs again. **Filters that are active keep running.** 0.2.0 refuses new sign-ins with an app password that has Sieve. Do not go back further than one version without trying it: this was not tested.
+
 **The AI does not find the new tools?** A permission takes effect with the update, but AI applications can keep the list of tools that they loaded before. First try to refresh the list in the application, or disconnect and connect again. If that does not help, **delete the connector in the application and create it again.** Seen after the update to 0.2.0: ChatGPT did not load the new tools after a new sign-in, only after the connector had been created again. claude.ai loaded them over the existing connection; it is not known whether its user had refreshed the list by hand. Tools for a permission that is new, such as **Manage filters**, need a new sign-in in any case.
 
 **Files from this repository:** if files in `deploy/` have changed, copy them again as above. For that, or to use the pilot guide of the new version, get the new tag in your clone:
