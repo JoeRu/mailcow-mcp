@@ -679,12 +679,15 @@ BROKEN_OFF = {"", "ConnectionResetError", "BrokenPipeError"}
 @pytest.mark.usefixtures("addon")
 def test_ports_of_the_gate() -> None:
     gate = "mailcow-mcp-gate"
+    before = counted("gate_refused", "wrong_side")
     assert python("exec", "-i", ADDON, code=SCAN, given=gate) == OWN_PORTS
     request = "GET /mcp HTTP/1.1\r\nHost: x\r\n\r\n"
     [web_port, imap] = python(
         "exec", "-i", ADDON, code=CONNECTS, given=[(gate, 8080, request), (gate, 110, "")]
     )
     assert web_port in BROKEN_OFF and imap.startswith("+OK")
+    # Both connections to 8080. Within a minute they are in the log, and not in the next test.
+    wait_until(lambda: counted("gate_refused", "wrong_side") == before + 2, 70)
 
 
 @pytest.mark.usefixtures("addon")
@@ -887,7 +890,8 @@ def test_idle_sessions_do_not_hold_up_an_update(
         wait_healthy()
         note(what, seconds=seconds, sessions=sessions, away=outage.end())
         now = {inspect(name)["Id"][:12] for name in (GATE, ADDON)}
-        assert sessions >= 6 and not now & ours
+        # At least one for each connection. How many more depends on how the calls overlap.
+        assert sessions >= len(tokens) and not now & ours
         assert others <= set(docker("ps", "-q", "--filter", PROJECT).split())
         ours = now
         assert seconds < 25
