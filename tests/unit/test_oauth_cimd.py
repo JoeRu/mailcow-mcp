@@ -5,9 +5,9 @@ import ssl
 import threading
 import time
 from asyncio import StreamReader, StreamWriter
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from ipaddress import IPv4Network
 from pathlib import Path
 
@@ -16,13 +16,14 @@ import real_ports  # noqa: F401  (the gate must not open its real ports here)
 from conftest import HOSTNAME
 
 from mailcow_mcp import gate
-from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, gate_way, tls_connector
+from mailcow_mcp.oauth.cimd import MetadataFetcher, Way, client_url_host, gate_way, tls_connector
 from mailcow_mcp.oauth.clients import Client
 from mailcow_mcp.oauth.errors import Rejected
 
 URL = f"https://{HOSTNAME}/oauth/client.json"
 PUBLIC = "93.184.216.34"
 PUBLIC_V6 = "2606:2800:220:1:248:1893:25c8:1946"
+CONNECTED = b"HTTP/1.1 200 OK\r\n\r\n"
 
 Answer = Callable[[ssl.SSLSocket], None]
 
@@ -770,6 +771,37 @@ def test_nobody_listens_as_the_gate(certificate: Path) -> None:
         asyncio.run(MetadataFetcher(way=way).fetch(URL))
 
 
+@asynccontextmanager
+async def fake_gate(
+    certificate: Path, answer: bytes | None
+) -> AsyncIterator[tuple[Way, asyncio.Event, asyncio.Event]]:
+    """A gate that answers as told and then waits. Yields the way through it, an event for
+    "waits for the client now" and one for "the client has closed the connection"."""
+    waiting, ended = asyncio.Event(), asyncio.Event()
+
+    async def serve(reader: StreamReader, writer: StreamWriter) -> None:
+        # The limit lets the server close if the connection stays open.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(10):
+                await reader.readuntil(b"\r\n\r\n")
+                if answer is not None:
+                    writer.write(answer)
+                    if not answer.endswith(b"\n") and len(answer) < 100:
+                        writer.write_eof()
+                with suppress(ConnectionError):
+                    if answer == CONNECTED:
+                        await reader.read(1)  # TLS has begun
+                    waiting.set()
+                    await reader.read()
+                ended.set()
+        writer.close()
+
+    async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+        context = ssl.create_default_context(cafile=str(certificate))
+        way = gate_way("127.0.0.1", context, server.sockets[0].getsockname()[1])
+        yield way, waiting, ended
+
+
 @pytest.mark.parametrize(
     ("answer", "reason"),
     [
@@ -777,11 +809,13 @@ def test_nobody_listens_as_the_gate(certificate: Path) -> None:
         (b"HTTP/1.1 502 Bad Gateway\r\n\r\n", "client_unreachable"),
         (b"SSH-2.0-OpenSSH\r\n\r\n", "client_unreachable"),
         (b"HTTP/1.1 200 OK\r\n" + b"x" * 100_000, "client_unreachable"),
+        (b"HTTP/1.1 200 OK\r\nX: " + b"x" * 2000 + b"\r\n\r\n", "client_unreachable"),
         (b"HTTP/1.1 200", "client_unreachable"),
         (b"", "client_unreachable"),
         (None, "client_unreachable"),  # never answers
+        (CONNECTED, "client_unreachable"),  # and then nothing
     ],
-    ids=["403", "502", "not HTTP", "too long", "cut off", "nothing", "never"],
+    ids=["403", "502", "not HTTP", "no end", "too long", "cut off", "nothing", "never", "silent"],
 )
 def test_the_connection_is_closed_at_once_after_no(
     answer: bytes | None, reason: str, certificate: Path
@@ -789,25 +823,7 @@ def test_the_connection_is_closed_at_once_after_no(
     """The gate has few places for refused connections."""
 
     async def run() -> None:
-        ended = asyncio.Event()
-
-        async def fake(reader: StreamReader, writer: StreamWriter) -> None:
-            await reader.readuntil(b"\r\n\r\n")
-            if answer is not None:
-                writer.write(answer)
-                if not answer.endswith(b"\n") and len(answer) < 100:
-                    writer.write_eof()
-            # The limit lets the server close if the connection stays open.
-            with suppress(TimeoutError):
-                async with asyncio.timeout(10):
-                    with suppress(ConnectionError):
-                        await reader.read()
-                    ended.set()
-            writer.close()
-
-        async with await asyncio.start_server(fake, "127.0.0.1", 0) as server:
-            context = ssl.create_default_context(cafile=str(certificate))
-            way = gate_way("127.0.0.1", context, server.sockets[0].getsockname()[1])
+        async with fake_gate(certificate, answer) as (way, _, ended):
             # caught keeps the traceback and with it the connection, so only the code closes it.
             with pytest.raises(Rejected, match=reason) as caught:
                 await MetadataFetcher(way=way, seconds=0.5).fetch(URL)
@@ -817,8 +833,24 @@ def test_the_connection_is_closed_at_once_after_no(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("answer", [None, CONNECTED], ids=["before the answer", "during TLS"])
+def test_a_cancelled_connection_is_closed_at_once(answer: bytes | None, certificate: Path) -> None:
+    async def run() -> None:
+        async with fake_gate(certificate, answer) as (way, waiting, ended):
+            connecting = asyncio.ensure_future(way(HOSTNAME))
+            await asyncio.wait_for(waiting.wait(), 5)
+            connecting.cancel()
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await connecting
+            await asyncio.wait_for(ended.wait(), 5)
+            assert caught.value
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("later", [0, 0.1], ids=["with the answer", "a moment later"])
 def test_nothing_that_comes_before_tls_is_read_as_the_document(
-    web: WebServer, certificate: Path
+    later: float, web: WebServer, certificate: Path
 ) -> None:
     """A gate that adds to its answer must not be able to put its own document before the
     real one."""
@@ -828,7 +860,12 @@ def test_nothing_that_comes_before_tls_is_read_as_the_document(
         async def fake(reader: StreamReader, writer: StreamWriter) -> None:
             await reader.readuntil(b"\r\n\r\n")
             from_web, to_web = await asyncio.open_connection("127.0.0.1", web.port)
-            writer.write(b"HTTP/1.1 200 OK\r\n\r\n" + forged)
+            if later:
+                writer.write(CONNECTED)
+                await asyncio.sleep(later)
+                writer.write(forged)
+            else:
+                writer.write(CONNECTED + forged)
 
             async def pipe(source: StreamReader, sink: StreamWriter) -> None:
                 with suppress(OSError):

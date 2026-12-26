@@ -567,5 +567,6 @@ def test_a_connection_broken_at_once_is_temporary(
 ) -> None:
     """As through the gate if its target does not answer."""
     monkeypatch.setattr(smtp, "SMTP_PORT", broken_port)
-    with pytest.raises(TemporaryFailure):
+    with pytest.raises(TemporaryFailure) as caught:
         run(settings)
+    assert type(caught.value) is TemporaryFailure  # not CertificateInvalid

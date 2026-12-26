@@ -275,5 +275,6 @@ def test_a_connection_broken_at_once_is_temporary(
 ) -> None:
     """As through the gate if its target does not answer."""
     monkeypatch.setattr(pop3, "POP3_PORT", broken_port)
-    with pytest.raises(TemporaryFailure):
+    with pytest.raises(TemporaryFailure) as caught:
         refused(settings)
+    assert type(caught.value) is TemporaryFailure  # not CertificateInvalid

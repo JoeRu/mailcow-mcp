@@ -201,6 +201,7 @@ def test_hourly_limit(mcp: McpSite, server: Smtp, token: str, capsys: Any) -> No
         (errors.SenderRefused(), "sender_refused"),
         (errors.RateLimited(), "rate_limited"),
         (errors.TooLarge("large"), "too_large"),
+        (errors.TemporaryFailure(), "temporary"),  # also: the gate reaches no mail server
     ],
 )
 def test_refused_by_the_server(

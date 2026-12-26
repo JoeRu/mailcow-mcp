@@ -351,17 +351,16 @@ def test_without_a_gate_the_fetcher_connects_itself(server: OAuthServer) -> None
 def test_with_a_gate_the_fetcher_goes_through_it(
     server: OAuthServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """It looks up no name itself."""
-    opened: list[tuple[str, int]] = []
+    """It looks up the gate's name and not the host of the document."""
+    looked_up: list[tuple[str, int]] = []
 
-    async def open_connection(host: str, port: int, **_: object) -> None:
-        opened.append((host, port))
-        raise ConnectionRefusedError
+    def lookup(host: str, port: int, *_: object, **__: object) -> None:
+        looked_up.append((host, port))
+        raise socket.gaierror
 
-    monkeypatch.setattr(asyncio, "open_connection", open_connection)
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: pytest.fail("looked up"))
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
     settings = replace(server.settings, gate="mailcow-mcp-gate")
     provider = Provider(settings, server.store, SERVER_SECRET)
     with pytest.raises(Rejected, match="client_unreachable"):
         asyncio.run(provider._fetcher.fetch(CLIENT_URL))
-    assert opened == [("mailcow-mcp-gate", 3128)]
+    assert looked_up == [("mailcow-mcp-gate", 3128)]

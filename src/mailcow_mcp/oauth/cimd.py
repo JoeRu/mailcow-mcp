@@ -88,6 +88,7 @@ def tls_connector(context: ssl.SSLContext, port: int = 443) -> Connector:
 
 _GATE_ANSWER = re.compile(rb"HTTP/1\.1 ([0-9]{3}) [^\r\n]*\r\n(?:[^\r\n]+\r\n)*\r\n")
 _GATE_REASONS = {403: "client_address_refused", 503: "client_fetches_busy"}
+_MAX_GATE_ANSWER = 1024
 
 
 def gate_way(gate: str, context: ssl.SSLContext, port: int = 3128) -> Way:
@@ -95,26 +96,31 @@ def gate_way(gate: str, context: ssl.SSLContext, port: int = 3128) -> Way:
     here, so the gate cannot read the document or change it."""
 
     async def connect(host: str) -> tuple[StreamReader, StreamWriter]:
-        reader, writer = await asyncio.open_connection(gate, port, family=socket.AF_INET)
+        loop = asyncio.get_running_loop()
+        found = await loop.getaddrinfo(gate, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        # A plain socket until TLS begins: a StreamReader could keep bytes that came with the
+        # answer, and they would be read as if TLS had protected them.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
+            sock.setblocking(False)
+            await loop.sock_connect(sock, found[0][4])
             target = f"{host}:443"
-            writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
-            try:
-                answer = _GATE_ANSWER.fullmatch(await reader.readuntil(b"\r\n\r\n"))
-            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-                answer = None
+            request = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
+            await loop.sock_sendall(sock, request.encode())
+            data = b""
+            while b"\r\n\r\n" not in data and len(data) <= _MAX_GATE_ANSWER:
+                if not (piece := await loop.sock_recv(sock, _MAX_GATE_ANSWER)):
+                    break
+                data += piece
+            # All that has come, so anything after the answer makes it wrong.
+            answer = _GATE_ANSWER.fullmatch(data) if len(data) <= _MAX_GATE_ANSWER else None
             status = int(answer[1]) if answer else 0
             if status != 200:
                 raise Rejected(_GATE_REASONS.get(status, "client_unreachable"))
-            # What has come with the answer was not protected by TLS, and start_tls() would
-            # leave it to be read before what is.
-            if reader._buffer:  # type: ignore[attr-defined]
-                raise Rejected("client_unreachable")
-            await writer.start_tls(context, server_hostname=host)
+            return await asyncio.open_connection(sock=sock, ssl=context, server_hostname=host)
         except BaseException:
-            writer.transport.abort()
+            sock.close()
             raise
-        return reader, writer
 
     return connect
 
