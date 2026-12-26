@@ -439,7 +439,8 @@ def greeting() -> str:
 @pytest.mark.usefixtures("stand_ins")
 def test_memory_at_the_limits(kind: str) -> None:
     """The most that the add-on can have at a time, 256 requests and 112 connections for mail, do
-    not move, and all other places are taken by connections that are idle."""
+    not move, and all other places are taken by connections that are idle. If all 1,536 stalled,
+    which only somebody who took over the add-on could cause, 512 MB would not be enough."""
     web_stalled, mail_stalled = 256, 112
     note("gate before", **memory(GATE))
     inside = ["docker", "exec", "-i", "mcptest-flood-addon", "python3"]
