@@ -68,7 +68,7 @@ class Installed:
     def __init__(self, directory: Path, kind: str = KIND, image: str = IMAGE) -> None:
         self.kind = kind
         self.services = ["mailcow-mcp"]
-        self._image = image
+        self.image = image
         self._env: dict[str, str] = {}
         self._overlay = directory / "overlay.yml"
         if kind == "gate":
@@ -82,7 +82,7 @@ class Installed:
 
     def _files(self) -> list[Path]:
         """Write what Compose reads. Return what it gets with -f."""
-        image = {"image": self._image, "pull_policy": "never"}
+        image = {"image": self.image, "pull_policy": "never"}
         services: dict[str, Any] = {name: dict(image) for name in self.services}
         services["mailcow-mcp"] |= {
             "environment": {"MCP_TLS_CA_FILE": "/ca.pem"} | self._env,
@@ -97,12 +97,15 @@ class Installed:
         WRITTEN[1].write_text(json.dumps(include))
         return [WRITTEN[1]]
 
-    def __call__(self, *args: str) -> str:
-        """Call Compose with these files."""
+    def command(self, *args: str) -> list[str]:
+        """Return the command that calls Compose with these files."""
         script = 'stack=$1; shift; . "$stack"; compose_addon "$@"'
         stack = REPO / "tests/mailcow/stack.sh"
         files = [part for path in self._files() for part in ("-f", str(path))]
-        return run("bash", "-c", script, "bash", str(stack), self.kind, *files, "--", *args)
+        return ["bash", "-c", script, "bash", str(stack), self.kind, *files, "--", *args]
+
+    def __call__(self, *args: str) -> str:
+        return run(*self.command(*args))
 
     def start(self) -> None:
         self("up", "-d", "mailcow-mcp")

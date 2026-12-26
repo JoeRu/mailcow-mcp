@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, quote, quote_plus, urlsplit
 import httpx2
 import test_deploy as deploy
 from helpers import DOMAIN, Password, find
-from kinds import ADDON, Installed, inspect, seen_by_postfix
+from kinds import ADDON, GATE, WITH_GATE, Installed, inspect, seen_by_postfix
 from mcp.client.auth import OAuthClientProvider
 from mcp_site import MODES, HttpSite, Storage, oauth
 from test_deploy import DOVECOT, HOST, STACK, Browser, docker, wait_until, web
@@ -48,6 +48,14 @@ def settings() -> Settings:
             "MCP_SMTP_HOST": "10.249.77.253",
         }
     )
+
+
+def note(what: str, **values: Any) -> None:
+    """Show what was measured."""
+    shown = ", ".join(
+        f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}" for k, v in values.items()
+    )
+    print(f"\n[measured] {what}: {shown}", flush=True)
 
 
 # --- Private data
@@ -553,6 +561,18 @@ def public_address() -> str:
     return address
 
 
+# --- The gate
+
+
+def gate_events() -> list[dict[str, Any]]:
+    return [json.loads(line) for line in docker("logs", GATE).splitlines()]
+
+
+def counted(event: str, value: str) -> int:
+    """How often the gate has logged that it refused something, or did not reach it."""
+    return sum(e["count"] for e in gate_events() if e["event"] == event and value in e.values())
+
+
 # --- The add-on
 
 
@@ -651,6 +671,14 @@ def memory(container: str = ADDON) -> dict[str, int]:
         "at_limit": int(events["max"]),
         "oom_kill": int(events["oom_kill"]),
     }
+
+
+def memory_of_the_gate() -> None:
+    """Its process stays the same, so the peak is the one since the beginning of the run."""
+    if WITH_GATE:
+        found = memory(GATE)
+        note("memory of the gate in MiB", **found)
+        assert found["oom_kill"] == 0 and found["at_limit"] == 0 and found["swap"] == 0
 
 
 class Background:

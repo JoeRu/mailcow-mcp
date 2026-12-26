@@ -74,6 +74,7 @@ for job in "${jobs[@]}"; do wait "$job" || failed=1; done
 alone mailcow-forwarding env MCPTEST_FORWARDING=1 tests/integration/run.sh
 for kind in 0.3.0 gate; do
   for forwarding in "" 1; do installed deploy "$kind" "$forwarding" -m deploy tests/integration/test_deploy.py; done
+  [ "$kind" != gate ] || installed isolation "$kind" 1 -m deploy -s tests/integration/test_gate_deploy.py
   installed e2e "$kind" 1 -m e2e -s tests/integration/test_e2e.py
 done
 exit "$failed"

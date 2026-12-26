@@ -63,6 +63,15 @@ uv run pytest -m deploy tests/integration/test_deploy.py
 MCPTEST_KIND=0.3.0 MCPTEST_FORWARDING=1 uv run pytest -m deploy tests/integration/test_deploy.py
 ```
 
+`tests/integration/test_gate_deploy.py` tests what only the gate changes: what the add-on's container can reach,
+sending without a password, the switch from version 0.3.0 and back, the gate's limits, and restarts. It also runs
+mailcow's `down` and `up -d`, which gives all containers new IDs, but keeps the volumes. It takes about 20 minutes.
+`-s` shows what was measured. **If the add-on reaches anything but the gate, do not release:**
+
+```sh
+MCPTEST_FORWARDING=1 uv run pytest -m deploy -s tests/integration/test_gate_deploy.py
+```
+
 `tests/integration/test_sieve_compare.py` compares our rules for filters with Dovecot: it compiles generated
 scripts with `sievec` in the Dovecot container. **If it finds a script that we accept and that forwards, rejects
 or deletes mail, do not release.** It takes about two minutes:
@@ -93,7 +102,7 @@ To stop it, press Ctrl-C once. It waits until the tests have removed what they i
 Whoever uses the test mailcow holds the lock `/var/tmp/mcptest/lock`. Other tests wait for it:
 
 - **Shared:** `run.sh` and `test_sieve_compare.py`. They can run at the same time.
-- **Alone:** `run.sh` with `MCPTEST_FORWARDING=1`, `test_deploy.py` and `test_e2e.py`, because they change mailcow.
+- **Alone:** `run.sh` with `MCPTEST_FORWARDING=1`, `test_deploy.py`, `test_gate_deploy.py` and `test_e2e.py`, because they change mailcow.
 
 `stack.sh up` and `down` take the lock alone, but do not wait: they refuse while somebody has it. The unit tests and `test_packaging.py` do not use the test mailcow.
 

@@ -83,9 +83,9 @@ def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None
     """Whatever the caller has set. Otherwise a part would be missing, but reported as ok."""
     process = release(MCPTEST_KIND="0.3.0", MCPTEST_FORWARDING="1", PYTEST_ADDOPTS="-k nothing")
     output, _ = process.communicate(timeout=30)
-    assert process.returncode == 0 and output.count("ok      ") == 15 and "FAILED" not in output
+    assert process.returncode == 0 and output.count("ok      ") == 16 and "FAILED" not in output
     calls = lines(tmp_path / "calls")
-    assert len(calls) == 15 and all(" more= " in call for call in calls)
+    assert len(calls) == 16 and all(" more= " in call for call in calls)
     assert [call.partition(" more=")[0] for call in calls if call.startswith("run.sh")] == [
         "run.sh kind= forwarding=",
         "run.sh kind= forwarding=1",
@@ -94,6 +94,8 @@ def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None
     assert found == [
         [f"kind={kind}", f"forwarding={value}"] for kind in ("0.3.0", "gate") for value in ("", "1")
     ]
+    [isolation] = [call for call in calls if "test_gate_deploy.py" in call]
+    assert "kind=gate forwarding=1 " in isolation
     [compare] = [call for call in calls if "test_sieve_compare.py" in call]
     assert "kind= forwarding= " in compare
 

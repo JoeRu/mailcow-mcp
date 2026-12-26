@@ -51,9 +51,12 @@ from e2e import (
     api,
     at_once,
     connections_to,
+    counted,
     dovecot_sessions,
     memory,
+    memory_of_the_gate,
     more_mailboxes,
+    note,
     paused,
     public_address,
     settings,
@@ -68,7 +71,7 @@ from every_tool import (
     use_every_tool,
 )
 from helpers import ALICE, BOB, DOMAIN, Password, append, find, simple, wait_for
-from kinds import ADDON, ADDRESS, Installed, mail_address, seen_by_postfix
+from kinds import ADDON, ADDRESS, GATE, WITH_GATE, Installed, mail_address, seen_by_postfix
 from mcp_site import MODES, data, error
 from test_deploy import DOVECOT, HOST, NGINX, docker, wait_until, web
 
@@ -104,14 +107,6 @@ ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft", *FOLDE
 TOOLS = {"read": READ, "organise": READ + ORGANISE, "send": [*READ, *ORGANISE, "send_message"]}
 
 
-def note(what: str, **values: Any) -> None:
-    """Show what was measured."""
-    shown = ", ".join(
-        f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}" for k, v in values.items()
-    )
-    print(f"\n[measured] {what}: {shown}", flush=True)
-
-
 @pytest.fixture(scope="module")
 def nginx_log(files: None) -> deploy.NginxLog:
     return deploy.NginxLog()
@@ -128,9 +123,9 @@ def running(
     running = Addon(addon)
     running.since = time.time()
     yield running
-    for name, lines in zip(
-        ("addon", "access", "error"), (running.log(), *nginx_log.read()), strict=True
-    ):
+    names = ("addon", "access", "error", "gate")
+    gate = running.log(GATE) if WITH_GATE else []
+    for name, lines in zip(names, (running.log(), *nginx_log.read(), gate), strict=True):
         (directory / f"{name}.log").write_text("\n".join(lines))
 
 
@@ -318,16 +313,21 @@ class TestFlow:
         data(second.call("list_folders"))
 
     @pytest.mark.parametrize(
-        ("host", "reason"),
+        ("host", "reason", "by_the_gate"),
         [
-            ("client.example", "client_unreachable"),  # no such name
-            (HOST, "client_address_refused"),  # the address of a container
-            ("10.249.77.250", "client_url_refused"),
+            # No such name
+            ("client.example", "client_unreachable", ("gate_unreachable", "internet")),
+            # The address of a container
+            (HOST, "client_address_refused", ("gate_refused", "address_refused")),
+            ("10.249.77.250", "client_url_refused", None),
         ],
     )
     @pytest.mark.usefixtures("accounts")
-    def test_client_metadata_document(self, host: str, reason: str, running: Addon) -> None:
+    def test_client_metadata_document(
+        self, host: str, reason: str, by_the_gate: tuple[str, str] | None, running: Addon
+    ) -> None:
         """Without a public address in the test network, only the refusals can be tested."""
+        before = counted(*by_the_gate) if WITH_GATE and by_the_gate else 0
         browser = User()
         query = (
             f"client_id=https%3A%2F%2F{host}%2Fclient.json&response_type=code&state=e2e-state-1"
@@ -340,6 +340,8 @@ class TestFlow:
         assert browser.seconds < 7
         [event] = running.events("oauth_rejected", ip=browser.address)
         assert event["reason"] == reason
+        if WITH_GATE and by_the_gate:  # it logs more of the same kind once a minute
+            wait_until(lambda: counted(*by_the_gate) == before + 1, 70)
 
 
 PLAYWRIGHT = "1.66.1"
@@ -836,6 +838,7 @@ class TestLargeMail:
         assert after["oom_kill"] == 0
         # With swap, the kernel does not have to kill it. Not every host has swap.
         assert after["at_limit"] == 0 and after["swap"] == 0
+        memory_of_the_gate()
 
     def test_forward(self, large: Account, recipient: Account, subject: str) -> None:
         put(large, "INBOX", with_file(subject, large_file()))
@@ -1676,6 +1679,7 @@ class TestSlowClients:
             running.check_running()
             end = memory()
             assert end["oom_kill"] == 0 and end["at_limit"] == 0 and end["swap"] == 0
+            memory_of_the_gate()
         empty(recipient, "INBOX")
 
     def test_everything_at_its_worst(
@@ -1777,6 +1781,7 @@ class TestSlowClients:
             assert held >= 36
             end = memory()
             assert end["oom_kill"] == 0 and end["at_limit"] == 0 and end["swap"] == 0
+            memory_of_the_gate()
         empty(recipient, "INBOX")
         for account in searching:
             empty(account, folder)
@@ -2320,11 +2325,23 @@ def test_logs_have_nothing_private(running: Addon, nginx_log: deploy.NginxLog) -
     }
     for kind in ("password", "code", "access_token", "refresh_token", "cookie", "argument"):
         assert PRIVATE.found.get(kind), kind
-    leaks = {
-        name: PRIVATE.leaks("\n".join(text))
-        for name, text in (("ours", ours), ("access", access), ("error", errors))
-    }
-    assert leaks == {"ours": [], "access": [], "error": []}, "see the lines"
+    searched = {"ours": ours, "access": access, "error": errors}
+    if WITH_GATE:
+        searched["gate"] = running.log(GATE)
+        events = [json.loads(line) for line in searched["gate"]]
+        counts = Counter[tuple[str, str]]()
+        for each in events:
+            what = each.get("reason") or each.get("target") or ""
+            counts[each["event"], what] += each.get("count", 1)
+        note("events of the gate", lines=len(events), counts=dict(counts))
+        # All that its design has
+        assert {name for name, _ in counts} <= {
+            *("gate_started", "gate_stopped", "gate_connected", "gate_refused"),
+            "gate_unreachable",
+        }
+        assert counts["gate_started", ""] == 1  # so this is the log of the whole run
+    leaks = {name: PRIVATE.leaks("\n".join(text)) for name, text in searched.items()}
+    assert not any(leaks.values()), leaks
     assert running.events("internal_error") == []
 
 
