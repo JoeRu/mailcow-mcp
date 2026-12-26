@@ -30,6 +30,8 @@ EndReason = Literal["credentials_rejected", "revoked", "code_reused", "refresh_r
 StorageReason = Literal["registrations", "signins"]
 PurgeReason = Literal["blocked", "failed"]
 ForwardingReason = Literal["not_trusted", "certificate", "check_failed"]
+GateReason = Literal["address_refused", "request_malformed", "wrong_side", "busy"]
+GateTarget = Literal["addon", "dovecot", "postfix", "internet"]
 Outcome = Literal[
     "ok",
     "partial",  # some messages could not be changed
@@ -80,6 +82,9 @@ _FIELDS = frozenset(
         "client",
         "size",
         "recipient_count",
+        # The gate
+        "target",
+        "gate",
         # Settings
         "max_permission",
         "require_app_password",

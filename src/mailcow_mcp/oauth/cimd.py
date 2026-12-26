@@ -11,9 +11,8 @@ import socket
 import ssl
 from asyncio import StreamReader, StreamWriter
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -29,6 +28,7 @@ from mailcow_mcp.oauth.clients import (
     uses_codes,
 )
 from mailcow_mcp.oauth.errors import Rejected
+from mailcow_mcp.public_address import NotPublic, check_addresses
 
 Resolver = Callable[[str], list[str]]
 """Returns all addresses of a name. Runs in a worker thread."""
@@ -47,15 +47,6 @@ _MAX_LIFETIME = 24 * 3600
 
 _CLIENT_URL = re.compile(rf"https://(?P<host>[a-z0-9.-]+)(?::443)?(?P<target>/{URI_CHARS}+)")
 _DOT_SEGMENT = re.compile(r"/(?:\.|%2[eE]){1,2}(?:/|$)")
-
-_GLOBAL_UNICAST = IPv6Network("2000::/3")
-# Not public, or leading to an IPv4 address inside, although is_global can be true.
-_REFUSED: tuple[IPv4Network | IPv6Network, ...] = (
-    IPv4Network("192.0.0.0/24"),  # protocol assignments
-    IPv4Network("192.88.99.0/24"),  # 6to4 relays
-    IPv6Network("2002::/16"),  # 6to4
-    IPv6Network("2001::/32"),  # Teredo
-)
 
 
 def is_client_url(client_id: str) -> bool:
@@ -76,35 +67,6 @@ def _split(url: str) -> tuple[str, str]:
 def client_url_host(url: str) -> str:
     """Return the host of a valid client ID. Raises Rejected."""
     return _split(url)[0]
-
-
-def _public_address(text: str) -> IPv4Address | IPv6Address | None:
-    """Return the address to connect to, or None if it is not public."""
-    try:
-        address = ip_address(text)
-    except ValueError:
-        return None
-    # IPv4-mapped and -compatible addresses count as the IPv4 address inside.
-    if isinstance(address, IPv6Address) and int(address) >> 32 in (0, 0xFFFF):
-        address = IPv4Address(int(address) & 0xFFFFFFFF)
-    if not address.is_global or address.is_multicast:
-        return None
-    if isinstance(address, IPv6Address) and address not in _GLOBAL_UNICAST:  # NAT64 and others
-        return None
-    if any(address in network for network in _REFUSED):
-        return None
-    return address
-
-
-def _check_addresses(found: Iterable[str]) -> list[str]:
-    """Return the addresses, IPv4 first. Raises Rejected unless all are public."""
-    addresses = set()
-    for text in found:
-        address = _public_address(text)
-        if address is None:
-            raise Rejected("client_address_refused")
-        addresses.add(address)
-    return [str(address) for address in sorted(addresses, key=lambda a: (a.version, int(a)))]
 
 
 def _resolve(host: str) -> list[str]:
@@ -279,11 +241,13 @@ class MetadataFetcher:
                 loop = asyncio.get_running_loop()
                 found = await loop.run_in_executor(self._threads, self._resolve, host)
                 deadline = limit.when() or loop.time()
-                reader, writer = await self._open(_check_addresses(found), host, deadline)
+                reader, writer = await self._open(check_addresses(found), host, deadline)
                 try:
                     body, lifetime = await _request(reader, writer, host, target)
                 finally:
                     writer.transport.abort()
+        except NotPublic:
+            raise Rejected("client_address_refused") from None
         except h11.RemoteProtocolError:
             raise Rejected("client_response_refused") from None
         except (OSError, UnicodeError):  # includes TimeoutError and all TLS errors
