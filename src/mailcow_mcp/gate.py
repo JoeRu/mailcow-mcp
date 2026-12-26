@@ -14,7 +14,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from ipaddress import IPv4Address, IPv4Network
-from typing import Literal
+from typing import Any, Literal
 
 from mailcow_mcp.logging import GateTarget, log_event, log_internal_error
 
@@ -184,6 +184,14 @@ class Summary:
                 log_event(event, **{field: value}, count=count)
 
 
+def _report(error: BaseException) -> None:
+    """Connections break every day. Everything else is a mistake in our code."""
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    if not isinstance(error, OSError):
+        log_internal_error(error)
+
+
 class Gate:
     def __init__(
         self,
@@ -207,6 +215,7 @@ class Gate:
         self._stopping = False
 
     async def start(self) -> None:
+        asyncio.get_running_loop().set_exception_handler(self._asyncio_error)
         try:
             for route in self._routes:
                 await self._listen(route)
@@ -232,7 +241,8 @@ class Gate:
         """Take no new connections, let the open ones finish, then break the rest."""
         self._stopping = True
         # Not with Server.close(): asyncio would then forget a connection that it is just
-        # accepting, and the other side would wait for nothing.
+        # accepting, and the other side would wait for nothing. This relies on asyncio watching
+        # listening sockets as ordinary readers, as its selector loop does.
         for sock in self._listening:
             asyncio.get_running_loop().remove_reader(sock)
             sock.close()
@@ -262,10 +272,16 @@ class Gate:
             _reset(writer)
         elif error := task.exception():
             _reset(writer)
-            while isinstance(error, BaseExceptionGroup):
-                error = error.exceptions[0]
-            if not isinstance(error, OSError):
-                log_internal_error(error)
+            _report(error)
+
+    def _asyncio_error(self, _: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        """asyncio would write its text and a traceback to stderr: for each connection that it
+        cannot accept because too many files are open, and if the other side has broken the
+        connection when asyncio tells it our end."""
+        error = context.get("exception")
+        if self._stopping and isinstance(error, ValueError):
+            return  # it tries to accept again, but stop() has closed the socket
+        _report(error or RuntimeError())
 
     async def _serve(self, route: Route, client: Streams) -> None:
         writer = client[1]

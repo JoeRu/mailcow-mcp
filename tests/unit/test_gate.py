@@ -1,7 +1,9 @@
 import asyncio
 import hashlib
+import inspect
 import json
 import os
+import resource
 import socket
 import struct
 import time
@@ -19,6 +21,9 @@ from mailcow_mcp.gate import Gate, Route
 # The gate's address in mailcow's network, and the one in the inner network. A client normally
 # comes from 127.0.0.9.
 OUTER, INNER = "127.0.0.2", "127.0.0.3"
+
+# What the two slow tests may send before they have to wait, with all buffers on the way
+MOST_IN_TRANSIT = 2 * 1024**2
 
 Handler = Callable[[StreamReader, StreamWriter], Awaitable[None]]
 
@@ -107,6 +112,21 @@ def test_the_targets() -> None:
     ]
 
 
+def test_the_defaults() -> None:
+    def defaults(function: Callable[..., Any]) -> dict[str, Any]:
+        parameters = inspect.signature(function).parameters.values()
+        return {p.name: p.default for p in parameters if p.default is not p.empty}
+
+    assert defaults(Gate) == {
+        "routes": gate.ROUTES,
+        "loopback": IPv4Network("127.0.0.0/8"),
+        "limits": (512, 1024, 16),
+        "idle": 900,
+        "summary": 60,
+    }
+    assert defaults(Gate.stop) == {"seconds": 40}
+
+
 @pytest.mark.parametrize(
     "first", [b"", b"\x16\x03\x01", b"PROXY TCP4 172.22.1.250 172.22.1.253 1 465\r\n"]
 )
@@ -173,6 +193,7 @@ def test_much_data_arrives_unchanged(ends_first: str) -> None:
 @pytest.mark.parametrize("side", ["client", "server"])
 def test_a_broken_connection_does_not_look_like_a_normal_end(side: str) -> None:
     seen: list[str] = []
+    ready = asyncio.Event()
     ended = asyncio.Event()
 
     def reset(writer: StreamWriter) -> None:
@@ -192,6 +213,7 @@ def test_a_broken_connection_does_not_look_like_a_normal_end(side: str) -> None:
         writer.write(b"half")
         await writer.drain()
         await reader.readexactly(1)
+        ready.set()
         if side == "server":
             reset(writer)
         else:
@@ -203,7 +225,7 @@ def test_a_broken_connection_does_not_look_like_a_normal_end(side: str) -> None:
             await reader.readexactly(4)
             writer.write(b"x")
             await writer.drain()
-            await asyncio.sleep(0.1)
+            await ready.wait()
             if side == "client":
                 reset(writer)
             else:
@@ -214,8 +236,18 @@ def test_a_broken_connection_does_not_look_like_a_normal_end(side: str) -> None:
     assert seen == ["reset"]
 
 
+async def standstill(sent: Callable[[], int]) -> None:
+    """Wait until nothing more has been sent for half a second."""
+    async with asyncio.timeout(30):
+        before = -1
+        while sent() != before:
+            before = sent()
+            await asyncio.sleep(0.5)
+
+
 def test_a_slow_reader_stops_the_sender() -> None:
     sent = 0
+    started = asyncio.Event()
 
     async def flood(_: StreamReader, writer: StreamWriter) -> None:
         nonlocal sent
@@ -224,14 +256,14 @@ def test_a_slow_reader_stops_the_sender() -> None:
             writer.write(b"x" * 65536)
             await writer.drain()
             sent += 65536
+            started.set()
 
     async def run() -> None:
         async with gate_to(flood) as (web, *_):
             _, writer = await gate.dial(OUTER, web)  # with small buffers of its own
-            await asyncio.sleep(1)
-            before = sent
-            await asyncio.sleep(0.5)
-            assert before == sent < 2 * 1024**2  # without the limits: more than 20 MB
+            await started.wait()
+            await standstill(lambda: sent)
+            assert sent < MOST_IN_TRANSIT
             writer.transport.abort()
 
     asyncio.run(run())
@@ -239,6 +271,7 @@ def test_a_slow_reader_stops_the_sender() -> None:
 
 def test_a_slow_target_stops_the_client() -> None:
     sent = 0
+    started = asyncio.Event()
 
     async def ignore(_: StreamReader, writer: StreamWriter) -> None:
         writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
@@ -250,15 +283,15 @@ def test_a_slow_target_stops_the_client() -> None:
             writer.write(b"x" * 65536)
             await writer.drain()
             sent += 65536
+            started.set()
 
     async def run() -> None:
         async with gate_to(ignore) as (web, *_):
             _, writer = await gate.dial(OUTER, web)
             sending = asyncio.create_task(flood(writer))
-            await asyncio.sleep(1)
-            before = sent
-            await asyncio.sleep(0.5)
-            assert before == sent < 2 * 1024**2
+            await started.wait()
+            await standstill(lambda: sent)
+            assert sent < MOST_IN_TRANSIT
             sending.cancel()
             writer.transport.abort()
 
@@ -305,7 +338,6 @@ def test_dovecot_is_missing(capsys: pytest.CaptureFixture[str]) -> None:
 
 def test_wrong_side(capsys: pytest.CaptureFixture[str]) -> None:
     arrived = 0
-    seen: list[dict[str, Any]] = []
 
     async def count(_: StreamReader, writer: StreamWriter) -> None:
         nonlocal arrived
@@ -313,7 +345,7 @@ def test_wrong_side(capsys: pytest.CaptureFixture[str]) -> None:
         writer.close()
 
     async def run() -> None:
-        async with gate_to(count, summary=1) as (web, dovecot, postfix):
+        async with gate_to(count, summary=5) as (web, dovecot, postfix):
             await assert_broken(INNER, web)
             await assert_broken(OUTER, dovecot)
             await assert_broken(OUTER, postfix)
@@ -321,15 +353,13 @@ def test_wrong_side(capsys: pytest.CaptureFixture[str]) -> None:
             await assert_broken(INNER, postfix, source=OUTER)
             await assert_broken(INNER, postfix, source=INNER)
             await assert_broken(INNER, postfix, source="127.0.0.1")
-            await asyncio.sleep(1.5)
-            seen.extend(logged(capsys))  # before the end
 
     asyncio.run(run())
     assert arrived == 0
-    assert seen == [
-        {"event": "gate_refused", "reason": "wrong_side", "count": 1},
-        {"event": "gate_refused", "reason": "wrong_side", "count": 5},
-    ]
+    lines = logged(capsys)
+    assert lines[0] == {"event": "gate_refused", "reason": "wrong_side", "count": 1}
+    assert {(line["event"], line["reason"]) for line in lines} == {("gate_refused", "wrong_side")}
+    assert sum(line["count"] for line in lines) == 6
 
 
 def test_the_loopback_address_leads_nowhere(capsys: pytest.CaptureFixture[str]) -> None:
@@ -552,6 +582,50 @@ def test_a_mistake_in_our_code(
     lines = logged(capsys)
     assert [line["event"] for line in lines] == ["internal_error"] * 2
     assert all(line["detail"].startswith("KeyError in test_gate:") for line in lines)
+
+
+def test_too_many_open_files(
+    capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """asyncio would write a traceback to stderr for each connection that it cannot accept."""
+
+    async def run() -> None:
+        async with running_gate(echo) as running:
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            with socket.socket() as sock:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (0, hard))
+                try:
+                    sock.connect((OUTER, running.ports()[0]))  # by the kernel, not yet by us
+                    await asyncio.sleep(0.1)
+                finally:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+                await running.stop(0)
+                await asyncio.sleep(1.2)  # asyncio tries again after a second
+
+    asyncio.run(run())
+    captured = capfd.readouterr()
+    assert (captured.out, captured.err) == ("", "")
+    assert caplog.records == []  # pytest keeps from stderr what goes to Python's log
+
+
+def test_what_asyncio_reports(
+    capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    async def run() -> None:
+        async with running_gate(echo):
+            loop = asyncio.get_running_loop()
+            loop.call_exception_handler({"message": "secret", "exception": OSError("secret")})
+            loop.call_exception_handler({"message": "secret", "exception": KeyError("secret")})
+            loop.call_exception_handler({"message": "secret"})
+
+    asyncio.run(run())
+    captured = capfd.readouterr()
+    assert captured.err == ""
+    assert caplog.records == []
+    assert [json.loads(line)["detail"] for line in captured.out.splitlines()] == [
+        "KeyError in ?",
+        "RuntimeError in ?",
+    ]
 
 
 def test_summary(capsys: pytest.CaptureFixture[str]) -> None:
