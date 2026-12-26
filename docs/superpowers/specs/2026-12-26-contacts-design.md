@@ -58,7 +58,7 @@ It does not stop the start, because a wrong setting for contacts must not take a
 - The certificate is checked against `MAILCOW_HOSTNAME`, as with mail.
 - **Never SOGo's own port:** it believes a header that names the user, without a password (read). The gate does not lead there.
 - Only `PROPFIND` and `GET`, and only below `/Contacts/`. Redirects are not followed.
-- The add-on calls itself `mailcow-mcp`. It does not pretend to be another program.
+- **Every request names the program:** `User-Agent: mailcow-mcp/<version>`. Without any name, SOGo hides shared books and the domain's list (measured). It does not have to pretend to be another program.
 - `NGINX_USE_PROXY_PROTOCOL=y`: nginx then expects a PROXY header on this port, too (read). Not supported at first. The sign-in with contacts then ends with "try again", which the README explains
 
 **For an attacker who controls the add-on,** this opens mailcow's website, which is public anyway. nginx believes a client address that is stated there, because the gate's address is private (read). So the attacker can get others banned by this way, too, as already with Dovecot.
@@ -80,7 +80,7 @@ In all cases except 207, nothing is stored. Without the tick at "Read contacts",
 - **Because DAV accepts the main password, it cannot replace the present check with Sieve or POP3.**
 - A guessed password never gets this far, because IMAP comes first. So each guess counts once for a ban, as today.
 - The sign-in still has 50 seconds. This check gets its share of them, at least 5.
-- A server with `SKIP_SOGO=y` probably answers 404. **Untested.**
+- A server with `SKIP_SOGO=y` answers 404 (measured).
 - An app password with DAV is not refused if "Read contacts" is not ticked. That is so today, and refusing it would end sign-ins that work now.
 
 ## 5. Tools
@@ -122,7 +122,9 @@ Both need `contacts:read`, change nothing and are marked as read-only.
 
 Parameter `id`. Returns the fields above, and `untrusted_nickname`, `untrusted_title`, `untrusted_phones` and `untrusted_postal_addresses`, each with its kind (such as work or mobile), `untrusted_birthday`, `untrusted_note` and `has_photo`.
 
-**The ID** contains book and card, with a checksum, made like the IDs of messages. It is no secret and grants nothing: the mailbox always comes from the connection. Both parts are used as one step of the path each. An ID with an empty step, `.`, `..` or a control character is refused. SOGo decides whether the user may read the card.
+**The ID** contains book and card, with a checksum, made like the IDs of messages. It is no secret and grants nothing: the mailbox always comes from the connection. Both parts are used as one step of the path each. An ID with an empty step, `.`, `..` or a control character is refused.
+
+**A quotation mark must never reach SOGo in a path.** Measured: for a card named `c7.vcf'x`, SOGo answered 200 with the card of a **different person** from the same book. So if book or card contains `'`, `"` or `\`, the add-on does not ask for the card. It reads the book as in a search and takes the card with exactly this name, or answers `not_found`; a book with such a name is `not_found`. SOGo decides whether the user may read the card.
 
 ## 6. The search
 
@@ -139,7 +141,7 @@ Parameter `id`. Returns the fields above, and `untrusted_nickname`, `untrusted_t
 One call does this:
 
 1. `PROPFIND`, depth 1, on `/Contacts/`: the books with their names.
-2. The domain's list is added, if it is not among them (section 7).
+2. The domain's list is normally among them, and is recognised by its path (section 7).
 3. For each book, `PROPFIND`, depth 1, with `getetag` and `address-data`. In the order own, domain, shared; one after the other.
 4. Each card is compared as soon as it has arrived. Only hits are kept.
 
@@ -149,14 +151,17 @@ Names are compared after Unicode normalisation (NFKC) and case folding. "Müller
 
 ## 7. The domain's address list
 
-**Measured:** SOGo does not name this list to our client, nor to iOS and macOS. It names it only to Thunderbird with CardBook. But it can be opened directly at `/Contacts/<domain>/`, with the user's normal rights. So the add-on forms this path from the mailbox.
+**Measured:** SOGo names this list to every client that sends a program name, except iOS and macOS. Its path is `/Contacts/<domain>/`. The add-on forms this path from the mailbox to recognise the list, and does not ask for it separately.
 
-| Case | What happens |
+| Case | What happens (all measured, unless stated) |
 |---|---|
-| **Ordinary mailbox** | The part after `@` is the domain and also the name of the list (measured) |
-| **Alias domain** | mailcow looks for an app password only under the real name of the mailbox (read). So nobody can sign in with an address in an alias domain, and the path always has the real domain. The list of the real domain also contains the addresses in alias domains, as further addresses of a person (read). **Both untested** |
-| **List switched off for the domain** | mailcow then tells SOGo that it is no address book, and SOGo does not find the path (read). Expected: 404, and the tool reports `not_available`, which is no error. **Untested** |
-| **Name with special characters** | Each step of the path is percent-encoded, except letters, digits and `-._~@`. `+`, `'`, `&`, `#`, `?` and `/` are possible in mailcow's names. **Untested,** above all `/`. If SOGo does not understand a name, the sign-in says so with 404 or "try again", and mail is not affected |
+| **Ordinary mailbox** | The part after `@` is the domain and also the name of the list |
+| **Alias domain** | Sign-in with an address in it is refused (401), with the app password and with the main password. The list contains these addresses as further ones of the person |
+| **List switched off for the domain** | It is missing among the books, and its path answers 404. The tool reports `not_available`, which is no error |
+| **`+`, `&`, `/` and `#` in the mailbox name** | Work, if each step of the path is percent-encoded, except letters, digits and `-._~@` |
+| **`'` in the mailbox name** | SOGo accepts the sign-in, but answers 503 for every book, because it builds a wrong database query. The books are then missing without an error. **So the sign-in with contacts is refused for such a mailbox,** with `contacts_unavailable`. Mail is not affected |
+| **SOGo switched off (`SKIP_SOGO=y`)** | 404, `contacts_unavailable` |
+| **Shared book** | Appears after the user subscribed to it in SOGo. Its owner is in the property `owner`, which gives `book_kind`: another owner means `shared` |
 | **International domain** | mailcow and the add-on both use the `xn--` form (read). **Untested** |
 
 - mailcow writes only active mailboxes into the list (read).
@@ -224,7 +229,9 @@ Many calls of `find_contacts` by one connection can mean that an AI reads out an
 
 **Measured already:** the four sign-ins of section 4, reading a personal book and the domain's list in one request, a card of the domain's list with `GET`.
 
-**First of all, before other work:** the cases marked as untested in section 7, `SKIP_SOGO=y`, a shared book (how SOGo names its owner, for `book_kind`), collected addresses, a book with photos, and `GET` for a card in a personal book. If the list is reached differently in one of these cases, section 7 changes.
+**Also measured on 2026-12-26:** section 7, a shared book, `GET` for a card in a personal book, and a photo of 300 KB. SOGo sends the photo with each read of the book, folded into many lines.
+
+**Still open, in the task that builds the search:** collected addresses, an international domain, a distribution list among the cards, and a list with 1,000 mailboxes.
 
 **Unit tests**
 
@@ -273,7 +280,7 @@ The test stack leaves out SOGo and memcached at present. Both are added as an op
 
 **Order**
 
-1. SOGo in the test stack, and the open cases of section 12. The design is corrected if needed
+1. SOGo in the test stack, as an option
 2. `dav` module with its unit tests. It can be written while the gate is being built
 3. **0.4.0, the gate**
 4. Permission, setting, sign-in, port in the gate
@@ -292,6 +299,6 @@ The test stack leaves out SOGo and memcached at present. Both are added as an op
 |---|---|---|
 | 1 | Do contacts need the gate? | **Yes.** It is not technically necessary. Reasons in section 2 |
 | 2 | Off by default for the server? | Yes, because of other people's data. Filters are on by default |
-| 3 | Search the domain's list automatically, although SOGo does not show it to our client? | Yes. The user has the right to read it, and it is the main use today. The administrator can switch it off in mailcow |
+| 3 | Search the domain's list automatically? | Yes. SOGo offers it to the user, and it is the main use today. The administrator can switch it off in mailcow |
 | 4 | Two releases, or one together with the gate? | **Two.** The gate changes the network, contacts add tools. If something fails, it is clear which of them it was |
 | 5 | Always search all books, or let the AI choose one? | All. A choice needs another tool and helps little |
