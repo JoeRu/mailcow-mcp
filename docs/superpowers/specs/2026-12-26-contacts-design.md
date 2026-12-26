@@ -1,7 +1,7 @@
 # Contacts, reading only: design
 
 - **Date:** 2026-12-26
-- **Status:** for review
+- **Status:** approved on 2026-12-26, with the suggestions in section 16
 - **Planned for:** 0.5.0, after [the gate](2026-12-26-gate-design.md)
 - **Extends:** [the design of the add-on](2026-12-23-mailcow-mcp-design.md). What it says applies here, too, unless stated otherwise
 

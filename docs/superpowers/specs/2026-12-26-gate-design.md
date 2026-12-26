@@ -1,7 +1,7 @@
 # A network of its own, with a gate: design
 
 - **Date:** 2026-12-26
-- **Status:** for review
+- **Status:** approved on 2026-12-26, with the suggestions in section 15 and the integration by `include` in section 7
 - **Planned for:** 0.4.0, before [contacts](2026-12-26-contacts-design.md)
 - **Extends:** [the design of the add-on](2026-12-23-mailcow-mcp-design.md). What it says applies here, too, unless stated otherwise
 
@@ -178,7 +178,21 @@ Postfix sees the add-on's inner address. netfilter bans no private addresses, so
 
 ## 7. Compose file
 
-The new `deploy/docker-compose.override.yml`, shortened to what is new:
+Two services and a network are too much to paste into an override that may have other content. So they get a file of their own, `docker-compose.mailcow-mcp.yml`, next to mailcow's `docker-compose.yml`. **The override only needs:**
+
+```yaml
+include:
+  - docker-compose.mailcow-mcp.yml
+```
+
+- **Measured** with Docker Compose 2.20.3, 2.24.7, 2.33.1, 2.40.3 and 5.8.1: the result is the same as with everything in one file. The included file may use `mailcow-network` without defining it, and reads `mailcow.conf`.
+- An override with other services keeps them. **It must not contain `mailcow-mcp` as well:** Compose 2.40 and older refuse that ("conflicts with imported resource"), 5.8 merges both.
+- For changes of one's own, such as the mount of a private CA, a second file is listed: `include: [{path: [docker-compose.mailcow-mcp.yml, my-changes.yml]}]`. **Untested.** Settings belong in `mailcow.conf`, as before.
+- Volumes keep their names, so nothing is lost by the change of files.
+- git in mailcow's directory does not ignore the file, but does not track it either. mailcow's update leaves it alone, except after a merge conflict: then it commits it locally, and it stays in place (read).
+- The present `deploy/docker-compose.override.yml` stays in the repository for Docker older than 28, under a name that says so.
+
+`docker-compose.mailcow-mcp.yml`, shortened to what is new:
 
 ```yaml
 services:
@@ -287,7 +301,7 @@ Voluntary. The README describes it:
    ```
 
 3. Fetch the new image, then try the new command in it. If the image line names an old version, this shows it.
-4. Back up `docker-compose.override.yml`, replace the service, add the gate and the network, then run `docker compose config -q`.
+4. Back up `docker-compose.override.yml`, copy the new file next to it, replace the service and its two volumes in the override by the `include`, then run `docker compose config -q`.
 5. `docker compose rm -sf mailcow-mcp`. **This frees the address for the gate.** Without it, the gate may not start.
 6. `docker compose up -d mailcow-mcp`. Both must become `healthy`.
 7. Check: sign-in works, `forwarding_inactive` does not come within 6 minutes, and Dovecot's own address cannot be reached from the add-on's container.
@@ -372,7 +386,7 @@ On 2026-12-26, on a virtual machine with mailcow 2026-12a, its real netfilter co
 
 ## 13. Documentation
 
-- **README:** architecture, installation and Quickstart with the gate, the switch, the way back, Docker 28 as a condition, settings, security notes
+- **README:** why there is a gate (the add-on is not part of mailcow and talks to the outside, so it does not get the trust that mailcow's own containers have), architecture, installation and Quickstart with the gate, the switch, the way back, Docker 28 as a condition, settings, security notes
 - **Compose file and `extra.conf`:** both now say that a break-in means all of mailcow is taken over. That is right without the gate only
 - **`docs/logs.md`:** new events, new way to find the addresses, `gate_connected` under "Every day"
 - **`docs/troubleshooting.md`:** network cannot be created, address in use, gate not healthy
