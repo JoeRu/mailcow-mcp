@@ -8,7 +8,7 @@ import pytest
 HOOK = Path(__file__).parents[2] / "deploy/post_update_hook.sh.example"
 CONFIG = "compose config --services"
 PULL, UP = "compose pull mailcow-mcp", "compose up -d --no-deps mailcow-mcp"
-UP_BOTH = "compose up -d mailcow-mcp"
+UP_BOTH = "compose up -d --no-deps mailcow-mcp-gate mailcow-mcp"
 WITH_GATE = "nginx-mailcow mailcow-mcp-gate mailcow-mcp"
 STUB = """#!/bin/sh
 printf '%s: %s\\n' "$PWD" "$*" >>"$CALLS"

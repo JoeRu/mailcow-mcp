@@ -121,6 +121,18 @@ def test_both_steps(run: Run, mailcow: Path, tmp_path: Path) -> None:
     assert contents(mailcow) == before | new
 
 
+@pytest.mark.parametrize("own", ["", "10.9.8.0/28"])
+def test_network_is_tried_with_its_subnet(
+    run: Run, mailcow: Path, tmp_path: Path, own: str
+) -> None:
+    text = (REPO / "deploy" / SERVICES).read_text()
+    [default] = re.findall(r"\$\{MCP_INNER_NETWORK:-(\S+)\}", text)
+    with (mailcow / "mailcow.conf").open("a") as conf:
+        conf.write(f"MCP_INNER_NETWORK={own}\n")
+    run(1)
+    assert f"--subnet {own or default} " in (tmp_path / "asked").read_text()
+
+
 def test_clone_that_exists(run: Run, mailcow: Path, tmp_path: Path) -> None:
     before = contents(mailcow)
     clone = tmp_path / "clone"
@@ -172,7 +184,9 @@ def test_files_of_the_user(run: Run, mailcow: Path, tmp_path: Path, name: str, l
     [
         ("git clone", "files of the add-on are missing"),
         ("tag --points-at", "is not at v"),
-        ("docker network create", "Docker 28"),
+        ("docker network create", "older than 28"),
+        ("docker network create", "MCP_INNER_NETWORK"),
+        ("docker network rm", "docker network rm mcp-try"),
         ("docker pull", "no image"),
         ("docker run", "is not free"),
         ("override.yml .", "removed again"),
@@ -188,7 +202,7 @@ def test_step_1_fails(run: Run, mailcow: Path, tmp_path: Path, fail: str, messag
     if "compose up" in asked:
         assert "compose rm -sf mailcow-mcp mailcow-mcp-gate\n" in asked
         assert "docker network rm x_mailcow-mcp-inner\n" in asked
-    elif fail == "docker network create":
+    elif fail.startswith("docker network"):
         assert "docker pull" not in asked and "docker run" not in asked
     assert "OK, go on with step 2" in run(1)
 

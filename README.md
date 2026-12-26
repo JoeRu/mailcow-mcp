@@ -18,7 +18,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 
 ## Quickstart
 
-You need mailcow 2026-12a, the tested version, Docker 28 or later, a valid HTTPS certificate for its name, and port 443 reachable from the internet, see the [prerequisites](#prerequisites).
+You need mailcow 2026-12a, the tested version, Docker 28 or later with Docker Compose 2.20.3 or later, a valid HTTPS certificate for its name, and port 443 reachable from the internet, see the [prerequisites](#prerequisites).
 
 The commands are for a standard mailcow in `/opt/mailcow-dockerized` that has no `docker-compose.override.yml` and no `data/conf/dovecot/extra.conf`. They check this first. If they print `STOP`, use the [full installation](#installation), which also covers mailcow together with other add-ons such as CrowdSec. Its commands need the variables from its step 1, also if you begin at a later step.
 
@@ -31,6 +31,7 @@ cd /opt/mailcow-dockerized && (
   IMAGE=ghcr.io/joeru/mailcow-mcp:latest
   PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
   NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
+  INNER=$(sed -n 's/^MCP_INNER_NETWORK=//p' mailcow.conf)
   stop() { echo "STOP: $1"; exit 1; }
   [ -d "$SRC" ] || stop "the files of the add-on are missing"
   git -C "$SRC" tag --points-at HEAD | grep -qxF v0.3.0 || stop "/opt/mailcow-mcp is not at v0.3.0. Get that version there, or move the directory away"
@@ -38,8 +39,8 @@ cd /opt/mailcow-dockerized && (
   for f in docker-compose.override.yml docker-compose.mailcow-mcp.yml data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf; do
     if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
   done
-  docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null &&
-    docker network rm mcp-try >/dev/null || stop "this needs Docker 28 or later. For older versions, see the full installation"
+  docker network create --internal --subnet "${INNER:-10.222.211.0/28}" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null &&
+    docker network rm mcp-try >/dev/null || stop "the network for the add-on cannot be created, see the message above. Either Docker is older than 28: see the full installation. Or another network uses ${INNER:-10.222.211.0/28}: set MCP_INNER_NETWORK in mailcow.conf to a free subnet. Or mcp-try is left from an earlier try: docker network rm mcp-try"
   docker pull "$IMAGE" || stop "no image"
   docker run --rm --network "${PROJECT}_mailcow-network" --ip 172.22.1.211 --entrypoint true "$IMAGE" || stop "the address 172.22.1.211 is not free"
   if cp "$SRC/docker-compose.mailcow-mcp.yml" "$SRC/docker-compose.override.yml" . && docker compose up -d --wait mailcow-mcp; then echo "OK, go on with step 2"

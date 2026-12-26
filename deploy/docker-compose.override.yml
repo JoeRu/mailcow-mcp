@@ -1,5 +1,6 @@
 # mailcow-mcp. If you have a docker-compose.override.yml already, add these two lines to it.
 # The add-on itself is in docker-compose.mailcow-mcp.yml, which belongs next to this file.
 # Do not have a service "mailcow-mcp" in this file as well: the gate would protect nothing.
+# "include" needs Docker Compose 2.20.3 or later, and the add-on with its gate Docker 28 or later.
 include:
   - docker-compose.mailcow-mcp.yml

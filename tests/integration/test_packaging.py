@@ -9,6 +9,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Iterator
+from ipaddress import IPv4Network
 from pathlib import Path
 from typing import Any
 
@@ -231,6 +232,7 @@ def test_gate(tmp_path: Path) -> None:
     inner = config["networks"]["mailcow-mcp-inner"]
     assert inner["internal"] is True and inner["enable_ipv6"] is False
     assert inner["driver_opts"] == {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}
+    assert inner["ipam"] == {"config": [{"subnet": "10.222.211.0/28"}]}
     # mailcow's update.sh searches for this and expects one result: its own
     assert "com.docker.network.bridge.name" not in json.dumps(config)
     assert gate["image"] == addon["image"] and gate["pull_policy"] == "missing"
@@ -264,6 +266,23 @@ DEFAULTS = {
     "MCP_REFRESH_TOKEN_DAYS": "90",
     "MCP_TLS_CA_FILE": "",
 }
+
+
+def test_subnet_of_the_inner_network(tmp_path: Path) -> None:
+    """After "down", Docker creates this network before mailcow's. Without a subnet of its own, it
+    could take 172.22.0.0/16. mailcow's network would be refused then, and mailcow stay down."""
+
+    def subnet(conf: str) -> IPv4Network:
+        config = merged(tmp_path, OVERRIDE.read_text(), CONF + conf)
+        [found] = config["networks"]["mailcow-mcp-inner"]["ipam"]["config"]
+        return IPv4Network(found["subnet"])
+
+    default = subnet("")
+    # Where Docker takes subnets from if none is given. mailcow's is there, too.
+    for pool in ("172.16.0.0/12", "192.168.0.0/16"):
+        assert not default.overlaps(IPv4Network(pool))
+    assert subnet("MCP_INNER_NETWORK=\n") == default
+    assert subnet("MCP_INNER_NETWORK=10.9.8.0/28\n") == IPv4Network("10.9.8.0/28")
 
 
 def split(config: dict[str, Any]) -> tuple[dict[str, str], str]:
@@ -345,7 +364,7 @@ UNREACHABLE = "127.0.0.1:24999/mcptest/mailcow-mcp:latest"  # nothing listens th
 SERVICE = "mcptest/service:local"  # exists only here, so that no test pulls it
 NEWER = "mcptest/mailcow-mcp:newer"
 GATE, ADDON = f"{START}-mailcow-mcp-gate-1", f"{START}-mailcow-mcp-1"
-INNER = f"{START}_mailcow-mcp-inner"
+INNER, INNER_SUBNET = f"{START}_mailcow-mcp-inner", "10.249.79.0/28"
 # A Dovecot that stays silent. Like the real one, it closes when the client has ended. Otherwise the
 # gate would wait for it in any case, and the test of the hook could not see who ended first.
 SILENT = """
@@ -371,7 +390,10 @@ def project(image: str, tmp_path: Path) -> Iterator[Compose]:
     )
     base = BASE.replace("image: example.org/nginx", sleep)
     (tmp_path / "docker-compose.yml").write_text(base)
-    (tmp_path / ".env").write_text(CONF + f"IPV4_NETWORK=10.249.78\nCOMPOSE_PROJECT_NAME={START}\n")
+    (tmp_path / ".env").write_text(
+        CONF + f"IPV4_NETWORK=10.249.78\nMCP_INNER_NETWORK={INNER_SUBNET}\n"
+        f"COMPOSE_PROJECT_NAME={START}\n"
+    )
     clean = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
 
     def compose(*args: str) -> tuple[int, str]:
@@ -430,6 +452,12 @@ def ours(put: Put) -> set[str]:
     return {"mailcow-mcp", "mailcow-mcp-gate"} if put is add_gate else {"mailcow-mcp"}
 
 
+def inner_subnet() -> str:
+    [network] = json.loads(docker("network", "inspect", INNER))
+    [config] = network["IPAM"]["Config"]
+    return str(config["Subnet"])
+
+
 def take_out(directory: Path) -> None:
     (directory / OVERRIDE.name).unlink()
     (directory / GATED.name).unlink(missing_ok=True)
@@ -455,6 +483,7 @@ def test_update_while_the_registry_is_unreachable(
     """The steps of mailcow's update.sh. mailcow must start again."""
     put(tmp_path)
     assert project("up", "-d", "mailcow-mcp")[0] == 0
+    assert put is add or inner_subnet() == INNER_SUBNET
     project("down")
     status, output = project("pull")
     # Docker names the image or, with its older image store, only the address of the registry.
@@ -467,6 +496,7 @@ def test_update_while_the_registry_is_unreachable(
     assert running(project) == {"nginx-mailcow"} | ours(put)
     known = state(GATE if put is add_gate else ADDON)["NetworkSettings"]["Networks"][NETWORK]
     assert known["IPAddress"] == FREE
+    assert put is add or inner_subnet() == INNER_SUBNET
 
 
 @KINDS
@@ -486,6 +516,8 @@ def test_way_back_leaves_no_container(put: Put, project: Compose, tmp_path: Path
     file = GATED if put is add_gate else WITHOUT_GATE
     header = file.read_text().partition("\nservices:\n")[0]
     [command] = re.findall(r"^# +docker compose (rm -sf .*)$", header, re.M)
+    networks = re.findall(r"^# +docker network rm (\S+)$", header, re.M)
+    assert networks == (["mailcowdockerized_mailcow-mcp-inner"] if put is add_gate else [])
     assert set(command.split()[2:]) == ours(put)
     text = " ".join(line.removeprefix("#").strip() for line in header.splitlines())
     _, _, way_back = text.partition("If step 4 fails")
@@ -498,6 +530,8 @@ def test_way_back_leaves_no_container(put: Put, project: Compose, tmp_path: Path
     assert project("up", "-d", "mailcow-mcp")[0] == 0
     assert len(docker(*containers).split()) == len(ours(put))
     assert project(*command.split())[0] == 0
+    for network in networks:
+        docker("network", "rm", network.replace("mailcowdockerized", START))
     take_out(tmp_path)
     assert project("up", "-d")[0] == 0 and running(project) == {"nginx-mailcow"}
     assert docker(*containers) == ""
@@ -542,9 +576,11 @@ def test_check_of_the_network(tmp_path: Path) -> None:
     header, _, rest = GATED.read_text().partition("\nservices:\n")
     [command] = re.findall(r"^# +(docker network create .*)$", header, re.M)
     [mode] = re.findall(r"^ +(com\.docker\.network\.\S+): (\S+)$", rest, re.M)
+    [subnet] = re.findall(r"^ +- subnet: \$\{MCP_INNER_NETWORK:-(\S+)\}$", rest, re.M)
     assert "--internal" in command and "=".join(mode) in command
+    assert f"--subnet {subnet} " in command
     name = f"{START}-try"
-    command = command.replace("mcp-try", name)
+    command = command.replace("mcp-try", name).replace(subnet, INNER_SUBNET)
     try:
         done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
@@ -556,15 +592,15 @@ def test_check_of_the_network(tmp_path: Path) -> None:
 def test_both_start_without_any_right(project: Compose, tmp_path: Path) -> None:
     """Healthy means that the gate has opened 110, 465 and 993: without a capability."""
     add_gate(tmp_path)
-    volumes = set(docker("volume", "ls", "-q").split())
     status, output = project("up", "-d", "--wait", "mailcow-mcp")
     assert status == 0, output
     wait_until(lambda: healthy(GATE))
     gate = state(GATE)
     assert gate["HostConfig"]["CapDrop"] == ["ALL"] and not gate["HostConfig"]["CapAdd"]
     assert gate["Mounts"] == []
-    new = set(docker("volume", "ls", "-q").split()) - volumes
-    assert new == {f"{START}_mailcow-mcp-data", f"{START}_mailcow-mcp-secret"}
+    label = f"label=com.docker.compose.project={START}"
+    volumes = set(docker("volume", "ls", "-q", "--filter", label).split())
+    assert volumes == {f"{START}_mailcow-mcp-data", f"{START}_mailcow-mcp-secret"}
 
 
 def test_hook_replaces_both_without_waiting(

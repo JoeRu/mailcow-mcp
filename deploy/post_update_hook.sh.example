@@ -19,13 +19,13 @@ update_mailcow_mcp() (
   fi
   # The time limits keep an unreachable registry from holding up the update.
   #
-  # With the gate, Compose replaces both, in the right order. Nothing else belongs to them.
-  # Without it, --no-deps makes sure that no other container is touched, whatever is in the file.
-  alone=--no-deps
+  # If there is a gate, Compose replaces both, in the right order.
+  # --no-deps: no other container is touched, whatever is in the file.
+  ours=mailcow-mcp
   services=$(timeout 30 $compose config --services 2>/dev/null </dev/null) || services=
-  if grep -qx mailcow-mcp-gate <<<"$services"; then alone=; fi
+  if grep -qx mailcow-mcp-gate <<<"$services"; then ours="mailcow-mcp-gate mailcow-mcp"; fi
   if ! { timeout -k 10 300 $compose pull mailcow-mcp &&
-    timeout -k 10 180 $compose up -d $alone mailcow-mcp; } </dev/null; then
+    timeout -k 10 180 $compose up -d --no-deps $ours; } </dev/null; then
     # The old image is still there and stays in use.
     echo "mailcow-mcp was not updated. mailcow itself is not affected." >&2
   fi
