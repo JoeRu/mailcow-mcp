@@ -101,7 +101,6 @@ Both need `contacts:read`, change nothing and are marked as read-only.
       "id": "…",
       "untrusted_name": "Anna Weber",
       "untrusted_emails": ["a.weber@example.org"],
-      "untrusted_company": null,
       "untrusted_book": "GAL example.org",
       "book_kind": "domain"
     }
@@ -115,7 +114,7 @@ Both need `contacts:read`, change nothing and are marked as read-only.
 - `book_kind`: `own`, `shared` or `domain`. The order of the results is own, domain, shared, and by name within each.
 - `more`: there are more hits than `limit`. The description says to ask for something more precise.
 - `domain_list`: `searched`, `not_available` or `failed`.
-- `incomplete`: books that were not searched completely, each with `untrusted_book` and a `reason`: `time`, `too_large`, `failed` or `unreadable_cards`.
+- `incomplete`: books that were not searched completely, each with `untrusted_book` and a `reason`: `time`, `too_large`, `failed`, `unreadable_cards` or `too_many_books`.
 - **Several hits are several people.** The tool never chooses. Its description tells the AI to let the user decide before it sends anything.
 
 ### 5.2 `get_contact`
@@ -159,7 +158,7 @@ Names are compared after Unicode normalisation (NFKC) and case folding. "Müller
 | **Alias domain** | Sign-in with an address in it is refused (401), with the app password and with the main password. The list contains these addresses as further ones of the person |
 | **List switched off for the domain** | It is missing among the books, and its path answers 404. The tool reports `not_available`, which is no error |
 | **`+`, `&`, `/` and `#` in the mailbox name** | Work, if each step of the path is percent-encoded, except letters, digits and `-._~@` |
-| **`'` in the mailbox name** | SOGo accepts the sign-in, but answers 503 for every book, because it builds a wrong database query. The books are then missing without an error. **So the sign-in with contacts is refused for such a mailbox,** with `contacts_unavailable`. Mail is not affected |
+| **`'` in the mailbox name** | SOGo accepts the sign-in, but answers 503 for every book, because it builds a wrong database query. The books are then missing without an error. **So the sign-in with contacts is refused for such a mailbox,** with `contacts_unavailable`, by the name alone and before any request. Mail is not affected |
 | **SOGo switched off (`SKIP_SOGO=y`)** | 404, `contacts_unavailable` |
 | **Shared book** | Appears after the user subscribed to it in SOGo. Its owner is in the property `owner`, which gives `book_kind`: another owner means `shared` |
 | **International domain** | mailcow and the add-on both use the `xn--` form (read). **Untested** |
