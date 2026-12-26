@@ -1,8 +1,8 @@
-# Taking over SOGo's filter rules: design
+# Critical rights, and taking over SOGo's filter rules: design
 
 - **Date:** 2026-12-26
 - **Status:** draft, not approved
-- **Planned for:** after the gate (0.4.0). Before or after the contacts is open
+- **Planned for:** the large release after the gate (0.4.0), see the [roadmap](../../roadmap.md)
 - **Extends:** [filter rules (Sieve)](2026-12-25-sieve-filters-design.md). What it says applies here, too, unless stated otherwise
 
 **Read** means found in the source of SOGo 5.12.14 or mailcow, but not tried. **Tried** names the way.
@@ -17,12 +17,13 @@ Only one filter script of a mailbox can be active. SOGo, the webmail, writes its
 - The user is told so, ideally at the first use, and decides
 - Existing rules of SOGo are migrated, so that the user keeps control over them
 - The user is pointed to programs for using and checking Sieve
+- Critical rights, first of all `redirect`, are off by default. The user can switch each on when authorising an application
 
 **Success criteria**
 
 1. No rule from the webmail stops without the AI application having been told, and having had to state a choice.
 2. After the take-over, forwardings and automatic replies work as before.
-3. The AI still cannot create a forwarding, nor change the address or the condition of one.
+3. Without the right for it, the AI cannot create a forwarding, nor change the address or the condition of one.
 4. For mailboxes without rules in SOGo, nothing changes.
 
 ## 2. Why not in SOGo's own script
@@ -41,7 +42,7 @@ Only one filter script of a mailbox can be active. SOGo, the webmail, writes its
 - what stops: the number of SOGo's rules that the new script does not have, and whether there are forwardings or an automatic reply among them
 - the choices: take over, switch off, or leave all as it is
 - that the application must ask the user
-- that changes in the webmail have no effect afterwards, and where to see and edit the script (section 6)
+- that changes in the webmail have no effect afterwards, and where to see and edit the script (section 7)
 
 The second call has `sogo_rules`:
 
@@ -67,6 +68,8 @@ A new tool, `take_over_sogo_rules`, with the name of the new script. It needs `m
 
 ## 5. The rule for forbidden commands
 
+This section applies as long as the user has not ticked the right for the command (section 6).
+
 Today, a script with a forbidden command is refused as a whole. In future, a **rule** with such a command is accepted **if exactly the same rule is in SOGo's script or in the script that is active now.** A rule is one `if` with all its `elsif` and `else`, or an unbroken series of commands outside of any `if`.
 
 - **Exactly the same** means: the same words, texts and order. Only spaces, line ends and comments may differ. A different address, condition or a missing `keep` makes it another rule, and it is refused.
@@ -79,7 +82,27 @@ Today, a script with a forbidden command is refused as a whole. In future, a **r
 
 **What remains possible:** the AI can bring back a forwarding that is in SOGo's script but not in the active one. It can do so today, by activating `sogo`. The result names each forwarding that begins or stops.
 
-## 6. Programs for Sieve
+## 6. Critical rights
+
+Each has a box of its own on the sign-in page, below the right that it belongs to. **None is ticked by default,** and each names its risk in one sentence. Existing connections never get one by an update.
+
+| Scope | Box | Needs | What it allows |
+|---|---|---|---|
+| `mail:filters:forward` | Filters may forward mail to others | Manage filters | `redirect`, with and without `:copy` |
+| `mail:filters:delete` | Filters may delete or reject mail | Manage filters | `discard`, `reject`, `ereject` |
+| `mail:shared` | Move mail into shared folders | Organise | The present tools for moving, also into folders that other people can read |
+
+**For administrators:** `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` and `MCP_ALLOW_SHARED_FOLDERS`, all `true` by default. That only shows the box. With `false` it is missing, and existing connections lose the right.
+
+**The risk of a forwarding is the largest.** A hostile mail can try to make the AI create one. It then sends future mail to a stranger, without the AI, and goes on after the app password was deleted. The box says so. If it is ticked, this remains:
+
+- The address must be written out in the script. At most 10 forwardings in a script.
+- The result of `put` and `activate` names each address that is new, and says if no copy stays in the mailbox. The tools are marked as destructive, so that applications ask first.
+- The log has an event for each change that adds a forwarding, with the number, not the address.
+
+**Not offered as a right,** because our check of a script would lose its meaning, or programs would run on the server: `variables`, `encoded-character`, `include`, `pipe`, `execute`, `addheader`, `deleteheader`. `notify` needs variables in SOGo's form and stays refused, too. Deleting mail for good with the mail tools stays impossible.
+
+## 7. Programs for Sieve
 
 README and the hint say how a user sees and edits the script without the AI:
 
@@ -89,13 +112,14 @@ README and the hint say how a user sees and edits the script without the AI:
 
 The README names only programs that were tried with the test mailcow. Candidates are the project `thsmi/sieve` (add-on for Thunderbird, and an application of its own) and Roundcube's plugin `managesieve`. Whether they are still maintained is not checked yet.
 
-## 7. Tests
+## 8. Tests
 
 - Unit tests: each kind of rule that SOGo writes, taken from its source; one changed character in address, condition or order; a missing `keep`; a series of commands made longer or shorter; comments and spaces; `variables` in every place; random changes of a taken-over rule
+- All combinations of boxes, with and without the administrator's switches; old connections after the update
 - In the test mailcow with a real SOGo: rules, forwarding and automatic reply made in the webmail, taken over, and tried with mail before and after; a later change in the webmail; SOGo's button; the way back
-- End to end: a hostile mail that asks for a new forwarding, for another address in an existing one, and for the choice `switch_off`
+- End to end: a hostile mail that asks for a new forwarding, for another address in an existing one, and for the choice `switch_off`, with and without the critical rights
 
-## 8. Risks
+## 9. Risks
 
 | Risk | Answer |
 |---|---|
@@ -103,10 +127,11 @@ The README names only programs that were tried with the test mailcow. Candidates
 | The AI makes a mistake when it writes a long script anew | Rules with forbidden commands must be identical. For the others, the old text is returned, as today |
 | SOGo writes its script differently in a later version | It is compared as text, not by a template. If the parser cannot read it, nothing is taken over |
 | Rules in two places confuse the user | The hint, and the comparison in `list_sieve_scripts` |
+| The user ticks everything without reading | Off by default, one sentence of risk for each, and the administrator can take a box away |
 
-## 9. Questions for the review
+## 10. Questions for the review
 
 | | Question | Recommendation |
 |---|---|---|
-| 1 | Before the contacts? | Yes. It blocks a user today |
-| 2 | May the AI leave out a taken-over forwarding if the user asks for it? | Yes, and the result names it |
+| 1 | Are the three critical rights in section 6 the right ones? | Yes |
+| 2 | May the AI leave out a taken-over forwarding without the right to forward? | Yes, and the result names it |

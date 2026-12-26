@@ -2,9 +2,14 @@
 
 Plans, not promises. There are no dates.
 
+## Next
+
+1. **0.4.0:** the gate, a second container between the add-on and mailcow ([design](superpowers/specs/2026-12-26-gate-design.md)). In work.
+2. **0.5.0, one large release:** what is listed under "Version 2" below, critical rights that the user can switch on ([draft](superpowers/specs/2026-12-26-sogo-rules-design.md)), and contacts, read only ([design](superpowers/specs/2026-12-26-contacts-design.md)).
+
 ## Version 2: organising mail (high priority)
 
-- Moving mail into shared folders, if the user has agreed to that folder explicitly. Version 0.1 refuses it, because a hostile mail could make the AI give messages to another person.
+- Moving mail into shared folders, as a right that is off by default. Version 0.1 refuses it, because a hostile mail could make the AI give messages to another person.
 - Moving and marking many messages at once, not only 50 per call
 - Labels
 - Filters together with those of the webmail (SOGo). Only one script can be active, and SOGo shows only its own rules. Wanted: ideally one place with all rules, which the user can edit in the webmail. There is a [draft](superpowers/specs/2026-12-26-sogo-rules-design.md): the AI's script comes first and takes over SOGo's rules, after the user has decided. What is known:
