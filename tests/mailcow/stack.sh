@@ -125,7 +125,8 @@ stack_is_safe() {
     | must([.services[].ports[]?] == []; "published port")
     | must([.services[].cap_add[]?] - ["NET_BIND_SERVICE"] == []; "extra capability")
     | must([.services[].volumes[]? | select(.type != "volume" and .type != "bind")] == []; "unknown mount type")
-    | must([.services[].volumes[]? | select(.type == "bind") | .source | select(startswith($checkout) | not)] == [];
+    | must([.services[].volumes[]? | select(.type == "bind") | .source | select(
+          (startswith($checkout) | not) or contains("/../") or endswith("/.."))] == [];
         "bind mount from outside the checkout")
     | must([.volumes[]? | select(.driver_opts)] == []; "volume with driver options")
     | must([.services[].networks | keys[]] | unique == ["mailcow-network"]; "other network")
@@ -198,15 +199,18 @@ addon_is_safe() { # kind: gate or 0.3.0
 
 # Refuses to start unless the merged configuration is isolated from the host.
 check_config() {
-  local config
-  config=$(compose config --format json)
-  stack_is_safe <<<"$config" || die "merged compose configuration is not safe, refusing to start"
+  local config form
+  # Compose puts the content of an env_file into "environment". Only the second form names the file.
+  for form in "" --no-env-resolution; do
+    config=$(compose config --format json $form) || die "Compose cannot read the configuration"
+    stack_is_safe <<<"$config" || die "merged compose configuration is not safe, refusing to start"
+  done
 }
 
 # Calls Compose with the add-on's files, but only if the result has passed the check. What would
 # change the configuration after that is refused, too.
 compose_addon() { # kind, -f file..., --, arguments for Compose
-  local kind=$1 files=() config names off argument
+  local kind=$1 files=() config form names off argument
   shift
   [ "$kind" = gate ] || [ "$kind" = 0.3.0 ] || die "unknown kind of the add-on: '$kind'"
   while [ $# -ge 2 ] && [ "$1" = -f ]; do
@@ -216,18 +220,23 @@ compose_addon() { # kind, -f file..., --, arguments for Compose
   if [ $# -lt 2 ] || [ "$1" != -- ]; then die "usage: compose_addon KIND -f FILE... -- ARGUMENTS"; fi
   shift
   # No options before the subcommand: they could name other files or turn on a profile. Compose
-  # knows them only there. And no "run", "cp" or "scale", which go beyond the configuration.
+  # knows them only there. And no "run", "cp" or "scale", which go beyond the configuration, or
+  # "config", which can write files.
   case $1 in
-    config | create | down | exec | images | kill | logs | pause | port | ps | pull | restart | rm | start | stop | top | unpause | up) ;;
+    create | down | exec | images | kill | logs | pause | port | ps | pull | restart | rm | start | stop | top | unpause | up) ;;
     *) die "'$1' could change what was checked" ;;
   esac
-  config=$(compose "${files[@]}" config --format json) || die "Compose cannot read the configuration"
-  addon_is_safe "$kind" <<<"$config" || die "the configuration with the add-on is not safe, refusing to use it"
+  for form in "" --no-env-resolution; do # as in check_config
+    config=$(compose "${files[@]}" config --format json $form) || die "Compose cannot read the configuration"
+    addon_is_safe "$kind" <<<"$config" || die "the configuration with the add-on is not safe, refusing to use it"
+  done
   # A service whose profile is off is not in there, but starts if it is named.
   names=$(compose "${files[@]}" --profile '*' config --services) || die "Compose cannot list the services"
   off=$(grep -vxFf <(jq -r '.services | keys[]' <<<"$config") <<<"$names" || true)
   for argument; do
     [[ $argument != --privileged* ]] || die "'$argument' gives rights that were not checked"
+    # Images may belong to other projects, and the volumes are the test data.
+    [[ $1 != down || $argument != @(--rmi|--volumes|-v)* ]] || die "'$argument' removes too much"
     # Also --attach=NAME and --scale NAME=NUMBER
     ! grep -qxF -e "$argument" -e "${argument%%=*}" -e "${argument#*=}" <<<"$off" ||
       die "'$argument' names a service that was not checked"

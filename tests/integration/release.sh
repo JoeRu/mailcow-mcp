@@ -27,9 +27,10 @@ stop() { # exit code
   for signal in INT TERM KILL; do # pytest removes what it has installed after INT
     for group in "${groups[@]}"; do kill -s "$signal" -- "-$group" 2>/dev/null; done
     for ((i = 0; i < 1200; i++)); do
-      running=0
-      for group in "${groups[@]}"; do ! kill -0 -- "-$group" 2>/dev/null || running=1; done
-      [ "$running" = 1 ] || exit "$1"
+      running=() # the number of one that has ended can soon belong to somebody else
+      for group in "${groups[@]}"; do ! kill -0 -- "-$group" 2>/dev/null || running+=("$group"); done
+      groups=("${running[@]}")
+      [ ${#groups[@]} -gt 0 ] || exit "$1"
       sleep 0.1
     done
   done

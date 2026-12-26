@@ -9,7 +9,7 @@ tests/mailcow/stack.sh status
 tests/mailcow/stack.sh down     # removes containers, volumes, networks and data; keeps images
 ```
 
-Needs root, Docker with Compose 2.24.4 or later, `git`, `jq`, `openssl`, `curl`, `python3` and `flock`.
+Needs root, Docker with Compose 2.40 or later, `git`, `jq`, `openssl`, `curl`, `python3` and `flock`.
 
 ## What you get
 

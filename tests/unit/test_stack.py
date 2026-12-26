@@ -185,6 +185,14 @@ IN_MAILCOWS_PART = {
         change(*NETWORK, "ipam", "config", 0, "subnet", to="172.22.1.0/24"),
         "wrong subnet",
     ),
+    "out of the checkout": (
+        change(*NGINX, "volumes", to=[BIND | {"source": f"{CHECKOUT}/../../../etc/shadow"}]),
+        "bind mount from outside the checkout",
+    ),
+    "above the checkout": (
+        change(*NGINX, "volumes", to=[BIND | {"source": f"{CHECKOUT}/data/../.."}]),
+        "bind mount from outside the checkout",
+    ),
     "second subnet": (
         lambda c: c["networks"]["mailcow-network"]["ipam"]["config"].append(
             {"subnet": "fd00::/64"}
@@ -292,6 +300,7 @@ HOST_ACCESS: dict[str, Any] = {
     "pre_stop": [{"command": ["true"], "privileged": True}],
     "provider": {"type": "model"},
     "external_links": ["production"],
+    "env_file": [{"path": "/etc/shadow"}],
     "something_new": True,
 }
 EVERYWHERE = [
@@ -380,11 +389,13 @@ def docker(tmp_path: Path) -> Callable[..., tuple[subprocess.CompletedProcess[st
     stack.mkdir()
     (stack / ".mcptest-stack").write_text(f"{stack}\n")
     calls, shown = tmp_path / "calls", tmp_path / "config.json"
+    (tmp_path / "unresolved.json").touch()
     (programs / "docker").write_text(
         f'#!/bin/sh\necho "$@" >>"{calls}"\n'
         f'echo "MCP_INNER_NETWORK=$MCP_INNER_NETWORK" >"{tmp_path}/env"\n'
         'case "$*" in\n'
         f'*"--profile * config --services") cat "{tmp_path}/services" ;;\n'
+        f'*" config "*--no-env-resolution*) cat "{tmp_path}/unresolved.json" ;;\n'
         f'*" config "*) cat "{shown}" ;;\n'
         '"network inspect"*) exit 1 ;;\n'
         '"ps -aq"*) echo 1 ;;\n'
@@ -399,14 +410,18 @@ def docker(tmp_path: Path) -> Callable[..., tuple[subprocess.CompletedProcess[st
         program.chmod(0o755)
 
     def run(
-        script: str, config: Config | None = None
+        script: str, config: Config | None = None, unresolved: Config | None = None
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         calls.write_text("")
-        shown.write_text(json.dumps(config or {}).replace(DIR, str(stack)))
+        for path, content in (
+            (shown, config),
+            (tmp_path / "unresolved.json", unresolved or config),
+        ):
+            path.write_text(json.dumps(content or {}).replace(DIR, str(stack)))
         services = [*(config or {}).get("services", []), "helper", "dockerapi-mailcow"]
         (tmp_path / "services").write_text("\n".join(services) + "\n")
-        path = f"{programs}:{os.environ['PATH']}"
-        done = call(script, directory=str(stack), path=path)
+        search = f"{programs}:{os.environ['PATH']}"
+        done = call(script, directory=str(stack), path=search)
         return done, calls.read_text().splitlines()
 
     return run
@@ -420,7 +435,8 @@ def test_compose_runs_after_the_check(docker: Docker, kind: str, tmp_path: Path)
     command = f"compose_addon {kind} -f /a.yml -f /b.yml -- up -d mailcow-mcp"
     done, calls = docker(command, with_addon(kind))
     assert done.returncode == 0, done.stderr
-    check, names, up = calls
+    check, unresolved, names, up = calls
+    assert unresolved == f"{check} --no-env-resolution"
     assert names == check.replace("config --format json", "--profile * config --services")
     assert check.endswith("-f /a.yml -f /b.yml config --format json")
     assert up == check.replace("config --format json", "up -d mailcow-mcp")
@@ -435,6 +451,22 @@ def test_compose_does_not_run_after_a_refusal(docker: Docker) -> None:
     done, calls = docker("compose_addon gate -f /a.yml -- up -d", config)
     assert done.returncode != 0 and "unknown mount" in done.stderr
     assert not any(" up" in each for each in calls)
+
+
+@pytest.mark.parametrize("service", ["nginx-mailcow", OURS, GATE])
+def test_env_file_is_noticed(docker: Docker, service: str) -> None:
+    """Compose puts its content into "environment" and does not show the name of the file."""
+    unresolved = with_addon("gate")
+    unresolved["services"][service]["env_file"] = [{"path": "/etc/shadow"}]
+    done, calls = docker("compose_addon gate -f /a.yml -- up -d", with_addon("gate"), unresolved)
+    assert done.returncode != 0 and "unexpected setting: env_file" in done.stderr
+    assert not any(" up" in each for each in calls)
+
+    unresolved = mailcow()
+    unresolved["services"]["nginx-mailcow"]["env_file"] = [{"path": "/etc/shadow"}]
+    done, _ = docker("check_config", mailcow(), unresolved)
+    assert done.returncode != 0 and "unexpected setting: env_file" in done.stderr
+    assert docker("check_config", mailcow())[0].returncode == 0
 
 
 @pytest.mark.parametrize(
@@ -458,6 +490,12 @@ def test_compose_does_not_run_after_a_refusal(docker: Docker) -> None:
         "gate -f /a.yml -- up -d --scale helper=1",
         "gate -f /a.yml -- up --attach=helper",
         "gate -f /a.yml -- start helper",
+        # Writes a file on the host, and removes what other projects may use, or the test data
+        "gate -f /a.yml -- config -o /etc/x",
+        "gate -f /a.yml -- down --rmi all",
+        "gate -f /a.yml -- down --rmi=all",
+        "gate -f /a.yml -- down -v",
+        "gate -f /a.yml -- down --volumes",
     ],
 )
 def test_calls_that_go_around_the_check(docker: Docker, arguments: str) -> None:

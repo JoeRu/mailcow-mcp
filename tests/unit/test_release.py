@@ -21,6 +21,7 @@ echo "${0##*/} $settings $*" >>"$LOG/calls"
 [ -n "$SLOW" ] && [[ "$*$MCPTEST_FORWARDING" == *$SLOW* ]] || exit 0
 echo $$ >>"$LOG/pids"
 trap 'kill $child; sleep 0.5; echo $$ >>"$LOG/cleaned"; exit 1' INT
+[ -z "$STUBBORN" ] || [[ "$*" != *$STUBBORN* ]] || trap '' INT
 sleep 60 & child=$!
 echo $child >>"$LOG/pids"
 wait
@@ -124,6 +125,26 @@ def test_interrupted(
         assert not any(never in call for call in lines(tmp_path / "calls"))
         assert other.poll() is None
         other.kill()
+
+
+def test_only_those_that_still_run_get_the_next_signal(release: Start, tmp_path: Path) -> None:
+    """The number of a group that has ended can belong to somebody else by then."""
+    script = tmp_path / "tests/integration/release.sh"
+    text = script.read_text()
+    logged = 'kill() { echo "$*" >>"$LOG/kills"; builtin kill "$@"; }\n'
+    assert "i < 1200" in text  # two minutes
+    script.write_text(text.replace("i < 1200", "i < 20").replace("set -m", f"{logged}set -m"))
+    process = release("test_", STUBBORN="test_packaging.py")
+    deadline = time.monotonic() + 20
+    while len(lines(tmp_path / "pids")) < 14:
+        assert time.monotonic() < deadline and process.poll() is None
+        time.sleep(0.05)
+    os.kill(process.pid, signal.SIGINT)
+    process.communicate(timeout=20)
+    assert process.returncode == 130 and len(lines(tmp_path / "cleaned")) == 6
+    assert not any(alive(pid) for pid in lines(tmp_path / "pids"))
+    kills = [line.split()[1] for line in lines(tmp_path / "kills") if line.startswith("-s")]
+    assert (kills.count("INT"), kills.count("TERM"), kills.count("KILL")) == (7, 1, 0)
 
 
 def test_interrupted_in_the_background(release: Start, tmp_path: Path) -> None:
