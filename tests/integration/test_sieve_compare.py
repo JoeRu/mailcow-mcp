@@ -11,17 +11,26 @@ import random
 import re
 import subprocess
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 import test_sieve_regex as expressions
 import test_sieve_rules as rules
+from kinds import lock
 from test_deploy import DOVECOT
 
 from mailcow_mcp.mail.sieve_rules import ALLOWED_EXTENSIONS, ScriptRefused, read_script
 
 pytestmark = pytest.mark.deploy
+
+
+@pytest.fixture(scope="module", autouse=True)
+def nobody_changes_the_mailcow() -> Iterator[None]:
+    with lock(shared=True):
+        yield
+
 
 # Reads a list of scripts and returns what sieve-dump shows of each, or null if sievec refuses it.
 _COMPILE = r"""

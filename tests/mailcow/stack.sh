@@ -9,6 +9,7 @@ MAILCOW_COMMIT=2dbcac6c142f57ee4f2e1ebb7f8fade0b1900be4 # release 2026-12a
 MAIL_HOST=mail.mcptest.example
 MAIL_DOMAIN=mcptest.example
 NET=10.249.77
+INNER=10.249.87 # between the add-on and its gate
 BRIDGE=br-mcptest
 SERVICES="dockerapi-stub dovecot-mailcow mysql-mailcow netfilter-mailcow nginx-mailcow php-fpm-mailcow postfix-mailcow rspamd-mailcow redis-mailcow unbound-mailcow"
 
@@ -24,9 +25,9 @@ log() { printf '[mcptest] %s\n' "$*"; }
 die() { printf '[mcptest] ERROR: %s\n' "$*" >&2; exit 1; }
 
 # An empty environment, so that nothing exported in the caller's shell can
-# override mailcow.conf or enable a compose profile.
+# override mailcow.conf or enable a compose profile. The subnet is for the add-on's file.
 compose() {
-  env -i PATH="$PATH" HOME="$HOME" docker compose -p "$PROJECT" \
+  env -i PATH="$PATH" HOME="$HOME" MCP_INNER_NETWORK="$INNER.0/24" docker compose -p "$PROJECT" \
     --project-directory "$CHECKOUT" \
     -f "$CHECKOUT/docker-compose.yml" -f "$HERE/docker-compose.override.yml" "$@"
 }
@@ -84,10 +85,9 @@ check_resources() {
   [ "$ram" -ge 8 ] || die "only ${ram} GB RAM available, need 8"
 }
 
-check_network_free() {
-  docker network inspect "${PROJECT}_mailcow-network" >/dev/null 2>&1 && return 0
-  ! ip link show "$BRIDGE" >/dev/null 2>&1 || die "interface $BRIDGE exists but is not ours"
-  python3 -I - "$NET.0/24" <<'PY' || die "subnet $NET.0/24 is already in use on this host"
+check_network_free() { # network, subnet
+  docker network inspect "${PROJECT}_$1" >/dev/null 2>&1 && return 0
+  python3 -I - "$2" <<'PY' || die "subnet $2 is already in use on this host"
 import ipaddress, json, subprocess, sys
 ours = ipaddress.ip_network(sys.argv[1])
 routes = json.loads(subprocess.check_output(["ip", "-j", "-4", "route", "show", "table", "all"]))
@@ -96,10 +96,13 @@ sys.exit(any(ours.overlaps(ipaddress.ip_network(dst, strict=False)) for dst in u
 PY
 }
 
-# Refuses to start unless the merged configuration is isolated from the host.
-check_config() {
-  local config
-  config=$(compose config --format json)
+check_bridge_free() {
+  docker network inspect "${PROJECT}_mailcow-network" >/dev/null 2>&1 && return 0
+  ! ip link show "$BRIDGE" >/dev/null 2>&1 || die "interface $BRIDGE exists but is not ours"
+}
+
+# Succeeds if a merged configuration, given on stdin, is isolated from the host.
+stack_is_safe() {
   jq -e --arg services "$SERVICES" --arg net "$NET.0/24" --arg bridge "$BRIDGE" --arg project "$PROJECT" \
     --arg checkout "$CHECKOUT/" '
     def must(cond; msg): if cond then . else error(msg) end;
@@ -121,7 +124,62 @@ check_config() {
     | must((.enable_ipv6 // false) == false; "IPv6 is on")
     | must(.driver_opts["com.docker.network.bridge.name"] == $bridge; "wrong bridge name")
     | must([.ipam.config[].subnet] == [$net]; "wrong subnet")
-  ' <<<"$config" >/dev/null || die "merged compose configuration is not safe, refusing to start"
+  ' >/dev/null
+}
+
+# The same with the add-on. Checks its services, their mounts and their network here. Everything
+# else must be as without them.
+addon_is_safe() { # kind: gate or 0.3.0
+  local config
+  config=$(cat)
+  jq -e --arg kind "$1" --arg inner "$INNER.0/24" --arg ca "$DIR/ca.pem" '
+    def must(cond; msg): if cond then . else error(msg) end;
+    ($kind == "gate") as $gate
+    | [.services["mailcow-mcp", "mailcow-mcp-gate"] | values] as $ours
+    | must(($ours | length) == (if $gate then 2 else 1 end); "unexpected services")
+    | must([$ours[] | select(.privileged or .network_mode or .pid or .ipc or .devices)] == []; "host access")
+    | must([$ours[] | .ports[]?, .cap_add[]?] == []; "published port or capability")
+    | must([$ours[].volumes[]? | select(.type != "volume") | .source] - [$ca] == []; "unknown mount")
+    | if $gate then
+        must((.services["mailcow-mcp"].networks | keys) == ["mailcow-mcp-inner"]; "the add-on is not isolated")
+        | .networks["mailcow-mcp-inner"]
+        | must(.internal == true; "inner network is not internal")
+        | must((.enable_ipv6 // false) == false; "IPv6 is on")
+        | must(.driver_opts == {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}; "not isolated")
+        | must([.ipam.config[]?.subnet] == [$inner]; "wrong inner subnet")
+      else must(.networks | has("mailcow-mcp-inner") | not; "extra network") end
+  ' <<<"$config" >/dev/null &&
+    jq 'del(.services["mailcow-mcp", "mailcow-mcp-gate"], .networks["mailcow-mcp-inner"])' <<<"$config" |
+    stack_is_safe
+}
+
+# Refuses to start unless the merged configuration is isolated from the host.
+check_config() {
+  local config
+  config=$(compose config --format json)
+  stack_is_safe <<<"$config" || die "merged compose configuration is not safe, refusing to start"
+}
+
+# Calls Compose with the add-on's files, but only if the result has passed the check. What would
+# change the configuration after that is refused, too.
+compose_addon() { # kind, -f file..., --, arguments for Compose
+  local kind=$1 files=() config argument
+  shift
+  [ "$kind" = gate ] || [ "$kind" = 0.3.0 ] || die "unknown kind of the add-on: '$kind'"
+  while [ $# -ge 2 ] && [ "$1" = -f ]; do
+    files+=(-f "$2")
+    shift 2
+  done
+  if [ $# -lt 2 ] || [ "$1" != -- ]; then die "usage: compose_addon KIND -f FILE... -- ARGUMENTS"; fi
+  shift
+  case $1 in -* | run) die "'$1' could change what was checked" ;; esac
+  for argument; do # a service that is named starts even if its profile is off
+    [[ $argument != *-mailcow || " $SERVICES " == *" $argument "* ]] ||
+      die "$argument is not part of the test stack"
+  done
+  config=$(compose "${files[@]}" config --format json)
+  addon_is_safe "$kind" <<<"$config" || die "the configuration with the add-on is not safe, refusing to use it"
+  compose "${files[@]}" "$@"
 }
 
 fetch_mailcow() {
@@ -250,7 +308,7 @@ ready() {
 }
 
 cmd_up() {
-  for tool in docker git jq openssl curl python3; do
+  for tool in docker git jq openssl curl python3 flock; do
     command -v "$tool" >/dev/null || die "$tool is missing"
   done
   local reason
@@ -262,7 +320,9 @@ cmd_up() {
       die "the directory of the existing stack is gone; remove the stack by hand, see README.md"
   fi
   check_resources
-  check_network_free
+  check_bridge_free
+  check_network_free mailcow-network "$NET.0/24"
+  check_network_free mailcow-mcp-inner "$INNER.0/24"
   if [ ! -e "$DIR" ]; then
     mkdir -m 700 -- "$DIR" # fails if someone else was faster
     printf '%s\n' "$DIR" >"$MARKER"
@@ -290,6 +350,8 @@ cmd_down() {
   local ids images reason
   reason=$(check_dir ours "$REQUESTED_DIR") || die "$reason"
   check_stack_dir
+  # Each run of the integration tests holds this lock.
+  flock -n "$DIR/lock" true || die "tests are running in this stack"
   # By label, so it also works when the checkout is incomplete.
   images=$(docker ps -a --filter "$LABEL" --format '{{.Image}}' | sort -u)
   mapfile -t ids < <(docker ps -aq --filter "$LABEL")
@@ -299,7 +361,7 @@ cmd_down() {
   mapfile -t ids < <(docker network ls -q --filter "$LABEL")
   [ ${#ids[@]} -eq 0 ] || docker network rm "${ids[@]}" >/dev/null
   rm -rf --one-file-system -- "$DIR"
-  log "removed containers, volumes, network and $DIR"
+  log "removed containers, volumes, networks and $DIR"
   [ -z "$images" ] || { log "images left in place:"; printf '%s\n' "$images"; }
 }
 

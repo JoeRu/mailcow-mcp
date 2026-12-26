@@ -7,6 +7,9 @@
 #
 # With MCPTEST_FORWARDING=1, Dovecot trusts the address of the test container during the run
 # (login_trusted_networks in extra.conf). Refuses to start if extra.conf exists.
+#
+# Waits for other tests: with MCPTEST_FORWARDING=1 for all of them, otherwise only for those that
+# change the test mailcow.
 set -eu
 
 image=${MCPTEST_IMAGE:-python:3.13-alpine} # like the Dockerfile
@@ -16,6 +19,14 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 for file in ca.pem credentials.env api-header; do
     [ -r "$stack/$file" ] || { echo "$stack/$file is missing: run stack.sh up and seed" >&2; exit 1; }
 done
+kind=-s
+[ "${MCPTEST_FORWARDING:-}" != 1 ] || kind=-x
+exec 9>>"$stack/lock"
+flock -n $kind 9 || {
+    echo "waiting for other tests in the test mailcow"
+    flock $kind 9
+}
+
 case $image in
     *alpine*) libc=musl ;;
     *) libc=gnu ;;

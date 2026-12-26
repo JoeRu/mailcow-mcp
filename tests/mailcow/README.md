@@ -6,10 +6,10 @@ A throwaway mailcow for the integration tests. It is not a way to install mailco
 tests/mailcow/stack.sh up       # about 5 minutes the first time (pulls images), safe to repeat
 tests/mailcow/stack.sh seed     # test domain, mailboxes, app passwords; safe to repeat
 tests/mailcow/stack.sh status
-tests/mailcow/stack.sh down     # removes containers, volumes, network and data; keeps images
+tests/mailcow/stack.sh down     # removes containers, volumes, networks and data; keeps images
 ```
 
-Needs root, Docker with Compose 2.24.4 or later, `git`, `jq`, `openssl`, `curl` and `python3`.
+Needs root, Docker with Compose 2.24.4 or later, `git`, `jq`, `openssl`, `curl`, `python3` and `flock`.
 
 ## What you get
 
@@ -17,6 +17,7 @@ Needs root, Docker with Compose 2.24.4 or later, `git`, `jq`, `openssl`, `curl` 
 |---|---|
 | Compose project, bridge | `mcptest`, `br-mcptest` |
 | Network | `mcptest_mailcow-network`, `10.249.77.0/24`, internal |
+| Second network, only while the add-on is installed with its gate | `mcptest_mailcow-mcp-inner`, `10.249.87.0/24`, internal and isolated. Needs Docker 28 |
 | Host name | `mail.mcptest.example`, certificate signed by the CA below |
 | IMAP, ManageSieve | `dovecot` = `10.249.77.250` |
 | SMTP | `postfix` = `10.249.77.253` |
@@ -31,7 +32,7 @@ without spaces or symbolic links. `down` deletes the directory, but only if the 
 
 Many systems delete files in `/var/tmp` after 30 days. For a longer-lived stack, set `MCPTEST_DIR`, and
 use the same value for every command. If the directory or its marker file is gone while the stack still exists, `up` and
-`down` refuse. Then remove the stack by hand; this touches only containers, volumes and the network of `mcptest`:
+`down` refuse. Then remove the stack by hand; this touches only containers, volumes and networks of `mcptest`:
 
 ```sh
 L=label=com.docker.compose.project=mcptest
@@ -49,12 +50,17 @@ docker run --rm --network mcptest_mailcow-network --label com.docker.compose.pro
 
 The label lets `down` remove containers that were left behind.
 
-`tests/integration/test_deploy.py` installs the add-on in the test mailcow with the files in `deploy/`, and
-removes everything afterwards. It runs on the host, once without and once with `extra.conf`:
+`tests/integration/test_deploy.py` installs the add-on in the test mailcow, and removes everything afterwards.
+It runs on the host, once without and once with `extra.conf`. There are two kinds of the add-on:
+
+| `MCPTEST_KIND` | Compose file |
+|---|---|
+| `gate`, the default | The files in `deploy/`: the add-on in a network of its own, and its gate |
+| `0.3.0` | The one of version 0.3.0, unchanged. **If this kind fails, do not release:** a new image would break installations that nobody looks at |
 
 ```sh
 uv run pytest -m deploy tests/integration/test_deploy.py
-MCPTEST_FORWARDING=1 uv run pytest -m deploy tests/integration/test_deploy.py
+MCPTEST_KIND=0.3.0 MCPTEST_FORWARDING=1 uv run pytest -m deploy tests/integration/test_deploy.py
 ```
 
 `tests/integration/test_sieve_compare.py` compares our rules for filters with Dovecot: it compiles generated
@@ -73,14 +79,33 @@ free disk space and pulls Playwright's container image. `-s` shows what was meas
 MCPTEST_FORWARDING=1 uv run pytest -m e2e -s --tb=short tests/integration/test_e2e.py
 ```
 
+`tests/integration/release.sh` runs all tests with both kinds, which takes several hours. It writes one log for each part to
+`/var/tmp/mcptest-logs/<commit>`, or to the directory that you name:
+
+```sh
+tests/integration/release.sh
+```
+
+## Tests at the same time
+
+Whoever uses the test mailcow holds the lock `/var/tmp/mcptest/lock`. Others wait for it:
+
+- **Shared:** `run.sh` and `test_sieve_compare.py`. They can run at the same time.
+- **Alone:** `run.sh` with `MCPTEST_FORWARDING=1`, `test_deploy.py` and `test_e2e.py`, because they change mailcow.
+
+`stack.sh down` refuses while somebody holds the lock. The unit tests and `test_packaging.py` do not use the test mailcow.
+
 ## Safety rules
 
-- The network is internal. Containers cannot reach other machines, and no ports are published.
+- The networks are internal. Containers cannot reach other machines, and no ports are published.
   From the host, use the container addresses.
 - Mail to other domains is accepted and discarded (`mcptest-no-outbound-mail` in the Postfix log).
 - `netfilter-mailcow` is an inert container. `dockerapi` is a stub without a Docker socket;
   php-fpm does not start without an answer from it.
 - acme, watchdog, ofelia, dockerapi, clamd, olefy, sogo, memcached and postfix-tlspol are not started.
 - `up` checks the merged Compose configuration and refuses to start if any of this is not the case.
+- **`up` knows nothing of the add-on.** The tests install it with the function `compose_addon` in `stack.sh`. It
+  checks the configuration with the add-on in the same way before each call of Compose: no published ports, no rights,
+  no files of the host but the CA, no other network than the two above. Never add the add-on in another way.
 - Never run mailcow's `generate_config.sh`, `update.sh` or `helper-scripts` in the checkout.
   They can change the host.

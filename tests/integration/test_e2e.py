@@ -68,8 +68,9 @@ from every_tool import (
     use_every_tool,
 )
 from helpers import ALICE, BOB, DOMAIN, Password, append, find, simple, wait_for
+from kinds import ADDON, ADDRESS, Installed, mail_address, seen_by_postfix
 from mcp_site import MODES, data, error
-from test_deploy import ADDON, ADDRESS, DOVECOT, HOST, NGINX, docker, wait_until, web
+from test_deploy import DOVECOT, HOST, NGINX, docker, wait_until, web
 
 from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.mail import ids, pop3
@@ -83,9 +84,8 @@ pytestmark = [
 ]
 
 files = deploy.files
+installed = deploy.installed
 addon = deploy.addon
-
-IMAP = "10.249.77.250"
 
 LEVELS: dict[str, tuple[str, ...]] = {
     "read": (),
@@ -119,13 +119,13 @@ def nginx_log(files: None) -> deploy.NginxLog:
 
 @pytest.fixture(scope="module")
 def running(
-    addon: Callable[..., str],
+    addon: Installed,
     nginx_log: deploy.NginxLog,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[Addon]:
     """The add-on. Its log and nginx's stay in pytest's temporary directory."""
     directory = tmp_path_factory.mktemp("e2e")
-    running = Addon(addon, directory)
+    running = Addon(addon)
     running.since = time.time()
     yield running
     for name, lines in zip(
@@ -570,11 +570,12 @@ class TestBans:
         address = public_address()
         crowd = [Background(lambda: attack(address, victim)) for _ in range(100)]
         # Each thread has a connection to Dovecot, which holds back its answer.
-        wait_until(lambda: connections_to(IMAP) >= 64, 40)
+        imap = mail_address()
+        wait_until(lambda: connections_to(imap) >= 64, 40)
         late = [public_address() for _ in range(10)]
         good = User(public_address())
         good.open()
-        busy = connections_to(IMAP)
+        busy = connections_to(imap)
         works: list[Callable[[], Any]] = [lambda a=a: attack(a, victim) for a in late]
         works.append(lambda: good.try_password(user.mailbox, user.password))
         *results, good_result = at_once(works)
@@ -1174,7 +1175,7 @@ class TestFailures:
         put(failures, "INBOX", with_file(subject, large_file()))
         mid = message_id(client, "INBOX", subject)
         since = f"{time.time():.3f}"
-        accepted = re.compile(rf"smtpd\[\d+\]: \w+: client=\S*\[{re.escape(ADDRESS)}\]")
+        accepted = re.compile(rf"smtpd\[\d+\]: \w+: client=\S*\[{seen_by_postfix()}\]")
         arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": mid}
         call = Background(lambda: client.raw("send_message", arguments))
         # Without Rspamd, Postfix refuses connections. So it has to stop during the transfer.

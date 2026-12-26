@@ -4,7 +4,7 @@ uv run pytest -m deploy tests/integration/test_deploy.py
 
 Runs on the host, as root. Adds files to the checkout of the test mailcow and removes them
 afterwards, together with its own containers and volumes. With MCPTEST_FORWARDING=1, extra.conf
-is one of these files.
+is one of these files. MCPTEST_KIND chooses the Compose file, see kinds.py.
 """
 
 import base64
@@ -30,11 +30,27 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import pytest
 from crowdsec import DEPLOY, replay
 from helpers import ALICE, Password
+from kinds import (
+    ADDON,
+    ADDRESS,
+    GATE,
+    IMAGE,
+    INNER,
+    REPO,
+    STACK,
+    WITH_GATE,
+    WRITTEN,
+    Installed,
+    docker,
+    inspect,
+    is_healthy,
+    lock,
+    run,
+    wait_until,
+)
 
 pytestmark = pytest.mark.deploy
 
-REPO = Path(__file__).parents[2]
-STACK = Path(os.environ.get("MCPTEST_DIR") or "/var/tmp/mcptest")
 CONF = STACK / "mailcow/data/conf"
 SITE, SERVER = CONF / "nginx/site.mailcow-mcp.custom", CONF / "nginx/mailcow-mcp.conf"
 EXTRA = CONF / "dovecot/extra.conf"
@@ -42,10 +58,8 @@ FORWARDING = os.environ.get("MCPTEST_FORWARDING") == "1"
 
 HOST = "mail.mcptest.example"
 URL = f"https://{HOST}/mcp"
-ADDRESS = "10.249.77.211"
-IMAGE = "mcptest/mailcow-mcp:test"
 NGINX, DOVECOT = "mcptest-nginx-mailcow-1", "mcptest-dovecot-mailcow-1"
-ADDON, ECHO = "mcptest-mailcow-mcp-1", "mcptest-echo"
+ECHO = "mcptest-echo"
 VOLUMES = ["mcptest_mailcow-mcp-data", "mcptest_mailcow-mcp-secret"]
 
 PAGES = ["/mcp/authorize", "/mcp/signin"]
@@ -54,23 +68,6 @@ OTHERS = [
     "/.well-known/oauth-protected-resource/mcp",
     "/.well-known/oauth-authorization-server/mcp",
 ]
-
-
-def run(*command: str, check: bool = True) -> str:
-    done = subprocess.run(command, capture_output=True, text=True, timeout=600)
-    assert not check or done.returncode == 0, done.stdout + done.stderr
-    return done.stdout + done.stderr
-
-
-def docker(*args: str, check: bool = True) -> str:
-    return run("docker", *args, check=check)
-
-
-def wait_until(condition: Callable[[], object], seconds: float = 30) -> None:
-    deadline = time.monotonic() + seconds
-    while not condition():
-        assert time.monotonic() < deadline, "it did not happen"
-        time.sleep(0.2)
 
 
 # --- HTTP
@@ -238,13 +235,6 @@ def reload_dovecot() -> str:
     return docker("exec", DOVECOT, "doveconf", "login_trusted_networks").strip()
 
 
-def compose(*args: str) -> str:
-    """Call Compose with the files of the test stack and ours."""
-    script = 'stack=$1; shift; . "$stack"; compose "$@"'
-    stack, ours = REPO / "tests/mailcow/stack.sh", DEPLOY / "docker-compose.without-gate.yml"
-    return run("bash", "-c", script, "bash", str(stack), "-f", str(ours), *args)
-
-
 @pytest.fixture(scope="session")
 def credentials() -> dict[str, str]:
     lines = (STACK / "credentials.env").read_text().splitlines()
@@ -254,11 +244,18 @@ def credentials() -> dict[str, str]:
 
 @pytest.fixture(scope="module", autouse=True)
 def files() -> Iterator[None]:
-    """Copy the nginx files, and extra.conf on demand. Refuse if something is there already."""
+    """Copy the nginx files, and extra.conf on demand. Refuse if something is there already.
+    Nobody else uses the test mailcow meanwhile."""
+    with lock():
+        yield from put_files()
+
+
+def put_files() -> Iterator[None]:
     assert docker("inspect", "-f", "{{.State.Running}}", NGINX, DOVECOT).split() == ["true"] * 2
-    for path in (SITE, SERVER, EXTRA):
+    for path in (SITE, SERVER, EXTRA, *WRITTEN):
         assert not path.exists(), f"{path} exists"
-    assert not docker("ps", "-aq", "--filter", f"name=^{ADDON}$").strip()
+    assert not docker("ps", "-aq", "--filter", f"name=^({ADDON}|{GATE})$").strip()
+    assert not docker("network", "ls", "-q", "--filter", f"name=^{INNER}$").strip()
     try:
         install()
         reload_nginx()
@@ -268,9 +265,10 @@ def files() -> Iterator[None]:
             assert reload_dovecot() == f"login_trusted_networks = {ADDRESS}"
         yield
     finally:
-        docker("rm", "-fv", ADDON, ECHO, f"{ECHO}-2", check=False)
+        docker("rm", "-fv", ADDON, GATE, ECHO, f"{ECHO}-2", check=False)
+        docker("network", "rm", INNER, check=False)
         docker("volume", "rm", *VOLUMES, check=False)
-        for path in (SITE, SERVER):
+        for path in (SITE, SERVER, *WRITTEN):
             path.unlink(missing_ok=True)
         reload_nginx()
         if FORWARDING:
@@ -397,11 +395,29 @@ ThreadingHTTPServer(("", 8080), Handler).serve_forever()
 """
 
 
+@pytest.fixture(scope="module")
+def installed(files: None, tmp_path_factory: pytest.TempPathFactory) -> Installed:
+    """The add-on's Compose files and its image. Nothing runs yet."""
+    docker("build", "-t", IMAGE, str(REPO))
+    return Installed(tmp_path_factory.mktemp("deploy"))
+
+
+# How a container gets the requests: from the gate or, without one, from nginx
+BEHIND_NGINX = (
+    *("--network", INNER if WITH_GATE else "mcptest_mailcow-network"),
+    *("--network-alias", "mailcow-mcp-app" if WITH_GATE else "mailcow-mcp"),
+    *("--label", "com.docker.compose.project=mcptest"),
+)
+
+
 @pytest.fixture(scope="class")  # it must be gone before the real container starts
-def echo(files: None) -> Iterator[None]:
+def echo(installed: Installed) -> Iterator[None]:
+    """This server instead of the add-on. If there is a gate, it is the real one."""
+    if WITH_GATE:
+        installed("up", "-d", "--no-deps", "mailcow-mcp-gate")
+        wait_until(lambda: is_healthy(GATE))
     docker(
-        *("run", "-d", "--name", ECHO, "--network", "mcptest_mailcow-network"),
-        *("--network-alias", "mailcow-mcp", "--label", "com.docker.compose.project=mcptest"),
+        *("run", "-d", "--name", ECHO, *BEHIND_NGINX),
         *("--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges"),
         *("--memory=128m", "python:3.13-alpine", "python3", "-c", ECHO_CODE),
     )
@@ -410,6 +426,8 @@ def echo(files: None) -> Iterator[None]:
         yield
     finally:
         docker("rm", "-f", ECHO)
+        if WITH_GATE:
+            installed.remove()
 
 
 @pytest.mark.usefixtures("echo")
@@ -560,11 +578,11 @@ class TestNginx:
             assert reply.all("Cache-Control") == ["no-store"]
 
     def test_several_addresses(self) -> None:
-        """nginx goes on to the next address after a refusal, but not after a request."""
+        """nginx goes on to the next address after a refusal, but not after a request. So does the
+        gate, which is the one that sees two addresses then."""
         second = f"{ECHO}-2"
         docker(
-            *("run", "-d", "--init", "--name", second, "--network", "mcptest_mailcow-network"),
-            *("--network-alias", "mailcow-mcp", "--label", "com.docker.compose.project=mcptest"),
+            *("run", "-d", "--init", "--name", second, *BEHIND_NGINX),
             *("--cap-drop=ALL", "python:3.13-alpine", "sleep", "600"),
         )
         try:
@@ -655,40 +673,26 @@ def test_connection_refused(path: str) -> None:
 
 
 @pytest.fixture(scope="module")
-def addon(files: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Callable[..., str]]:
+def addon(installed: Installed) -> Iterator[Installed]:
     """Start the service with the shipped Compose file. Only image and CA are different."""
-    overlay = tmp_path_factory.mktemp("deploy") / "overlay.yml"
-    service = {
-        "image": IMAGE,
-        "pull_policy": "never",
-        "environment": {"MCP_TLS_CA_FILE": "/ca.pem"},
-        "volumes": [f"{STACK / 'ca.pem'}:/ca.pem:ro"],
-    }
-    overlay.write_text(json.dumps({"services": {"mailcow-mcp": service}}))
-    docker("build", "-t", IMAGE, str(REPO))
 
-    def ours(*args: str) -> str:
-        return compose("-f", str(overlay), *args)
+    def containers() -> set[str]:
+        label = "label=com.docker.compose.project=mcptest"
+        return set(docker("ps", "-q", "--no-trunc", "--filter", label).split())
 
-    others = docker("ps", "-q", "--no-trunc", "--filter", "label=com.docker.compose.project")
-    ours("up", "-d", "--no-deps", "mailcow-mcp")
+    others = containers()
     try:
+        installed.start()
         wait_healthy()
-        yield ours
-        after = docker("ps", "-q", "--no-trunc", "--filter", "label=com.docker.compose.project")
-        assert set(others.split()) <= set(after.split())  # nothing else was recreated
+        yield installed
+        assert others <= containers()  # nothing else was recreated
     finally:
-        ours("rm", "-sfv", "mailcow-mcp")
+        installed.remove()
         docker("volume", "rm", *VOLUMES)
 
 
-def inspect() -> Any:
-    [info] = json.loads(docker("inspect", ADDON))
-    return info
-
-
 def wait_healthy() -> None:
-    wait_until(lambda: inspect()["State"].get("Health", {}).get("Status") == "healthy", 60)
+    wait_until(lambda: is_healthy(ADDON), 60)
     # nginx may know the address of the last container for 10 s.
     path = "/.well-known/oauth-protected-resource/mcp"
     wait_until(lambda: web("GET", path).status == 200)
@@ -813,8 +817,12 @@ class TestAddon:
         assert host["RestartPolicy"]["Name"] == "always" and config["StopTimeout"] == 45
         assert config["User"] == "10211:10211"
         assert {mount["Destination"] for mount in info["Mounts"]} == {"/data", "/secret", "/ca.pem"}
-        [network] = info["NetworkSettings"]["Networks"].values()
-        assert network["IPAddress"] == ADDRESS
+        networks = info["NetworkSettings"]["Networks"]
+        if WITH_GATE:
+            assert list(networks) == [INNER]
+        else:
+            [network] = networks.values()
+            assert network["IPAddress"] == ADDRESS
         script = """
             id -u; grep -E '^Cap(Prm|Eff|Bnd)' /proc/1/status | sort -u -k2 | cut -f2
             for path in / /app /usr /home /etc; do touch $path/x 2>/dev/null && echo $path; done
@@ -822,6 +830,20 @@ class TestAddon:
         """
         output = docker("exec", ADDON, "sh", "-c", script).splitlines()
         assert output == ["10211", "0" * 16, "10211 700", "10211 700", "10211 600"]
+
+    @pytest.mark.skipif(not WITH_GATE, reason="this kind has no gate")
+    def test_gate_has_no_rights(self) -> None:
+        info = inspect(GATE)
+        host, config = info["HostConfig"], info["Config"]
+        assert host["ReadonlyRootfs"] and host["CapDrop"] == ["ALL"] and not host["CapAdd"]
+        assert host["SecurityOpt"] == ["no-new-privileges:true"] and not host["Privileged"]
+        assert host["Memory"] == 256 * 1024**2 and host["PidsLimit"] == 64
+        assert not host["PortBindings"] and info["Mounts"] == []
+        assert host["RestartPolicy"]["Name"] == "always" and config["StopTimeout"] == 45
+        assert config["User"] == "10211:10211"
+        networks = info["NetworkSettings"]["Networks"]
+        assert networks.keys() == {INNER, "mcptest_mailcow-network"}
+        assert networks["mcptest_mailcow-network"]["IPAddress"] == ADDRESS
 
     def test_metadata(self) -> None:
         for path in OTHERS[-2:]:
@@ -859,7 +881,7 @@ class TestAddon:
             assert reply.all("Content-Encoding") == []
 
     def test_connection_survives_a_restart(
-        self, credentials: dict[str, str], addon: Callable[..., str]
+        self, credentials: dict[str, str], addon: Installed
     ) -> None:
         browser = Browser()
         tokens = browser.tokens(credentials["ALICE_NARROW"])
@@ -930,7 +952,7 @@ class TestAddon:
         assert results["b.mailcow-mcp"].parsed[failed]["source_ip"] == browser.address
 
     def test_forwarding(self) -> None:
-        """Dovecot believes our container only with extra.conf."""
+        """Dovecot believes our container, or the gate, only with extra.conf."""
         docker("restart", ADDON)
         started = inspect()["State"]["StartedAt"]
         wait_healthy()
