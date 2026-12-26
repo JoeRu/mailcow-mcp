@@ -65,7 +65,7 @@ MCPTEST_KIND=0.3.0 MCPTEST_FORWARDING=1 uv run pytest -m deploy tests/integratio
 
 `tests/integration/test_sieve_compare.py` compares our rules for filters with Dovecot: it compiles generated
 scripts with `sievec` in the Dovecot container. **If it finds a script that we accept and that forwards, rejects
-or deletes mail, do not release.** It takes less than a minute:
+or deletes mail, do not release.** It takes about two minutes:
 
 ```sh
 uv run pytest -m deploy tests/integration/test_sieve_compare.py
@@ -86,14 +86,16 @@ MCPTEST_FORWARDING=1 uv run pytest -m e2e -s --tb=short tests/integration/test_e
 tests/integration/release.sh
 ```
 
+To stop it, press Ctrl-C once. It waits until the tests have removed what they installed.
+
 ## Tests at the same time
 
-Whoever uses the test mailcow holds the lock `/var/tmp/mcptest/lock`. Others wait for it:
+Whoever uses the test mailcow holds the lock `/var/tmp/mcptest/lock`. Other tests wait for it:
 
 - **Shared:** `run.sh` and `test_sieve_compare.py`. They can run at the same time.
 - **Alone:** `run.sh` with `MCPTEST_FORWARDING=1`, `test_deploy.py` and `test_e2e.py`, because they change mailcow.
 
-`stack.sh down` refuses while somebody holds the lock. The unit tests and `test_packaging.py` do not use the test mailcow.
+`stack.sh up` and `down` take the lock alone, but do not wait: they refuse while somebody has it. The unit tests and `test_packaging.py` do not use the test mailcow.
 
 ## Safety rules
 
@@ -104,8 +106,11 @@ Whoever uses the test mailcow holds the lock `/var/tmp/mcptest/lock`. Others wai
   php-fpm does not start without an answer from it.
 - acme, watchdog, ofelia, dockerapi, clamd, olefy, sogo, memcached and postfix-tlspol are not started.
 - `up` checks the merged Compose configuration and refuses to start if any of this is not the case.
-- **`up` knows nothing of the add-on.** The tests install it with the function `compose_addon` in `stack.sh`. It
-  checks the configuration with the add-on in the same way before each call of Compose: no published ports, no rights,
-  no files of the host but the CA, no other network than the two above. Never add the add-on in another way.
+- The check has a list of the settings that a service may have. If it refuses a new one, find out what the setting
+  allows before you add it in `stack.sh`.
+- **`up` knows nothing of the add-on.** The tests install it with the function `compose_addon` in `stack.sh`, which
+  checks the configuration with the add-on before each call of Compose. mailcow's part has the same rules as in `up`.
+  The add-on gets no published ports, no added capabilities, no file of the host but the CA certificate, and only the
+  networks above. Never add the add-on in another way.
 - Never run mailcow's `generate_config.sh`, `update.sh` or `helper-scripts` in the checkout.
   They can change the host.

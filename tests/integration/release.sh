@@ -3,20 +3,56 @@
 #
 # tests/integration/release.sh [DIRECTORY]    for the logs, default /var/tmp/mcptest-logs/<commit>
 set -uo pipefail
+# After "release.sh &" or nohup, SIGINT may be ignored, in the parts as well, and bash cannot change
+# that. But they need it to clean up.
+if [ -z "${MCPTEST_RELEASE:-}" ]; then
+  MCPTEST_RELEASE=1 exec python3 -Ic 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execvp("bash", ["bash", *sys.argv[1:]])' "${BASH_SOURCE[0]}" "$@"
+fi
+unset MCPTEST_RELEASE
 cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
 logs=${1:-/var/tmp/mcptest-logs/$(git rev-parse --short HEAD)}
+# Each part gets its own below. What the caller has set could leave tests out.
+unset MCPTEST_KIND MCPTEST_FORWARDING MCPTEST_IMAGE PYTEST_ADDOPTS
 mkdir -p "$logs" && uv sync --locked --quiet || exit 1
 failed=0
+
+set -m # each part in the background gets a process group of its own, with its number
+stop() { # exit code
+  trap '' INT TERM HUP
+  local group groups signal running i
+  mapfile -t groups < <(jobs -rp)
+  echo "interrupted, waiting until ${#groups[@]} parts have cleaned up"
+  for signal in INT TERM KILL; do # pytest removes what it has installed after INT
+    for group in "${groups[@]}"; do kill -s "$signal" -- "-$group" 2>/dev/null; done
+    for ((i = 0; i < 1200; i++)); do
+      running=0
+      for group in "${groups[@]}"; do ! kill -0 -- "-$group" 2>/dev/null || running=1; done
+      [ "$running" = 1 ] || exit "$1"
+      sleep 0.1
+    done
+  done
+  exit "$1"
+}
+trap 'stop 130' INT
+trap 'stop 143' TERM
+trap 'stop 129' HUP
+
 part() { # name, command
   local name=$1
   shift
-  if "$@" >"$logs/$name.log" 2>&1; then echo "ok      $name"; else echo "FAILED  $name: $logs/$name.log"; return 1; fi
+  if "$@" >"$logs/$name.log" 2>&1 </dev/null; then echo "ok      $name"; else echo "FAILED  $name: $logs/$name.log"; return 1; fi
+}
+alone() { # in the background, too: bash would handle a signal only after the part
+  part "$@" &
+  wait $! || failed=1
 }
 tests() { uv run --no-sync pytest -p no:cacheprovider --tb=short "$@"; }
 installed() { # name, kind, forwarding, arguments
   local name=$1
-  part "$name-$2${3:+-forwarding}" env MCPTEST_KIND="$2" MCPTEST_FORWARDING="$3" \
-    uv run --no-sync pytest -p no:cacheprovider --tb=short "${@:4}" || failed=1
+  alone "$name-$2${3:+-forwarding}" env MCPTEST_KIND="$2" MCPTEST_FORWARDING="$3" \
+    uv run --no-sync pytest -p no:cacheprovider --tb=short "${@:4}"
 }
 
 # These do not disturb each other.
@@ -34,7 +70,7 @@ for job in "${jobs[@]}"; do wait "$job" || failed=1; done
 
 # These change the test mailcow, so one after another. Nothing else runs meanwhile, because some
 # measure times.
-part mailcow-forwarding env MCPTEST_FORWARDING=1 tests/integration/run.sh || failed=1
+alone mailcow-forwarding env MCPTEST_FORWARDING=1 tests/integration/run.sh
 for kind in 0.3.0 gate; do
   for forwarding in "" 1; do installed deploy "$kind" "$forwarding" -m deploy tests/integration/test_deploy.py; done
   installed e2e "$kind" 1 -m e2e -s tests/integration/test_e2e.py

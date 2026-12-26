@@ -11,7 +11,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -118,6 +118,10 @@ class Installed:
                 path.unlink()
 
 
+visible: Callable[[], AbstractContextManager[None]] = nullcontext
+"""Lets a message through that pytest would keep until the end. See conftest.py."""
+
+
 @contextmanager
 def lock(shared: bool = False) -> Iterator[None]:
     """Use the test mailcow alone, or together with others who do not change it either."""
@@ -126,8 +130,11 @@ def lock(shared: bool = False) -> Iterator[None]:
         try:
             fcntl.flock(file, kind | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("waiting for other tests in the test mailcow", flush=True)
+            with visible():
+                print("\nwaiting for other tests in the test mailcow", flush=True)
             fcntl.flock(file, kind)
+        # "stack.sh down" may have had it, and "up" makes a new one.
+        assert os.path.samestat(os.fstat(file.fileno()), (STACK / "lock").stat())
         yield
 
 

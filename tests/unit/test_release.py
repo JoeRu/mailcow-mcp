@@ -1,0 +1,160 @@
+"""tests/integration/release.sh, with stand-ins for all of its parts, and the lock that they use."""
+
+import fcntl
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+
+INTEGRATION = Path(__file__).parents[1] / "integration"
+# Instead of uv and run.sh. Writes down how it was called, then may wait. Like pytest, it still
+# cleans up after a SIGINT.
+PART = """#!/bin/bash
+[ "$1" != sync ] || exit 0
+settings="kind=$MCPTEST_KIND forwarding=$MCPTEST_FORWARDING more=$PYTEST_ADDOPTS"
+echo "${0##*/} $settings $*" >>"$LOG/calls"
+[ -n "$SLOW" ] && [[ "$*$MCPTEST_FORWARDING" == *$SLOW* ]] || exit 0
+echo $$ >>"$LOG/pids"
+trap 'kill $child; sleep 0.5; echo $$ >>"$LOG/cleaned"; exit 1' INT
+sleep 60 & child=$!
+echo $child >>"$LOG/pids"
+wait
+"""
+type Start = Callable[..., subprocess.Popen[str]]
+
+
+@pytest.fixture
+def release(tmp_path: Path) -> Iterator[Start]:
+    """Start a copy of the script."""
+    for name in ("tests/integration", "tests/unit", "bin", "logs"):
+        (tmp_path / name).mkdir(parents=True)
+    script = tmp_path / "tests/integration/release.sh"
+    script.write_text((INTEGRATION / script.name).read_text())
+    for path in (tmp_path / "bin/uv", tmp_path / "tests/integration/run.sh"):
+        path.write_text(PART)
+        path.chmod(0o755)
+    for n in range(5):
+        (tmp_path / f"tests/unit/test_{n}.py").touch()
+    started = []
+
+    def start(slow: str = "", ignore: bool = False, **env: str) -> subprocess.Popen[str]:
+        path = f"{tmp_path}/bin:{os.environ['PATH']}"
+        process = subprocess.Popen(
+            [*(["sh", "-c", "trap '' INT; exec \"$@\"", "sh"] if ignore else [])]
+            + ["bash", str(script), str(tmp_path / "logs")],
+            env={"PATH": path, "LOG": str(tmp_path), "SLOW": slow, **env},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        started.append(process)
+        return process
+
+    yield start
+    for process in started:
+        process.kill()
+        process.wait()
+    for pid in lines(tmp_path / "pids"):
+        if alive(pid):
+            os.kill(int(pid), signal.SIGKILL)
+
+
+def lines(path: Path) -> list[str]:
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def alive(pid: str) -> bool:
+    """Whether a process runs and is still one of the stand-ins."""
+    try:
+        command = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"sleep\x0060" in command or b"/uv" in command or b"/run.sh" in command
+
+
+def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None:
+    """Whatever the caller has set. Otherwise a part would be missing, but reported as ok."""
+    process = release(MCPTEST_KIND="0.3.0", MCPTEST_FORWARDING="1", PYTEST_ADDOPTS="-k nothing")
+    output, _ = process.communicate(timeout=30)
+    assert process.returncode == 0 and output.count("ok      ") == 15 and "FAILED" not in output
+    calls = lines(tmp_path / "calls")
+    assert len(calls) == 15 and all(" more= " in call for call in calls)
+    assert [call.partition(" more=")[0] for call in calls if call.startswith("run.sh")] == [
+        "run.sh kind= forwarding=",
+        "run.sh kind= forwarding=1",
+    ]
+    found = [call.split()[1:3] for call in calls if "test_deploy.py" in call]
+    assert found == [
+        [f"kind={kind}", f"forwarding={value}"] for kind in ("0.3.0", "gate") for value in ("", "1")
+    ]
+    [compare] = [call for call in calls if "test_sieve_compare.py" in call]
+    assert "kind= forwarding= " in compare
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize(
+    ("slow", "count", "never"),
+    [
+        ("test_packaging.py", 1, "test_deploy.py"),  # while others run at the same time
+        ("test_", 7, "test_deploy.py"),
+        ("test_deploy.py", 1, "test_e2e.py"),
+    ],
+)
+def test_interrupted(
+    release: Start, tmp_path: Path, number: int, slow: str, count: int, never: str
+) -> None:
+    """The parts end and clean up, the next one does not begin, and nobody else is stopped."""
+    with subprocess.Popen(["sleep", "50"]) as other:
+        process = release(slow)
+        deadline = time.monotonic() + 20
+        while len(lines(tmp_path / "pids")) < 2 * count:
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.05)
+        os.kill(process.pid, number)
+        output, _ = process.communicate(timeout=20)
+        assert process.returncode == 128 + number, output
+        assert len(lines(tmp_path / "cleaned")) == count
+        assert not any(alive(pid) for pid in lines(tmp_path / "pids"))
+        assert not any(never in call for call in lines(tmp_path / "calls"))
+        assert other.poll() is None
+        other.kill()
+
+
+def test_interrupted_in_the_background(release: Start, tmp_path: Path) -> None:
+    """A shell without job control starts "release.sh &" with SIGINT ignored, and all processes
+    below inherit that. The parts must still get it: nothing else makes pytest clean up."""
+    process = release("test_deploy.py", ignore=True)
+    deadline = time.monotonic() + 20
+    while len(lines(tmp_path / "pids")) < 2:
+        assert time.monotonic() < deadline and process.poll() is None
+        time.sleep(0.05)
+    os.kill(process.pid, signal.SIGTERM)
+    process.communicate(timeout=20)
+    assert process.returncode == 143 and len(lines(tmp_path / "cleaned")) == 1
+
+
+def test_waiting_for_the_lock_is_visible(tmp_path: Path) -> None:
+    """Although pytest captures the output of a test."""
+    output = tmp_path / "output"
+    with (tmp_path / "lock").open("a") as file, output.open("w") as out:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        command = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-m", "deploy"]
+        process = subprocess.Popen(
+            [*command, "-k", "test_what_is_forbidden", str(INTEGRATION / "test_sieve_compare.py")],
+            env={**os.environ, "MCPTEST_DIR": str(tmp_path)},
+            stdout=out,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while "waiting for other tests" not in output.read_text():
+                assert time.monotonic() < deadline and process.poll() is None
+                time.sleep(0.1)
+        finally:
+            process.kill()  # it never got the lock, so it has done nothing
+            process.wait()

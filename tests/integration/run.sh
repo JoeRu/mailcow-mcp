@@ -26,6 +26,7 @@ flock -n $kind 9 || {
     echo "waiting for other tests in the test mailcow"
     flock $kind 9
 }
+[ -r "$stack/ca.pem" ] || { echo "the test mailcow was removed" >&2; exit 1; }
 
 case $image in
     *alpine*) libc=musl ;;
