@@ -1,7 +1,7 @@
 # Critical rights, and taking over SOGo's filter rules: design
 
 - **Date:** 2026-12-26
-- **Status:** draft, not approved
+- **Status:** approved 2026-12-26
 - **Planned for:** the large release after the gate (0.4.0), see the [roadmap](../../roadmap.md)
 - **Extends:** [filter rules (Sieve)](2026-12-25-sieve-filters-design.md). What it says applies here, too, unless stated otherwise
 
@@ -129,9 +129,9 @@ The README names only programs that were tried with the test mailcow. Candidates
 | Rules in two places confuse the user | The hint, and the comparison in `list_sieve_scripts` |
 | The user ticks everything without reading | Off by default, one sentence of risk for each, and the administrator can take a box away |
 
-## 10. Questions for the review
+## 10. Decided in the review
 
-| | Question | Recommendation |
+| | Question | Decided |
 |---|---|---|
 | 1 | Are the three critical rights in section 6 the right ones? | Yes |
 | 2 | May the AI leave out a taken-over forwarding without the right to forward? | Yes, and the result names it |
