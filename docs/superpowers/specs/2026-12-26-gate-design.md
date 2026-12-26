@@ -1,0 +1,402 @@
+# A network of its own, with a gate: design
+
+- **Date:** 2026-12-26
+- **Status:** for review
+- **Planned for:** 0.4.0, before [contacts](2026-12-26-contacts-design.md)
+- **Extends:** [the design of the add-on](2026-12-23-mailcow-mcp-design.md). What it says applies here, too, unless stated otherwise
+
+**Measured** means tried in a test mailcow. **Read** means found in the source of mailcow 2026-12a or Docker, but not tried. **Untested** is an assumption that a test in section 12 must confirm.
+
+## 1. Purpose
+
+Today the add-on is in mailcow's internal network. Whoever takes over its container reaches everything there, and much of it asks for no password. After this change, the container reaches only what the add-on needs.
+
+**Success criteria**
+
+1. From the add-on's container, only the ports of the gate can be reached: no container of mailcow, no other container, not the host.
+2. Nobody can send mail from there without a password.
+3. netfilter still sees and bans the real address of whoever guesses passwords.
+4. No file that mailcow tracks is changed, and no container of mailcow is recreated.
+5. An installation with the old Compose file goes on working with the new image, without any change.
+
+**Not included:** protecting the add-on's own users from a break-in. The add-on must be able to decrypt their app passwords. Also not included: other mail servers than mailcow. The names and ports of mailcow's services stand in one place in the gate, and that is all.
+
+## 2. Threat model
+
+The attacker controls the process in the add-on's container, for example through a flaw in a library. The container has no root rights and no capabilities, so the attacker cannot change its addresses or routes, or send raw packets.
+
+| Service | What it allows today without a password | With the gate |
+|---|---|---|
+| SOGo, port 20000 | Contacts and calendar of every user, by naming the user in a header (read) | Closed |
+| dockerapi | Control of mailcow's containers (read) | Closed |
+| PHP-FPM, 9001 and 9002 | Probably running code with access to mailcow's database (read) | Closed |
+| Postfix, 465 | Sending as anybody (measured) | Asks for a password (measured) |
+| Postfix, 25, 587, 588, 590, 591 | The same (read) | Closed |
+| nginx, 8081, 9081, 9082 | Internal pages, among them a password check (read) | Closed |
+| Dovecot, 24, 10001, 12345 | Internal services (read) | Closed |
+| The host, and ports that other containers publish | Whatever they offer | Closed (measured, [section 11](#11-measured-on-a-separate-machine)) |
+
+**What remains for the attacker**
+
+- the app passwords of connected mailboxes, as they are used, and with them the mail
+- Dovecot on 993, 4190 and 110, with a password. Dovecot believes the client addresses that come from there, so the attacker can still get others banned
+- the internet on port 443, so data can leave the server. The gate logs each host
+- the gate itself. Whoever takes it over, too, is where the attacker is today. So it does very little, and interprets almost nothing
+
+## 3. Overview
+
+```
+             mailcow-network               mailcow-mcp-inner
+             (172.22.1.0/24)               (internal, isolated)
+
+nginx ─────────8080─────────> ┌────────┐ ──8080──> ┌────────┐
+Dovecot  <──993, 4190, 110─── │        │ <──────── │        │
+Postfix  <──10465, PROXY───── │  gate  │ <──465─── │ add-on │
+internet <──443, public only─ │        │ <──3128── │        │
+                              └────────┘           └────────┘
+                             172.22.1.211
+```
+
+- **The add-on leaves mailcow's network.** It is only in the new one.
+- **The gate is in both.** It takes over the address `172.22.1.211` and the name `mailcow-mcp` in mailcow's network. So `extra.conf` of Dovecot and both nginx files stay as they are.
+- **The gate comes from the same image,** with another start command.
+
+## 4. The gate
+
+### 4.1 Process
+
+`python3 -m mailcow_mcp.gate`, a new module that uses only Python's standard library, `mailcow_mcp.logging` and the address check of section 5. It does not load the MCP, OAuth or mail code, so a flaw in one of those libraries is not in the gate, too. Same user, read-only file system, no capabilities, no volumes, no secrets.
+
+It is a module of its own and no argument of the present command, because older images ignore arguments: they would start a second add-on. Without the module, they stop with an error.
+
+### 4.2 Connections
+
+| Listens on | Side | Goes to | Added |
+|---|---|---|---|
+| 8080 | mailcow's network | `mailcow-mcp-app:8080` | nothing |
+| 993, 4190, 110 | inner | `dovecot`, same port | nothing |
+| 465 | inner | `postfix:10465` | a PROXY header |
+| 3128 | inner | a public host, port 443 | section 5 |
+
+With contacts, 443 to nginx is added, only if they are allowed. See [their design](2026-12-26-contacts-design.md).
+
+- **Targets are fixed in the code.** Nothing that a client sends chooses one, apart from section 5. Names are looked up for each connection, IPv4 only, because Dovecot trusts only the IPv4 address.
+- **Each port works only on its side.** The gate compares the local address of a new connection with its own address in mailcow's network (`MCP_GATE_ADDRESS`). If the side is wrong, it closes the connection. So no other container can use the gate to reach Postfix with a header.
+- **Data is passed on unread,** in pieces of 64 KB. If one side reads slowly, the other has to wait. If one side ends, the other is told. A broken connection is passed on as broken, never as a normal end.
+- TLS runs from the add-on to Dovecot and Postfix, with the certificate checked against `MAILCOW_HOSTNAME` as today. **The gate sees no mail and no app password there.** The way from nginx is not encrypted, as today, so sign-ins and tokens pass through the gate in the clear.
+- Ports below 1024 need no capability in a container of Docker's present versions. **Untested** with this image.
+
+**The inner name is `mailcow-mcp-app`, not `mailcow-mcp`:** the gate itself has the name `mailcow-mcp` in mailcow's network and could otherwise reach itself.
+
+### 4.3 The PROXY header
+
+Postfix trusts all of mailcow's network (`mynetworks_style = subnet`), so it would accept mail from the gate without a password. mailcow offers port 10465 for proxies: Postfix then judges the address in the header.
+
+- **The gate writes the header** (version 1) as the first bytes to Postfix. It contains the address and port from which the add-on's connection came, in the inner network. The gate takes them from the operating system.
+- **The add-on can never choose this address.** Whatever it sends comes after the header. If it sends a header of its own, that is ordinary data, and Postfix reads it as a broken TLS connection. **Untested.**
+- The gate refuses to forward if that address is a loopback address or its own.
+
+**Measured** with a trial version of the gate:
+
+| Through 10465 with the header | Answer |
+|---|---|
+| no password | refused (554) |
+| app password | accepted |
+| wrong password | refused (535) |
+| app password, sender of another mailbox | refused (553) |
+| for comparison: port 465 without the header, no password | **accepted** |
+
+**Limit:** an administrator who has set `mynetworks` in `extra.cf` to all private addresses still trusts the add-on. The README says how to check that.
+
+### 4.4 If a target does not answer
+
+The gate has 5 seconds to connect.
+
+- **Mail:** it closes the connection. The add-on treats that like a server that cannot be reached, and answers "try again".
+- **The add-on does not answer on 8080:** nginx is connected to the gate already. It would answer 504, which tells clients that something may have happened. That would be wrong: nothing was passed on. So **the gate itself answers 503** with `Retry-After: 60`, `Cache-Control: no-store` and no text. This is the only HTTP that it writes. nginx passes it on, because our files replace only 502 and 504 (read).
+- **The add-on breaks off later:** the gate breaks off, too, and nginx answers 504, as today.
+- **The gate is missing:** nginx answers 503, as today without the add-on. nginx itself starts and runs.
+
+### 4.5 Limits
+
+| Limit | Value |
+|---|---|
+| Connections on 8080 | 512. The add-on takes 256 requests at a time |
+| Connections for mail | 1,024 |
+| Connections on 3128 | 16, as many documents as the add-on fetches at a time |
+| Time to connect | 5 seconds |
+| No data in either direction | 15 minutes. The longest wait today is 330 seconds, in nginx |
+| Memory of the container | 256 MB, to be measured |
+| Processes and threads | 64 |
+
+Above the limit, port 8080 answers 503 as above. The others close the connection.
+
+### 4.6 Start and stop
+
+- The add-on depends on the gate in the Compose file. So `docker compose up -d mailcow-mcp` starts both, and Compose stops the add-on first.
+- On `SIGTERM`, the gate takes no new connections and lets the open ones finish, for up to 40 seconds. The add-on needs up to 38.
+- The health check asks the gate on its loopback address. It says only that the gate itself works, not its targets.
+
+## 5. Client metadata from the internet
+
+The add-on fetches the metadata documents of AI applications over HTTPS, from hosts that it does not know in advance (CIMD). In the inner network it has no internet and no public DNS.
+
+**Interface:** the add-on connects to port 3128 and sends exactly
+
+```
+CONNECT <host>:443 HTTP/1.1
+Host: <host>:443
+
+```
+
+| Answer | When | Reason in the add-on's log |
+|---|---|---|
+| `200` | Connected. From here on, data is passed on unread | |
+| `400` | Anything else than these lines, more than 1 KB, or not within 5 seconds | `client_unreachable` |
+| `403` | One of the addresses is not public | `client_address_refused` |
+| `502` | Name unknown, or no connection within 4 seconds | `client_unreachable` |
+| `503` | All 16 places are taken | `client_fetches_busy` |
+
+- **The port is always 443,** and the host must be a DNS name in lower case with at least two parts. No addresses.
+- **The gate looks the name up, checks every address and connects to a checked one.** These are the present rules of `oauth/cimd.py`. They move to `public_address.py`, which both use.
+- **TLS and all other checks stay in the add-on:** certificate, size, redirects, content.
+- One connection may last 10 seconds, send 64 KB and receive 256 KB.
+- DNS goes to mailcow's own resolver, as today.
+
+The server's own website is public, too. So the add-on can reach it through this way, like anybody on the internet.
+
+## 6. The add-on
+
+One new setting, `MCP_GATE`, the name of the gate. Without it, **everything is as in 0.3.0.** With it:
+
+- Mail goes to this name instead of `dovecot` and `postfix`. Ports and code stay the same.
+- Client metadata goes through port 3128. The add-on does not look up names itself then.
+
+`probe_forwarding` works unchanged and still logs `forwarding_inactive`: Dovecot sees the gate's address, which it trusts.
+
+Postfix sees the add-on's inner address. netfilter bans no private addresses, so nothing changes there. How Rspamd and the `Received` line treat this address is **untested**.
+
+## 7. Compose file
+
+The new `deploy/docker-compose.override.yml`, shortened to what is new:
+
+```yaml
+services:
+
+    mailcow-mcp-gate:
+      image: ghcr.io/joeru/mailcow-mcp:latest
+      pull_policy: missing
+      restart: always
+      stop_grace_period: 45s
+      entrypoint: ["python3", "-m", "mailcow_mcp.gate"]
+      environment:
+        MCP_GATE_ADDRESS: ${MCP_IPV4_ADDRESS:-${IPV4_NETWORK:-172.22.1}.211}
+      networks:
+        mailcow-network:
+          ipv4_address: ${MCP_IPV4_ADDRESS:-${IPV4_NETWORK:-172.22.1}.211}
+          aliases:
+            - mailcow-mcp
+        mailcow-mcp-inner:
+      dns:
+        - ${IPV4_NETWORK:-172.22.1}.254
+      sysctls:
+        net.ipv4.ip_forward: 0
+      healthcheck:
+        test: ["CMD", "python3", "-m", "mailcow_mcp.gate", "--check"]
+      read_only: true
+      tmpfs:
+        - /tmp:size=1m,mode=1777,noexec,nosuid,nodev
+        - /data:size=1m,noexec,nosuid,nodev
+        - /secret:size=1m,noexec,nosuid,nodev
+      cap_drop: [ALL]
+      security_opt: ["no-new-privileges:true"]
+      mem_limit: 256m
+      pids_limit: 64
+
+    mailcow-mcp:
+      # as before, but without "dns" and the old "networks"
+      depends_on:
+        - mailcow-mcp-gate
+      environment:
+        MCP_GATE: mailcow-mcp-gate
+      networks:
+        mailcow-mcp-inner:
+          aliases:
+            - mailcow-mcp-app
+
+networks:
+    mailcow-mcp-inner:
+      internal: true
+      enable_ipv6: false
+      driver_opts:
+        com.docker.network.bridge.gateway_mode_ipv4: isolated
+```
+
+- **`internal`** gives the network no way out. **`isolated`** also takes away the host's address in it. Without that, the host's own services are reachable there (measured).
+- **`isolated` needs Docker 28** (measured). mailcow accepts Docker 24 and later (read). See decision 1 in section 15.
+- **The gate must not route packets** between its two networks, hence `ip_forward`.
+- **`/data` and `/secret` as tmpfs:** the image declares both as volumes. Otherwise Docker would create two empty ones for each new gate. **Untested.**
+- **No name for the bridge:** mailcow's `update.sh` searches the whole configuration for `com.docker.network.bridge.name` and expects one result (read).
+
+## 8. Settings
+
+| Setting | Container | Default | Meaning |
+|---|---|---|---|
+| `MCP_GATE` | add-on | not set in the code, `mailcow-mcp-gate` in the new Compose file | Name of the gate. Not meant for `mailcow.conf` |
+| `MCP_GATE_ADDRESS` | gate | none, required | The gate's address in mailcow's network. Set by the Compose file |
+| `MCP_IPV4_ADDRESS` | Compose | `<IPV4_NETWORK>.211` | As before, but now the gate's address. Must match `extra.conf` |
+
+If a value is missing or wrong, the process stops and names it in one line, as the add-on does today.
+
+## 9. Errors and log
+
+**For users, no new error.** An unreachable gate looks like an unreachable mail server.
+
+The gate writes the same kind of log as the add-on, one line of JSON per event:
+
+| Event | When | Fields |
+|---|---|---|
+| `gate_started`, `gate_stopped` | | `version` |
+| `gate_connected` | A connection to the internet was opened | `client`: the host |
+| `gate_refused` | It refused a connection | `reason`: `address_refused`, `request_malformed`, `wrong_side`, `busy`; `count` |
+| `gate_unreachable` | A target did not answer | `target`: `addon`, `dovecot`, `postfix`, `internet`; `count` |
+
+- `gate_refused` and `gate_unreachable` come at most once a minute for each reason or target. `count` says how many there were.
+- **`gate_connected` helps after a break-in:** the attacker controls the add-on's log, but not this one. An unknown host there is an alarm.
+- `target` and `gate` (in `started` of the add-on, see 10.1) are new in the list of allowed fields. Existing events do not change, nor does the parser for CrowdSec. It needs no log from the gate.
+
+**The commands in `docs/logs.md` change:** they read the address from the service `mailcow-mcp`, which no longer has one in mailcow's network. In Postfix's log, the add-on now appears with its inner address, in Dovecot's log with the gate's.
+
+## 10. Update, switch and way back
+
+### 10.1 The new image with the old Compose file
+
+Installations that follow `latest` get the new image with mailcow's next update, without anybody looking. **So with the old file, nothing may change:** no new setting is required, the start command and health check of the image stay, the database keeps its format, and `MCP_GATE` is missing, so the add-on calls Dovecot and Postfix directly. The log line `started` gets the field `gate`, so that everybody can see which kind they have.
+
+A test installs with the unchanged Compose file of 0.3.0 and runs the whole end-to-end test (section 12). **Without it, there is no release.**
+
+### 10.2 Switching to the gate
+
+Voluntary. The README describes it:
+
+1. Look at the version: `docker version`. Docker 28 or later is needed.
+2. Try out the network, which changes nothing in mailcow. If this fails, stop:
+
+   ```bash
+   docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try
+   ```
+
+3. Fetch the new image, then try the new command in it. If the image line names an old version, this shows it.
+4. Back up `docker-compose.override.yml`, replace the service, add the gate and the network, then run `docker compose config -q`.
+5. `docker compose rm -sf mailcow-mcp`. **This frees the address for the gate.** Without it, the gate may not start.
+6. `docker compose up -d mailcow-mcp`. Both must become `healthy`.
+7. Check: sign-in works, `forwarding_inactive` does not come within 6 minutes, and Dovecot's own address cannot be reached from the add-on's container.
+
+The add-on is away for less than a minute (**untested**). Volumes, connections and sign-ins stay. AI applications need no new sign-in.
+
+### 10.3 Way back
+
+Put the old file back, `docker compose rm -sf mailcow-mcp mailcow-mcp-gate`, then `docker compose up -d mailcow-mcp`. The inner network can then be deleted. Nothing in Dovecot or nginx has to be changed.
+
+**An older image needs the old Compose file:** 0.3.0 has no gate. So whoever goes back to 0.3.0 changes both.
+
+### 10.4 Different versions of gate and add-on
+
+mailcow's `update.sh` fetches all images and starts everything anew, so both have the same version afterwards (read). The hook from 0.3.0 updates only the service `mailcow-mcp`. Then an old gate runs with a new add-on until the next update. **So ports and answers of the gate may be added, but not changed.** If one ever has to be, it gets a new port.
+
+The new hook updates the gate, too, but only if the Compose file has one.
+
+### 10.5 Risk for mailcow itself
+
+As today, a mistake in this file can keep all of mailcow from starting. **There is now one more reason: a network that Docker cannot create.** It would show only at the next start, for example if somebody goes back to an older Docker. `docker compose config -q` does not find that. Hence step 2.
+
+## 11. Measured on a separate machine
+
+On 2026-12-26, on a virtual machine with mailcow 2026-12a, its real netfilter container, published ports and IPv6. Docker 28.5.2 and 29.10.2, each with `userland-proxy` on and off.
+
+**From a container without root capabilities in each kind of network:**
+
+| Network | 28.5.2, on | 28.5.2, off | 29.10.2, on | 29.10.2, off |
+|---|---|---|---|---|
+| **`internal` and `isolated`, as designed:** anything of the host, mailcow or the internet | nothing | nothing | nothing | nothing |
+| `internal` only: the host's own services, through the gateway address | **reachable** | **reachable** | **reachable** | **reachable** |
+| Ordinary network: mailcow's published ports | reachable | not reachable | reachable | reachable |
+| Ordinary network: mail through Postfix **without a password**, also to other domains | **accepted** | not reachable | **accepted** | **accepted** |
+
+- In an isolated network, the host has no address at all, with both versions.
+- From an ordinary network, Postfix sees mailcow's gateway `172.22.1.1` and trusts it. One such message was delivered. For other domains, only the acceptance of the recipient was tested.
+- **Docker 27.5.1 refuses the network:** "unknown gateway mode isolated". Nothing is created.
+
+**What follows**
+
+- Success criterion 1 holds, and the design stays as it is.
+- `isolated` is needed, not only `internal`.
+- A separate network with a way out would not have been enough, so the client metadata must go through the gate.
+- **The README warns:** with Docker's normal settings, any container on the server can send mail through mailcow without a password, with or without this add-on.
+
+**A trial gate on the same machine,** in both networks, with the published add-on 0.3.0 behind it:
+
+- From behind it, only its own ports could be reached. The results of section 4.3 were the same.
+- Sign-in on the page and reading over IMAP worked. The gate had its address again after a restart of Docker.
+- After wrong passwords on the page, **netfilter counted the attacker's real address**, here an IPv6 address.
+- **After the tenth one, it banned this address for 30 minutes.** The client got no more connections over IPv6, but still did over IPv4. This was the first real ban with this add-on.
+- Ports below 1024 were opened with the capability `NET_BIND_SERVICE`. Whether the real image needs it is still untested.
+
+## 12. Tests
+
+**Unit tests, without Docker**
+
+- Forwarding: both directions, slow readers, one side ends, one side breaks, 50 MB, all limits
+- The header: the exact bytes, and that the first bytes of the add-on never change it, also if they are a header
+- Wrong side, own address, loopback address
+- `CONNECT`: valid, malformed, too long, too slow; private, mapped and mixed addresses; the present tests of the address check
+- 503 if the add-on is missing, also with a request body of 1 MB
+- The gate loads no library outside the standard library
+- The add-on without `MCP_GATE` connects as in 0.3.0
+
+**In the test mailcow**
+
+- The whole end-to-end test, once with the gate and **once with the unchanged Compose file of 0.3.0**
+- The table in section 4.3 with the real gate
+- Forwarding of addresses: wrong passwords in the sign-in page appear in Dovecot's log with the client's address
+- From the add-on's container: every service in section 2 is unreachable
+- Switch and way back, with a connection that survives both. The gate gets its address
+- Old gate with new add-on, and the reverse, from the second release with a gate on
+- Restart of the gate during a call, and of Dovecot; sending 50 MB; gate missing while nginx starts
+- mailcow's `down` and `up -d` with both services
+- Memory of the gate under load
+
+`tests/mailcow/stack.sh` allows only one network at present, and must allow the inner one for these tests.
+
+**On a separate machine:** section 11 is done with a trial gate. Before the release, the same once more with the real gate and the real Compose file, and the hook.
+
+## 13. Documentation
+
+- **README:** architecture, installation and Quickstart with the gate, the switch, the way back, Docker 28 as a condition, settings, security notes
+- **Compose file and `extra.conf`:** both now say that a break-in means all of mailcow is taken over. That is right without the gate only
+- **`docs/logs.md`:** new events, new way to find the addresses, `gate_connected` under "Every day"
+- **`docs/troubleshooting.md`:** network cannot be created, address in use, gate not healthy
+- **`docs/pilot.md`:** commands that name only `mailcow-mcp`
+- **Security review and roadmap:** finding F5 and the open question about the network
+
+## 14. Release order
+
+1. The decisions below
+2. Address check in its own module, then the gate, then `MCP_GATE` in the add-on
+3. Compose file, hook, tests in the test mailcow
+4. Documentation
+5. **0.4.0, the gate alone.** New installations get it, existing ones choose
+6. Switch the live server, after an automatic update has shown that the new image works with the old file
+7. **0.5.0, contacts**
+
+Release early in the week, so that there is time before the automatic updates of the weekend.
+
+## 15. Open decisions
+
+| # | Question | Suggestion |
+|---|---|---|
+| 1 | Docker older than 28: refuse the gate, or offer it without `isolated`? | **Refuse.** Those servers keep the old Compose file, which goes on working. A half-closed network is hard to explain and to test |
+| 2 | Is the gate the standard for new installations? | Yes. The old file stays available for Docker older than 28 |
+| 3 | How long is the old way supported? | At least until 1.0. It costs one more run of the end-to-end test for each release |
+| 4 | Should the add-on remind of the gate in its log? | No. The field `gate` in `started` and the changelog are enough |
+| 5 | Should the gate log each host on the internet? | Yes. There are few, and it is the only log that a break-in into the add-on cannot change |
