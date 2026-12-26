@@ -17,6 +17,7 @@ from ipaddress import IPv4Network
 from typing import Any
 
 import pytest
+import real_ports
 
 from mailcow_mcp import gate
 from mailcow_mcp.gate import Gate, GateError, Route
@@ -114,6 +115,13 @@ def test_the_targets() -> None:
         (110, "inner", "dovecot", 110, False),
         (465, "inner", "postfix", 10465, True),
     ]
+
+
+def test_no_test_can_open_the_real_ports() -> None:
+    assert {route.port for route in gate.ROUTES} | {gate.INTERNET_PORT} == real_ports.PORTS
+    for port in real_ports.PORTS:
+        with pytest.raises(RuntimeError):
+            sys.audit("socket.bind", None, ("0.0.0.0", port))  # what bind() does first
 
 
 def test_the_defaults() -> None:

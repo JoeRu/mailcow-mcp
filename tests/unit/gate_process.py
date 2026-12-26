@@ -5,6 +5,8 @@ import sys
 from dataclasses import replace
 from ipaddress import IPv4Network
 
+import real_ports  # noqa: F401
+
 from mailcow_mcp import gate
 
 web, dovecot, internet = map(int, sys.argv[1:])

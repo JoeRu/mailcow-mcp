@@ -34,7 +34,7 @@ def start(
     command: list[str], address: str | None = "127.0.0.2", files: tuple[int, int] | None = None
 ) -> subprocess.Popen[str]:
     """files: the soft and the hard limit of open files."""
-    env = {"PATH": os.environ["PATH"]}
+    env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(Path(SCRIPT).parent)}
     if address is not None:
         env["MCP_GATE_ADDRESS"] = address
     if files:
@@ -70,7 +70,10 @@ def run_gate(
 
 def failure(process: subprocess.Popen[str]) -> str:
     """The one line of a process that could not start."""
-    out, err = process.communicate(timeout=30)
+    try:
+        out, err = process.communicate(timeout=30)
+    finally:
+        process.kill()  # if it has started after all
     assert (process.returncode, out) == (1, "")
     (line,) = err.splitlines()
     assert line.startswith("mailcow-mcp-gate: ")
@@ -96,14 +99,22 @@ def test_process(
 
 
 @pytest.mark.parametrize("address", [None, "", "mail", "fd00::1", "192.0.2.1"])
-def test_wrong_address(address: str | None) -> None:
-    """It ends before it opens a port."""
-    assert failure(start(["-m", "mailcow_mcp.gate"], address)).startswith("MCP_GATE_ADDRESS ")
+def test_wrong_address(address: str | None, ports: list[int]) -> None:
+    """It ends before it opens a port: otherwise it would name the one that is in use."""
+    with socket.create_server(("127.0.0.1", ports[0])):
+        line = failure(start([SCRIPT, *map(str, ports)], address))
+    assert line.startswith("MCP_GATE_ADDRESS ")
+
+
+def test_start_command() -> None:
+    """This one has the real ports. With 6 files it cannot open any, whatever the code does: three
+    are the standard ones, and asyncio needs the others."""
+    line = failure(start(["-m", "mailcow_mcp.gate"], files=(6, 6)))
+    assert line == f"the limit of open files is 6, but the gate needs {NEEDED}"
 
 
 @pytest.mark.parametrize("address", ["0.0.0.0", "224.0.0.1", "255.255.255.255", "127.255.255.255"])
 def test_address_that_only_bind_accepts(address: str) -> None:
-    """Not as a process: if this goes wrong, it would open the real ports."""
     with pytest.raises(gate.GateError, match="^MCP_GATE_ADDRESS is not an address"):
         gate.read_address({"MCP_GATE_ADDRESS": address})
 
