@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).parents[2]
-OVERRIDE = "docker-compose.override.yml"
+OVERRIDE, SERVICES = "docker-compose.override.yml", "docker-compose.mailcow-mcp.yml"
 DOVECOT = "data/conf/dovecot/extra.conf"
 NGINX = {"data/conf/nginx/site.mailcow-mcp.custom", "data/conf/nginx/mailcow-mcp.conf"}
 URL = "https://github.com/JoeRu/mailcow-mcp"
@@ -110,7 +110,8 @@ def test_both_steps(run: Run, mailcow: Path, tmp_path: Path) -> None:
     before = contents(mailcow)
     assert "OK, go on with step 2" in run(1)
     assert "OK, go on with step 3" in run(2)
-    new = {name: (REPO / "deploy" / name).read_text() for name in (OVERRIDE, DOVECOT, *NGINX)}
+    names = (OVERRIDE, SERVICES, DOVECOT, *NGINX)
+    new = {name: (REPO / "deploy" / name).read_text() for name in names}
     assert contents(mailcow) == before | new
     asked = (tmp_path / "asked").read_text()
     assert "doveadm reload" in asked and "nginx -s reload" in asked
@@ -136,7 +137,7 @@ def test_clone_that_exists(run: Run, mailcow: Path, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("link", [False, True])
-@pytest.mark.parametrize("name", [OVERRIDE, DOVECOT, *sorted(NGINX)])
+@pytest.mark.parametrize("name", [OVERRIDE, SERVICES, DOVECOT, *sorted(NGINX)])
 def test_files_of_the_user(run: Run, mailcow: Path, tmp_path: Path, name: str, link: bool) -> None:
     """Also a symbolic link to a file that does not exist."""
     file = mailcow / name
@@ -155,7 +156,7 @@ def test_files_of_the_user(run: Run, mailcow: Path, tmp_path: Path, name: str, l
     assert f"{name} exists already" in run(1)
     assert is_there() and contents(mailcow) == before
     assert "docker" not in (tmp_path / "asked").read_text()
-    if name == OVERRIDE:
+    if name in (OVERRIDE, SERVICES):
         assert "do step 1 first" in run(2)
     else:
         file.unlink()
@@ -171,6 +172,7 @@ def test_files_of_the_user(run: Run, mailcow: Path, tmp_path: Path, name: str, l
     [
         ("git clone", "files of the add-on are missing"),
         ("tag --points-at", "is not at v"),
+        ("docker network create", "Docker 28"),
         ("docker pull", "no image"),
         ("docker run", "is not free"),
         ("override.yml .", "removed again"),
@@ -181,10 +183,13 @@ def test_files_of_the_user(run: Run, mailcow: Path, tmp_path: Path, name: str, l
 def test_step_1_fails(run: Run, mailcow: Path, tmp_path: Path, fail: str, message: str) -> None:
     before = contents(mailcow)
     assert message in run(1, fail)
-    assert contents(mailcow) == before
+    assert contents(mailcow) == before  # so both files are gone
     asked = (tmp_path / "asked").read_text()
     if "compose up" in asked:
-        assert "compose rm -sf mailcow-mcp" in asked
+        assert "compose rm -sf mailcow-mcp mailcow-mcp-gate\n" in asked
+        assert "docker network rm x_mailcow-mcp-inner\n" in asked
+    elif fail == "docker network create":
+        assert "docker pull" not in asked and "docker run" not in asked
     assert "OK, go on with step 2" in run(1)
 
 

@@ -6,12 +6,16 @@ from pathlib import Path
 import pytest
 
 HOOK = Path(__file__).parents[2] / "deploy/post_update_hook.sh.example"
+CONFIG = "compose config --services"
 PULL, UP = "compose pull mailcow-mcp", "compose up -d --no-deps mailcow-mcp"
+UP_BOTH = "compose up -d mailcow-mcp"
+WITH_GATE = "nginx-mailcow mailcow-mcp-gate mailcow-mcp"
 STUB = """#!/bin/sh
 printf '%s: %s\\n' "$PWD" "$*" >>"$CALLS"
 case "$*" in
     "compose version") exit ${NO_PLUGIN:-0} ;;
     "compose ps -q mailcow-mcp") echo $RUNNING ;;
+    "compose config --services") printf '%s\\n' $SERVICES; exit ${CONFIG_FAILS:-0} ;;
     *pull*) exit ${PULL_FAILS:-0} ;;
     *up*) exit ${UP_FAILS:-0} ;;
 esac
@@ -35,7 +39,9 @@ def run(
     calls.touch()
     done = subprocess.run(
         ["bash", str(mailcow / "post_update_hook.sh")],
-        env={"PATH": f"{tools}:/usr/bin:/bin", "CALLS": str(calls), "RUNNING": "abc"} | env,
+        env={"PATH": f"{tools}:/usr/bin:/bin", "CALLS": str(calls), "RUNNING": "abc"}
+        | {"SERVICES": "nginx-mailcow mailcow-mcp"}
+        | env,
         cwd="/",
         capture_output=True,
         text=True,
@@ -48,8 +54,26 @@ def run(
 
 def test_updates_only_our_service(tmp_path: Path) -> None:
     done, calls = run(tmp_path)
-    assert calls == ["compose version", "compose ps -q mailcow-mcp", PULL, UP]
+    assert calls == ["compose version", "compose ps -q mailcow-mcp", CONFIG, PULL, UP]
     assert (done.returncode, done.stderr) == (0, "")
+
+
+def test_updates_the_gate_too(tmp_path: Path) -> None:
+    done, calls = run(tmp_path, SERVICES=WITH_GATE)
+    assert calls == ["compose version", "compose ps -q mailcow-mcp", CONFIG, PULL, UP_BOTH]
+    assert (done.returncode, done.stderr) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"SERVICES": WITH_GATE, "CONFIG_FAILS": "1"},
+        {"SERVICES": "nginx-mailcow my-mailcow-mcp-gate mailcow-mcp"},
+    ],
+)
+def test_without_a_known_gate_only_our_service(env: dict[str, str], tmp_path: Path) -> None:
+    done, calls = run(tmp_path, **env)
+    assert calls[-2:] == [PULL, UP] and done.returncode == 0
 
 
 @pytest.mark.parametrize(("failure", "last"), [("PULL_FAILS", PULL), ("UP_FAILS", UP)])

@@ -1,0 +1,162 @@
+# mailcow-mcp: lets AI clients read, organise and send mail, and manage filters, after a sign-in with an app password.
+#
+# Keep to this order. Docker Compose starts all of mailcow or, if a service in this file cannot
+# start, perhaps nothing. That would also happen during mailcow's next update.
+#
+# 1. In the mailcow directory, before you add the file. The first three commands must succeed, the
+#    last must print nothing: then the address is free. If IPV4_NETWORK in mailcow.conf is not
+#    172.22.1, change the address in the last two. The first one tries out a network like the one
+#    below and removes it again. If it fails, stop here: Docker is probably older than 28, and
+#    with this file mailcow would not start.
+#      docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try
+#      docker pull ghcr.io/joeru/mailcow-mcp:latest
+#      docker run --rm --network mailcowdockerized_mailcow-network --ip 172.22.1.211 --entrypoint true ghcr.io/joeru/mailcow-mcp:latest
+#      docker compose config | grep -wF 172.22.1.211
+# 2. Copy this file and docker-compose.override.yml into the mailcow directory. If you have a
+#    docker-compose.override.yml there, keep it and add the two lines "include:" and
+#    "  - docker-compose.mailcow-mcp.yml" to it instead.
+#    Settings go into mailcow.conf, for example MCP_MAX_PERMISSION=read. A setting that is missing
+#    or empty has the default shown here.
+# 3. docker compose config -q
+# 4. docker compose up -d mailcow-mcp
+#
+# If step 4 fails, or if mailcow does not start:
+#      docker compose rm -sf mailcow-mcp mailcow-mcp-gate
+#    Then remove the two lines from docker-compose.override.yml again, or the whole file if nothing
+#    else is in it. Remove this file, too, and run: docker compose up -d
+#
+# Why two containers? The add-on is not part of mailcow, and it talks to the outside. So it does
+# not get the trust that mailcow's own containers have in each other: from their network, one can
+# send mail as anybody and control containers, without a password. The add-on is in a network of
+# its own. Only the gate connects it to mailcow, and passes on what is needed: nothing else.
+# This needs Docker 28. For older versions, there is docker-compose.without-gate.yml.
+
+services:
+
+    mailcow-mcp-gate:
+      # One line for both containers. Another tag than "latest" pins a version, for example
+      # ghcr.io/joeru/mailcow-mcp:0.3.0
+      image: &image ghcr.io/joeru/mailcow-mcp:latest
+      pull_policy: missing
+      restart: always
+      # Open connections may finish, for up to 40 seconds.
+      stop_grace_period: 45s
+      entrypoint: ["python3", "-m", "mailcow_mcp.gate"]
+      environment:
+        MCP_GATE_ADDRESS: ${MCP_IPV4_ADDRESS:-${IPV4_NETWORK:-172.22.1}.211}
+      # No ports: only mailcow's nginx and the add-on talk to the gate.
+      networks:
+        mailcow-network:
+          # Dovecot trusts this address, see data/conf/dovecot/extra.conf. Change both together.
+          # Must be free and inside mailcow's network: check a new one as in step 1.
+          ipv4_address: ${MCP_IPV4_ADDRESS:-${IPV4_NETWORK:-172.22.1}.211}
+          aliases:
+            - mailcow-mcp
+        mailcow-mcp-inner:
+      # mailcow's own resolver, like the other mailcow containers
+      dns:
+        - ${IPV4_NETWORK:-172.22.1}.254
+      # It passes on connections, never packets.
+      sysctls:
+        net.ipv4.ip_forward: 0
+      healthcheck:
+        test: ["CMD", "python3", "-m", "mailcow_mcp.gate", "--check"]
+      read_only: true
+      # The image declares /data and /secret as volumes. The gate must not get any.
+      tmpfs:
+        - /tmp:size=1m,mode=1777,noexec,nosuid,nodev
+        - /data:size=1m,noexec,nosuid,nodev
+        - /secret:size=1m,noexec,nosuid,nodev
+      cap_drop:
+        - ALL
+      security_opt:
+        - no-new-privileges:true
+      mem_limit: 256m
+      pids_limit: 64
+      logging:
+        driver: json-file
+        options:
+          max-size: 10m
+          max-file: "3"
+
+    mailcow-mcp:
+      image: *image
+      # Start with the image that is there, even if the registry cannot be reached. To update both:
+      # docker compose pull mailcow-mcp && docker compose up -d mailcow-mcp
+      pull_policy: missing
+      restart: always
+      # The service finishes running calls before it stops, which takes up to 38 seconds.
+      stop_grace_period: 45s
+      depends_on:
+        mailcow-mcp-gate:
+          condition: service_started
+          # If the gate is replaced, this service ends before it. Otherwise the gate would wait for
+          # its idle connections to Dovecot.
+          restart: true
+      environment:
+        # Not a setting: everything goes through this container.
+        MCP_GATE: mailcow-mcp-gate
+        MAILCOW_HOSTNAME: ${MAILCOW_HOSTNAME}
+        # Change this only if HTTPS has another port: https://<MAILCOW_HOSTNAME>:<port>/mcp
+        MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-https://${MAILCOW_HOSTNAME}/mcp}
+        # The most that users can allow: read, organise or send
+        MCP_MAX_PERMISSION: ${MCP_MAX_PERMISSION:-send}
+        # Let users allow the management of their mail filters: true or false
+        MCP_ALLOW_FILTERS: ${MCP_ALLOW_FILTERS:-true}
+        # Refuse main passwords and app passwords that allow too much
+        MCP_REQUIRE_APP_PASSWORD: ${MCP_REQUIRE_APP_PASSWORD:-true}
+        # Let clients register themselves (DCR). Some need it, newer ones do not.
+        MCP_ALLOW_DCR: ${MCP_ALLOW_DCR:-true}
+        # Messages per mailbox. 0 leaves only mailcow's own limits.
+        MCP_SEND_LIMIT_PER_HOUR: ${MCP_SEND_LIMIT_PER_HOUR:-20}
+        MCP_MAX_RECIPIENTS: ${MCP_MAX_RECIPIENTS:-20}
+        # The largest attachment that is given to an AI client, at most 20
+        MCP_ATTACHMENT_MAX_MB: ${MCP_ATTACHMENT_MAX_MB:-5}
+        # All attachments of a forwarded message together, at most 50
+        MCP_FORWARD_MAX_MB: ${MCP_FORWARD_MAX_MB:-25}
+        # A sign-in ends after this many days without use
+        MCP_REFRESH_TOKEN_DAYS: ${MCP_REFRESH_TOKEN_DAYS:-90}
+        # Only if mailcow's certificate comes from a private CA: MCP_TLS_CA_FILE=/ca.pem in
+        # mailcow.conf, and the line for /ca.pem under "volumes" below
+        MCP_TLS_CA_FILE: ${MCP_TLS_CA_FILE:-}
+      volumes:
+        # Two volumes, so that a backup of the database does not contain the secret.
+        # Both need a local file system with hard links and file locks, so no NFS or SMB.
+        - mailcow-mcp-data:/data
+        - mailcow-mcp-secret:/secret
+        # The CA certificate must be readable by all users (chmod 644).
+        # - ./data/assets/ssl/mailcow-mcp-ca.pem:/ca.pem:ro
+      # No ports, and not in mailcow's network: only the gate talks to the service.
+      networks:
+        mailcow-mcp-inner:
+          aliases:
+            - mailcow-mcp-app
+      # The container needs no rights at all and writes only to its volumes.
+      read_only: true
+      tmpfs:
+        - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+      cap_drop:
+        - ALL
+      security_opt:
+        - no-new-privileges:true
+      mem_limit: 768m
+      # Threads count, too. The service has at most about 250.
+      pids_limit: 512
+      # mailcow leaves the log to Docker, whose default has no limit. CrowdSec can read this one.
+      logging:
+        driver: json-file
+        options:
+          max-size: 10m
+          max-file: "3"
+
+networks:
+    mailcow-mcp-inner:
+      # No way out. "isolated" also takes away the host's own address in this network.
+      internal: true
+      enable_ipv6: false
+      driver_opts:
+        com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+volumes:
+    mailcow-mcp-data:
+    mailcow-mcp-secret:

@@ -18,7 +18,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 
 ## Quickstart
 
-You need mailcow 2026-12a, the tested version, a valid HTTPS certificate for its name, and port 443 reachable from the internet, see the [prerequisites](#prerequisites).
+You need mailcow 2026-12a, the tested version, Docker 28 or later, a valid HTTPS certificate for its name, and port 443 reachable from the internet, see the [prerequisites](#prerequisites).
 
 The commands are for a standard mailcow in `/opt/mailcow-dockerized` that has no `docker-compose.override.yml` and no `data/conf/dovecot/extra.conf`. They check this first. If they print `STOP`, use the [full installation](#installation), which also covers mailcow together with other add-ons such as CrowdSec. Its commands need the variables from its step 1, also if you begin at a later step.
 
@@ -35,15 +35,18 @@ cd /opt/mailcow-dockerized && (
   [ -d "$SRC" ] || stop "the files of the add-on are missing"
   git -C "$SRC" tag --points-at HEAD | grep -qxF v0.3.0 || stop "/opt/mailcow-mcp is not at v0.3.0. Get that version there, or move the directory away"
   [ "${NET:-172.22.1}" = 172.22.1 ] || stop "mailcow uses another network"
-  for f in docker-compose.override.yml data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf; do
+  for f in docker-compose.override.yml docker-compose.mailcow-mcp.yml data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf; do
     if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
   done
+  docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null &&
+    docker network rm mcp-try >/dev/null || stop "this needs Docker 28 or later. For older versions, see the full installation"
   docker pull "$IMAGE" || stop "no image"
   docker run --rm --network "${PROJECT}_mailcow-network" --ip 172.22.1.211 --entrypoint true "$IMAGE" || stop "the address 172.22.1.211 is not free"
-  if cp "$SRC/docker-compose.override.yml" . && docker compose up -d --wait mailcow-mcp; then echo "OK, go on with step 2"
+  if cp "$SRC/docker-compose.mailcow-mcp.yml" "$SRC/docker-compose.override.yml" . && docker compose up -d --wait mailcow-mcp; then echo "OK, go on with step 2"
   else
-    docker compose rm -sf mailcow-mcp
-    rm -f docker-compose.override.yml
+    docker compose rm -sf mailcow-mcp mailcow-mcp-gate
+    docker network rm "${PROJECT}_mailcow-mcp-inner" 2>/dev/null
+    rm -f docker-compose.override.yml docker-compose.mailcow-mcp.yml
     stop "the add-on did not start and was removed again"
   fi
 )
@@ -55,7 +58,7 @@ cd /opt/mailcow-dockerized && (
 cd /opt/mailcow-dockerized && (
   SRC=/opt/mailcow-mcp/deploy
   stop() { echo "STOP: $1"; exit 1; }
-  grep -q 'mailcow-mcp:' docker-compose.override.yml || stop "do step 1 first"
+  grep -q 'mailcow-mcp:' docker-compose.mailcow-mcp.yml || stop "do step 1 first"
   for f in data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf; do
     if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
   done

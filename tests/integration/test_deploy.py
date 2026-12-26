@@ -241,7 +241,7 @@ def reload_dovecot() -> str:
 def compose(*args: str) -> str:
     """Call Compose with the files of the test stack and ours."""
     script = 'stack=$1; shift; . "$stack"; compose "$@"'
-    stack, ours = REPO / "tests/mailcow/stack.sh", DEPLOY / "docker-compose.override.yml"
+    stack, ours = REPO / "tests/mailcow/stack.sh", DEPLOY / "docker-compose.without-gate.yml"
     return run("bash", "-c", script, "bash", str(stack), "-f", str(ours), *args)
 
 
@@ -279,17 +279,20 @@ def files() -> Iterator[None]:
 
 
 def test_mailcow_ignores_our_files_in_git() -> None:
+    """The included file is the exception: mailcow's git shows it as a new one."""
+    included = Path("docker-compose.mailcow-mcp.yml")
     shipped = [
         path.relative_to(DEPLOY)
-        for name in ("data", "docker-compose.override.yml")
+        for name in ("data", "docker-compose.override.yml", included)
         for path in [DEPLOY / name, *(DEPLOY / name).rglob("*")]
         if path.is_file()
     ]
-    assert len(shipped) == 4
+    assert len(shipped) == 5
+    git = ("git", "-C", str(STACK / "mailcow"))
     for path in shipped:
-        run("git", "-C", str(STACK / "mailcow"), "check-ignore", "--no-index", str(path))
-        tracked = run("git", "-C", str(STACK / "mailcow"), "ls-files", str(path))
-        assert tracked == ""
+        done = subprocess.run([*git, "check-ignore", "-q", "--no-index", str(path)])
+        assert done.returncode == (1 if path == included else 0), path
+        assert run(*git, "ls-files", str(path)) == ""
 
 
 # --- nginx without the container
