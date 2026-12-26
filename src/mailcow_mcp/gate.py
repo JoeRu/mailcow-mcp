@@ -21,7 +21,7 @@ from mailcow_mcp.logging import GateTarget, log_event, log_internal_error
 Side = Literal["mailcow", "inner"]
 Streams = tuple[StreamReader, StreamWriter]
 
-PIECE = 64 * 1024
+PIECE = 24 * 1024
 CONNECT_SECONDS = 5.0
 CHECK_SECONDS = 4.0
 
@@ -53,6 +53,9 @@ ROUTES = (
 
 LOOPBACK = IPv4Network("127.0.0.0/8")
 
+# With these and PIECE, the gate needs up to 191 MiB, with the kernel, if all 256 requests and 112
+# mail connections of the add-on stall and 1,168 more are open. With smaller buffers, both
+# sides can wait for each other's packets: 5 instead of 170 MB/s on loopback.
 _BUFFER = 64 * 1024
 
 
@@ -90,6 +93,8 @@ async def relay(
 ) -> None:
     """Pass everything on in both directions until both have ended or something breaks."""
     loop = asyncio.get_running_loop()
+    for _, writer in (one, two):
+        writer.transport.set_write_buffer_limits(0)  # otherwise up to 64 KB more for each
     try:
         async with asyncio.timeout(idle) as limit:
 
