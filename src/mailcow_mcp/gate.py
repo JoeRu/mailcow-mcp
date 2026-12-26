@@ -92,7 +92,7 @@ ROUTES = (
 
 LOOPBACK = IPv4Network("127.0.0.0/8")
 
-# With these and PIECE, the gate needs up to 191 MiB, with the kernel, if all 256 requests and 112
+# With these and PIECE, the gate needs up to 222 MiB, with the kernel, if all 256 requests and 112
 # mail connections of the add-on stall and 1,168 more are open. With smaller buffers, both
 # sides can wait for each other's packets: 5 instead of 170 MB/s on loopback.
 _BUFFER = 64 * 1024

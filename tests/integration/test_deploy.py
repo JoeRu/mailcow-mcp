@@ -837,7 +837,7 @@ class TestAddon:
         host, config = info["HostConfig"], info["Config"]
         assert host["ReadonlyRootfs"] and host["CapDrop"] == ["ALL"] and not host["CapAdd"]
         assert host["SecurityOpt"] == ["no-new-privileges:true"] and not host["Privileged"]
-        assert host["Memory"] == 256 * 1024**2 and host["PidsLimit"] == 64
+        assert host["Memory"] == 512 * 1024**2 and host["PidsLimit"] == 64
         assert not host["PortBindings"] and info["Mounts"] == []
         assert host["RestartPolicy"]["Name"] == "always" and config["StopTimeout"] == 45
         assert config["User"] == "10211:10211"

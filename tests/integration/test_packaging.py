@@ -243,7 +243,7 @@ def test_gate(tmp_path: Path) -> None:
     assert gate["restart"] == "always" and gate["stop_grace_period"] == "45s"
     assert gate["read_only"] is True and gate["cap_drop"] == ["ALL"]
     assert gate["security_opt"] == ["no-new-privileges:true"]
-    assert int(gate["mem_limit"]) == 256 * 1024**2 and gate["pids_limit"] == 64
+    assert int(gate["mem_limit"]) == 512 * 1024**2 and gate["pids_limit"] == 64
     assert [mount.partition(":")[0] for mount in gate["tmpfs"]] == ["/tmp", "/data", "/secret"]
     assert gate["logging"] == addon["logging"]
     forbidden = {"ports", "privileged", "cap_add", "devices", "user", "volumes", "network_mode"}

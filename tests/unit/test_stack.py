@@ -58,7 +58,7 @@ def ours(more: Config) -> Config:
         **{"image": "mcptest/mailcow-mcp:deploy", "pull_policy": "never", "restart": "always"},
         **{"command": None, "entrypoint": None, "environment": {"A": "b"}},
         **{"cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"], "read_only": True},
-        **{"mem_limit": "268435456", "pids_limit": 64, "stop_grace_period": "45s"},
+        **{"mem_limit": "536870912", "pids_limit": 64, "stop_grace_period": "45s"},
         **{"tmpfs": ["/tmp:size=1m"], "logging": {"driver": "json-file", "options": {}}},
         **more,
     }
