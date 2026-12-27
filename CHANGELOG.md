@@ -4,8 +4,8 @@
 
 - **The add-on can no longer reach mailcow's internal services.** It gets a network of its own, and a second small
   container from the same image, the gate, is its only way out. The gate passes on IMAP, Sieve and POP3 to Dovecot,
-  mail to Postfix with a password, and HTTPS to public addresses. So whoever takes over the add-on no longer has
-  all of mailcow with it. "Architecture" in the README says why
+  mail to Postfix with a password, and HTTPS to public addresses. So somebody who takes over the add-on does not
+  reach mailcow's internal services. "Architecture" in the README says why, and "Security notes" what remains
 - **You do not have to do anything after the update.** Without a change of your Compose file, nothing changes: the
   new image works with the old file as before, but without the protection of the gate
 - **To get the gate, follow "Switching to the gate" in the README.** `/mcp` is away for about ten seconds then,
@@ -16,6 +16,8 @@
 - **If you use the update hook, copy the new one when you switch.** The old one updates only the add-on, not the gate
 - New files: `docker-compose.mailcow-mcp.yml` has the add-on and its gate, and `docker-compose.override.yml` only
   names it. Changes of your own belong in a third file, see "Settings" in the README
+- **Do not copy the new `docker-compose.override.yml` alone.** Without the other file, all of mailcow does not start.
+  Follow "Switching to the gate"
 - New setting `MCP_INNER_NETWORK`: the subnet between the add-on and its gate, if another network uses the default,
   `10.222.211.0/28`
 - With the gate, `MCP_IPV4_ADDRESS` is the gate's address. `extra.conf` and the files for nginx stay as they are

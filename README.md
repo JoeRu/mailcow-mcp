@@ -102,7 +102,7 @@ Public web servers <───────────────HTTPS───�
 └────────────── mailcow's network ────────────────┘  └── its own network ──┘
 ```
 
-**Why there is a gate.** mailcow's containers trust each other: in their network, one can send mail as anybody or control other containers, without a password. That is mailcow's design, and fine for its own parts. But this add-on is not part of mailcow, and it talks to AI providers on the internet. So it does not get that trust. It is in a network of its own, and the gate, a second small container from the same image, passes on only what is needed: IMAP, Sieve and POP3 to Dovecot, sending to Postfix with a password, and HTTPS to public addresses. If somebody takes over the add-on, they do not get mailcow with it.
+**Why there is a gate.** mailcow's containers trust each other: in their network, one can send mail as anybody or control other containers, without a password. That is mailcow's design, and fine for its own parts. But this add-on is not part of mailcow, and it talks to AI providers on the internet. So it does not get that trust. It is in a network of its own, and the gate, a second small container from the same image, passes on only what is needed: IMAP, Sieve and POP3 to Dovecot, sending to Postfix with a password, and HTTPS to public addresses. If somebody takes over the add-on, it does not reach mailcow's internal services. [Some risks remain](#security-notes).
 
 Neither container has root rights, access to Docker or a published port. The add-on keeps its connections in one volume and the secret for them in another. The gate stores nothing.
 
@@ -349,7 +349,7 @@ The file `mailcow-mcp-ai-providers.yaml` is optional, but recommended if CrowdSe
 
 - Step 2: leave out the first command.
 - Step 3: if you have no `docker-compose.override.yml`, copy only this file: `cp "$SRC/docker-compose.without-gate.yml" docker-compose.override.yml`. **If you have one, do not overwrite it:** copy the block `mailcow-mcp:` to the end of its `services:` section instead, indented like your other services, and the lines `mailcow-mcp-data:` and `mailcow-mcp-secret:` into its `volumes:` section. If there is no `volumes:`, add it at the end.
-- In all commands of this page, leave out `mailcow-mcp-gate` and the network `mailcow-mcp-inner`. In step 7, the network is `<project>_mailcow-network`.
+- In all commands of this page, leave out `mailcow-mcp-gate` and the network `mailcow-mcp-inner`. With it, `ps` and `logs` only say `no such service: mailcow-mcp-gate`, and show nothing of the add-on either. In step 7, the network is `<project>_mailcow-network`.
 - Where this page names `docker-compose.mailcow-mcp.yml`, your lines are in `docker-compose.override.yml`.
 
 With Docker 28 or later, you can [switch to the gate](#switching-to-the-gate) at any time.
@@ -488,16 +488,18 @@ Do not use `docker compose restart` for the gate, not even with both names: it s
 
 **The AI does not find the new tools?** A permission takes effect with the update, but AI applications can keep the list of tools that they loaded before. First try to refresh the list in the application, or disconnect and connect again. If that does not help, **delete the connector in the application and create it again.** Seen after the update to 0.2.0: ChatGPT did not load the new tools after a new sign-in, only after the connector had been created again. claude.ai loaded them over the existing connection; it is not known whether its user had refreshed the list by hand. Tools for a permission that is new, such as **Manage filters**, need a new sign-in in any case.
 
-**Files from this repository:** if files in `deploy/` have changed, copy them again as above. For that, or to use the pilot guide of the new version, get the new tag in your clone:
+**Files from this repository:** if files in `deploy/` have changed, copy them again as above. **Do not copy `docker-compose.override.yml` alone:** since 0.4.0 it names a second file, and without that, all of mailcow does not start. If you do not have the gate yet, follow [Switching to the gate](#switching-to-the-gate). To copy files, or to use the pilot guide of the new version, get the new tag in your clone:
 
 ```bash
 git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.3.0
 ```
 
-**The old image stays on the disk,** in case you go back. Remove it by its ID when you do not need it any more. The first command also finds old images that have lost their name; Docker 29 hides them without `-a`:
+**The old image stays on the disk,** in case you go back. **Keep the one that is running and the one before it,** and remove older ones by their ID. The first command lists all of them, also those that have lost their name; Docker 29 hides these without `-a`. The second shows the ID of the one that is running, the third the version of any of them:
 
 ```bash
 docker image ls -a --digests -f label=org.opencontainers.image.title=mailcow-mcp
+docker inspect -f '{{.Image}}' "$(docker compose ps -aq mailcow-mcp)"
+docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' <image ID>
 docker image rm <image ID>
 ```
 
@@ -779,7 +781,12 @@ A filter is stronger than the other tools: it works for every future mail, witho
 
 - **A mail can contain instructions for the AI.** The add-on marks mail content as untrusted and removes much hidden text, but the AI decides. With **Send**, a hostile mail could make it forward mail to strangers. Use `MCP_MAX_PERMISSION=organise` where nobody needs to send, and let the AI application ask before each change.
 - **With Manage filters, a hostile mail could make the AI create a filter.** It cannot forward, reject or delete mail, but it can hide it, for example in the trash or in a folder that nobody reads, and with **Send** answer automatically. Look [at the log](docs/logs.md#every-day) for changes, and set `MCP_ALLOW_FILTERS=false` where nobody needs it.
-- **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. They can get wrong addresses banned, and send data to the internet. But they do not get mailcow: the gate leads to none of its internal services, and Postfix asks for a password. They cannot change [the gate's log](docs/logs.md#every-day), so look there. Whoever takes over the gate as well can do as much as without it.
+- **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. But the add-on does not reach mailcow's internal services: the gate leads to none of them, and Postfix asks for a password. So nobody can control mailcow's containers or send mail as anybody from there. What remains:
+  - **The add-on's pages are on mailcow's own web address.** A taken-over add-on could show a page that acts with the mailcow session of whoever opens it, or asks for the main password. If that is an admin, all of mailcow is open. **So do not open the add-on's pages in a browser that is signed in to mailcow as admin.** Use a private window.
+  - **It can guess passwords and give any client address.** A ban then hits others, not the attacker.
+  - **It reaches the server's own public web address,** like anybody on the internet. But mailcow's nginx may believe a client address that the add-on sends there. This was read in mailcow's template, not tried.
+  - **It can send data to the internet.** Nobody can change [the gate's log](docs/logs.md#every-day) from the add-on, so look there. It names only hosts that were really connected. Names that do not resolve or are not public are only counted, and data can leave inside such names.
+  - Whoever takes over the gate as well can do as much as without it.
 - **Without the gate, treat all of mailcow as taken over then.** The container is in mailcow's network, where dockerapi, PHP-FPM and Postfix ask for no password. [Switch to the gate](#switching-to-the-gate) if you can. Until then, [watch the logs](docs/logs.md), and [pin the image](#updating).
 - **`mynetworks` in Postfix's `extra.cf` can undo a part of this.** Postfix asks no password from the addresses in it. Look: `docker compose exec postfix-mailcow postconf mynetworks`. Bad are `10.0.0.0/8` and any other entry that contains the add-on's network, `10.222.211.0/28` or your `MCP_INNER_NETWORK`, or a part of it.
 - **With Docker's normal settings, any container on the server can send mail through mailcow without a password,** with or without this add-on. It uses mailcow's published ports, and Postfix takes it for a part of mailcow's network. The add-on behind its gate is the exception: it cannot reach these ports.

@@ -38,11 +38,13 @@ The attacker controls the process in the add-on's container, for example through
 | Dovecot, 24, 10001, 12345 | Internal services (read) | Closed |
 | The host, and ports that other containers publish | Whatever they offer | Closed (measured, [section 11](#11-measured-on-a-separate-machine)) |
 
-**What remains for the attacker**
+**What remains for the attacker.** The add-on does not reach mailcow's internal services, but:
 
 - the app passwords of connected mailboxes, as they are used, and with them the mail
-- Dovecot on 993, 4190 and 110, with a password. Dovecot believes the client addresses that come from there, so the attacker can still get others banned
-- the internet on port 443, so data can leave the server. The gate logs each host
+- **the add-on's pages, which are on mailcow's own web address.** The attacker could show a page that acts with the mailcow session of whoever opens it, or asks for the main password. If that is an admin, all of mailcow is open. The README advises to open these pages only in a browser that is not signed in to mailcow as admin
+- Dovecot on 993, 4190 and 110, with a password. The attacker can guess passwords there and give any client address, because Dovecot believes it. A ban then hits others
+- the server's own public web address, through the port for the internet. mailcow's nginx may believe a client address that is sent there (read in mailcow's template, not tried)
+- the internet on port 443, so data can leave the server. The gate logs only hosts that were really connected. Names that do not resolve or are not public are only counted, and data can leave inside such names
 - the gate itself. Whoever takes it over, too, is where the attacker is today. So it does very little, and interprets almost nothing
 
 ## 3. Overview
@@ -84,7 +86,7 @@ With contacts, 443 to nginx is added, only if they are allowed. See [their desig
 
 - **Targets are fixed in the code.** Nothing that a client sends chooses one, apart from section 5. Names are looked up for each connection, IPv4 only, because Dovecot trusts only the IPv4 address.
 - **Each port works only on its side.** The gate compares the local address of a new connection with its own address in mailcow's network (`MCP_GATE_ADDRESS`). If the side is wrong, it closes the connection. So no other container can use the gate to reach Postfix with a header.
-- **Data is passed on unread,** in pieces of 24 KB. With 64 KB, the gate would need more memory if many connections stall. If one side reads slowly, the other has to wait. If one side ends, the other is told. A broken connection is passed on as broken, never as a normal end.
+- **Data is passed on unread,** in pieces of 24 KB. With 64 KB, the gate would need more memory if many connections stall. If one side reads slowly, the other has to wait. If one side ends, the other is told, and can go on sending. Only the port for the internet is different, see section 5. A broken connection is passed on as broken, never as a normal end.
 - TLS runs from the add-on to Dovecot and Postfix, with the certificate checked against `MAILCOW_HOSTNAME` as today. **The gate sees no mail and no app password there.** The way from nginx is not encrypted, as today, so sign-ins and tokens pass through the gate in the clear.
 - Ports below 1024 need no capability in a container of Docker's present versions. Measured with this image and Docker 29.10.2.
 
@@ -166,9 +168,10 @@ Host: <host>:443
 - **The gate looks the name up, checks every address and connects to a checked one.** These are the present rules of `oauth/cimd.py`. They move to `public_address.py`, which both use.
 - **TLS and all other checks stay in the add-on:** certificate, size, redirects, content.
 - One connection may last 10 seconds, send 64 KB and receive 256 KB.
+- **When the add-on ends the connection, the gate ends it to both sides at once,** also if only one direction was ended. TLS needs both. If the gate waited for the other server, hosts that never answer would keep its 16 places longer than those of the add-on. The other ports keep half-closed connections.
 - DNS goes to mailcow's own resolver, as today.
 
-The server's own website is public, too. So the add-on can reach it through this way, like anybody on the internet.
+The server's own website is public, too. So the add-on can reach it through this way, like anybody on the internet, but perhaps with a client address of its choice, see [section 2](#2-threat-model).
 
 ## 6. The add-on
 
@@ -289,7 +292,7 @@ The gate writes the same kind of log as the add-on, one line of JSON per event:
 | `internal_error` | A mistake in the gate's code | `detail`: type and place, never the text |
 
 - `gate_refused` and `gate_unreachable` come at most once a minute for each reason or target. `count` says how many there were.
-- **`gate_connected` helps after a break-in:** the attacker controls the add-on's log, but not this one. An unknown host there is an alarm.
+- **`gate_connected` helps after a break-in:** the attacker controls the add-on's log, but not this one. An unknown host there is an alarm. So are many `gate_unreachable` with `internet`, or many `address_refused`.
 - `target` and `gate` (in `started` of the add-on, see 10.1) are new in the list of allowed fields. Existing events do not change, nor does the parser for CrowdSec. It needs no log from the gate.
 
 **The commands in `docs/logs.md` change:** they read the address from the service `mailcow-mcp`, which no longer has one in mailcow's network. In Postfix's log, the add-on now appears with its inner address, in Dovecot's log with the gate's.

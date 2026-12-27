@@ -83,7 +83,7 @@ mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(put|acti
 
 `ok` and `uncertain` are changes, `filter_refused` is an attempt. **If `filter_refused` repeats, ask the user:** a mail may have told the AI to set up a forwarding. The log does not say what a filter contains. The user sees that [in mailcow](troubleshooting.md#a-filter-that-nobody-wants-any-more).
 
-**7. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host:
+**7. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
 
 ```bash
 gatelog | jq -r 'select(.event == "gate_connected") | .client' | sort | uniq -c | sort -rn
@@ -91,7 +91,15 @@ gatelog | jq -r 'select(.event == "gate_connected") | .client' | sort | uniq -c 
 
 Do you know all of them? **An unknown host is an alarm:** somebody who has taken over the add-on may be sending data there. They cannot change these lines, but can push old ones out with many new ones.
 
-There is a harmless reason, too: anybody can start a sign-in with an application of their own, and the add-on then fetches its description. Look for a request for `/mcp/authorize` in nginx's log at the same moment.
+Names that do not resolve or are not public are not in this list. The gate only counts them, and data can leave inside such names, too. This shows how many there were:
+
+```bash
+gatelog | jq -r 'select(.target == "internet" or .reason == "address_refused") | [.time, .event, .count] | join(" ")'
+```
+
+A few are normal. **Many `gate_unreachable` with `internet`, or many `address_refused`, are an alarm, too.**
+
+There is a harmless reason for both: anybody can start a sign-in with an application of their own, and the add-on then tries to fetch its description. Look for a request for `/mcp/authorize` in nginx's log at the same moment.
 
 - **There is none:** a strong alarm.
 - **There is one:** the harmless reason is more likely, but this proves nothing. An attacker can send such a request from outside, and it does not show the host. A line `client_document_fetched` in `mcplog` proves nothing either: it comes from the add-on itself.
@@ -168,8 +176,8 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 |---|---|---|
 | `gate_started`, `gate_stopped` | The gate started, or stopped in good order | |
 | `gate_connected` | It connected the add-on with a host on the internet, see `client` | See [Every day](#every-day) |
-| `gate_refused` | It refused a connection. `address_refused`: the host is not public. `request_malformed`: the add-on asked in a wrong way. `wrong_side`: a container used a port that is not for it. `busy`: too many at once | The first two can come from anybody who starts a sign-in with an invented address. Watch if there are many. **`wrong_side` is never normal:** find out which container it is |
-| `gate_unreachable` | A target did not answer, see `target`: `addon`, `dovecot`, `postfix` or `internet` | Normal during a restart. `internet` can also be a wrong host in somebody's sign-in |
+| `gate_refused` | It refused a connection. `address_refused`: the host is not public. `request_malformed`: the add-on asked in a wrong way. `wrong_side`: a container used a port that is not for it. `busy`: too many at once | The first two can come from anybody who starts a sign-in with an invented address. **Many `address_refused` are an alarm,** see [every day](#every-day). **`wrong_side` is never normal:** find out which container it is |
+| `gate_unreachable` | A target did not answer, see `target`: `addon`, `dovecot`, `postfix` or `internet` | Normal during a restart. `internet` can also be a wrong host in somebody's sign-in. **Many of these are an alarm,** see [every day](#every-day) |
 | `internal_error` | A fault of the gate | Please report it with this line |
 
 The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox.

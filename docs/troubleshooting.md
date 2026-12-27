@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Look at the logs first: `docker compose logs --no-log-prefix --since 10m mailcow-mcp mailcow-mcp-gate`. The events are explained in [logs.md](logs.md). `$PROJECT` and other variables are those of [step 1 of the installation](../README.md#1-get-the-files-and-note-your-values). If you have the add-on [without the gate](../README.md#without-the-gate-for-docker-older-than-28), leave out `mailcow-mcp-gate` in all commands.
+Look at the logs first: `docker compose logs --no-log-prefix --since 10m mailcow-mcp mailcow-mcp-gate`. The events are explained in [logs.md](logs.md). `$PROJECT` and other variables are those of [step 1 of the installation](../README.md#1-get-the-files-and-note-your-values). If you have the add-on [without the gate](../README.md#without-the-gate-for-docker-older-than-28), leave out `mailcow-mcp-gate` in all commands. With it, `ps` and `logs` only say `no such service: mailcow-mcp-gate`, and show nothing of the add-on either.
 
 ## Installation and operation
 
