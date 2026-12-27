@@ -24,6 +24,14 @@
 - New in the log: the field `gate` in `started` says which kind you have. The gate has a log of its own with the
   events `gate_started`, `gate_stopped`, `gate_connected`, `gate_refused`, `gate_unreachable` and `internal_error`.
   The commands in `docs/logs.md` have changed: with the gate, copy them again
+- **Filters: a new limit for what a script compares with headers and flags.** In 0.3.0, a filter could overload
+  Dovecot. Normal filters are far below: about 1,000 addresses in three headers still fit, or 200 rules with three
+  headers. There is a limit for flags, too. The README says what helps if a filter is refused
+- **Filters that are stored already and above these limits keep running.** But the AI can change or activate them only
+  when they are within the limits, for example with `:is` and whole addresses instead of `:contains`, or with fewer
+  headers. It can still read, rename and delete them
+- Filters: a term of `:matches` that ends with a single backslash is refused, because it means nothing. Write the
+  backslash twice to look for one
 - Still an early version, not production ready
 
 ## 0.3.0 - 2026-12-25

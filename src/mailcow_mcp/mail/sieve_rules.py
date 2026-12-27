@@ -29,6 +29,15 @@ _REGEX_PER_BYTE = 2
 # What all regular expressions may cost together (see sieve_regex), counted once for each header
 # in which one is looked for. Measured for a header of 9,000 characters: about 1 s.
 _MAX_REGEX_COST = 10_000
+# What all "header", "address", "envelope" and "hasflag" tests may compare together: the units of
+# each term (see _units), counted once for each header in which it is looked for.
+_MAX_COMPARED = 12_000
+_MAX_NAMES = 100  # headers in one test
+_MAX_PAIRS = 3000  # terms in one test, once for each header
+_MAX_ALL_NAMES = 600  # headers in all tests of a script
+_MAX_DIFFERENT_NAMES = 50  # headers in a script
+_MAX_FLAGS = 100  # in one command or test, and different ones in a script
+_MAX_FLAG = 100  # characters
 
 ALLOWED_EXTENSIONS = frozenset(
     {
@@ -323,24 +332,88 @@ def _tokenize(script: str) -> list[_Token]:
             tokens.append(_Token(_Kind.STRING, start, text.replace("\n", "\r\n")))
 
 
+# --- What a comparison costs ---
+
+_PIECE = re.compile(r"\\(?P<escaped>.?)|(?P<wildcard>[*?])|[^\\*?]+", re.DOTALL)
+
+
+def _repetition(term: bytes) -> int:
+    """Return the largest number of beginnings of a term that end at the same place.
+
+    For example 3 for "aaa" and 2 for "abab". Found with the prefix function of Knuth, Morris and
+    Pratt: a beginning, its longest border, the border of that, and so on.
+    """
+    term = term.lower()
+    border, depth, k = [0] * (len(term) + 1), [0] * (len(term) + 1), 0
+    for i in range(1, len(term) + 1):
+        if i > 1:
+            while k and term[i - 1] != term[k]:
+                k = border[k]
+            k += term[i - 1] == term[k]
+            border[i] = k
+        depth[i] = depth[border[i]] + 1
+    return max(depth)
+
+
+def _searched_parts(term: str) -> list[tuple[bytes, bool]]:
+    """Return the parts of a term of :matches that count, and whether they contain ?.
+
+    Not the part before the first *, nor the one after the last * unless it contains ?, because
+    Dovecot compares these only once.
+    """
+    parts: list[tuple[list[str], bool]] = [([], False)]
+    for piece in _PIECE.finditer(term):
+        if piece["wildcard"] == "*":
+            parts.append(([], False))
+            continue
+        texts, any_character = parts[-1]
+        texts.append(piece[0] if piece["escaped"] is None else piece["escaped"])
+        parts[-1] = texts, any_character or piece["wildcard"] == "?"
+    searched = parts[1:] if parts[-1][1] else parts[1:-1]
+    return [("".join(texts).encode(), any_character) for texts, any_character in searched]
+
+
+def _ends_with_open_escape(term: str) -> bool:
+    return (len(term) - len(term.rstrip("\\"))) % 2 == 1
+
+
+def _units(term: str, tags: Collection[str]) -> int:
+    """Return how much a term counts for _MAX_COMPARED. The weights are measured."""
+    units = 1
+    if ":contains" in tags:
+        units = 2 + _repetition(term.encode())
+    elif ":matches" in tags:
+        for part, any_character in _searched_parts(term):
+            if part:
+                units += 6 * (len(part) + 1) if any_character else 1 + _repetition(part)
+    return units if term.isascii() else 3 * units
+
+
 # --- Grammar ---
 
 
 class _Arguments(NamedTuple):
-    tags: set[str]
+    tags: dict[str, list[str]]  # with the strings of each
     values: list[list[str]]  # the strings of each argument that does not belong to a tag
 
 
 class _Parser:
-    """Reads a whole script, also the parts that can never run."""
+    """Reads a whole script, also the parts that can never run.
 
-    def __init__(self, script: str) -> None:
+    stored: it exists already, so the newer limits do not apply. See read_script().
+    """
+
+    def __init__(self, script: str, *, stored: bool = False) -> None:
         self._tokens = _tokenize(script)
         self._position = 0
         self.targets: list[tuple[int, str]] = []  # line and folder
         self.reply_line: int | None = None
         self._searches = 0  # see _MAX_SEARCHES
         self._regex_cost = 0  # see _MAX_REGEX_COST
+        self._stored = stored
+        self._compared = 0  # see _MAX_COMPARED
+        self._names: list[str] = []  # of headers, in all tests
+        self._flags: set[bytes] = set()
         self._read_requirements()
         self._read_commands(0)
         if self._next.kind is not _Kind.END:
@@ -429,7 +502,7 @@ class _Parser:
     def _read_arguments(self, rule: _Rule, line: int) -> _Arguments:
         """Read what follows a word in this line."""
         used: set[str] = set()
-        tags: set[str] = set()
+        tags: dict[str, list[str]] = {}
         while self._next.kind is _Kind.TAG:
             token = self._take()
             tag = rule.tags.get(token.text)
@@ -438,15 +511,26 @@ class _Parser:
             if tag.group in used:
                 _refuse(token.line, f'"{token.text}" is used twice or contradicts another tag.')
             used.add(tag.group)
-            tags.add(token.text)
-            if tag.value:
-                self._read_value(tag.value)
+            tags[token.text] = self._read_value(tag.value) if tag.value else []
         if rule.needs and rule.needs not in used:
             _refuse(line, rule.missing)
         return _Arguments(tags, [self._read_value(value) for value in rule.arguments])
 
     def _check_terms(self, test: _Token, arguments: _Arguments) -> None:
         """Check what a test looks for, which is always its last argument."""
+        if (
+            ":matches" in arguments.tags
+            and not self._stored
+            and any(map(_ends_with_open_escape, arguments.values[-1]))
+        ):
+            _refuse(
+                test.line,
+                'a term of ":matches" ends with a backslash that has nothing after it. To look for '
+                "a backslash, write it twice in the term, which is four times in a script in "
+                "quotation marks.",
+            )
+        if not self._stored:
+            self._check_compared(test, arguments)
         if ":regex" in arguments.tags:
             headers = len(arguments.values[0]) if len(arguments.values) == 2 else 1
             costs = [self._regex_cost_of(test.line, term) for term in arguments.values[-1]]
@@ -470,6 +554,74 @@ class _Parser:
                 "together, and each term counts one more. A regular expression counts more the "
                 "more complex it is. Use fewer, shorter or simpler terms, or look at the subject "
                 "or the sender instead.",
+            )
+
+    def _count_flags(self, line: int, texts: list[str]) -> None:
+        # Dovecot splits each text at spaces and does not distinguish capital letters.
+        flags = [flag for text in texts for flag in text.split(" ") if flag]
+        self._flags.update(flag.encode().lower() for flag in flags)
+        if self._stored:
+            return
+        if len(flags) > _MAX_FLAGS:
+            _refuse(
+                line,
+                f"one command or test may have at most {_MAX_FLAGS} flags, repeated ones included.",
+            )
+        if any(len(flag) > _MAX_FLAG for flag in flags):
+            _refuse(line, f"a flag may have at most {_MAX_FLAG} characters.")
+        if len(self._flags) > _MAX_FLAGS:
+            _refuse(line, f"a filter may have at most {_MAX_FLAGS} different flags.")
+
+    def _count_names(self, line: int, names: list[str]) -> None:
+        self._names += [name.lower() for name in names]
+        if len(self._names) > _MAX_ALL_NAMES:
+            _refuse(
+                line, f"a filter may name at most {_MAX_ALL_NAMES} headers, repeated ones included."
+            )
+        if len(set(self._names)) > _MAX_DIFFERENT_NAMES:
+            _refuse(line, f"a filter may name at most {_MAX_DIFFERENT_NAMES} different headers.")
+
+    def _check_compared(self, test: _Token, arguments: _Arguments) -> None:
+        """Check how much is compared with headers and flags."""
+        names, terms = 1, arguments.values[-1] if arguments.values else []
+        match test.text:
+            case "header" | "address" | "envelope" | "exists":
+                names = len(arguments.values[0])
+                if names > _MAX_NAMES:
+                    _refuse(test.line, f"a test may name at most {_MAX_NAMES} headers.")
+                if test.text != "envelope":
+                    self._count_names(test.line, arguments.values[0])
+                if test.text == "exists":
+                    return
+                if names * len(terms) > _MAX_PAIRS:
+                    _refuse(
+                        test.line,
+                        f"a test may have at most {_MAX_PAIRS:,} terms, each counted once for "
+                        "every header in which it is looked for. Divide them among several tests.",
+                    )
+            case "date":
+                self._count_names(test.line, arguments.values[0])
+                return
+            case "duplicate":
+                # Without a tag, it reads the header Message-ID.
+                if ":uniqueid" not in arguments.tags:
+                    self._count_names(test.line, arguments.tags.get(":header", ["message-id"]))
+                return
+            case "hasflag":
+                if not arguments.tags.keys() & {":matches", ":regex", ":value", ":count"}:
+                    # Dovecot reads each term as a list of flags.
+                    terms = [flag for term in terms for flag in term.split(" ") if flag]
+                    self._count_flags(test.line, terms)
+            case _:
+                return
+        self._compared += names * sum(_units(term, arguments.tags) for term in terms)
+        if self._compared > _MAX_COMPARED:
+            _refuse(
+                test.line,
+                "the filter compares too much in the headers and flags of each mail. Every term "
+                "counts once for every header in which it is looked for, and more if it repeats "
+                'itself, as in "aaaa", or has "?" after a "*". Use fewer terms or headers, or '
+                '":is" for whole addresses.',
             )
 
     @staticmethod
@@ -497,6 +649,7 @@ class _Parser:
                 flags = self._read_strings()
                 for text in flags:
                     _check_flags(token.line, text)
+                self._count_flags(token.line, flags)
                 return flags
             case _Value.STRING | _Value.COMPARATOR | _Value.RELATION:
                 text = self._read_string()
@@ -572,8 +725,12 @@ def available(offered: Collection[str], *, may_send: bool) -> Available:
 
 
 def read_script(text: str) -> Script:
-    """Read a script. Raise ScriptRefused if it contains anything that is not allowed."""
-    parser = _Parser(text)
+    """Read a stored script. Raise ScriptRefused if it contains anything that is not allowed.
+
+    The rules that came with 0.4.0 do not apply here, because a script that is older must remain
+    replaceable. check_script() has them, too.
+    """
+    parser = _Parser(text, stored=True)
     folders = tuple(folder for _, folder in parser.targets)
     return Script(folders, replies=parser.reply_line is not None)
 

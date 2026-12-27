@@ -236,7 +236,7 @@ The sign-in page accepts mailbox passwords from the internet even if the admin h
 
 This list is from the review. Since then, F4 was tried with two real accounts, and the add-on ran in a test mailcow with real nginx, Dovecot and Postfix, also under load. The other points are still open.
 
-**Mail filters came with 0.3.0 and were not part of this review.** Their [design](superpowers/specs/2026-12-25-sieve-filters-design.md) says what is refused and why. Each change was reviewed by an AI on its own, and the rules were compared with Dovecot's own compiler.
+**Mail filters came with 0.3.0 and were not part of this review.** Their [design](superpowers/specs/2026-12-25-sieve-filters-design.md) says what is refused and why. Each change was reviewed by an AI on its own, and the rules were compared with Dovecot's own compiler. 0.3.0 had no limit for what a filter compares with headers, so a filter could overload Dovecot. 0.4.0 has one. The limit reduces the load, but cannot exclude it.
 
 - The installed add-on in a running mailcow: it was not running during the review. nginx, Dovecot and CrowdSec rules were read, not attacked.
 - F4 with two real accounts, F5 in practice, and the kill by the kernel in F1.
