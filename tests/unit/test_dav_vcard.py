@@ -67,6 +67,53 @@ def test_other_fields_and_control_characters() -> None:
     assert card.phones == [Value("pager", "1"), Value("other", "2"), Value("work", "3")]
 
 
+def test_fax_before_pager() -> None:
+    assert read("TEL;TYPE=fax,pager:1", "TEL;TYPE=pager,fax:2").phones == [
+        Value("fax", "1"),
+        Value("fax", "2"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "LOGO;ENCODING=b:AAA",
+        "KEY;ENCODING=B:AAA",
+        "sound;encoding=base64:AAA",
+        "item1.KEY;TYPE=X509;BASE64:AAA",
+        "PHOTO;ENCODING=BASE64:AAA",
+    ],
+)
+def test_binary_property_is_passed_over(line: str) -> None:
+    card = read("FN:Anna", line, " BBB", "TITLE:after")
+    photo = line.startswith("PHOTO")
+    assert card == Card(name="Anna", title="after", has_photo=photo)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "EMAIL;ENCODING=b:AAA",
+        "NOTE;BASE64:AAA",
+        "PHOTO;ENCODING=QUOTED-PRINTABLE:=41",
+        "PHOTO;QUOTED-PRINTABLE:=41",
+        'LOGO;ENCODING="quoted-printable":=41',
+        "KEY;ENCODING=b;ENCODING=QUOTED-PRINTABLE:=41",
+        "KEY;ENCODING=x-unknown:AAA",
+        "PHOTO;X-A=1;\r\n ENCODING=QUOTED-PRINTABLE:=41",
+    ],
+)
+def test_refused_encoding(line: str) -> None:
+    with pytest.raises(BadCard):
+        read("FN:Anna", line)
+
+
+@pytest.mark.parametrize("begin", ["BEGIN:VCRD", "BEGIN:", "BEGIN:VCALENDAR"])
+def test_garbled_begin(begin: str) -> None:
+    with pytest.raises(BadCard):
+        parse(f"{begin}\r\nFN:Anna\r\nEND:VCARD".encode())
+
+
 def test_distribution_list_is_no_card() -> None:
     assert parse(b"BEGIN:VLIST\r\nFN:Team\r\nEND:VLIST") is None
 

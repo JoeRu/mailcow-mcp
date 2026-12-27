@@ -128,6 +128,14 @@ class _Reader:
             self.done.append(self._entry)
         self._open.pop()
 
+    def close(self) -> None:
+        # The parser holds methods of this object. Without this, only the garbage collector
+        # would free both, and with them the last entry.
+        self.parser.StartElementHandler = None
+        self.parser.EndElementHandler = None
+        self.parser.CharacterDataHandler = None
+        self._entry, self._values, self._text, self.done = Entry(), {}, None, []
+
     def take(self) -> list[Entry]:
         done, self.done = self.done, []
         return done
@@ -145,6 +153,8 @@ def read(pieces: Iterable[bytes]) -> Iterator[Entry]:
             reader.parser.Parse(piece, False)
             yield from reader.take()
         reader.parser.Parse(b"", True)
+        yield from reader.take()
     except expat.ExpatError as error:
         raise BadAnswer from error
-    yield from reader.take()
+    finally:
+        reader.close()

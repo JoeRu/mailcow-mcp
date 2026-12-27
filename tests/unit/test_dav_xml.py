@@ -1,3 +1,6 @@
+import gc
+import tracemalloc
+
 import pytest
 from dav_server import card, multistatus, response
 
@@ -81,3 +84,26 @@ def test_too_large(size: int) -> None:
     assert first == Entry("/a/x", {"name": b"kept"}, too_large=True)
     assert second == Entry("/a/y", {"card": b"x" * MAX_VALUE})
     assert third == Entry("/a/z")
+
+
+def test_reader_is_freed_without_the_garbage_collector() -> None:
+    data = multistatus(response("/a/x", card="x" * 1_000_000))
+
+    def answer(end: int) -> list[Entry]:
+        # in pieces, as they arrive: expat buffers a piece as a whole
+        return list(read(data[at : min(at + 65536, end)] for at in range(0, end, 65536)))
+
+    gc.disable()
+    tracemalloc.start()
+    try:
+        for number in range(8):
+            if number % 2:
+                with pytest.raises(BadAnswer):
+                    answer(len(data) - 5)
+            else:
+                assert len(answer(len(data))) == 1
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+    assert peak < 3 * 1024 * 1024, peak

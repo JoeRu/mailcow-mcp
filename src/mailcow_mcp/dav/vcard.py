@@ -8,6 +8,7 @@ from typing import Literal
 Kind = Literal["work", "home", "mobile", "fax", "pager", "other"]
 MAX_VALUES = 20
 MAX_LINE = 64 * 1024  # bytes of one property; the rest is left out
+_PHOTO_HEAD = 1024  # bytes of a photo that are looked at, for its parameters
 
 _NAME = re.compile(rb"(?:[A-Za-z0-9-]+\.)?([A-Za-z0-9-]+)")
 # All repetitions are possessive: a hostile line must not make the matcher go back.
@@ -29,6 +30,9 @@ _KINDS: tuple[tuple[str, Kind], ...] = (
     ("home", "home"),
 )
 _TYPES = frozenset(word for word, _ in _KINDS)
+# Only these may be binary. Base64 cannot make up a line of its own, unlike quoted-printable.
+_BINARY = frozenset({"PHOTO", "LOGO", "KEY", "SOUND"})
+_BASE64 = frozenset({"b", "base64"})
 
 
 class BadCard(Exception):
@@ -60,38 +64,36 @@ class Card:
 def _lines(data: bytes) -> Iterator[tuple[str, bytes]]:
     """Yield name and rest of each property, unfolded and cut at MAX_LINE.
 
-    A photo can be most of a card. It is passed over without copying it.
+    A photo can be most of a card. Only its beginning is copied, never the picture.
     """
-    name, rest, start = "", bytearray(), 0
+    name, rest, limit, start = "", bytearray(), MAX_LINE, 0
     while start < len(data):
         end = data.find(b"\n", start)
         end = len(data) if end < 0 else end
         stop = end - 1 if end > start and data[end - 1] == 13 else end
         if data[start] in b" \t":
-            if name != "PHOTO":
-                rest += data[start + 1 : min(stop, start + 1 + MAX_LINE - len(rest))]
+            rest += data[start + 1 : min(stop, start + 1 + limit - len(rest))]
         elif stop > start:
-            if name and name != "PHOTO":
+            if name:
                 yield name, bytes(rest)
             found = _NAME.match(data, start, stop)
             if found is None:
                 raise BadCard
             name = found[1].decode().upper()
-            rest = bytearray()
-            if name == "PHOTO":
-                yield name, b""
-            else:
-                rest += data[found.end() : min(stop, found.end() + MAX_LINE)]
+            limit = _PHOTO_HEAD if name == "PHOTO" else MAX_LINE
+            rest = bytearray(data[found.end() : min(stop, found.end() + limit)])
         start = end + 1
-    if name and name != "PHOTO":
+    if name:
         yield name, bytes(rest)
 
 
-def _split_line(rest: bytes) -> tuple[str, str]:
+def _split_line(name: str, rest: bytes) -> tuple[str, str]:
     """Return parameters and value of what follows the name of a property."""
     try:
         # The end of a long line may be in the middle of a character.
-        line = rest.decode(errors="ignore" if len(rest) >= MAX_LINE else "strict")
+        # A photo is not text, and not used.
+        cut = name == "PHOTO" or len(rest) >= MAX_LINE
+        line = rest.decode(errors="ignore" if cut else "strict")
     except UnicodeDecodeError:
         raise BadCard from None
     head = _HEAD.match(line)
@@ -100,14 +102,17 @@ def _split_line(rest: bytes) -> tuple[str, str]:
     return head[1], line[head.end() :]
 
 
-def _types(parameters: str) -> set[str]:
-    """Return the known types. Raises BadCard for an encoded value."""
+def _types(name: str, parameters: str) -> set[str]:
+    """Return the known types. Raises BadCard for an encoding that could hide lines."""
     types = set[str]()
     for found in _PARAMETER.finditer(parameters):
         key, equals, value = found[1].partition("=")
         key = key.strip().upper()
         if key in _ENCODINGS:
-            raise BadCard
+            encoding = (value if equals else key).strip(' "').lower()
+            if name not in _BINARY or encoding not in _BASE64:
+                raise BadCard
+            continue
         if not equals:
             value = key
         elif key != "TYPE":
@@ -159,21 +164,21 @@ def parse(data: bytes) -> Card | None:
     card = Card()
     began = False
     for name, rest in _lines(data):
-        if name == "PHOTO":
-            if not began:
-                raise BadCard
-            card.has_photo = True
-            continue
-        parameters, value = _split_line(rest)
-        types = _types(parameters)
+        parameters, value = _split_line(name, rest)
+        types = _types(name, parameters)
         if not began:
             if name != "BEGIN":
                 raise BadCard
-            if value.strip().upper() != "VCARD":
+            kind = value.strip().upper()
+            if kind == "VLIST":
                 return None
+            if kind != "VCARD":
+                raise BadCard  # a damaged card must not vanish silently
             began = True
         elif name == "BEGIN":
             raise BadCard
+        elif name == "PHOTO":
+            card.has_photo = True
         elif name == "FN":
             card.name = card.name or _text(value)
         elif name == "N" and not card.sorted_name:
