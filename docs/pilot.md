@@ -60,7 +60,7 @@ grep -rhs '^Unattended-Upgrade::Automatic-Reboot' /etc/apt/apt.conf.d
 ### 1.3 Get the files
 
 ```bash
-git clone --branch v0.3.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.4.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
 ### 1.4 Write down the values
@@ -88,12 +88,14 @@ cd "$MAILCOW" || return 1
 [ -f mailcow.conf ] || echo "mailcow.conf is missing! Run: restore mailcow.conf"
 PILOT=/root/mailcow-mcp-pilot
 SRC=/opt/mailcow-mcp/deploy
-IMAGE=ghcr.io/joeru/mailcow-mcp:0.3.0
+IMAGE=ghcr.io/joeru/mailcow-mcp:0.4.0
 MAIL_HOST=$(sed -n 's/^MAILCOW_HOSTNAME=//p' mailcow.conf)
 PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
 NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
 ADDRESS=${NET:-172.22.1}.211
-FILES=(docker-compose.override.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf)
+INNER=$(sed -n "s/^MCP_INNER_NETWORK=[ \"']*\([0-9./]*\).*/\1/p" mailcow.conf | tail -n 1)
+INNER=${INNER:-10.222.211.0/28}
+FILES=(docker-compose.override.yml docker-compose.mailcow-mcp.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf)
 
 # Ends the function that calls it. Each one below runs in a shell of its own: ( ).
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -141,25 +143,26 @@ restore() (
   fi
 )
 
-# Adds the service to docker-compose.override.yml, or creates the file.
+# Copies the file with the add-on and its gate, and names it in docker-compose.override.yml.
 add_service() (
   cd "$MAILCOW" || exit 1
   F=docker-compose.override.yml
-  NEW=$PILOT/override.new
+  OURS=docker-compose.mailcow-mcp.yml
+  NEW=docker-compose.override.new.yml
   [ -d "$PILOT/backup" ] || fail "there is no backup yet"
-  if grep -qs '^ *mailcow-mcp:' "$F"; then echo "the service is there already"; exit; fi
-  if [ ! -e "$F" ]; then
-    cp "$SRC/$F" "$NEW" || exit 1
+  rm -f "$NEW"        # from a run that was interrupted
+  if [ -e "$OURS" ] && grep -qs "^[^#]*$OURS" "$F"; then echo "the service is there already"; exit; fi
+  if grep -qsE '^include:|^ *mailcow-mcp:' "$F"; then fail "$F looks different. Add the file by hand."; fi
+  if { printf 'include:\n  - %s\n\n' "$OURS"; if [ -e "$F" ]; then cat "$F"; fi; } > "$NEW" &&
+    sed "s|ghcr.io/joeru/mailcow-mcp:latest|$IMAGE|" "$SRC/$OURS" > "$OURS" &&
+    docker compose -f docker-compose.yml -f "$NEW" config --services | grep -qx mailcow-mcp-gate; then
+    cp "$NEW" "$F" || fail "cannot write $F. Go back as in this step, before you do anything else."
+    rm "$NEW" && echo "service added"
   else
-    [ "$(grep '^[A-Za-z]' "$F" | tail -n 1)" = volumes: ] || fail "$F looks different. Add the service by hand."
-    sed -n '/^    mailcow-mcp:/,/^volumes:/p' "$SRC/$F" | sed '$d' > "$PILOT/service.yml"
-    awk 'NR == FNR { block = block $0 "\n"; next } /^volumes:/ { printf "\n%s", block } { print }
-         END { print "    mailcow-mcp-data:\n    mailcow-mcp-secret:" }' "$PILOT/service.yml" "$F" > "$NEW" || exit 1
+    rm -f "$NEW"
+    restore "$OURS" > /dev/null
+    fail "$F looks different. Nothing was changed. Add the file by hand."
   fi
-  sed -i "s|image: ghcr.io/joeru/mailcow-mcp:latest|image: $IMAGE|" "$NEW"
-  docker compose -f docker-compose.yml -f "$NEW" config --services | grep -qx mailcow-mcp ||
-    fail "$F looks different. Nothing was changed. Add the service by hand."
-  cp "$NEW" "$F" && echo "service added"
 )
 
 # Adds the add-on's address to login_trusted_networks, before a comment if the line has one.
@@ -207,29 +210,35 @@ dry_run() (
   grep -E 'Recreate|Create' <<< "$OUT" || echo "Compose would change nothing"
 )
 
-# Appends the add-on's log to a file, because it goes away with the container.
+# Appends both logs to files, because they go away with the containers.
 savelog() (
   cd "$MAILCOW" && umask 077 || exit 1
   docker compose logs --no-log-prefix mailcow-mcp >> "$PILOT/mailcow-mcp.log"
+  docker compose logs --no-log-prefix mailcow-mcp-gate >> "$PILOT/mailcow-mcp-gate.log"
 )
 EOF
 fi
-. /root/mailcow-mcp-pilot/env.sh && echo "$MAIL_HOST $PROJECT $ADDRESS"
+. /root/mailcow-mcp-pilot/env.sh && echo "$MAIL_HOST $PROJECT $ADDRESS $INNER"
 ```
 
-**Expected:** your host name, your project (usually `mailcowdockerized`) and an address such as `172.22.1.211`.
+**Expected:** your host name, your project (usually `mailcowdockerized`), an address such as `172.22.1.211`, and `10.222.211.0/28`.
 
 **If the directory is there already:** from an earlier pilot, rename it, for example with `mv /root/mailcow-mcp-pilot /root/mailcow-mcp-pilot-1`. Each pilot needs a new one. If you only broke off this step, delete it. Never do either between part 2 and part 5.
 
-### 1.5 Get the image and check the address
+### 1.5 Check the network, the image and the address
 
 ```bash
+if [ "$(docker version -f '{{.Server.Version}}' | cut -d. -f1)" -ge 28 ] 2>/dev/null; then
+  docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try && echo "network works"
+else echo "STOP: Docker is older than 28, or does not answer"; fi
 docker pull "$IMAGE" && docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
 [ -n "$ADDRESS" ] && docker run --rm --network "${PROJECT}_mailcow-network" --ip "$ADDRESS" --entrypoint true "$IMAGE" && echo "address works"
 [ -n "$ADDRESS" ] && docker compose config -q && { docker compose config | grep -wF "$ADDRESS" || echo "address is not in the Compose files"; }
 ```
 
-**Expected:** the digest, the same as on the [release page](https://github.com/JoeRu/mailcow-mcp/releases); `address works`; `address is not in the Compose files`.
+**Expected:** `network works`; the digest, the same as on the [release page](https://github.com/JoeRu/mailcow-mcp/releases); `address works`; `address is not in the Compose files`.
+
+If the network does not work, the table in [step 2 of the installation](../README.md#2-check-the-network-the-image-and-the-address) says why. **The pilot needs Docker 28 or later.** For another subnet, change `INNER` in `env.sh`, and add `MCP_INNER_NETWORK=<subnet>` to `mailcow.conf` in step 2.2.
 
 If the address is taken: change `ADDRESS` in `env.sh` to a free one in the same network, load the file, and repeat the last two commands. Then also add `MCP_IPV4_ADDRESS=<address>` to `mailcow.conf` in step 2.2.
 
@@ -274,13 +283,13 @@ You can repeat this step. It never changes a backup that is there. The backup is
 
 ### 2.2 Add the service
 
-This also works if you have a `docker-compose.override.yml` whose last section is `volumes:` and whose services are indented by four spaces, as in Mailcow-Crowdsec:
+This copies `docker-compose.mailcow-mcp.yml`, with the add-on and [its gate](../README.md#architecture), and names it in `docker-compose.override.yml`. If you have that file already, for example with Mailcow-Crowdsec, its content stays:
 
 ```bash
 add_service
 ```
 
-If it prints `STOP`, add the service and the two volumes [by hand](../README.md#3-add-the-service), with the tag `0.3.0` instead of `latest`.
+If it prints `STOP`, add the file [by hand](../README.md#3-add-the-service), with the tag `0.4.0` instead of `latest`.
 
 Allow nothing more than organising at first, then check:
 
@@ -293,18 +302,18 @@ docker compose config -q && echo "file is valid"
 
 **Expected:** `diff` shows only new lines, all with `>`, or that there was no file before. Then `file is valid`.
 
-**Back:** `restore docker-compose.override.yml; restore mailcow.conf`
+**Back:** `restore docker-compose.override.yml; restore docker-compose.mailcow-mcp.yml; restore mailcow.conf`
 
 ### 2.3 Start only the add-on
 
 ```bash
 docker compose up -d mailcow-mcp
-sleep 20; docker compose ps mailcow-mcp
+sleep 20; docker compose ps mailcow-mcp mailcow-mcp-gate
 ```
 
-**Expected:** `healthy`. Compose names no other container.
+**Expected:** `healthy` for both. Compose names no other container.
 
-**Back:** `docker compose rm -sf mailcow-mcp`, then as in 2.2.
+**Back:** `docker compose rm -sf mailcow-mcp mailcow-mcp-gate; docker network rm "${PROJECT}_mailcow-mcp-inner"`, then as in 2.2.
 
 ### 2.4 Let Dovecot trust the add-on
 
@@ -426,7 +435,7 @@ docker compose logs --no-log-prefix --since 5m netfilter-mailcow
 
 **Expected:** `signin_failed` with the phone's public address and `bad_credentials`. netfilter shows `<same address> matched rule id ...` and `9 more attempts in the next 600 seconds until ... is banned`, with mailcow's default settings.
 
-Optional: go on until `Banning ...` appears, then remove the ban in mailcow, under **Fail2ban parameters**. A real ban has never been tested with this add-on.
+Optional: go on until the line `Banning <address> for ... minutes` appears in the second command. The phone then gets no more answer from the server, and mailcow lists the ban under **Fail2ban parameters**. Remove it there. If the phone has IPv4 and IPv6, only the address that was used is banned: the other one still works. A real ban has been seen twice, on separate machines: over IPv6 with a trial version of the gate, and over IPv4 with the finished one. SSH went on working from the banned address then.
 
 ### 3.6 Send
 
@@ -543,13 +552,15 @@ restore data/conf/dovecot/extra.conf &&
 
 **Expected:** the address is gone, and what was there before is still there.
 
-### 4.4 Remove container, service and settings
+### 4.4 Remove containers, network, service and settings
 
-First the container, then the lines in the files:
+First the containers, then the lines in the files:
 
 ```bash
-docker compose rm -sf mailcow-mcp
+docker compose rm -sf mailcow-mcp mailcow-mcp-gate
+docker network rm "${PROJECT}_mailcow-mcp-inner"
 restore docker-compose.override.yml
+restore docker-compose.mailcow-mcp.yml
 restore mailcow.conf
 restore post_update_hook.sh
 docker compose config -q && echo "file is valid"
@@ -566,10 +577,10 @@ docker compose config -q && echo "file is valid"
 ```bash
 docker volume rm "${PROJECT}_mailcow-mcp-data" "${PROJECT}_mailcow-mcp-secret"
 docker image rm "$IMAGE"
-docker image ls | grep mailcow-mcp
+docker image ls -a -f label=org.opencontainers.image.title=mailcow-mcp
 ```
 
-`$IMAGE` names only one version. If you have updated during the pilot, the last command still lists the image of the version before. Remove each one that it lists with `docker image rm <image ID>`.
+`$IMAGE` names only one version. If you have updated during the pilot, the last command still lists the image of the version before, perhaps without a name. Remove each one that it lists with `docker image rm <image ID>`.
 
 ## Part 5: compare
 
@@ -581,11 +592,11 @@ docker image ls | grep mailcow-mcp
 ```bash
 dry_run
 curl -sI "https://$MAIL_HOST/" | head -1
-LEFT=$(docker ps -a && docker volume ls && docker image ls) && { grep mailcow-mcp <<< "$LEFT" || echo "nothing left"; }
+LEFT=$(docker ps -a && docker network ls && docker volume ls && docker image ls -a -f label=org.opencontainers.image.title=mailcow-mcp --format 'mailcow-mcp image {{.ID}}') && { grep mailcow-mcp <<< "$LEFT" || echo "nothing left"; }
 docker compose exec nginx-mailcow nginx -t
 ```
 
-**Expected:** `no difference`. The time after `since` is part of the comparison, so this also proves that no other container was restarted. Then `Compose would change nothing`, mailcow answers, `nothing left`, and `test is successful`. If a container is left, remove it with `docker rm -f <name>`. Open webmail, and send and receive a mail.
+**Expected:** `no difference`. The time after `since` is part of the comparison, so this also proves that no other container was restarted. Then `Compose would change nothing`, mailcow answers, `nothing left`, and `test is successful`. If a container is left, remove it with `docker rm -f <name>`, and a network with `docker network rm <name>`. Open webmail, and send and receive a mail.
 
 What may differ for other reasons:
 
@@ -597,7 +608,7 @@ What may differ for other reasons:
 
 Anything with `mailcow-mcp` or the address must not be there. You can repeat the comparison.
 
-At the end, delete `/opt/mailcow-mcp`. Keep `/root/mailcow-mcp-pilot` until the next mailcow update was successful, then delete it: the backup contains `mailcow.conf` with its passwords, and the log contains mailbox and IP addresses.
+At the end, delete `/opt/mailcow-mcp`. Keep `/root/mailcow-mcp-pilot` until the next mailcow update was successful, then delete it: the backup contains `mailcow.conf` with its passwords, and the logs contain mailbox and IP addresses.
 
 ## If a step fails
 
@@ -608,13 +619,13 @@ In a new shell, enter `bash`, then `. /root/mailcow-mcp-pilot/env.sh`. Without t
 
 | Problem | Do this |
 |---|---|
-| 2.2: `config` reports an error | `restore docker-compose.override.yml; restore mailcow.conf`, then try it by hand |
-| 2.3: does not start, or is not `healthy` | `savelog`, then `docker compose rm -sf mailcow-mcp` and both `restore` of 2.2. mailcow goes on running |
+| 2.2: `config` reports an error | All three `restore` of 2.2, then try it by hand |
+| 2.3: one of the two does not start, or is not `healthy` | `savelog`, then go back as in 2.3. mailcow goes on running |
 | 2.4: `doveconf` reports an error | `restore data/conf/dovecot/extra.conf` **at once** |
 | Dovecot does not run | `restore data/conf/dovecot/extra.conf; docker compose up -d --no-deps dovecot-mailcow` |
 | 2.5: `nginx -t` reports an error | Remove both files. nginx goes on running with its old settings |
 | nginx does not run | Remove both files, then `docker compose restart nginx-mailcow` |
-| mailcow does not start, for example after a restart of the server | `docker compose rm -sf mailcow-mcp; restore docker-compose.override.yml; docker compose up -d` |
+| mailcow does not start, for example after a restart of the server | `docker compose rm -sf mailcow-mcp mailcow-mcp-gate; restore docker-compose.override.yml; restore docker-compose.mailcow-mcp.yml; docker compose up -d` |
 | You are banned | From another address: remove the ban in mailcow, under **Fail2ban parameters**. Restarting netfilter does not help, it restores its bans |
 | Something in the logs suggests a break-in | Note the addresses as at the start of [logs.md](logs.md), then `docker compose stop mailcow-mcp`, `savelog`, do **not** delete container and volumes yet, change passwords |
 | It is 15:00 and something is still open | Part 4. Repeat the pilot on another day, with a new directory (1.4) |

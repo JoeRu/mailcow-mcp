@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.0 - 2026-12-27
+
+- **The add-on can no longer reach mailcow's internal services.** It gets a network of its own, and a second small
+  container from the same image, the gate, is its only way out. The gate passes on IMAP, Sieve and POP3 to Dovecot,
+  mail to Postfix with a password, and HTTPS to public addresses. So somebody who takes over the add-on does not
+  reach mailcow's internal services. "Architecture" in the README says why, and "Security notes" what remains
+- **You do not have to do anything after the update.** Without a change of your Compose file, nothing changes: the
+  new image works with the old file as before, but without the protection of the gate
+- **To get the gate, follow "Switching to the gate" in the README.** `/mcp` is away for about ten seconds then,
+  nobody has to sign in again, and there is a way back. New installations have the gate from the beginning
+- **The gate needs Docker 28 or later and Docker Compose 2.20.3 or later.** For an older Docker, there is
+  `docker-compose.without-gate.yml`
+- The gate needs about 15 MB of memory when idle, and at most 512 MB
+- **If you use the update hook, copy the new one when you switch.** The old one updates only the add-on, not the gate
+- New files: `docker-compose.mailcow-mcp.yml` has the add-on and its gate, and `docker-compose.override.yml` only
+  names it. Changes of your own belong in a third file, see "Settings" in the README
+- **Do not copy the new `docker-compose.override.yml` alone.** Without the other file, all of mailcow does not start.
+  Follow "Switching to the gate"
+- New setting `MCP_INNER_NETWORK`: the subnet between the add-on and its gate, if another network uses the default,
+  `10.222.211.0/28`
+- With the gate, `MCP_IPV4_ADDRESS` is the gate's address. `extra.conf` and the files for nginx stay as they are
+- New in the log: the field `gate` in `started` says which kind you have. The gate has a log of its own with the
+  events `gate_started`, `gate_stopped`, `gate_connected`, `gate_refused`, `gate_unreachable` and `internal_error`.
+  The commands in `docs/logs.md` have changed: with the gate, copy them again
+- **Filters: a new limit for what a script compares with headers and flags.** In 0.3.0, a filter could overload
+  Dovecot. Normal filters are far below: about 1,000 addresses in three headers still fit, or 200 rules with three
+  headers. There is a limit for flags, too. The README says what helps if a filter is refused
+- **Filters that are stored already and above these limits keep running.** But the AI can change or activate them only
+  when they are within the limits, for example with `:is` and whole addresses instead of `:contains`, or with fewer
+  headers. It can still read, rename and delete them
+- Filters: a term of `:matches` that ends with a single backslash is refused, because it means nothing. Write the
+  backslash twice to look for one
+- **Messages can no longer be moved out of folders that other people share, also not to the trash.** They would be
+  gone for everybody who uses the folder. 0.1.0 to 0.3.0 allowed this with "Organise", if the user may delete
+  messages there. If one message of a call is in such a folder, nothing is moved. Reading and marking work as before,
+  and users can still move such messages in their mail program. A right of its own for this is planned
+- Still an early version, not production ready
+
 ## 0.3.0 - 2026-12-25
 
 - **Mail filters:** eight new tools list, read, check, store, activate, rename and delete the filters (Sieve) of a

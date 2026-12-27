@@ -393,6 +393,32 @@ def test_the_description_names_the_order_with_spam() -> None:
     assert 'not header :contains "X-Spam-Flag" "YES"' in put.description
 
 
+def test_existing_script_above_the_limit_for_headers(
+    mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    """It can be replaced by a smaller one, renamed and deleted."""
+    names = ", ".join(['"To"'] * 101)
+    old = f'if header [{names}] "x" {{ stop; }}\n'
+    sieve.stored["old"] = old
+    assert data(mcp.call(token, "get_sieve_script", {"name": "old"}))["untrusted_script"] == old
+    checked = data(mcp.call(token, "check_sieve_script", {"script": old}))
+    assert not checked["valid"] and "at most 100 headers" in checked["problem"]
+    for tool, arguments in (
+        ("activate_sieve_script", {"name": "old"}),
+        ("put_sieve_script", {"name": "old", "script": old + "keep;", "replace": True}),
+        ("put_sieve_script", {"name": "new", "script": old}),
+    ):
+        text = error(mcp.call(token, tool, arguments))
+        assert "at most 100 headers" in text and text.endswith("Nothing was changed.")
+    assert sieve.changes == []
+    data(mcp.call(token, "rename_sieve_script", {"name": "old", "new_name": "older"}))
+    replaced = {"name": "older", "script": FILE, "replace": True}
+    assert data(mcp.call(token, "put_sieve_script", replaced))["untrusted_previous_script"] == old
+    sieve.stored["old"] = old
+    data(mcp.call(token, "delete_sieve_script", {"name": "old"}))
+    assert "old" not in sieve.stored
+
+
 def test_existing_script_with_what_is_not_allowed(mcp: McpSite, sieve: Scripts, token: str) -> None:
     """Another program has stored it. It can be read, and all else is up to the user."""
     old = 'require "regex";\nif header :regex "subject" "(a?){200}" { stop; }\n'

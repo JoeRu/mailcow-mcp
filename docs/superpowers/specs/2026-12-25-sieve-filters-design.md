@@ -148,7 +148,35 @@ For comparison: `^\[?(invoice|rechnung)[ #:-]*[0-9]{4,10}` costs 397, `^[a-z0-9.
 | the worst found within the limit: ordinary words, one long term, `*a?a?...b*` | 5 s, 3 s, 10.5 s for each MB |
 | header of 9,000 characters, nearly 64 KB of terms, or 2,400 terms | 3.7 s, 0.4 s |
 
-So the number of `*` does not matter, and one header with many terms is cheap. **Not limited, and not measured:** many names of headers together with many long terms in one test. Dovecot may look for each term in each header, which could take very long. No everyday filter looks like that, and the owner of a mailbox can store one without the add-on, too. A limit is on the roadmap.
+So the number of `*` does not matter, and one header with many terms is cheap.
+
+**Comparing with headers and flags is limited since 0.4.0.** 0.3.0 had no limit here, and a filter could overload Dovecot. Update to 0.4.0. Each term of `header`, `address`, `envelope` and `hasflag` counts, once for each header that the test names:
+
+| Term | Units |
+|---|---|
+| `:is`, `:value`, `:count`, `:regex`, `:matches` without `*` | 1 |
+| `:contains` | 2 + the largest number of beginnings of the term that end at the same place: 1 for `b`, 2 for `invoice`, 4 for `aaaa` |
+| `:matches` with `*` | 1, and for each part after a `*` that is not empty: 1 + the same number, or 6 × (bytes + 1) if it contains `?`. The part after the last `*` counts only if it contains `?` |
+| any of them with a character that is not ASCII | three times as much |
+
+The limits:
+
+| What | At most |
+|---|---|
+| Units of a script | 12,000 |
+| Terms in one `header`, `address` or `envelope`, once for each header that it names | 3,000 |
+| Headers in one test, repeated ones included | 100 |
+| Headers in a script, repeated ones included | 600 |
+| Different headers in a script | 50 |
+| Flags in one command or test, repeated ones included | 100 |
+| Different flags in a script | 100 |
+| Characters of a flag | 100 |
+
+- Headers are counted in `header`, `address`, `exists`, `date` and `duplicate`; the limit for one test is also for `envelope`. Capital letters make no difference for headers and flags. The text after unescaping counts. The weights and limits are measured.
+- **Everyday filters are far below:** about 1,000 addresses in three headers fit with `:contains`, and more with `:is` in several tests.
+- `:regex` and `body` keep their own limits in addition.
+- **A term of `:matches` that ends with a single backslash is refused,** in every test. It means nothing, because `\` stands before the character that is meant literally. `\\` at the end is allowed.
+- **A script stored before that breaks one of these rules** can be read, renamed, deleted, and replaced by one that keeps them, but not activated.
 
 **The parser is stricter than Dovecot.** Where the two could read a script differently, the parser refuses it. A test compares both with the same scripts.
 

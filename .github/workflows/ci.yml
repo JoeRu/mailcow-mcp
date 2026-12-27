@@ -26,11 +26,13 @@ jobs:
       - run: uv run mypy --strict src
       - run: uv run pytest
 
-  # Builds the image on both architectures and tests it: the image itself, merging the Compose
-  # file, nginx without the container, and the CrowdSec files.
+  # Builds the image on both architectures and tests it: the image itself, the Compose files with
+  # and without the gate, nginx without the container, and the CrowdSec files. The gate's network
+  # needs Docker 28 or later.
   #
-  # Not here: tests marked "mailcow" and "deploy". They need the test mailcow, which takes
-  # 10 containers and 40 GB of disk. Run them by hand before a release (tests/mailcow/README.md).
+  # Not here: tests marked "mailcow", "deploy" and "e2e". They need the test mailcow, which takes
+  # 10 containers and 40 GB of disk. Run tests/integration/release.sh by hand before a release
+  # (docs/releasing.md).
   image:
     strategy:
       fail-fast: false

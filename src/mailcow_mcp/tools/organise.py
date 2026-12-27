@@ -315,8 +315,8 @@ TOOLS: list[Tool[Any]] = [
         description=(
             "Move up to 50 messages to another folder, for example the archive. Moving to or "
             "out of the junk folder also trains the spam filter. Returns a result for each "
-            "message; use new_id from then on. Folders that other people share cannot be a "
-            "target."
+            "message; use new_id from then on. Works only within the user's own folders: messages "
+            "cannot be moved into or out of folders that other people share."
         ),
         permission=Permission.ORGANISE,
         arguments=MoveMessages,
@@ -330,7 +330,8 @@ TOOLS: list[Tool[Any]] = [
         title="Move messages to the trash",
         description=(
             "Move up to 50 messages to the trash, from which mailcow may delete them after "
-            "some time. Messages already there are refused. Returns a result for each message."
+            "some time. Messages already there are refused, and so is the whole call if one is in "
+            "a folder that other people share. Returns a result for each message."
         ),
         permission=Permission.ORGANISE,
         arguments=TrashMessages,

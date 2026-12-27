@@ -51,9 +51,12 @@ from e2e import (
     api,
     at_once,
     connections_to,
+    counted,
     dovecot_sessions,
     memory,
+    memory_of_the_gate,
     more_mailboxes,
+    note,
     paused,
     public_address,
     settings,
@@ -68,8 +71,9 @@ from every_tool import (
     use_every_tool,
 )
 from helpers import ALICE, BOB, DOMAIN, Password, append, find, simple, wait_for
+from kinds import ADDON, ADDRESS, GATE, WITH_GATE, Installed, mail_address, seen_by_postfix
 from mcp_site import MODES, data, error
-from test_deploy import ADDON, ADDRESS, DOVECOT, HOST, NGINX, docker, wait_until, web
+from test_deploy import DOVECOT, HOST, NGINX, docker, wait_until, web
 
 from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.mail import ids, pop3
@@ -83,9 +87,8 @@ pytestmark = [
 ]
 
 files = deploy.files
+installed = deploy.installed
 addon = deploy.addon
-
-IMAP = "10.249.77.250"
 
 LEVELS: dict[str, tuple[str, ...]] = {
     "read": (),
@@ -104,14 +107,6 @@ ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft", *FOLDE
 TOOLS = {"read": READ, "organise": READ + ORGANISE, "send": [*READ, *ORGANISE, "send_message"]}
 
 
-def note(what: str, **values: Any) -> None:
-    """Show what was measured."""
-    shown = ", ".join(
-        f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}" for k, v in values.items()
-    )
-    print(f"\n[measured] {what}: {shown}", flush=True)
-
-
 @pytest.fixture(scope="module")
 def nginx_log(files: None) -> deploy.NginxLog:
     return deploy.NginxLog()
@@ -119,18 +114,18 @@ def nginx_log(files: None) -> deploy.NginxLog:
 
 @pytest.fixture(scope="module")
 def running(
-    addon: Callable[..., str],
+    addon: Installed,
     nginx_log: deploy.NginxLog,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[Addon]:
     """The add-on. Its log and nginx's stay in pytest's temporary directory."""
     directory = tmp_path_factory.mktemp("e2e")
-    running = Addon(addon, directory)
+    running = Addon(addon)
     running.since = time.time()
     yield running
-    for name, lines in zip(
-        ("addon", "access", "error"), (running.log(), *nginx_log.read()), strict=True
-    ):
+    names = ("addon", "access", "error", "gate")
+    gate = running.log(GATE) if WITH_GATE else []
+    for name, lines in zip(names, (running.log(), *nginx_log.read(), gate), strict=True):
         (directory / f"{name}.log").write_text("\n".join(lines))
 
 
@@ -318,16 +313,21 @@ class TestFlow:
         data(second.call("list_folders"))
 
     @pytest.mark.parametrize(
-        ("host", "reason"),
+        ("host", "reason", "by_the_gate"),
         [
-            ("client.example", "client_unreachable"),  # no such name
-            (HOST, "client_address_refused"),  # the address of a container
-            ("10.249.77.250", "client_url_refused"),
+            # No such name
+            ("client.example", "client_unreachable", ("gate_unreachable", "internet")),
+            # The address of a container
+            (HOST, "client_address_refused", ("gate_refused", "address_refused")),
+            ("10.249.77.250", "client_url_refused", None),
         ],
     )
     @pytest.mark.usefixtures("accounts")
-    def test_client_metadata_document(self, host: str, reason: str, running: Addon) -> None:
+    def test_client_metadata_document(
+        self, host: str, reason: str, by_the_gate: tuple[str, str] | None, running: Addon
+    ) -> None:
         """Without a public address in the test network, only the refusals can be tested."""
+        before = counted(*by_the_gate) if WITH_GATE and by_the_gate else 0
         browser = User()
         query = (
             f"client_id=https%3A%2F%2F{host}%2Fclient.json&response_type=code&state=e2e-state-1"
@@ -340,6 +340,8 @@ class TestFlow:
         assert browser.seconds < 7
         [event] = running.events("oauth_rejected", ip=browser.address)
         assert event["reason"] == reason
+        if WITH_GATE and by_the_gate:  # it logs more of the same kind once a minute
+            wait_until(lambda: counted(*by_the_gate) == before + 1, 70)
 
 
 PLAYWRIGHT = "1.66.1"
@@ -570,11 +572,12 @@ class TestBans:
         address = public_address()
         crowd = [Background(lambda: attack(address, victim)) for _ in range(100)]
         # Each thread has a connection to Dovecot, which holds back its answer.
-        wait_until(lambda: connections_to(IMAP) >= 64, 40)
+        imap = mail_address()
+        wait_until(lambda: connections_to(imap) >= 64, 40)
         late = [public_address() for _ in range(10)]
         good = User(public_address())
         good.open()
-        busy = connections_to(IMAP)
+        busy = connections_to(imap)
         works: list[Callable[[], Any]] = [lambda a=a: attack(a, victim) for a in late]
         works.append(lambda: good.try_password(user.mailbox, user.password))
         *results, good_result = at_once(works)
@@ -687,7 +690,14 @@ def test_deleted_app_password(
     # A rejected password of a tool call must not get the AI provider banned.
     lines = channel.wait(account.mailbox, 1)
     note("ban lines of the tool calls", lines=dict(lines))
-    assert set(lines) <= {ADDRESS, "10.249.77.1"}  # the latter is this test's own login
+    # Dovecot sees ADDRESS and Postfix, with the gate, the address in the inner network. Both are
+    # private, so netfilter never bans them. 10.249.77.1 is this test's own login.
+    services = rf"user {re.escape(account.mailbox)} with service (\w*) from IP (\S+)"
+    found = set(re.findall(services, "\n".join(channel.lines)))
+    [sending] = {address for service, address in found if service == "smtp"}
+    assert re.fullmatch(seen_by_postfix(), sending)
+    assert found - {("imap", "10.249.77.1")} == {("imap", ADDRESS), ("smtp", sending)}
+    assert set(lines) == {address for _, address in found}
 
 
 # --- 6. Large mail
@@ -835,6 +845,7 @@ class TestLargeMail:
         assert after["oom_kill"] == 0
         # With swap, the kernel does not have to kill it. Not every host has swap.
         assert after["at_limit"] == 0 and after["swap"] == 0
+        memory_of_the_gate()
 
     def test_forward(self, large: Account, recipient: Account, subject: str) -> None:
         put(large, "INBOX", with_file(subject, large_file()))
@@ -1174,7 +1185,7 @@ class TestFailures:
         put(failures, "INBOX", with_file(subject, large_file()))
         mid = message_id(client, "INBOX", subject)
         since = f"{time.time():.3f}"
-        accepted = re.compile(rf"smtpd\[\d+\]: \w+: client=\S*\[{re.escape(ADDRESS)}\]")
+        accepted = re.compile(rf"smtpd\[\d+\]: \w+: client=\S*\[{seen_by_postfix()}\]")
         arguments = {"to": [RECIPIENT], "text": "see below", "forward_id": mid}
         call = Background(lambda: client.raw("send_message", arguments))
         # Without Rspamd, Postfix refuses connections. So it has to stop during the transfer.
@@ -1581,15 +1592,43 @@ class TestSharedFolders:
         note("Trash, Drafts, Sent", **counts)
         assert counts == {"e2e-guest": [1, 2, 1], "e2e-owner": [0, 0, 0]}
 
-    def test_shared_message_to_the_trash(
-        self, client: Connected, guest: Account, owner: Account, subject: str
+    @pytest.mark.parametrize("folder", ["Team", "Team/Archiv", "Trash", "INBOX"])
+    @pytest.mark.parametrize("tool", ["move_messages", "trash_messages"])
+    def test_nothing_is_taken_out(
+        self,
+        tool: str,
+        folder: str,
+        client: Connected,
+        guest: Account,
+        owner: Account,
+        subject: str,
+        running: Addon,
     ) -> None:
-        """Taking a message out of a shared folder is allowed. It lands in the user's trash."""
-        put(owner, "Team", simple(subject))
-        ids = {"ids": [message_id(client, self.shared(owner, "Team"), subject)]}
-        [trashed] = data(client.call("trash_messages", ids))["results"]
-        assert trashed["status"] == "done"
-        assert guest.count(subject, "Trash") == 1 and owner.count(subject, "Trash") == 0
+        """mailcow would allow it: the test does the same without the add-on."""
+        put(owner, folder, simple(subject))
+        put(guest, "INBOX", simple(subject))
+        source = self.shared(owner, folder)
+        shared = message_id(client, source, subject)
+        before = len(running.events("tool_call", outcome="shared_folder_refused"))
+        arguments: dict[str, Any] = {"ids": [message_id(client, "INBOX", subject), shared]}
+        if tool == "move_messages":
+            arguments["folder"] = self.OWN
+        text = error(client.call(tool, arguments))
+        note("taking out of a shared folder", text=repr(text))
+        assert "gone for everybody" in text and "Nothing was changed" in text
+        assert len(running.events("tool_call", outcome="shared_folder_refused")) == before + 1
+        assert owner.count(subject, folder) == 1 and guest.count(subject) == 1
+        assert guest.count(subject, self.OWN) == guest.count(subject, "Trash") == 0
+        marks = {"ids": [shared], "read": True, "flagged": True}
+        [marked] = data(client.call("set_flags", marks))["results"]
+        assert marked["status"] == "done"
+        session = guest.session()
+        [message] = find(session, subject, source)
+        session._imap.start(30)
+        session._client.select_folder(source)
+        session._client.move([message.id.uid], self.OWN)
+        session.close()
+        assert owner.count(subject, folder) == 0 and guest.count(subject, self.OWN) == 1
 
     def test_own_nested_folder(self, client: Connected, guest: Account, subject: str) -> None:
         put(guest, "INBOX", simple(subject))
@@ -1675,6 +1714,7 @@ class TestSlowClients:
             running.check_running()
             end = memory()
             assert end["oom_kill"] == 0 and end["at_limit"] == 0 and end["swap"] == 0
+            memory_of_the_gate()
         empty(recipient, "INBOX")
 
     def test_everything_at_its_worst(
@@ -1776,6 +1816,7 @@ class TestSlowClients:
             assert held >= 36
             end = memory()
             assert end["oom_kill"] == 0 and end["at_limit"] == 0 and end["swap"] == 0
+            memory_of_the_gate()
         empty(recipient, "INBOX")
         for account in searching:
             empty(account, folder)
@@ -2319,11 +2360,23 @@ def test_logs_have_nothing_private(running: Addon, nginx_log: deploy.NginxLog) -
     }
     for kind in ("password", "code", "access_token", "refresh_token", "cookie", "argument"):
         assert PRIVATE.found.get(kind), kind
-    leaks = {
-        name: PRIVATE.leaks("\n".join(text))
-        for name, text in (("ours", ours), ("access", access), ("error", errors))
-    }
-    assert leaks == {"ours": [], "access": [], "error": []}, "see the lines"
+    searched = {"ours": ours, "access": access, "error": errors}
+    if WITH_GATE:
+        searched["gate"] = running.log(GATE)
+        events = [json.loads(line) for line in searched["gate"]]
+        counts = Counter[tuple[str, str]]()
+        for each in events:
+            what = each.get("reason") or each.get("target") or ""
+            counts[each["event"], what] += each.get("count", 1)
+        note("events of the gate", lines=len(events), counts=dict(counts))
+        # All that its design has
+        assert {name for name, _ in counts} <= {
+            *("gate_started", "gate_stopped", "gate_connected", "gate_refused"),
+            "gate_unreachable",
+        }
+        assert counts["gate_started", ""] == 1  # so this is the log of the whole run
+    leaks = {name: PRIVATE.leaks("\n".join(text)) for name, text in searched.items()}
+    assert not any(leaks.values()), leaks
     assert running.events("internal_error") == []
 
 

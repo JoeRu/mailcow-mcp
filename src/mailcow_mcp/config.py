@@ -116,6 +116,15 @@ def _permission(env: Mapping[str, str], name: str) -> Permission:
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 
 
+def _gate(env: Mapping[str, str], name: str) -> str | None:
+    value = env.get(name)
+    if not value:
+        return None
+    if not re.fullmatch(_LABEL, value):
+        raise ConfigError(f"{name} must be the name of a container")
+    return value
+
+
 def is_hostname(host: str) -> bool:
     """Whether host is a lower-case ASCII DNS name in canonical form."""
     labels = host.split(".")
@@ -194,6 +203,8 @@ class Settings:
     secret_dir: Path
     imap_host: str
     smtp_host: str
+    gate: str | None
+    """The container through which mail and the internet are reached, if there is one."""
     # Only tests change these.
     listen_host: str = "0.0.0.0"
     listen_port: int = 8080
@@ -210,6 +221,7 @@ class Settings:
         if not hostname:
             raise ConfigError("MAILCOW_HOSTNAME is not set")
         hostname = _hostname(hostname)
+        gate = _gate(env, "MCP_GATE")
         return cls(
             mail_hostname=hostname,
             public_url=_public_url(env.get("MCP_PUBLIC_URL") or f"https://{hostname}/mcp"),
@@ -225,8 +237,9 @@ class Settings:
             tls_ca_file=_ca_file(env, "MCP_TLS_CA_FILE"),
             data_dir=Path(env.get("MCP_DATA_DIR") or "/data"),
             secret_dir=Path(env.get("MCP_SECRET_DIR") or "/secret"),
-            imap_host=env.get("MCP_IMAP_HOST") or "dovecot",
-            smtp_host=env.get("MCP_SMTP_HOST") or "postfix",
+            imap_host=env.get("MCP_IMAP_HOST") or gate or "dovecot",
+            smtp_host=env.get("MCP_SMTP_HOST") or gate or "postfix",
+            gate=gate,
             listen_host=env.get("MCP_LISTEN_HOST") or "0.0.0.0",
             listen_port=_number(env, "MCP_LISTEN_PORT", 8080, maximum=65535),
         )

@@ -41,6 +41,8 @@ def test_every_allowed_field_is_accepted(capsys: pytest.CaptureFixture[str]) -> 
         "duration_ms": 1.5,
         "version": "0.1.0",
         "detail": None,
+        "target": "dovecot",
+        "gate": "busy",
     }
     log_event("tool_call", **fields)
     record = json.loads(capsys.readouterr().out)

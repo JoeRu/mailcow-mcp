@@ -9,19 +9,22 @@ The add-on writes one line of JSON for each event. Passwords, tokens, subjects, 
 Run this in your mailcow directory, once in every new shell. All commands below use it, and work in bash and zsh. `jq` is there already, because mailcow needs it.
 
 ```bash
-ADDRESS=$(docker compose config --format json | jq -r '.services["mailcow-mcp"].networks["mailcow-network"].ipv4_address // empty')
-ADDRESS6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "$(docker compose ps -aq mailcow-mcp)" | grep :)
+WAY=$(docker compose config --services | grep -x mailcow-mcp-gate || echo mailcow-mcp)
+ADDRESS=$(docker compose config --format json | jq -r --arg way "$WAY" '.services[$way].networks["mailcow-network"].ipv4_address // empty')
+ADDRESS6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "$(docker compose ps -aq "$WAY")" | grep :)
 mcplog() { docker compose logs --no-log-prefix --since "${1:-24h}" mailcow-mcp | jq -cR 'fromjson?'; }
+gatelog() { docker compose logs --no-log-prefix --since "${1:-24h}" mailcow-mcp-gate | jq -cR 'fromjson?'; }
 fromaddon() {
   if [ -z "$ADDRESS" ]; then echo "STOP: ADDRESS is empty, so nothing can be found" >&2; return 1; fi
-  grep -F -e "[$ADDRESS]" -e "rip=$ADDRESS," -e "[${ADDRESS6:-none}]" -e "rip=${ADDRESS6:-none},"
+  if [ "$WAY" = mailcow-mcp-gate ]; then PROXY="postfix/smtps-haproxy/smtpd["; else PROXY="[$ADDRESS]"; fi
+  grep -F -e "$PROXY" -e "[$ADDRESS]" -e "rip=$ADDRESS," -e "[${ADDRESS6:-none}]" -e "rip=${ADDRESS6:-none},"
 }
-echo "IPv4: ${ADDRESS:-STOP, not found}   IPv6: ${ADDRESS6:-none, or the add-on is stopped}"
+echo "IPv4: ${ADDRESS:-STOP, not found}   IPv6: ${ADDRESS6:-none, or the container is stopped}"
 ```
 
-The IPv4 address comes from the Compose files, so it is there while the add-on is stopped, too. If the service is not in the files any more, set it yourself: `ADDRESS=172.22.1.211`. The IPv6 address is only known while the add-on runs, and can change at each start.
+These are the addresses in mailcow's network: those of [the gate](../README.md#architecture), or, without a gate, those of the add-on. The IPv4 address comes from the Compose files, so it is there while the containers are stopped, too. If the service is not in the files any more, set it yourself: `ADDRESS=172.22.1.211`. The IPv6 address is only known while the container runs, and can change at each start.
 
-`mcplog` shows the last 24 hours, `mcplog 7d` is not possible: use hours, such as `mcplog 168h`. Docker keeps 30 MB of this log, and deletes it when the container is replaced, for example by an update.
+`mcplog` shows the add-on's log of the last 24 hours, `gatelog` that of the gate. `mcplog 7d` is not possible: use hours, such as `mcplog 168h`. Docker keeps 30 MB of each log, and deletes it when the container is replaced, for example by an update.
 
 ## Every day
 
@@ -80,16 +83,51 @@ mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(put|acti
 
 `ok` and `uncertain` are changes, `filter_refused` is an attempt. **If `filter_refused` repeats, ask the user:** a mail may have told the AI to set up a forwarding. The log does not say what a filter contains. The user sees that [in mailcow](troubleshooting.md#a-filter-that-nobody-wants-any-more).
 
-**7. Memory and restarts:**
+**7. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
 
 ```bash
-ID=$(docker compose ps -aq mailcow-mcp)
-docker stats --no-stream --format '{{.MemUsage}}' "$ID"
-docker inspect -f 'restarts={{.RestartCount}} killed_for_memory={{.State.OOMKilled}} since={{.State.StartedAt}}' "$ID"
-mcplog | jq -c 'select(.event == "started" or .event == "stopped" or .event == "internal_error")'
+gatelog | jq -r 'select(.event == "gate_connected") | .client' | sort | uniq -c | sort -rn
 ```
 
-About 70 MB are normal when idle, up to about 400 MB under load. The limit is 768 MB. `restarts=0` is normal. A `started` without a `stopped` before it means that the add-on crashed or was killed.
+Do you know all of them? **An unknown host is an alarm:** somebody who has taken over the add-on may be sending data there. They cannot change these lines, but can push old ones out with many new ones.
+
+Names that do not resolve or are not public are not in this list. The gate only counts them, and data can leave inside such names, too. This shows how many there were:
+
+```bash
+gatelog | jq -r 'select(.target == "internet" or .reason == "address_refused") | [.time, .event, .count] | join(" ")'
+```
+
+A few are normal. **Many `gate_unreachable` with `internet`, or many `address_refused`, are an alarm, too.**
+
+There is a harmless reason for both: anybody can start a sign-in with an application of their own, and the add-on then tries to fetch its description. Look for a request for `/mcp/authorize` in nginx's log at the same moment.
+
+- **There is none:** a strong alarm.
+- **There is one:** the harmless reason is more likely, but this proves nothing. An attacker can send such a request from outside, and it does not show the host. A line `client_document_fetched` in `mcplog` proves nothing either: it comes from the add-on itself.
+- **The host comes back again and again, or gets many connections:** it stays suspicious, whatever nginx shows.
+
+If in doubt, stop the add-on, but do not remove it. Save the logs before they are gone, and [compare them](#compare-with-mailcows-own-logs):
+
+```bash
+docker compose stop mailcow-mcp
+(umask 077; for NAME in mailcow-mcp-gate nginx-mailcow dovecot-mailcow postfix-mailcow; do
+  docker compose logs --no-log-prefix "$NAME" > "/root/$NAME-$(date +%F-%H%M%S).log"
+done)
+```
+
+A stopped add-on comes back with `docker compose up -d`, also through an update of mailcow. If the suspicion stays, take it out of the Compose files, as in [Uninstalling](../README.md#uninstalling), but keep its volumes until you have looked into it.
+
+**8. Memory and restarts:**
+
+```bash
+for ID in $(docker compose ps -aq mailcow-mcp "$WAY"); do
+  docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' "$ID"
+  docker inspect -f 'restarts={{.RestartCount}} killed_for_memory={{.State.OOMKilled}} since={{.State.StartedAt}}' "$ID"
+done
+mcplog | jq -c 'select(.event == "started" or .event == "stopped" or .event == "internal_error")'
+gatelog | jq -c 'select(.event != "gate_connected")'
+```
+
+For the add-on, about 70 MB are normal when idle, up to about 400 MB under load. The limit is 768 MB. The gate needs about 15 MB, up to about 50 MB in our long tests. Its limit is 512 MB. `restarts=0` is normal. A `started` without a `stopped` before it means that the add-on crashed or was killed. For the gate, these are `gate_started` and `gate_stopped`. Without a gate, leave out the last command.
 
 ## When something looks wrong
 
@@ -117,7 +155,7 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 
 | Event | Meaning | What to do |
 |---|---|---|
-| `started`, `stopped` | The add-on started, with its settings, or stopped in good order | |
+| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate | |
 | `signin_ok`, `connection_created` | A user connected an application | Check that you know it |
 | `connection_refreshed` | An application renewed its access, about once an hour in use | |
 | `connection_ended` | A connection was deleted. `credentials_rejected`: the app password was deleted. `revoked`: disconnected in the application. `expired`: not used for long. `refresh_reused`, `code_reused`: a token was used twice | For the last two, ask the user |
@@ -132,15 +170,25 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 | `purge_incomplete` | Expired data could not be removed yet | Watch if it repeats |
 | `internal_error` | A fault of the add-on | Please report it with this line |
 
+**The gate** has a log of its own, with six events. Many refusals of one kind become one line a minute, with their number in `count`:
+
+| Event | Meaning | What to do |
+|---|---|---|
+| `gate_started`, `gate_stopped` | The gate started, or stopped in good order | |
+| `gate_connected` | It connected the add-on with a host on the internet, see `client` | See [Every day](#every-day) |
+| `gate_refused` | It refused a connection. `address_refused`: the host is not public. `request_malformed`: the add-on asked in a wrong way. `wrong_side`: a container used a port that is not for it. `busy`: too many at once | The first two can come from anybody who starts a sign-in with an invented address. **Many `address_refused` are an alarm,** see [every day](#every-day). **`wrong_side` is never normal:** find out which container it is |
+| `gate_unreachable` | A target did not answer, see `target`: `addon`, `dovecot`, `postfix` or `internet` | Normal during a restart. `internet` can also be a wrong host in somebody's sign-in. **Many of these are an alarm,** see [every day](#every-day) |
+| `internal_error` | A fault of the gate | Please report it with this line |
+
 The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox.
 
 ## Compare with mailcow's own logs
 
-**If somebody took over the container, its own log would be worthless.** Dovecot and Postfix keep logs of their own. Compare daily during a test, later from time to time, and whenever something is strange.
+**If somebody took over the add-on, its own log would be worthless.** The logs of the gate, Dovecot and Postfix would not: the add-on cannot change them. It can only fill the gate's log with invented hosts until old lines are gone. Compare daily during a test, later from time to time, and whenever something is strange.
 
-**An unexpected line is an alarm. But if there is none, that does not prove that all is well.** Whoever controls the container can hide its address: Dovecot logs the address that the container reports, because of `login_trusted_networks`. Some ports of Postfix (10025, 10465 and 10587) also accept a reported address, according to mailcow's configuration; this was not tried. And an IPv6 address from before the last start is not found. If you suspect a break-in, do not rely on these commands.
+**An unexpected line is an alarm. But if there is none, that does not prove that all is well.** Whoever controls the container can hide its address: Dovecot logs the address that the container reports, because of `login_trusted_networks`. Some ports of Postfix (10025, 10465 and 10587) also accept a reported address. With the gate, the add-on reaches only 10465, and the gate itself writes the address there. Without it, the add-on could choose one. And an IPv6 address from before the last start is not found. If you suspect a break-in, do not rely on these commands.
 
-**Run the first block of this page before you stop the add-on.** Afterwards its IPv6 address cannot be found out.
+**Run the first block of this page before you stop the containers.** Afterwards the IPv6 address cannot be found out.
 
 **Mailboxes that the add-on opened,** according to Dovecot:
 
@@ -156,7 +204,7 @@ There must be no mailbox whose owner has not connected an application. These are
 docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F "client=" | fromaddon | grep -o 'sasl_username=.*' | sort | uniq -c
 ```
 
-The numbers must match those of "sent mails" above.
+The numbers must match those of "sent mails" above. With the gate, Postfix logs these mails with `postfix/smtps-haproxy/smtpd` and the add-on's address in its own network, `10.222.211.x`. If another proxy of yours uses port 10465, its mails are counted, too.
 
 **Mails without a sign-in.** The add-on always signs in, so this must show nothing. **If it shows a line, treat mailcow as taken over:** stop the add-on, keep the logs, and change the passwords. If it shows nothing, that is no proof of the opposite.
 
@@ -164,7 +212,7 @@ The numbers must match those of "sent mails" above.
 docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F ": client=" | fromaddon | grep -v sasl_username=
 ```
 
-**If the add-on is stopped and your mailcow uses IPv6,** also look at all IPv6 addresses of mailcow's network. With mailcow's default they begin with `fd4d:6169:6c63:6f77:`. Lines of mailcow's other containers can be among them:
+**If the containers are stopped and your mailcow uses IPv6,** also look at all IPv6 addresses of mailcow's network. With mailcow's default they begin with `fd4d:6169:6c63:6f77:`. Lines of mailcow's other containers can be among them:
 
 ```bash
 docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F ": client=" | grep -F "[fd4d:6169:6c63:6f77:" | grep -v sasl_username=
@@ -176,7 +224,7 @@ docker compose logs --no-log-prefix --since 24h postfix-mailcow | grep -F ": cli
 docker compose logs --no-log-prefix --since 24h netfilter-mailcow | grep -E 'matched rule id|more attempts|Banning'
 ```
 
-For each `signin_failed` with `bad_credentials` there must be a line `<address> matched rule id ...` with the same address. After 10 (mailcow's default), `Banning <address> for ... minutes` follows. If the address is the container's own, Dovecot does not trust the add-on.
+For each `signin_failed` with `bad_credentials` there must be a line `<address> matched rule id ...` with the same address. After 10 (mailcow's default), `Banning <address> for ... minutes` follows. If it is the address of the first block instead, Dovecot does not trust the add-on. Such lines without a `signin_failed` are harmless: they come when an app password was deleted that an application still uses, with the gate also with an address `10.222.211.x`. netfilter does not ban private addresses.
 
 **nginx** logs all requests, those of the sign-in pages without the part after the `?`:
 

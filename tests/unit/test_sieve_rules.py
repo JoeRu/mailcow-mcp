@@ -3,6 +3,7 @@
 import random
 import re
 import time
+from contextlib import suppress
 
 import pytest
 
@@ -484,8 +485,8 @@ def test_usual_searches() -> None:
     read_script(body(*["unsubscribe", "Newsletter abbestellen", "Größe"] * 10))
     # Headers are short, so lists of senders may be long.
     senders = ", ".join(f'"somebody-{n}@example.org"' for n in range(1000))
-    read_script(f'if address "from" [{senders}] {{ stop; }}')
-    read_script('if header :matches "subject" "' + "*a" * 100 + '" { stop; }')
+    check(f'if address "from" [{senders}] {{ stop; }}')
+    check('if header :matches "subject" "' + "*a" * 100 + '" { stop; }')
 
 
 def test_the_extensions_are_those_of_the_spec() -> None:
@@ -713,3 +714,377 @@ def test_words_of_an_extension_that_the_server_lacks(extension: str, missing: se
 def test_replies_are_available_only_with_send() -> None:
     found = available(ALLOWED_EXTENSIONS, may_send=False)
     assert "vacation" not in (*found.extensions, *found.commands) and "vacation" in found.refused
+
+
+# --- what may be compared with headers
+
+
+def strings(*texts: str) -> str:
+    escaped = (text.replace("\\", "\\\\").replace('"', '\\"') for text in texts)
+    return "[" + ", ".join(f'"{text}"' for text in escaped) + "]"
+
+
+def headers(names: int, *terms: str, test: str = "header :contains") -> str:
+    return f"if {test} {strings(*['To'] * names)} {strings(*terms)} {{ stop; }}\n"
+
+
+def units_of(count: int) -> str:
+    """Tests that count this much together."""
+    tests, rest = divmod(count, 3000)
+    terms, names = divmod(rest, 100)
+    text = headers(100, *["x"] * 30, test="header :is") * tests
+    if terms:
+        text += headers(100, *["x"] * terms, test="header :is")
+    return text + (headers(names, "x", test="header :is") if names else "")
+
+
+def check(text: str) -> None:
+    check_script(text, (), may_send=False)
+
+
+def too_much(text: str) -> str:
+    with pytest.raises(ScriptRefused) as caught:
+        check(text)
+    assert caught.value.__context__ is None
+    return caught.value.user_message
+
+
+@pytest.mark.parametrize(
+    ("match", "term", "units"),
+    [
+        (":contains", "", 2),
+        (":contains", "b", 3),
+        (":contains", "invoice", 4),  # begins and ends with i
+        (":contains", "aaaa", 6),
+        (":contains", "aAaA", 6),
+        (":contains", "abab", 4),
+        (":contains", "aabaab", 5),
+        (":contains", "a" * 50 + "b", 52),
+        (":contains", "a*?a", 4),  # no wildcards here
+        (":contains", "\u00fc", 9),
+        (":contains", "\u20ac\u20ac", 12),
+        (":contains", "a\r\na", 4),
+        (":is", "aaaa", 1),
+        (":is", "\u00fc", 3),
+        ("", "aaaa", 1),
+        (':value "gt" :comparator "i;ascii-numeric"', "10", 1),
+        (':count "gt" :comparator "i;ascii-numeric"', "10", 1),
+        (":regex", "aaaa", 1),
+        (":matches", "", 1),
+        (":matches", "aaaa", 1),
+        (":matches", "a?a", 1),
+        (":matches", "*", 1),
+        (":matches", "**", 1),
+        (":matches", "*@x", 1),
+        (":matches", "aaaa*", 1),
+        (":matches", "*x*", 3),
+        (":matches", "*aaaa*", 6),
+        (":matches", "*x*aa*", 6),
+        (":matches", "*a?b*", 25),
+        (":matches", "*a?b*x*", 27),
+        (":matches", "*\u00fc*", 9),
+        (":matches", "*a?\u00fc*", 3 * 31),
+        # Written with \ before them, they are no wildcards.
+        (":matches", "\\*aaaa\\*", 1),
+        (":matches", "*a\\?a*", 4),
+        (":matches", "*a\\*a*", 4),
+        (":matches", "*\\a\\a*", 4),
+        (":matches", "*\\?a?*", 25),
+        (":matches", "*\\\\*", 3),  # one \ between two *
+        (":matches", "*a\\\\", 1),  # looks for one \ at the end
+        (":matches", "*a?b", 25),
+        (":matches", "*?", 13),
+        (":matches", "*x*a?b", 27),
+        (":matches", "x?y*a?b", 25),
+        (":matches", "*a?\u00fc", 3 * 31),
+        (":matches", "*a\\?b", 1),
+        (":matches", "*a?b*aaaa", 25),
+        (":matches", "a?a?b*", 1),
+        (":matches", "???", 1),
+        (":matches", "a?a?b", 1),
+    ],
+)
+def test_what_a_term_counts(match: str, term: str, units: int) -> None:
+    text = headers(1, term, test=f"header {match}")
+    check(text + units_of(12_000 - units))
+    assert "compares too much" in too_much(text + units_of(12_001 - units))
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        'header :matches "a"',
+        'address :matches "a"',
+        'envelope :matches "from"',
+        'date :matches "date" "hour"',
+        'currentdate :matches "hour"',
+        "body :matches",
+        "hasflag :matches",
+    ],
+)
+def test_a_backslash_with_nothing_after_it(test: str) -> None:
+    def script(term: str) -> str:
+        return f"keep;\nif {test} {strings('x', term)} {{ stop; }}"
+
+    for term in ("\\", "x\\", "*x\\", "\\\\\\"):
+        message = too_much(script(term))
+        assert message.startswith("Line 2: ") and "ends with a backslash" in message
+        read_script(script(term))  # a stored one must remain replaceable
+    for term in ("\\\\", "x\\\\", "\\*", "\\x", "\\\\\\\\"):
+        check(script(term))
+
+
+def test_a_backslash_at_the_end_of_other_terms() -> None:
+    for match in (":is", ":contains", ""):
+        check(f'if header {match} "a" {strings("x" + chr(92))} {{ stop; }}')
+
+
+def test_the_spelling_in_the_script_does_not_count() -> None:
+    block = 'if header :contains "To" text:\naaaa\n.\n{ stop; }\n'  # aaaa and a line end: 6
+    escaped = 'if header :contains "To" "\\a\\a\\a\\a" { stop; }\n'
+    for test in (block, escaped):
+        check(test + units_of(11_994))
+        too_much(test + units_of(11_995))
+
+
+@pytest.mark.parametrize("test", ["header", "address", "envelope", "address :domain"])
+def test_a_limit_for_headers(test: str) -> None:
+    contains = f"{test} :contains"
+    half = headers(100, *["x"] * 20, test=contains)
+    check(half + half)
+    message = too_much("keep;\n" + half + headers(100, *["x"] * 19, "xx", test=contains))
+    assert message.startswith(
+        "Line 3: the filter compares too much in the headers and flags of each mail."
+    )
+    assert '":is"' in message
+
+
+def test_all_tests_count_together() -> None:
+    half = headers(50, *["x"] * 40)
+    one = headers(1, "x", test="address :is")
+    check(half * 2)
+    for text in (
+        half + half + one,
+        half + "els" + half + "els" + one,
+        half + half.replace("header", "not envelope") + one,
+        half + half.replace("header", "anyof (true, header").replace(" {", ") {") + one,
+        "if true { " + half + "}" + half + one,
+    ):
+        assert "compares too much" in too_much(text)
+
+
+@pytest.mark.parametrize("test", ["header", "address", "envelope"])
+def test_number_of_terms_in_one_test(test: str) -> None:
+    for names, terms in ((3, 1000), (100, 30)):
+        text = headers(names, *["x"] * terms, test=test)
+        check(text * 2)
+        text = headers(names, *["x"] * (terms + 1), test=test)
+        assert too_much(text) == (
+            "Line 1: a test may have at most 3,000 terms, each counted once for every header in "
+            "which it is looked for. Divide them among several tests."
+        )
+        read_script(text)
+
+
+def test_number_of_header_names() -> None:
+    for test in ("header :is", "address :contains", "envelope :is"):
+        check(headers(100, "x", test=test))
+        assert too_much(headers(101, "x", test=test)) == (
+            "Line 1: a test may name at most 100 headers."
+        )
+    check(f"if exists {strings(*['a'] * 100)} {{ stop; }}")
+    exists = f"if exists {strings(*['a'] * 101)} {{ stop; }}"
+    assert too_much(exists) == "Line 1: a test may name at most 100 headers."
+    read_script(exists)
+
+
+def test_usual_filters_are_far_below_the_limit_for_headers() -> None:
+    chooser = random.Random(20261227)
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    senders = [
+        f"{''.join(chooser.choices(letters, k=12))}@{''.join(chooser.choices(letters, k=8))}.com"
+        for _ in range(1000)
+    ]
+    names = strings("From", "Sender", "Reply-To")
+    check(f"if address :contains {names} {strings(*senders)} {{ stop; }}")
+    check(f"if address :is {names} {strings(*senders)} {{ stop; }}")
+
+
+@pytest.mark.parametrize(
+    ("test", "each"),
+    [
+        ('hasflag ["a", "b c", " d "]', 4),  # Dovecot reads "b c" as two flags
+        ('hasflag :is "a b"', 2),
+        ('hasflag :contains ["Work", "a b"]', 9),
+        ('hasflag :contains " "', 0),
+        ('hasflag :matches ["a b", "*x y*"]', 4),  # but not here
+        ('hasflag :count "ge" :comparator "i;ascii-numeric" "1"', 1),
+        ('hasflag :regex "a+ b"', 1),
+    ],
+)
+def test_what_flags_count(test: str, each: int) -> None:
+    text = f"if {test} {{ stop; }}\n"
+    check(text + units_of(12_000 - each))
+    assert "compares too much" in too_much(text + units_of(12_001 - each))
+
+
+def test_usual_tests_of_flags() -> None:
+    check('if hasflag ["\\\\Seen", "\\\\Flagged", "Work"] { stop; }')
+    check('if hasflag :contains ["$label1", "Invoice", "Work"] { stop; }' * 50)
+    terms = [f"*{letter * 30}?x*" for letter in "abcdefghijklmnopqrstuvwxyz"] * 3
+    assert "compares too much" in too_much(f"if hasflag :matches {strings(*terms)} {{ stop; }}")
+
+
+def flags(first: int, last: int) -> list[str]:
+    return [f"Label{number}" for number in range(first, last + 1)]
+
+
+def test_number_of_different_flags() -> None:
+    spread = (
+        f'setflag "{" ".join(flags(1, 30))}";\n'
+        f"addflag {strings(*flags(31, 60))};\n"
+        f"removeflag {strings(*flags(61, 70))};\n"
+        f"keep :flags {strings(*flags(71, 80))};\n"
+        f"if hasflag {strings(*flags(81, 90))} {{ stop; }}\n"
+        f'if hasflag :contains "{" ".join(flags(91, 99))}" {{ stop; }}\n'
+    )
+    again = f'addflag "{" ".join(flags(1, 100)).upper()}";\n'
+    check(spread + 'fileinto :flags "Label100" "INBOX";\n' + again)
+    for text in (
+        spread + 'addflag "Label100 Label101";',
+        spread + again + 'keep :flags "\\\\Seen";',
+        spread + again + 'if hasflag "Label101" { stop; }',
+    ):
+        assert too_much(text).endswith(": a filter may have at most 100 different flags.")
+        read_script(text)  # a stored one must remain replaceable
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "setflag {};",
+        "addflag {};",
+        "removeflag {};",
+        "keep :flags {};",
+        'fileinto :flags {} "INBOX";',
+        "if hasflag {} {{ stop; }}",
+        "if hasflag :contains {} {{ stop; }}",
+    ],
+)
+def test_number_and_length_of_flags_in_one_command(command: str) -> None:
+    for given in (["a"] * 100, [" ".join(["a"] * 100)], ["a b", " "] * 50, ["a" * 100]):
+        check(OK + command.format(strings(*given)) * 3)
+    for given in (["a"] * 101, [" ".join(["a"] * 101)], ["a b"] * 50 + ["a"], flags(1, 101)):
+        text = OK + command.format(strings(*given))
+        assert too_much(text) == (
+            "Line 2: one command or test may have at most 100 flags, repeated ones included."
+        )
+        read_script(text)
+    text = OK + command.format(strings("a", "b " + "a" * 101))
+    assert too_much(text) == "Line 2: a flag may have at most 100 characters."
+    read_script(text)
+
+
+def test_number_of_headers_of_a_script() -> None:
+    nearly = "".join(
+        f"if {test} {{ stop; }}\n"
+        for test in (
+            f'header {strings(*["a"] * 100)} "x"',
+            f'address {strings(*["a"] * 100)} "x"',
+            *[f"exists {strings(*['a'] * 100)}"] * 3,
+            f"exists {strings(*['a'] * 96)}",
+            'date "date" "hour" "12"',
+            'duplicate :header "a"',
+            "duplicate",
+        )
+    )
+    # These read no header.
+    others = (
+        'if anyof (envelope ["from", "to"] "x", currentdate "hour" "12", size :over 1K, '
+        'duplicate :uniqueid "x", hasflag "x", body "x") { stop; }\n'
+    )
+    check(nearly + 'if header "a" "x" { stop; }\n' + others)
+    for test in ('header ["a", "b"] "x"', 'address ["a", "b"] "x"', 'exists ["a", "b"]'):
+        text = nearly + f"if {test} {{ stop; }}"
+        assert too_much(text) == (
+            "Line 10: a filter may name at most 600 headers, repeated ones included."
+        )
+        read_script(text)
+    for test in ('date "date" "hour" "12"', 'duplicate :header "a"', "duplicate"):
+        text = nearly + f"if {test} {{ stop; }}\n"
+        check(text)
+        assert "at most 600 headers" in too_much(text + f"if {test} {{ stop; }}\n")
+
+
+def test_number_of_different_headers() -> None:
+    def named(*names: str) -> str:
+        return f"if exists {strings(*names)} {{ stop; }}\n"
+
+    names = [f"X-Header-{number}" for number in range(46)]
+    nearly = (
+        named(*names)
+        + 'if header "Subject" "x" { stop; }\nif address "From" "x" { stop; }\n'
+        + 'if date "Received" "hour" "12" { stop; }\nif duplicate { stop; }\n'
+    )
+    check(nearly + named(*(name.upper() for name in names), "SUBJECT", "Message-ID"))
+    check(nearly + 'if envelope ["from", "to"] "x" { stop; }')
+    for test in (
+        'header "To" "x"',
+        'address "To" "x"',
+        'exists "To"',
+        'date "Date" "hour" "12"',
+        'duplicate :header "To"',
+    ):
+        text = nearly + f"if {test} {{ stop; }}"
+        assert too_much(text) == "Line 6: a filter may name at most 50 different headers."
+        read_script(text)
+
+
+def test_two_hundred_rules_with_three_headers() -> None:
+    rule = 'if header :contains ["From", "Sender", "Reply-To"] "word" { stop; }\n'
+    check(rule * 200)
+    assert "at most 600 headers" in too_much(rule * 201)
+
+
+def test_the_same_flags_in_many_rules() -> None:
+    rule = 'if header :contains "Subject" "word" { addflag ["\\\\Seen", "Work"]; }\n'
+    check(OK + rule * 150)
+    # A term of :matches is no flag.
+    check(f"if hasflag :matches {strings(*flags(1, 150))} {{ stop; }}")
+
+
+def test_other_tests_do_not_count_for_headers() -> None:
+    nearly = headers(100, *["x"] * 20) * 2
+    check(nearly + body("x" * 400) + 'if exists "a" { stop; }')
+    assert "text of mails" in too_much(body("x" * 500))
+    assert "regular expressions" in too_much(headers(4, "1?" * 80, test="header :regex"))
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        ["a" * 60_000],
+        ["ab" * 30_000],
+        ["*" + "a?" * 29_000 + "*"],
+        ["*" + "a?" * 29_000 + "b"],
+        ["\\\\" * 15_000],
+        ["*" * 60_000],
+        ["\\*" * 15_000],
+        ["*a" * 30_000],
+        ["a"] * 2400,
+        ["\u00fc" * 30_000],
+    ],
+)
+def test_counting_is_quick(terms: list[str]) -> None:
+    for match in (":contains", ":matches"):
+        started = time.process_time()
+        with suppress(ScriptRefused):
+            check(headers(1, *terms, test=f"header {match}"))
+        assert time.process_time() - started < 0.5
+
+
+def test_a_stored_script_above_the_limit_can_be_read() -> None:
+    """Otherwise it could not be replaced, renamed or deleted."""
+    text = headers(101, *["x"] * 100)
+    too_much(text)
+    assert read_script(text) == Script((), replies=False)

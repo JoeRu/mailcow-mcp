@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-24
 - **Reviewed version:** 0.1 before release, commit `7800587`
-- **State of the fixes:** 0.1.0, 2026-12-24
+- **State of the fixes:** 0.1.0, 2026-12-24. For F5: 0.4.0
 - **Kind:** AI-assisted review of the code by a reviewer that did not write it. It is not an independent audit by a security company, and it does not prove that there are no other flaws.
 
 The findings describe the code at the reviewed commit, and the places in the code are those of that commit. **What was done since** is in the table and at the end of each finding. It was added by the developers, not by the reviewer. The fixes were reviewed again, one change at a time, but the review as a whole was not repeated.
@@ -16,7 +16,7 @@ The review found no way to read another person's mail, take over a sign-in, stea
 - An AI that is tricked by an e-mail could move mail into a folder that another person shares (F4).
 - A break-in into the container reaches more of mailcow than the installation files said (F5).
 
-Of the 13 findings, 8 are fixed. F5, F10, F12 and F13 are documented but not solved; the most important one is F5. F7 is reduced and can never be solved completely.
+Of the 13 findings, 8 are fixed. F10, F12 and F13 are documented but not solved. F5, the most important of the open ones, is mostly solved since 0.4.0 for installations with the gate, and open without it. F7 is reduced and can never be solved completely.
 
 | ID | Severity | Finding | How confirmed | State in 0.1.0 |
 |---|---|---|---|---|
@@ -24,7 +24,7 @@ Of the 13 findings, 8 are fixed. F5, F10, F12 and F13 are documented but not sol
 | F2 | Medium | Large HTML messages use 200 MB and several seconds each | Measured | Fixed |
 | F3 | Medium | About 45 cheap requests per second block the add-on for everyone | Run | Fixed |
 | F4 | Medium | "Organise" can move mail into folders of other people | Check run with a stubbed mail server; Dovecot's part by reading | Fixed |
-| F5 | Medium | The documented consequences of a break-in into the container are too small | Reading | **Open**, documented |
+| F5 | Medium | The documented consequences of a break-in into the container are too small | Reading | Open, documented. **Since 0.4.0 mostly solved with the gate,** open without it |
 | F6 | Low | One mailbox user can use up all threads for mail | Run | Fixed |
 | F7 | Low | Hidden text in mail reaches the AI | Run | Reduced |
 | F8 | Low | The sign-in page gives no warning for unknown applications with a metadata document | Reading | Fixed |
@@ -122,7 +122,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Ask the server for its namespaces and refuse targets outside the user's own, at least by default. Ignore shared folders when choosing Sent, Drafts and Trash.
 
-**Done:** fixed in `2aa167b`. Messages, drafts and copies go only to folders of the user's own namespace. If the owner is not known, nothing is moved. Sent, Drafts and Trash are never a shared folder. Tried with two real accounts. Shared folders can still be read. **What remains:** a server that shows shared folders without announcing a namespace for them would not be recognised. mailcow does announce it.
+**Done:** fixed in `2aa167b`. Messages, drafts and copies go only to folders of the user's own namespace. If the owner is not known, nothing is moved. Sent, Drafts and Trash are never a shared folder. Tried with two real accounts. Shared folders can still be read. **What remains:** a server that shows shared folders without announcing a namespace for them would not be recognised. mailcow does announce it. **Added in 0.4.0:** until then, messages could be moved out of shared folders, also into the trash, if the user may delete there. They were then gone for everybody who uses the folder. This is now refused in the same way.
 
 ### F5 (Medium): a break-in into the container reaches more than documented
 
@@ -139,7 +139,18 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Say in the README and in `extra.conf` that a compromised add-on must be treated like a compromised mailcow. As a later improvement, use a separate network that contains only nginx, Dovecot and Postfix. Postfix must not trust that network.
 
-**Done:** **not solved, only documented** (`324a36a`): in the Compose file, in `extra.conf` and in the README. The log has more events (`54285ef`), and [logs.md](logs.md) shows how to compare it with Dovecot's and Postfix's logs. An unexpected line there is an alarm, but finding none does not prove that all is well: the container can report a false address to Dovecot, and probably to some ports of Postfix. A network of its own is an open question in the [roadmap](roadmap.md).
+**Done in 0.1.0:** not solved, only documented (`324a36a`): in the Compose file, in `extra.conf` and in the README. The log has more events (`54285ef`), and [logs.md](logs.md) shows how to compare it with Dovecot's and Postfix's logs. An unexpected line there is an alarm, but finding none does not prove that all is well: the container can report a false address to Dovecot, and probably to some ports of Postfix.
+
+**Done in 0.4.0:** mostly solved with [the gate](../README.md#architecture), a second container that is the add-on's only way out ([design](superpowers/specs/2026-12-26-gate-design.md)). In the test mailcow, nothing but the ports of the gate could be reached from the add-on's container: no other service of mailcow and not the host. Postfix refused mail without a password. **Without the gate, the finding is still open:** installations from before 0.4.0 that have not [switched](../README.md#switching-to-the-gate), and those with Docker older than 28.
+
+**What remains with the gate:** the add-on does not reach mailcow's internal services, but the attacker still gets the app passwords that are used meanwhile, and:
+
+- **The add-on's pages are on mailcow's own web address.** The attacker could show a page that acts with the mailcow session of whoever opens it, or asks for the main password. If that is an admin, all of mailcow is open. So the README advises not to open these pages in a browser that is signed in to mailcow as admin.
+- **The attacker can guess passwords and give any client address.** A ban then hits others.
+- **Through the port for the internet, the add-on reaches the server's own public web address.** mailcow's nginx may believe a client address that is sent there. This was read in mailcow's template, not tried.
+- **Data can leave over HTTPS.** The gate logs only hosts that were really connected. Names that do not resolve or are not public are only counted, and data can leave inside such names. The attacker cannot change that log, but can fill it with invented hosts until old lines are gone.
+
+The gate was reviewed by an AI, one change at a time, not as part of this review.
 
 ### F6 (Low): one mailbox user can use up the threads for mail
 
@@ -225,7 +236,7 @@ The sign-in page accepts mailbox passwords from the internet even if the admin h
 
 This list is from the review. Since then, F4 was tried with two real accounts, and the add-on ran in a test mailcow with real nginx, Dovecot and Postfix, also under load. The other points are still open.
 
-**Mail filters came with 0.3.0 and were not part of this review.** Their [design](superpowers/specs/2026-12-25-sieve-filters-design.md) says what is refused and why. Each change was reviewed by an AI on its own, and the rules were compared with Dovecot's own compiler.
+**Mail filters came with 0.3.0 and were not part of this review.** Their [design](superpowers/specs/2026-12-25-sieve-filters-design.md) says what is refused and why. Each change was reviewed by an AI on its own, and the rules were compared with Dovecot's own compiler. 0.3.0 had no limit for what a filter compares with headers, so a filter could overload Dovecot. 0.4.0 has one. The limit reduces the load, but cannot exclude it.
 
 - The installed add-on in a running mailcow: it was not running during the review. nginx, Dovecot and CrowdSec rules were read, not attacked.
 - F4 with two real accounts, F5 in practice, and the kill by the kernel in F1.

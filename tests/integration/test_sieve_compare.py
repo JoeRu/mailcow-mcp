@@ -11,17 +11,31 @@ import random
 import re
 import subprocess
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 import test_sieve_regex as expressions
 import test_sieve_rules as rules
+from kinds import lock
 from test_deploy import DOVECOT
 
-from mailcow_mcp.mail.sieve_rules import ALLOWED_EXTENSIONS, ScriptRefused, read_script
+from mailcow_mcp.mail.sieve_rules import (
+    ALLOWED_EXTENSIONS,
+    ScriptRefused,
+    check_script,
+    read_script,
+)
 
 pytestmark = pytest.mark.deploy
+
+
+@pytest.fixture(scope="module", autouse=True)
+def nobody_changes_the_mailcow() -> Iterator[None]:
+    with lock(shared=True):
+        yield
+
 
 # Reads a list of scripts and returns what sieve-dump shows of each, or null if sievec refuses it.
 _COMPILE = r"""
@@ -67,6 +81,36 @@ with tempfile.TemporaryDirectory(prefix="mcptest-sieve-") as name:
         command = ["sieve-test", "-u", "alice@mcptest.example", script, mail]
         done = subprocess.run(command, capture_output=True, timeout=20, preexec_fn=limit)
         results.append([done.returncode, done.stdout.decode("latin-1")])
+print(json.dumps(results))
+"""
+# Like _TRY, with Dovecot's own limit for deliveries, which sieve-test does not have by itself.
+# Returns the exit code, the output and the seconds of computing time.
+_MEASURE = r"""
+import json, os, resource, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+def limit():
+    resource.setrlimit(resource.RLIMIT_AS, (900 << 20,) * 2)
+
+def used():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+results = []
+with tempfile.TemporaryDirectory(prefix="mcptest-sieve-") as name:
+    shutil.chown(name, "vmail", "vmail")  # sieve-test saves the compiled script there
+    os.chmod(name, 0o755)
+    script, mail = Path(name, "script.sieve"), Path(name, "mail")
+    for texts in json.load(sys.stdin):
+        for path, text in zip((script, mail), texts):
+            path.write_bytes(text.encode())
+            path.chmod(0o644)
+        before = used()
+        command = ["nice", "-n", "19", "timeout", "-k", "5", "60", "sieve-test"]
+        command += ["-o", "plugin/sieve_max_cpu_time=30s", "-u", "alice@mcptest.example"]
+        done = subprocess.run([*command, script, mail], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, preexec_fn=limit)
+        results.append([done.returncode, done.stdout.decode("latin-1"), used() - before])
 print(json.dumps(results))
 """
 _INSTRUCTION = re.compile(r"[0-9a-f]{8}: +\d+: ([A-Z\[].*)")
@@ -469,3 +513,72 @@ def test_what_is_forbidden() -> None:
     # This also shows that check() would find something.
     assert {"REDIRECT", "DISCARD", "REJECT", "NOTIFY", "DELETEHEADER"} <= seen
     assert any("deleted" in flags.lower() for each in accepted for flags in each.flags)
+
+
+# --- The limit for comparing with headers
+
+LONG = 102_000  # characters in a long header
+
+
+def largest(test: str, names: int, term: str) -> str:
+    """Return the script with as many of these terms as check_script() accepts."""
+
+    def script(count: int) -> str:
+        headers = ", ".join(['"Cc"'] * names)
+        most = 3000 // names  # in one test
+        tests = []
+        for done in range(0, count, most):
+            terms = ", ".join([f'"{term}"'] * min(most, count - done))
+            tests.append(f'if {test} [{headers}] [{terms}] {{ fileinto "found"; }}')
+        return declared(" els".join(tests) + ' else { fileinto "not found"; }\n')
+
+    def accepted(count: int) -> bool:
+        try:
+            check_script(script(count), ("found", "not found"), may_send=False)
+        except ScriptRefused as error:
+            assert "compares too much" in error.user_message
+            return False
+        return True
+
+    count = 1
+    assert accepted(count)
+    while accepted(count + 1):
+        count += 1
+    return script(count)
+
+
+def folded(value: str) -> str:
+    return "\n ".join(value[at : at + 900] for at in range(0, len(value), 900))
+
+
+# Only the last term is in the mail.
+@pytest.mark.parametrize(
+    ("test", "names", "term", "value"),
+    [
+        ("header :contains", 100, "b", folded("a" * LONG)),
+        ("header :contains", 20, "a" * 98 + "b", folded("a" * LONG)),
+        ("header :contains", 40, "ab" * 49 + "c", folded("ab" * (LONG // 2))),
+        ("header :contains", 20, "\u20ac" * 30 + "x", folded("\u20ac" * LONG)),
+        ("header :matches", 100, "*b*", folded("a" * LONG)),
+        ("header :matches", 20, "*" + "a" * 98 + "b*", folded("a" * LONG)),
+        ("header :matches", 20, "*" + "a??" * 30 + "b*", folded("a" * LONG)),
+        ("header :matches", 20, "*" + "a??" * 30 + "b", folded("a" * LONG)),
+        ("header :matches", 19, "*" + "a?" * 49 + "b", folded("a" * LONG)),
+        # Not folded, because an address may not have spaces in it.
+        ("address :contains", 20, "a" * 98 + "b", "a" * LONG + "@x.example"),
+        ("address :is", 12, "nobody@x.example", ",\n ".join(["a@x.example"] * 7000)),
+        ("address :is", 12, "a@x.example", ",\n ".join(["a@x.example"] * 7000)),
+    ],
+)
+def test_the_limit_for_headers(test: str, names: int, term: str, value: str) -> None:
+    script = largest(test, names, term)
+    mail = f"From: a@x.example\nTo: b@x.example\nCc: {value}\n\ntext\n"
+    [(status, shown, seconds)] = in_dovecot(_MEASURE, [[script, mail]])
+    print(f"{test} {term[:12]!r}: {len(script)} bytes, {seconds:.1f} s")
+    assert status == 0, shown[-500:]
+    assert "CPU time limit" not in shown and "rror" not in shown, shown[-500:]
+    folder = "found" if term in value.split(",\n ") else "not found"
+    assert f"store message in folder: {folder}" in shown, shown[-500:]
+    assert seconds < 20
+    # With less, the terms were not compared with the header.
+    assert test == "address :is" or seconds > 0.5

@@ -1,6 +1,7 @@
 """Replays log lines through CrowdSec in a throwaway container without network."""
 
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -77,7 +78,8 @@ def replay(logs: dict[str, list[str]], ours: bool = True) -> dict[str, Replay]:
         if ours:
             mounts += ["-v", f"{DEPLOY / 'crowdsec'}:/ours:ro"]
         output = subprocess.run(
-            ["docker", "run", "--rm", "--name", "mcptest-crowdsec", "--network", "none"]
+            # Two test files can do this at the same time.
+            ["docker", "run", "--rm", "--name", f"mcptest-crowdsec-{os.getpid()}", "--network=none"]
             + [*mounts, "--entrypoint", "bash", IMAGE, "-c", _SCRIPT],
             check=True,
             stdout=subprocess.PIPE,

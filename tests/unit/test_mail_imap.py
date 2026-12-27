@@ -1550,13 +1550,14 @@ def test_nothing_is_moved_to_other_people(
     assert {5, 6} <= store.folders["INBOX"].keys()
 
 
+@pytest.mark.parametrize("trash", [False, True])
 @pytest.mark.parametrize("answer", [b"NO [UNAVAILABLE] x", b"NO x", b"BAD x", b"close"])
 def test_nothing_is_moved_if_the_owner_is_unknown(
-    organiser: ImapSession, server: Server, answer: bytes
+    organiser: ImapSession, server: Server, answer: bytes, trash: bool
 ) -> None:
     server.on(b"NAMESPACE", answer)
     with pytest.raises(MailError):
-        organiser.move([MID], "Archive")
+        (organiser.trash([MID]) if trash else organiser.move([MID], "Archive"))
     assert not any(b"MOVE" in command for command in server.commands)
 
 
@@ -1580,7 +1581,6 @@ def test_own_folders(organiser: ImapSession, store: Store, server: Server) -> No
 def test_shared_folders_have_no_role_for_the_user(
     organiser: ImapSession, store: Store, server: Server
 ) -> None:
-    """Reading from them is allowed, and messages can be moved out of them."""
     store.folders = {"Shared/bob/Trash": {8: set()}} | store.folders | {"Drafts": {}}
     store.roles = {"Shared/bob/Trash": b"\\Trash", "Shared/bob/Drafts": b"\\Drafts"}
     store.folders["Shared/bob/Drafts"] = {}
@@ -1592,13 +1592,49 @@ def test_shared_folders_have_no_role_for_the_user(
     organiser.append("drafts", MESSAGE)
     (command,) = [command for command in server.commands if command.startswith(b"APPEND")]
     assert command.startswith(b'APPEND "Drafts"') or command.startswith(b"APPEND Drafts")
-    assert outcome(organiser.move(ids("Shared/bob/Trash", 8), "Archive")) == [True]
     del store.folders["Trash"], store.folders["Drafts"]
     with pytest.raises(NotFound):
         organiser.trash([MID])
     with pytest.raises(NotFound):
         organiser.append("drafts", MESSAGE)
     assert sum(command.startswith(b"NAMESPACE") for command in server.commands) == 1
+
+
+@pytest.mark.parametrize("folder", ["Shared/bob/INBOX", "Shared/bob/Trash", "Shared", "Shared/x"])
+def test_nothing_is_taken_out_of_shared_folders(
+    organiser: ImapSession, store: Store, server: Server, folder: str
+) -> None:
+    """It would be gone for all others. Not even the user's own messages of the call are moved."""
+    store.folders |= {"Junk": {}, "Shared/bob/INBOX": {8: set()}, "Shared/bob/Trash": {8: set()}}
+    store.roles |= {"Junk": b"\\Junk", "Shared/bob/Trash": b"\\Trash"}
+    before = {name: dict(messages) for name, messages in store.folders.items()}
+    for given in (ids(folder, 8), [*ids("INBOX", 5), *ids(folder, 8)]):
+        for call in (
+            lambda given=given: organiser.move(given, "Archive"),
+            lambda given=given: organiser.move(given, "Junk"),
+            lambda given=given: organiser.trash(given),
+        ):
+            with pytest.raises(SharedFolder, match="gone for everybody") as caught:
+                call()
+            assert "Nothing was changed" in caught.value.user_message
+            assert "mail program" in caught.value.user_message
+            assert folder not in caught.value.user_message
+    assert store.folders == before and not organiser.broken
+    assert not any(b"SELECT" in command or b"MOVE" in command for command in server.commands)
+
+
+def test_marks_in_shared_folders_can_be_changed(organiser: ImapSession, store: Store) -> None:
+    store.folders["Shared/bob/INBOX"] = {8: set()}
+    given = ids("Shared/bob/INBOX", 8)
+    assert outcome(organiser.set_flags(given, read=True, flagged=True)) == [True]
+    assert store.folders["Shared/bob/INBOX"][8] == {b"\\Seen", b"\\Flagged"}
+
+
+def test_move_out_of_own_folders_with_similar_names(organiser: ImapSession, store: Store) -> None:
+    store.folders |= {"shared/x": {1: set()}, "Sharedx": {1: set()}, "a/Shared/x": {1: set()}}
+    given = [*ids("shared/x", 1), *ids("Sharedx", 1), *ids("inbox", 5)]
+    assert outcome(organiser.move(given, "Archive")) == [True] * 3
+    assert outcome(organiser.trash(ids("a/Shared/x", 1))) == [True]
 
 
 def test_move_out_of_trash_and_into_junk(organiser: ImapSession, store: Store) -> None:
@@ -2383,3 +2419,13 @@ def test_damaged_attachment_stops_forwarding(
     assert session.attachment(MID, "2").damaged
     with pytest.raises(MailError, match="damaged"):
         session.original(MID, attachments=True)
+
+
+def test_a_connection_broken_at_once_is_temporary(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, broken_port: int
+) -> None:
+    """As through the gate if its target does not answer."""
+    monkeypatch.setattr(imap, "IMAP_PORT", broken_port)
+    with pytest.raises(TemporaryFailure) as caught:
+        ImapSession.login(settings, MAILBOX, PASSWORD)
+    assert type(caught.value) is TemporaryFailure  # not CertificateInvalid

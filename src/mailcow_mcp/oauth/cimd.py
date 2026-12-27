@@ -2,7 +2,8 @@
 
 Anyone can make the server fetch a document, so the fetch must not reach anything that is
 not public, and must end soon. The name is looked up once, all its addresses are checked,
-and the connection goes to a checked address.
+and the connection goes to a checked address. Behind the gate, the add-on has no internet:
+then the gate does this, and the add-on starts TLS through it.
 """
 
 import asyncio
@@ -11,9 +12,8 @@ import socket
 import ssl
 from asyncio import StreamReader, StreamWriter
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -29,11 +29,14 @@ from mailcow_mcp.oauth.clients import (
     uses_codes,
 )
 from mailcow_mcp.oauth.errors import Rejected
+from mailcow_mcp.public_address import NotPublic, check_addresses
 
 Resolver = Callable[[str], list[str]]
 """Returns all addresses of a name. Runs in a worker thread."""
 Connector = Callable[[str, str], Awaitable[tuple[StreamReader, StreamWriter]]]
 """Connects to an address, with TLS for a host name."""
+Way = Callable[[str], Awaitable[tuple[StreamReader, StreamWriter]]]
+"""Connects to a host by its name, with TLS. It looks up and checks the addresses itself."""
 
 _MAX_URL = 2048
 _MAX_BODY = 10 * 1024
@@ -47,15 +50,6 @@ _MAX_LIFETIME = 24 * 3600
 
 _CLIENT_URL = re.compile(rf"https://(?P<host>[a-z0-9.-]+)(?::443)?(?P<target>/{URI_CHARS}+)")
 _DOT_SEGMENT = re.compile(r"/(?:\.|%2[eE]){1,2}(?:/|$)")
-
-_GLOBAL_UNICAST = IPv6Network("2000::/3")
-# Not public, or leading to an IPv4 address inside, although is_global can be true.
-_REFUSED: tuple[IPv4Network | IPv6Network, ...] = (
-    IPv4Network("192.0.0.0/24"),  # protocol assignments
-    IPv4Network("192.88.99.0/24"),  # 6to4 relays
-    IPv6Network("2002::/16"),  # 6to4
-    IPv6Network("2001::/32"),  # Teredo
-)
 
 
 def is_client_url(client_id: str) -> bool:
@@ -78,35 +72,6 @@ def client_url_host(url: str) -> str:
     return _split(url)[0]
 
 
-def _public_address(text: str) -> IPv4Address | IPv6Address | None:
-    """Return the address to connect to, or None if it is not public."""
-    try:
-        address = ip_address(text)
-    except ValueError:
-        return None
-    # IPv4-mapped and -compatible addresses count as the IPv4 address inside.
-    if isinstance(address, IPv6Address) and int(address) >> 32 in (0, 0xFFFF):
-        address = IPv4Address(int(address) & 0xFFFFFFFF)
-    if not address.is_global or address.is_multicast:
-        return None
-    if isinstance(address, IPv6Address) and address not in _GLOBAL_UNICAST:  # NAT64 and others
-        return None
-    if any(address in network for network in _REFUSED):
-        return None
-    return address
-
-
-def _check_addresses(found: Iterable[str]) -> list[str]:
-    """Return the addresses, IPv4 first. Raises Rejected unless all are public."""
-    addresses = set()
-    for text in found:
-        address = _public_address(text)
-        if address is None:
-            raise Rejected("client_address_refused")
-        addresses.add(address)
-    return [str(address) for address in sorted(addresses, key=lambda a: (a.version, int(a)))]
-
-
 def _resolve(host: str) -> list[str]:
     found = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     return [str(address[0]) for *_, address in found]
@@ -117,6 +82,45 @@ def tls_connector(context: ssl.SSLContext, port: int = 443) -> Connector:
 
     async def connect(address: str, host: str) -> tuple[StreamReader, StreamWriter]:
         return await asyncio.open_connection(address, port, ssl=context, server_hostname=host)
+
+    return connect
+
+
+_GATE_ANSWER = re.compile(rb"HTTP/1\.1 ([0-9]{3}) [^\r\n]*\r\n(?:[^\r\n]+\r\n)*\r\n")
+_GATE_REASONS = {403: "client_address_refused", 503: "client_fetches_busy"}
+_MAX_GATE_ANSWER = 1024
+
+
+def gate_way(gate: str, context: ssl.SSLContext, port: int = 3128) -> Way:
+    """Return the way through the gate, which connects only to public addresses. TLS begins
+    here, so the gate cannot read the document or change it."""
+
+    async def connect(host: str) -> tuple[StreamReader, StreamWriter]:
+        loop = asyncio.get_running_loop()
+        found = await loop.getaddrinfo(gate, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        # A plain socket until TLS begins: a StreamReader could keep bytes that came with the
+        # answer, and they would be read as if TLS had protected them.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setblocking(False)
+            await loop.sock_connect(sock, found[0][4])
+            target = f"{host}:443"
+            request = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
+            await loop.sock_sendall(sock, request.encode())
+            data = b""
+            while b"\r\n\r\n" not in data and len(data) <= _MAX_GATE_ANSWER:
+                if not (piece := await loop.sock_recv(sock, _MAX_GATE_ANSWER)):
+                    break
+                data += piece
+            # All that has come, so anything after the answer makes it wrong.
+            answer = _GATE_ANSWER.fullmatch(data) if len(data) <= _MAX_GATE_ANSWER else None
+            status = int(answer[1]) if answer else 0
+            if status != 200:
+                raise Rejected(_GATE_REASONS.get(status, "client_unreachable"))
+            return await asyncio.open_connection(sock=sock, ssl=context, server_hostname=host)
+        except BaseException:
+            sock.close()
+            raise
 
     return connect
 
@@ -228,8 +232,12 @@ class MetadataFetcher:
         resolve: Resolver = _resolve,
         connect: Connector | None = None,
         seconds: float = 5,
+        *,
+        way: Way | None = None,
     ) -> None:
+        """With a way, resolve and connect are not used."""
         self.seconds = seconds
+        self._way = way
         self._resolve = resolve
         self._connect = connect or tls_connector(ssl.create_default_context())
         self._places = asyncio.Semaphore(_MAX_FETCHES)
@@ -276,14 +284,19 @@ class MetadataFetcher:
             # The time limit includes waiting for a place, first for one of the host, so
             # that requests to a slow host do not take the places of others.
             async with asyncio.timeout(self.seconds) as limit, host_places, self._places:
-                loop = asyncio.get_running_loop()
-                found = await loop.run_in_executor(self._threads, self._resolve, host)
-                deadline = limit.when() or loop.time()
-                reader, writer = await self._open(_check_addresses(found), host, deadline)
+                if self._way:
+                    reader, writer = await self._way(host)
+                else:
+                    loop = asyncio.get_running_loop()
+                    found = await loop.run_in_executor(self._threads, self._resolve, host)
+                    deadline = limit.when() or loop.time()
+                    reader, writer = await self._open(check_addresses(found), host, deadline)
                 try:
                     body, lifetime = await _request(reader, writer, host, target)
                 finally:
                     writer.transport.abort()
+        except NotPublic:
+            raise Rejected("client_address_refused") from None
         except h11.RemoteProtocolError:
             raise Rejected("client_response_refused") from None
         except (OSError, UnicodeError):  # includes TimeoutError and all TLS errors

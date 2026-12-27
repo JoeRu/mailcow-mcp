@@ -1,5 +1,6 @@
 """The scripts of the CI."""
 
+import hashlib
 import re
 import subprocess
 import tomllib
@@ -126,7 +127,8 @@ def test_the_check_runs_before_anything_is_published() -> None:
 def test_version_is_the_same_everywhere() -> None:
     version = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
     assert f"\n## {version} - " in (REPO / "CHANGELOG.md").read_text()
-    for name in ("README.md", "docs/pilot.md", "deploy/docker-compose.override.yml"):
+    compose = [f"deploy/docker-compose.{kind}.yml" for kind in ("mailcow-mcp", "without-gate")]
+    for name in ("README.md", "docs/pilot.md", *compose):
         text = (REPO / name).read_text()
         named = re.findall(
             r"(?:ghcr\.io/joeru/mailcow-mcp:|--branch v|checkout v|-qxF v)(\d[\w.]*)", text
@@ -136,3 +138,17 @@ def test_version_is_the_same_everywhere() -> None:
     short = version.rpartition(".")[0]
     assert f"**Early version {short}, " in (REPO / "README.md").read_text()
     assert f"This is an early version, {short}. " in (REPO / "SECURITY.md").read_text()
+
+
+def test_the_compose_file_of_0_3_0_is_the_released_one() -> None:
+    """It stands for the installations that get a new image without anybody looking."""
+    data = (REPO / "tests/integration/compose-0.3.0.yml").read_bytes()
+    released = "00e449d320eda5b46dc866ae6fe572541a3bb273f042df3d2dc7ab1787d0399c"
+    assert hashlib.sha256(data).hexdigest() == released
+
+
+def test_one_line_names_the_image() -> None:
+    """Otherwise somebody pins the add-on and forgets the gate."""
+    lines = (REPO / "deploy/docker-compose.mailcow-mcp.yml").read_text().splitlines()
+    images = [line.strip() for line in lines if line.strip().startswith("image:")]
+    assert images == ["image: &image ghcr.io/joeru/mailcow-mcp:latest", "image: *image"]

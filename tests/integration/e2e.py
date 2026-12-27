@@ -24,9 +24,10 @@ from urllib.parse import parse_qsl, quote, quote_plus, urlsplit
 import httpx2
 import test_deploy as deploy
 from helpers import DOMAIN, Password, find
+from kinds import ADDON, GATE, WITH_GATE, Installed, inspect, seen_by_postfix
 from mcp.client.auth import OAuthClientProvider
 from mcp_site import MODES, HttpSite, Storage, oauth
-from test_deploy import ADDON, DOVECOT, HOST, STACK, Browser, docker, wait_until, web
+from test_deploy import DOVECOT, HOST, STACK, Browser, docker, wait_until, web
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail.imap import ImapSession
@@ -47,6 +48,14 @@ def settings() -> Settings:
             "MCP_SMTP_HOST": "10.249.77.253",
         }
     )
+
+
+def note(what: str, **values: Any) -> None:
+    """Show what was measured."""
+    shown = ", ".join(
+        f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}" for k, v in values.items()
+    )
+    print(f"\n[measured] {what}: {shown}", flush=True)
 
 
 # --- Private data
@@ -552,23 +561,34 @@ def public_address() -> str:
     return address
 
 
+# --- The gate
+
+
+def gate_events() -> list[dict[str, Any]]:
+    return [json.loads(line) for line in docker("logs", GATE).splitlines()]
+
+
+def counted(event: str, value: str) -> int:
+    """How often the gate has logged that it refused something, or did not reach it."""
+    return sum(e["count"] for e in gate_events() if e["event"] == event and value in e.values())
+
+
 # --- The add-on
 
 
 class Addon:
-    """The container, with all that its predecessors have logged."""
+    """The add-on's container, with all that its predecessors have logged."""
 
     since = 0.0
 
-    def __init__(self, compose: Callable[..., str], directory: Path) -> None:
-        self._compose = compose
-        self._overlay = directory / "settings.yml"
+    def __init__(self, installed: Installed) -> None:
+        self._installed = installed
         self._old: list[str] = []
         self._start: tuple[int, str] | None = None
 
     @staticmethod
     def _state() -> tuple[int, str]:
-        found = deploy.inspect()
+        found = inspect()
         return found["RestartCount"], found["State"]["StartedAt"]
 
     def watch(self) -> None:
@@ -580,8 +600,10 @@ class Addon:
         those cannot show the kill."""
         assert self._start and self._state() == self._start, (self._start, self._state())
 
-    def log(self) -> list[str]:
-        return [*self._old, *docker("logs", ADDON).splitlines()]
+    def log(self, container: str = ADDON) -> list[str]:
+        """The gate has no predecessors: recreate() leaves it alone."""
+        old = self._old if container == ADDON else []
+        return [*old, *docker("logs", container).splitlines()]
 
     def events(self, name: str, **fields: Any) -> list[dict[str, Any]]:
         found = [json.loads(line) for line in self.log() if f'"event":"{name}"' in line]
@@ -590,9 +612,8 @@ class Addon:
     def recreate(self, **env: str) -> None:
         """Change settings, as an admin does in mailcow.conf."""
         self._old += docker("logs", ADDON).splitlines()
-        self._overlay.write_text(json.dumps({"services": {"mailcow-mcp": {"environment": env}}}))
-        up = ("up", "-d", "--no-deps", "--force-recreate", "mailcow-mcp")
-        self._compose("-f", str(self._overlay), *up)
+        self._installed.change(**env)
+        self._installed("up", "-d", "--no-deps", "--force-recreate", "mailcow-mcp")
         deploy.wait_healthy()
 
     def restart(self) -> None:
@@ -612,43 +633,52 @@ def accepted_by_postfix(since: float) -> Counter[str]:
     """How often Postfix took over each message of the add-on, by Message-ID.
 
     The mailbox of a recipient does not show it: mailcow's Sieve filter drops a second message
-    with the same Message-ID. Other mail servers do not.
+    with the same Message-ID. Other mail servers do not. It includes what is not delivered yet.
     """
     log = docker("logs", "--since", f"{since:.3f}", POSTFIX)
-    client = rf"smtpd\[\d+\]: (\w+): client=\S*\[{re.escape(deploy.ADDRESS)}\]"
+    client = rf"smtpd\[\d+\]: (\w+): client=\S*\[{seen_by_postfix()}\]"
     ours = set(re.findall(client, log))
-    removed = set(re.findall(r"qmgr\[\d+\]: (\w+): removed", log))
+    accepted = set(re.findall(r"qmgr\[\d+\]: (\w+): from=", log))  # not if it was cut off
     ids = re.findall(r"cleanup\[\d+\]: (\w+): message-id=(\S+)", log)
-    return Counter(message for queued, message in ids if queued in ours & removed)
+    return Counter(message for queued, message in ids if queued in ours & accepted)
 
 
-def connections_to(address: str) -> int:
-    """How many TCP connections the add-on has with a container."""
-    table = Path(f"/proc/{deploy.inspect()['State']['Pid']}/net/tcp").read_text()
+def connections_to(address: str, port: int = 993) -> int:
+    """How many connections the add-on has with a port of a container. With the gate, there are
+    also those that come from it."""
+    table = Path(f"/proc/{inspect()['State']['Pid']}/net/tcp").read_text()
     remote = bytes(reversed(ipaddress.IPv4Address(address).packed)).hex().upper()
     rows = [line.split() for line in table.splitlines()[1:]]
-    return sum(row[2].startswith(f"{remote}:") and row[3] == "01" for row in rows)
+    return sum(row[2] == f"{remote}:{port:04X}" and row[3] == "01" for row in rows)
 
 
-def cgroup(file: str) -> str:
+def cgroup(file: str, container: str = ADDON) -> str:
     """Read a value of the container's control group from the host."""
-    group = Path(f"/sys/fs/cgroup/system.slice/docker-{deploy.inspect()['Id']}.scope")
+    group = Path(f"/sys/fs/cgroup/system.slice/docker-{inspect(container)['Id']}.scope")
     return (group / file).read_text()
 
 
-def memory() -> dict[str, int]:
+def memory(container: str = ADDON) -> dict[str, int]:
     """Return the container's memory in MiB, and how often it was killed for it."""
-    stat = dict(line.split() for line in cgroup("memory.stat").splitlines())
-    events = dict(line.split() for line in cgroup("memory.events").splitlines())
+    stat = dict(line.split() for line in cgroup("memory.stat", container).splitlines())
+    events = dict(line.split() for line in cgroup("memory.events", container).splitlines())
     size = 1024**2
     return {
-        "peak": int(cgroup("memory.peak")) // size,
-        "now": int(cgroup("memory.current")) // size,
+        "peak": int(cgroup("memory.peak", container)) // size,
+        "now": int(cgroup("memory.current", container)) // size,
         "anon": int(stat["anon"]) // size,
-        "swap": int(cgroup("memory.swap.peak")) // size,
+        "swap": int(cgroup("memory.swap.peak", container)) // size,
         "at_limit": int(events["max"]),
         "oom_kill": int(events["oom_kill"]),
     }
+
+
+def memory_of_the_gate() -> None:
+    """Its process stays the same, so the peak is the one since the beginning of the run."""
+    if WITH_GATE:
+        found = memory(GATE)
+        note("memory of the gate in MiB", **found)
+        assert found["oom_kill"] == 0 and found["at_limit"] == 0 and found["swap"] == 0
 
 
 class Background:

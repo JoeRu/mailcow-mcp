@@ -590,10 +590,15 @@ def test_permissions_of_the_files(mcp: McpSite) -> None:
     assert all(path.stat().st_mode & 0o077 == 0 for path in files)
 
 
-def test_all_events_are_in_the_table_of_the_spec() -> None:
+def test_all_events_are_in_the_tables_of_the_specs() -> None:
     root = Path(__file__).parents[2]
-    text = (root / "docs/superpowers/specs/2026-12-23-mailcow-mcp-design.md").read_text()
+    specs = root / "docs/superpowers/specs"
+    text = (specs / "2026-12-23-mailcow-mcp-design.md").read_text()
     table = text.partition("**Log format.**")[2].partition("```json")[0]
     listed = set(re.findall(r"^\| `(\w+)` \|", table, re.M))
+    text = (specs / "2026-12-26-gate-design.md").read_text()
+    table = text.partition("## 9. Errors and log")[2].partition("## 10.")[0]
+    for cell in re.findall(r"^\| (`gate_[^|]+) \|", table, re.M):
+        listed |= set(re.findall(r"\w+", cell))
     code = "".join(path.read_text() for path in (root / "src").rglob("*.py"))
-    assert listed == set(re.findall(r'log_event\(\s*"(\w+)"', code))
+    assert listed == set(re.findall(r'(?:log_event|_summary\.add)\(\s*"(\w+)"', code))

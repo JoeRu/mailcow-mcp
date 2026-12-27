@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 
+import kinds
 import pytest
 from helpers import ALICE, BOB, RUN, MakeFolder, Password
 
@@ -17,6 +18,11 @@ from mailcow_mcp.mail.smtp import check_login
 
 # For the HTTP client that the tests of the whole application use.
 sys.path.append(str(Path(__file__).parents[1] / "unit"))
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if capture := config.pluginmanager.getplugin("capturemanager"):
+        kinds.visible = capture.global_and_fixture_disabled
 
 
 @pytest.fixture(scope="session")

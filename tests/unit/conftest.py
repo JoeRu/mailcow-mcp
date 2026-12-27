@@ -1,3 +1,6 @@
+import socket
+import struct
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -75,3 +78,26 @@ def mcp(tmp_path: Path, mailbox: Any) -> Iterator[Any]:
     site = McpSite(make_settings(tmp_path), mailbox)
     with site.serve():
         yield site
+
+
+@pytest.fixture
+def broken_port() -> Iterator[int]:
+    """A server that accepts each connection and breaks it at once, as the gate does if the
+    target of a mail connection does not answer."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def accept() -> None:
+        while True:
+            try:
+                accepted, _ = listener.accept()
+            except OSError:
+                return
+            accepted.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            accepted.close()
+
+    thread = threading.Thread(target=accept)
+    thread.start()
+    yield listener.getsockname()[1]
+    listener.shutdown(socket.SHUT_RDWR)
+    listener.close()
+    thread.join()

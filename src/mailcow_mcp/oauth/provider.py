@@ -15,6 +15,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+import ssl
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -28,7 +29,7 @@ from starlette.concurrency import run_in_threadpool
 from mailcow_mcp.config import Grant, Settings
 from mailcow_mcp.logging import EndReason, StorageReason, log_event
 from mailcow_mcp.oauth.browser import PENDING_SECONDS
-from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, is_client_url
+from mailcow_mcp.oauth.cimd import MetadataFetcher, client_url_host, gate_way, is_client_url
 from mailcow_mcp.oauth.clients import Client, is_loopback, redirect_host
 from mailcow_mcp.oauth.errors import Rejected
 from mailcow_mcp.store import Connection, Kind, SecretRow, Store
@@ -168,7 +169,10 @@ class Provider:
         self._refresh_seconds = settings.refresh_token_days * 24 * 3600
         self._store = store
         self._server_secret = server_secret
-        self._fetcher = fetcher or MetadataFetcher()
+        if fetcher is None:
+            way = gate_way(settings.gate, ssl.create_default_context()) if settings.gate else None
+            fetcher = MetadataFetcher(way=way)
+        self._fetcher = fetcher
         self._clock = clock
         self._on_end = on_end
         self._dropped = _Dropped(clock)
