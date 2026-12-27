@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 - not released yet
+## 0.4.0 - 2026-12-27
 
 - **The add-on can no longer reach mailcow's internal services.** It gets a network of its own, and a second small
   container from the same image, the gate, is its only way out. The gate passes on IMAP, Sieve and POP3 to Dovecot,
