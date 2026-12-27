@@ -611,14 +611,14 @@ In the test mailcow, `/mcp` was away for about 10 seconds during the switch. Nob
 
 If something does not work, go back. In the test mailcow, this took 8 to 12 seconds. **It restores the whole `docker-compose.override.yml`:** what you have added since the backup, for example for CrowdSec, you must add again.
 
-Find the backup from before the switch, and set `BACKUP` to its directory. If the first command shows several, take the last one:
+Find the backup from before the switch, and set `BACKUP` to its directory. If the first command shows several, take the last one. If the block below then prints `STOP` because of the backup, take the one before:
 
 ```bash
 grep -l '^ *mailcow-mcp:' /root/mailcow-mcp-backup-*/docker-compose.override.yml
 BACKUP=/root/mailcow-mcp-backup-<date>
 ```
 
-If it shows none, for example because you began with the gate, there is no way back. Then do steps 4 and 5 of [Uninstalling](#uninstalling), without the line `sed`, and steps 3 and 4 of the installation [without the gate](#without-the-gate-for-docker-older-than-28). The data stays.
+If it shows none, for example because you began with the gate, there is no way back. Then do steps 4 and 5 of [Uninstalling](#uninstalling), without the line `sed`, and steps 3 and 4 of the installation [without the gate](#without-the-gate-for-docker-older-than-28). With a private CA, also remove the `#` before the line with `/ca.pem`. The data stays.
 
 ```bash
 (
@@ -665,7 +665,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
    docker network rm "${PROJECT}_mailcow-mcp-inner"
    ```
 
-5. Take the lines of the `include` out of `docker-compose.override.yml`, or delete the file if nothing else is in it. Then delete our file and the one with your changes to it, remove the settings, and check:
+5. Take the lines of the `include` out of `docker-compose.override.yml`, or delete the file if nothing else is in it. Then delete our file and the one with your changes to it, remove the settings, and check. If you go on without the gate and have a private CA, also remove the `#` before the line with `/ca.pem` in the new file:
 
    ```bash
    rm -f docker-compose.mailcow-mcp.yml my-changes.yml

@@ -106,6 +106,8 @@ docker compose stop mailcow-mcp
 done)
 ```
 
+A stopped add-on comes back with `docker compose up -d`, also through an update of mailcow. If the suspicion stays, take it out of the Compose files, as in [Uninstalling](../README.md#uninstalling), but keep its volumes until you have looked into it.
+
 **8. Memory and restarts:**
 
 ```bash
