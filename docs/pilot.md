@@ -435,7 +435,7 @@ docker compose logs --no-log-prefix --since 5m netfilter-mailcow
 
 **Expected:** `signin_failed` with the phone's public address and `bad_credentials`. netfilter shows `<same address> matched rule id ...` and `9 more attempts in the next 600 seconds until ... is banned`, with mailcow's default settings.
 
-Optional: go on until the line `Banning <address> for ... minutes` appears in the second command. The phone then gets no more answer from the server, and mailcow lists the ban under **Fail2ban parameters**. Remove it there. If the phone has IPv4 and IPv6, only the address that was used is banned: the other one still works. A real ban has been seen once, on a separate machine with a trial version of the gate.
+Optional: go on until the line `Banning <address> for ... minutes` appears in the second command. The phone then gets no more answer from the server, and mailcow lists the ban under **Fail2ban parameters**. Remove it there. If the phone has IPv4 and IPv6, only the address that was used is banned: the other one still works. A real ban has been seen twice, on separate machines: over IPv6 with a trial version of the gate, and over IPv4 with the finished one. SSH went on working from the banned address then.
 
 ### 3.6 Send
 

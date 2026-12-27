@@ -306,7 +306,7 @@ A test installs with the unchanged Compose file of 0.3.0 and runs the whole end-
 
 Voluntary. The README describes it:
 
-1. Look at the server's version: `docker version`. Docker 28 or later is needed. Step 2 alone does not show that: 27.5.1 refuses the network, but 24 to 26 may ignore the unknown mode without a message. Then the network would only be `internal`, and the host's own services reachable. **Untested.**
+1. Look at the server's version: `docker version`. Docker 28 or later is needed. Step 2 alone does not show that: 27.5.1 refuses the network, but 26.1.4 ignores the unknown mode without a message. The network is then only `internal`, and the host's own services are reachable (measured, see section 11). 24 and 25 are untested.
 2. Try out the network, which changes nothing in mailcow. If this fails, stop:
 
    ```bash
@@ -371,6 +371,28 @@ On 2026-12-26, on a virtual machine with mailcow 2026-12a, its real netfilter co
 - **After the tenth one, it banned this address for 30 minutes.** The client got no more connections over IPv6, but still did over IPv4. This was the first real ban with this add-on.
 - Ports below 1024 were opened with the capability `NET_BIND_SERVICE`. The real image does not need it, see section 4.2.
 
+**The finished gate, on 2026-12-27,** on another virtual machine with mailcow 2026-12a, the newest one on that day, with its own `update.sh`, netfilter, published ports and IPv6. Ubuntu 24.04, Compose 5.8.1, `userland-proxy` on. The image came from a registry on the machine, and the certificate from a private CA.
+
+| What | Docker | Result |
+|---|---|---|
+| The network without the check of the version | **26.1.4** | **Created without a message, and only `internal`.** The host had the gateway address, and a container reached SSH and a service on all addresses of the host through it. The README's check stops before that |
+| An update with `update.sh`, the 0.3.0 file and the 0.3.0 hook | 28.5.2 | The new image runs with the old file, `"gate":false`. Existing connections go on |
+| Switch as in the README | 28.5.2, 29.10.2 | `/mcp` away for at most 2.5 and 2.6 seconds, no new sign-in |
+| From the add-on: 38 ports of the machine's public addresses, its bridges, all of mailcow's containers and the internet, IPv4 and IPv6 | both | **Nothing answers.** A container in mailcow's network and one in Docker's default network reach the host's ports and the internet |
+| Names from the add-on, public and of mailcow | both | None is resolved |
+| All ports of the gate from the add-on | both | 110, 465, 993, 3128, 4190, and 8080, which is broken off and logged as `wrong_side` |
+| Postfix through the gate | both | No password 554, wrong one 535, somebody else's address 553, a header of the add-on's own breaks TLS, app password delivered to the inbox. Rspamd sees the add-on's inner address, score -19.60. The delivered mail does not show it |
+| Client metadata: the published description of Claude Code | both | `gate_connected` with `claude.ai`, `client_document_fetched`, the sign-in works |
+| Ten wrong passwords on the page over IPv4 | 28.5.2 | netfilter counted and banned the client's real address for 30 minutes. IPv6 and SSH went on working |
+| `update.sh --force` with the new hook and a new image | 28.5.2 | Both containers have the new image after mailcow's `down` and `up -d`. mailcow was away for 75 seconds, as without the gate. `update.sh` fetches the image itself, so the hook has nothing left to do |
+| The hook alone, with one more image | 28.5.2 | 1.7 seconds for both containers, `/mcp` away for at most 2.5 seconds |
+| Restart of Docker, then of the machine | 28.5.2 | Both healthy, the gate has its address in mailcow's network. The two inner addresses can swap, which does no harm |
+| Way back with no, a wrong and the right backup, then the image 0.3.0 | 29.10.2 | The first two stop and change nothing. The right one took 1.5 seconds |
+| From the gate to the add-on without it, uninstalling, Quickstart | 29.10.2 | As in the README |
+
+- **One sign-in from before the first update survived all of this,** until uninstalling. A sign-in page that was open during an update, a restart or the way back could be finished afterwards.
+- **Not tried:** Docker 24 and 25, `update.sh` with a newer mailcow, a real AI application, a public certificate, nftables as Docker's firewall.
+
 ## 12. Tests
 
 **Unit tests, without Docker**
@@ -397,7 +419,7 @@ On 2026-12-26, on a virtual machine with mailcow 2026-12a, its real netfilter co
 
 `tests/mailcow/stack.sh` allows only one network at present, and must allow the inner one for these tests.
 
-**On a separate machine:** section 11 is done with a trial gate. Before the release, the same once more with the real gate and the real Compose file, and the hook.
+**On a separate machine:** section 11, first with a trial gate, then with the real gate, the real Compose file and the hook.
 
 ## 13. Documentation
 

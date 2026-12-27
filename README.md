@@ -289,7 +289,7 @@ curl -s "https://$MAIL_HOST/.well-known/oauth-protected-resource/mcp"; echo
 curl -si -X POST "https://$MAIL_HOST/mcp" | grep -iE '^HTTP|^www-authenticate'
 ```
 
-You must see `healthy` twice, then only one network, whose name ends with `_mailcow-mcp-inner`, then JSON with `https://<your mailcow>/mcp`, then status 401 and a line `www-authenticate`.
+You must see `healthy` twice, then only one network, whose name ends with `_mailcow-mcp-inner`, then JSON with `https://<your mailcow>/mcp`, then status 401 and a line `www-authenticate`. If the two `curl` show nothing, leave out `-s` to see why. With a private CA, add `--cacert data/assets/ssl/mailcow-mcp-ca.pem` to both.
 
 One line `forwarding_inactive` from the first start is normal. **Wait 6 minutes** after the reload of Dovecot, then this must show nothing:
 
@@ -691,7 +691,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
    docker image ls | grep mailcow-mcp
    ```
 
-   Each update leaves the image before it on the disk. Remove all that are still listed, with `docker image rm <image ID>`.
+   Each update leaves the image before it on the disk. Remove all that are still listed, with `docker image rm <image ID>`. If you had a private CA, also delete `data/assets/ssl/mailcow-mcp-ca.pem`.
 
 8. Nothing must be left:
 
@@ -701,7 +701,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
    docker volume ls | grep mailcow-mcp
    docker image ls | grep mailcow-mcp
    grep -rlE 'mailcow-mcp|mailcow_mcp|MCP_' docker-compose.override.yml docker-compose.mailcow-mcp.yml my-changes.yml mailcow.conf post_update_hook.sh crowdsec data/conf/nginx data/conf/dovecot 2>/dev/null
-   grep -F "${ADDRESS:?is not set}" data/conf/dovecot/extra.conf
+   grep -sF "${ADDRESS:?is not set}" data/conf/dovecot/extra.conf
    ```
 
 Then delete `/opt/mailcow-mcp` and your backup.
@@ -761,17 +761,17 @@ A filter is stronger than the other tools: it works for every future mail, witho
 
 ### Not tested yet
 
-- the gate on any server other than the test mailcow. All tests there ran with Docker 29.10.2 and Compose 5.8.1. With Docker 28 (28.5.2), only the kind of network was tried, and with Compose 2.20.3 to 2.40.3, only whether it reads the files correctly
-- the gate's way to the internet with a real AI application: the test mailcow has no internet. Its rules were tested with stand-ins
-- a real ban with the finished gate. On a separate machine, with a trial version of the gate and the add-on 0.3.0, netfilter banned an IPv6 address after the tenth wrong password. A ban by CrowdSec was tested only offline
+- the gate on more servers than two: the test mailcow with Docker 29.10.2, and on 2026-12-27 a separate machine with Docker 28.5.2 and 29.10.2, its firewall and its published ports. Both had Compose 5.8.1. With Compose 2.20.3 to 2.40.3, only whether it reads the files correctly was tried
+- the gate with a real AI application. On the separate machine, a script signed in with the published description of Claude Code, which the add-on fetched through the gate
+- a ban by CrowdSec, other than offline. netfilter banned a real IPv4 address with the finished gate, and an IPv6 address with a trial version of it, each after the tenth wrong password
 - real AI applications for more than a few hours. In a first pilot with version 0.1.0, Claude Code used all tools of that time, ChatGPT read and sent mail, and claude.ai signed in
-- the [Quickstart](#quickstart) in its present form. Its version for 0.2.0 was run in the test mailcow on 2026-12-25, with other paths, another network and a private certificate. The present step 1 was run with a small project in the place of mailcow, step 2 only with a stand-in for `docker`
+- the [Quickstart](#quickstart) with the published files and image of this version. On the separate machine, both steps were run with Docker 29.10.2, with a copy of the files, an image from a local registry and the certificate of a private CA
 - claude.ai and ChatGPT with the tools for folders and filters
 - filters together with a real SOGo
 - the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
 - going back by more than one version
-- IPv6, apart from signing in and netfilter's count of wrong passwords in that pilot
-- mailcow's real `update.sh` with the add-on, also together with the hook. Tested: a full `down` and `up -d` of mailcow with version 0.2.0. The connection survived
+- IPv6, apart from signing in, single calls of tools, and netfilter's count and ban
+- mailcow's real `update.sh` when there is a newer mailcow. On the separate machine it ran twice with `--force`, from 2026-12a to the same version, once with the old and once with the new hook. The connections survived
 - a long time in operation
 
 ## Security notes
@@ -794,7 +794,7 @@ An AI-assisted [security review](docs/security-review.md) lists the known weakne
 
 ## Compatibility with mailcow updates
 
-git ignores the files of steps 3, 5 and 6, so mailcow's `update.sh` does not touch them. The one exception is `docker-compose.mailcow-mcp.yml`: `git status` shows it as a new file. `update.sh` leaves it alone, too; only after a merge conflict it commits the file locally, and it stays in place. This was read in its source, not tried. Docker Compose merges `docker-compose.override.yml` with mailcow's own file at every start. After an update, repeat [step 7](#7-verify).
+git ignores the files of steps 3, 5 and 6, so mailcow's `update.sh` does not touch them. An exception is `docker-compose.mailcow-mcp.yml`: `git status` shows it as a new file. `update.sh` leaves it alone, too; only after a merge conflict it commits the file locally, and it stays in place. The conflict was read in its source, not tried. `post_update_hook.sh` and a `my-changes.yml` are shown as new files, too, and stay. Docker Compose merges `docker-compose.override.yml` with mailcow's own file at every start. After an update, repeat [step 7](#7-verify).
 
 ## File overview
 
