@@ -257,7 +257,7 @@ def test_switch_and_way_back(
     installed: Installed, credentials: dict[str, str], tmp_path: Path
 ) -> None:
     """The way of an existing installation, with a client that signs in only once."""
-    image = run(str(REPO / "tests/integration/released_image.sh")).splitlines()[-1]
+    image = run(str(REPO / "tests/integration/released_image.sh")).splitlines()[0]
     released = Installed(tmp_path, "0.3.0", image)
     old = Installed(tmp_path, "0.3.0", IMAGE)
     both = "mailcow-mcp", "mailcow-mcp-gate"
@@ -776,7 +776,8 @@ def test_restart_during_a_call(credentials: dict[str, str]) -> None:
         wait_healthy()
         assert "INBOX" in folders(tokens)
         note("restart during a call", call=call.seconds, restart=restart.seconds, away=outage.end())
-    # Docker did not have to kill it. How long it takes to start again does not matter here.
+    # Docker did not have to kill it. How long it takes to start again hardly matters here.
+    assert restart.seconds < 70
     ends = [e["event"] for e in gate_events() if e["event"] in ("gate_started", "gate_stopped")]
     assert ends[-2:] == ["gate_stopped", "gate_started"]
 

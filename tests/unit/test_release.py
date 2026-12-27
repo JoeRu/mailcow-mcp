@@ -126,15 +126,18 @@ def test_released_image_is_pulled_if_missing(release: Start, tmp_path: Path, reg
         assert re.search(r" ghcr\.io/joeru/mailcow-mcp:0\.3\.0@sha256:[0-9a-f]{64}$", call)
 
 
-@pytest.mark.parametrize("registry", ["refuses", "hangs"])
+@pytest.mark.parametrize(("registry", "seconds"), [("refuses", 4), ("hangs", 4), ("hangs", 0)])
 def test_without_the_released_image_nothing_starts(
-    release: Start, tmp_path: Path, registry: str
+    release: Start, tmp_path: Path, registry: str, seconds: int
 ) -> None:
-    """Otherwise the part that needs it would fail after hours."""
+    """Otherwise the part that needs it would fail after hours. With no time left, the pull must
+    still have a limit: for "timeout", 0 means none."""
     script = tmp_path / "tests/integration/released_image.sh"
     text = script.read_text()
     assert "SECONDS + 50" in text and "sleep 10" in text
-    script.write_text(text.replace("SECONDS + 50", "SECONDS + 4").replace("sleep 10", "sleep 1"))
+    script.write_text(
+        text.replace("SECONDS + 50", f"SECONDS + {seconds}").replace("sleep 10", "sleep 1")
+    )
     process = release(REGISTRY=registry)
     output, _ = process.communicate(timeout=20)
     assert process.returncode == 1 and "cannot get ghcr.io/joeru/mailcow-mcp:0.3.0@" in output

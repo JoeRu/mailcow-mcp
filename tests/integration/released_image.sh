@@ -6,7 +6,7 @@ image=ghcr.io/joeru/mailcow-mcp:0.3.0@sha256:052d47adec099d9bbb5b63b47d535c6084d
 
 end=$((SECONDS + 50))
 until docker image inspect "$image" >/dev/null 2>&1 ||
-  timeout --foreground $((end - SECONDS)) docker pull -q "$image" >&2; do
+  timeout --foreground $((end - SECONDS + 1)) docker pull -q "$image" >&2; do
   sleep 10 # connections to the registry sometimes break
   ((SECONDS < end)) || { echo "cannot get $image" >&2; exit 1; }
 done
