@@ -75,7 +75,7 @@ Today, a script with a forbidden command is refused as a whole. In future, a **r
 - **Exactly the same** means: the same words, texts and order. Only spaces, line ends and comments may differ. A different address, condition or a missing `keep` makes it another rule, and it is refused.
 - **So the AI can never add a forwarding.** It cannot write SOGo's script, and into the active one it gets only what was there before.
 - It can move such a rule, leave it out, or put others before it. Then a forwarding can stop, but none can begin.
-- It applies to `redirect`, `discard`, `reject`, `fileinto :create`, an automatic reply without Send, and folders that do not exist. **Never to `variables`, `encoded-character`, `include`** and other extensions that change the meaning of the rest.
+- It applies to `redirect`, `discard`, `reject`, `fileinto :create`, an automatic reply without Send, folders that do not exist, and rules above the limit for terms in headers. **Never to `variables`, `encoded-character`, `include`** and other extensions that change the meaning of the rest.
 - Each check reads both scripts anew. Nothing is stored in the add-on.
 
 **A consequence:** a script that the user wrote with another program can now be changed by the AI while it is active, as long as the forbidden rules stay as they are. Until now it was refused.
