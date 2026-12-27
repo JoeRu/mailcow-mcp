@@ -757,6 +757,54 @@ def test_refused_by_the_gate(
     assert web.requests == []
 
 
+def test_silent_hosts_do_not_keep_the_places_of_the_gate(web: WebServer, certificate: Path) -> None:
+    """When the add-on has given up, the gate must have, too. Otherwise strangers could keep all
+    places taken."""
+
+    async def run() -> None:
+        async def silent(reader: StreamReader, writer: StreamWriter) -> None:
+            with suppress(OSError):
+                while await reader.read(65536):
+                    pass
+                await asyncio.sleep(20)
+            writer.close()
+
+        nobody = await asyncio.start_server(silent, "127.0.0.1", 0)
+        ports = {PUBLIC: web.port, "8.8.8.8": nobody.sockets[0].getsockname()[1]}
+
+        async def dial(address: str, _: int) -> gate.Streams:
+            return await gate.dial("127.0.0.1", ports[address])
+
+        running = gate.Gate(
+            "127.0.0.2",
+            routes=(),
+            internet_port=0,
+            loopback=IPv4Network("127.0.0.1/32"),
+            resolve=lambda host: [PUBLIC if host == HOSTNAME else "8.8.8.8"],
+            dial=dial,
+        )
+        await running.start()
+        try:
+            context = ssl.create_default_context(cafile=str(certificate))
+            fetcher = MetadataFetcher(
+                way=gate_way("127.0.0.3", context, running.ports()[-1]), seconds=1
+            )
+            urls = [f"https://silent{number}.example.org/client.json" for number in range(16)]
+            fetches = [asyncio.create_task(fetcher.fetch(url)) for url in urls]
+            await asyncio.sleep(0.7)
+            assert running._free[2] == 0
+            for result in await asyncio.gather(*fetches, return_exceptions=True):
+                assert isinstance(result, Rejected)
+                assert str(result) == "client_unreachable"
+            await asyncio.sleep(0.2)
+            assert (await fetcher.fetch(URL))[0].name == "Example"
+        finally:
+            await running.stop(0)
+            nobody.close()
+
+    asyncio.run(run())
+
+
 def test_the_gate_cannot_replace_the_host(web: WebServer, certificate: Path) -> None:
     with pytest.raises(Rejected, match="client_unreachable"):
         through_a_gate(web, certificate, url="https://other.example.org/client.json")

@@ -761,8 +761,6 @@ def test_a_connection_to_the_internet(host: str, capsys: pytest.CaptureFixture[s
             for data in (b"\x16\x03\x01", GOOD):
                 writer.write(data)
                 assert await reader.readexactly(len(data)) == data
-            writer.write_eof()
-            assert await reader.read() == b""
             assert dialled == [("8.8.8.8", 443)]
             writer.close()
 
@@ -1008,12 +1006,11 @@ def test_most_data_to_the_internet(more: int) -> None:
             reader, writer = await tunnel(port)
             data = os.urandom(64 * 1024 + more)
             writer.write(data)
-            writer.write_eof()
             if more:
                 with pytest.raises(ConnectionResetError):
                     await asyncio.wait_for(reader.read(), 10)
             else:
-                assert await asyncio.wait_for(reader.read(), 10) == data
+                assert await asyncio.wait_for(reader.readexactly(len(data)), 10) == data
             writer.close()
 
     asyncio.run(run())
@@ -1032,13 +1029,110 @@ def test_most_data_from_the_internet(more: int) -> None:
     async def run() -> None:
         async with internet_to(send) as (port, _):
             reader, writer = await tunnel(port)
-            writer.write_eof()
             if more:
                 with pytest.raises(ConnectionResetError):
                     await asyncio.wait_for(reader.read(), 10)
             else:
                 assert await asyncio.wait_for(reader.read(), 10) == data
             writer.close()
+
+    asyncio.run(run())
+
+
+async def until_free(running: Gate, seconds: float) -> None:
+    async with asyncio.timeout(seconds):
+        while running._free != [512, 1024, 16]:
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("half", [False, True])
+@pytest.mark.parametrize("target", ["silent", "flowing"])
+def test_the_client_ends_a_connection_to_the_internet(target: str, half: bool) -> None:
+    """The gate does not wait for the target then. It cannot tell a client that has only ended its
+    own direction from one that is gone. The first one sees an error, not a normal end."""
+    seen: list[str] = []
+
+    async def handler(reader: StreamReader, writer: StreamWriter) -> None:
+        try:
+            if target == "silent":
+                await reader.read()
+                await asyncio.sleep(1)
+            while True:
+                writer.write(b"x")
+                await writer.drain()
+                await asyncio.sleep(0.02)
+        except ConnectionError:
+            seen.append("broken")
+        writer.close()
+
+    async def run() -> None:
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+
+        async def dial(*_: Any) -> gate.Streams:
+            return await gate.dial("127.0.0.1", server.sockets[0].getsockname()[1])
+
+        async with running_gate(echo, resolve=lambda _: ["8.8.8.8"], dial=dial) as running:
+            reader, writer = await tunnel(running.ports()[-1])
+            assert running._free[2] == 15
+            if half:
+                writer.write_eof()
+            else:
+                writer.close()
+            await until_free(running, 0.5)
+            if half:
+                with pytest.raises(ConnectionResetError):
+                    await asyncio.wait_for(reader.read(), 5)
+                writer.close()
+            async with asyncio.timeout(5):
+                while not seen:
+                    await asyncio.sleep(0.01)
+        server.close()
+
+    asyncio.run(run())
+    assert seen == ["broken"]
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_the_target_ends_first(half: bool) -> None:
+    """A slow client still gets all of an answer that is on its way."""
+    data = os.urandom(200 * 1024)
+
+    async def send(_: StreamReader, writer: StreamWriter) -> None:
+        writer.write(data)
+        await writer.drain()
+        writer.close()
+
+    async def run() -> None:
+        async with internet_to(send) as (port, _):
+            reader, writer = await tunnel(port)
+            got = b""
+            while len(got) < len(data):
+                assert (piece := await asyncio.wait_for(reader.read(8192), 10))
+                got += piece
+                await asyncio.sleep(0.01)
+            if half:
+                writer.write_eof()
+            assert await asyncio.wait_for(reader.read(), 10) == b""
+            assert got == data
+            writer.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("route", [0, 1, 2])
+def test_other_ports_keep_a_half_closed_connection(route: int) -> None:
+    """The target answers long after the client has ended its own direction."""
+
+    async def late(reader: StreamReader, writer: StreamWriter) -> None:
+        await reader.read()
+        await asyncio.sleep(0.5)
+        writer.write(b"late")
+        writer.close()
+
+    async def run() -> None:
+        async with gate_to(late) as ports:
+            host = OUTER if route == 0 else INNER
+            assert await asyncio.wait_for(ask(host, ports[route], b"question"), 10) == b"late"
 
     asyncio.run(run())
 

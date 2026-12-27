@@ -128,9 +128,16 @@ async def _pump(
 
 
 async def relay(
-    one: Streams, two: Streams, idle: float, up: int | None = None, down: int | None = None
+    one: Streams,
+    two: Streams,
+    idle: float,
+    up: int | None = None,
+    down: int | None = None,
+    *,
+    one_ends_both: bool = False,
 ) -> None:
-    """Pass everything on in both directions until both have ended or something breaks."""
+    """Pass everything on in both directions until both have ended or something breaks. With
+    one_ends_both, the end of the first side is enough."""
     loop = asyncio.get_running_loop()
     for _, writer in (one, two):
         writer.transport.set_write_buffer_limits(0)  # otherwise up to 64 KB more for each
@@ -141,9 +148,14 @@ async def relay(
                 if not limit.expired():  # it may not be moved any more then
                     limit.reschedule(loop.time() + idle)
 
+            async def pump_up() -> None:
+                await _pump(one[0], two[1], alive, up)
+                if one_ends_both and not coming_down.done():
+                    raise ConnectionAbortedError  # so that nobody takes it for a complete answer
+
             async with asyncio.TaskGroup() as both:
-                both.create_task(_pump(one[0], two[1], alive, up))
-                both.create_task(_pump(two[0], one[1], alive, down))
+                coming_down = both.create_task(_pump(two[0], one[1], alive, down))
+                both.create_task(pump_up())
             for _, writer in (one, two):
                 writer.close()
                 await writer.wait_closed()
@@ -472,7 +484,16 @@ class Gate:
                 return _MALFORMED
             client[1].write(_CONNECTED)
             async with asyncio.timeout(TUNNEL_SECONDS):
-                await relay(client, target, TUNNEL_SECONDS, up=_MAX_UP, down=_MAX_DOWN)
+                # The add-on uses TLS, which needs both directions. When it ends one, it has given
+                # up, and its place here must be free as soon as its own.
+                await relay(
+                    client,
+                    target,
+                    TUNNEL_SECONDS,
+                    up=_MAX_UP,
+                    down=_MAX_DOWN,
+                    one_ends_both=True,
+                )
         finally:
             _reset(target[1])  # does nothing after a normal end
         return None
