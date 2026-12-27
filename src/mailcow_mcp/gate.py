@@ -42,8 +42,12 @@ _MAX_REQUEST = 1024
 _MAX_UP = 64 * 1024
 _MAX_DOWN = 256 * 1024
 
-LIMITS = (512, 1024, 16)
-"""Connections at the same time: web, mail, internet."""
+LIMITS = (512, 1024, 32)
+"""Connections at the same time: web, mail, internet. For the internet, the add-on has 16 for up to
+5 seconds each, and the gate can need INTERNET_SECONDS more to notice that it has given up."""
+LOOKUPS = 8
+"""Threads to look up Dovecot, Postfix and the add-on. asyncio would take up to 32, depending on the
+processors. Together with those for the internet, the container could have too many."""
 OPEN_FILES = 2 * sum(LIMITS) + LIMITS[2] + 96
 """Two for each connection, one for each refused one that has not ended, and some for what else is
 open."""
@@ -92,7 +96,7 @@ ROUTES = (
 
 LOOPBACK = IPv4Network("127.0.0.0/8")
 
-# With these and PIECE, the gate needs up to 222 MiB, with the kernel, if all 256 requests and 112
+# With these and PIECE, the gate needs up to 223 MiB, with the kernel, if all 256 requests and 112
 # mail connections of the add-on stall and 1,168 more are open. With smaller buffers, both
 # sides can wait for each other's packets: 5 instead of 170 MB/s on loopback.
 _BUFFER = 64 * 1024
@@ -593,6 +597,7 @@ def main(arguments: list[str]) -> int:
         _allow_open_files()
         # Not asyncio.run(), which waits for lookups, too
         loop = asyncio.new_event_loop()
+        loop.set_default_executor(ThreadPoolExecutor(LOOKUPS, thread_name_prefix="lookup"))
         try:
             loop.run_until_complete(_run(address))
         finally:

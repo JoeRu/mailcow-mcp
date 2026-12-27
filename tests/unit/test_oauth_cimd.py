@@ -16,6 +16,7 @@ import real_ports  # noqa: F401  (the gate must not open its real ports here)
 from conftest import HOSTNAME
 
 from mailcow_mcp import gate
+from mailcow_mcp.oauth import cimd
 from mailcow_mcp.oauth.cimd import MetadataFetcher, Way, client_url_host, gate_way, tls_connector
 from mailcow_mcp.oauth.clients import Client
 from mailcow_mcp.oauth.errors import Rejected
@@ -757,50 +758,113 @@ def test_refused_by_the_gate(
     assert web.requests == []
 
 
+@asynccontextmanager
+async def gate_with_hosts(
+    web: WebServer, certificate: Path
+) -> AsyncIterator[tuple[gate.Gate, Way]]:
+    """A gate with its usual limits, and the way through it. Hosts that begin with "silent" accept
+    a connection and say nothing, those with "slow" have a name that is not found in time. All
+    others are the web server. Its certificate counts for every host."""
+
+    async def silent(reader: StreamReader, writer: StreamWriter) -> None:
+        with suppress(OSError):
+            while await reader.read(65536):
+                pass
+            await asyncio.sleep(20)
+        writer.close()
+
+    def resolve(host: str) -> list[str]:
+        if host.startswith("slow"):
+            time.sleep(gate.INTERNET_SECONDS)
+        return ["8.8.8.8" if host.startswith("silent") else PUBLIC]
+
+    nobody = await asyncio.start_server(silent, "127.0.0.1", 0)
+    ports = {PUBLIC: web.port, "8.8.8.8": nobody.sockets[0].getsockname()[1]}
+
+    async def dial(address: str, _: int) -> gate.Streams:
+        return await gate.dial("127.0.0.1", ports[address])
+
+    running = gate.Gate(
+        "127.0.0.2",
+        routes=(),
+        internet_port=0,
+        loopback=IPv4Network("127.0.0.1/32"),
+        resolve=resolve,
+        dial=dial,
+    )
+    await running.start()
+    context = ssl.create_default_context(cafile=str(certificate))
+    context.check_hostname = False
+    try:
+        yield running, gate_way("127.0.0.3", context, running.ports()[-1])
+    finally:
+        await running.stop(0)
+        nobody.close()
+
+
+async def reasons(fetcher: MetadataFetcher, kind: str, count: int) -> list[str]:
+    """Fetch from so many hosts at once, and return why each was refused. A document that arrives
+    is invalid, because it names another URL."""
+    urls = [f"https://{kind}{number}.example.org/client.json" for number in range(count)]
+    results = await asyncio.gather(*map(fetcher.fetch, urls), return_exceptions=True)
+    assert all(isinstance(result, Rejected) for result in results), results
+    return [str(result) for result in results]
+
+
+ARRIVED = "client_document_invalid"
+
+
+def test_the_gate_has_twice_as_many_places_as_the_add_on() -> None:
+    """It can hold one for INTERNET_SECONDS after the add-on has given up."""
+    assert gate.LIMITS[2] >= 2 * cimd._MAX_FETCHES
+    assert MetadataFetcher().seconds >= gate.INTERNET_SECONDS
+
+
 def test_silent_hosts_do_not_keep_the_places_of_the_gate(web: WebServer, certificate: Path) -> None:
     """When the add-on has given up, the gate must have, too. Otherwise strangers could keep all
     places taken."""
 
     async def run() -> None:
-        async def silent(reader: StreamReader, writer: StreamWriter) -> None:
-            with suppress(OSError):
-                while await reader.read(65536):
-                    pass
-                await asyncio.sleep(20)
-            writer.close()
+        async with gate_with_hosts(web, certificate) as (running, way):
+            everything = running._free[2]
+            fetcher = MetadataFetcher(way=way, seconds=1)
+            for _ in range(3):
+                assert set(await reasons(fetcher, "silent", 16)) == {"client_unreachable"}
+                async with asyncio.timeout(0.5):
+                    while running._free[2] < everything:
+                        await asyncio.sleep(0.01)
+            assert await reasons(MetadataFetcher(way=way, seconds=30), "web", 1) == [ARRIVED]
 
-        nobody = await asyncio.start_server(silent, "127.0.0.1", 0)
-        ports = {PUBLIC: web.port, "8.8.8.8": nobody.sockets[0].getsockname()[1]}
+    asyncio.run(run())
 
-        async def dial(address: str, _: int) -> gate.Streams:
-            return await gate.dial("127.0.0.1", ports[address])
 
-        running = gate.Gate(
-            "127.0.0.2",
-            routes=(),
-            internet_port=0,
-            loopback=IPv4Network("127.0.0.1/32"),
-            resolve=lambda host: [PUBLIC if host == HOSTNAME else "8.8.8.8"],
-            dial=dial,
-        )
-        await running.start()
-        try:
-            context = ssl.create_default_context(cafile=str(certificate))
-            fetcher = MetadataFetcher(
-                way=gate_way("127.0.0.3", context, running.ports()[-1]), seconds=1
-            )
-            urls = [f"https://silent{number}.example.org/client.json" for number in range(16)]
-            fetches = [asyncio.create_task(fetcher.fetch(url)) for url in urls]
-            await asyncio.sleep(0.7)
-            assert running._free[2] == 0
-            for result in await asyncio.gather(*fetches, return_exceptions=True):
-                assert isinstance(result, Rejected)
-                assert str(result) == "client_unreachable"
-            await asyncio.sleep(0.2)
-            assert (await fetcher.fetch(URL))[0].name == "Example"
-        finally:
-            await running.stop(0)
-            nobody.close()
+def test_many_fetches_at_once_through_the_gate(web: WebServer, certificate: Path) -> None:
+    """As many as the add-on allows. The next one can reach the gate before it has noticed that the
+    one before has ended."""
+
+    async def run() -> None:
+        async with gate_with_hosts(web, certificate) as (_, way):
+            for _ in range(5):
+                fetcher = MetadataFetcher(way=way, seconds=60)
+                assert await reasons(fetcher, "web", 64) == [ARRIVED] * 64
+
+    asyncio.run(run())
+
+
+def test_slow_names_do_not_keep_the_places_of_the_gate(
+    web: WebServer, certificate: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """16 fetches wait for a place and then have only a moment left. The gate goes on looking for
+    their names after the add-on has given up."""
+    monkeypatch.setattr(gate, "INTERNET_SECONDS", 1.6)
+
+    async def run() -> None:
+        async with gate_with_hosts(web, certificate) as (running, way):
+            everything = running._free[2]
+            slow = await reasons(MetadataFetcher(way=way, seconds=2), "slow", 32)
+            assert set(slow) == {"client_unreachable"}
+            assert running._free[2] < everything  # the gate still has them
+            assert await reasons(MetadataFetcher(way=way, seconds=30), "web", 16) == [ARRIVED] * 16
 
     asyncio.run(run())
 

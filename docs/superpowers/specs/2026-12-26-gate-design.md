@@ -127,15 +127,15 @@ The gate has 5 seconds to connect.
 |---|---|
 | Connections on 8080 | 512. The add-on takes 256 requests at a time |
 | Connections for mail | 1,024 |
-| Connections on 3128 | 16, as many documents as the add-on fetches at a time |
+| Connections on 3128 | 32, twice as many as the documents that the add-on fetches at a time. While the gate looks up a name and connects, it does not notice that the add-on has given up, and keeps the place for up to 4 seconds more |
 | Time to connect | 5 seconds |
 | No data in either direction | 15 minutes. The longest wait today is 330 seconds, in nginx |
 | Memory of the container | 512 MB, see below |
-| Processes and threads | 64 |
+| Processes and threads | 64. The gate needs at most 41 (measured): itself, 32 to look up names on the internet, 8 for the other names. The health check comes on top |
 
 Above the limit, port 8080 answers 503 as above. The others close the connection.
 
-**Memory, measured:** 220 to 222 MiB if all places are taken and as many connections stall as the add-on itself can cause (256 requests, 112 for mail). In the complete end-to-end runs, 38 and 52 MiB. If all 1,536 connections stalled in one direction, about 700 MiB would be needed. Only somebody who has taken over the add-on can cause that, and it stops at most the add-on's own gate.
+**Memory, measured:** 220 to 223 MiB if all places are taken and as many connections stall as the add-on itself can cause (256 requests, 112 for mail, 32 for the internet). In the complete end-to-end runs, 38 and 52 MiB. If all 1,536 connections stalled in one direction, about 700 MiB would be needed. Only somebody who has taken over the add-on can cause that, and it stops at most the add-on's own gate.
 
 ### 4.6 Start and stop
 
@@ -162,13 +162,13 @@ Host: <host>:443
 | `400` | Anything else than these lines, more than 1 KB, or not within 5 seconds | `client_unreachable` |
 | `403` | One of the addresses is not public | `client_address_refused` |
 | `502` | Name unknown, or no connection within 4 seconds | `client_unreachable` |
-| `503` | All 16 places are taken | `client_fetches_busy` |
+| `503` | All 32 places are taken | `client_fetches_busy` |
 
 - **The port is always 443,** and the host must be a DNS name in lower case with at least two parts. No addresses.
 - **The gate looks the name up, checks every address and connects to a checked one.** These are the present rules of `oauth/cimd.py`. They move to `public_address.py`, which both use.
 - **TLS and all other checks stay in the add-on:** certificate, size, redirects, content.
 - One connection may last 10 seconds, send 64 KB and receive 256 KB.
-- **When the add-on ends the connection, the gate ends it to both sides at once,** also if only one direction was ended. TLS needs both. If the gate waited for the other server, hosts that never answer would keep its 16 places longer than those of the add-on. The other ports keep half-closed connections.
+- **When the add-on ends the connection, the gate ends it to both sides at once,** also if only one direction was ended. TLS needs both. If the gate waited for the other server, hosts that never answer would keep the gate's places longer than those of the add-on. The other ports keep half-closed connections.
 - DNS goes to mailcow's own resolver, as today.
 
 The server's own website is public, too. So the add-on can reach it through this way, like anybody on the internet, but perhaps with a client address of its choice, see [section 2](#2-threat-model).

@@ -135,7 +135,7 @@ def test_the_defaults() -> None:
         "resolve": gate.lookup,
         "dial": gate.dial,
         "loopback": IPv4Network("127.0.0.0/8"),
-        "limits": (512, 1024, 16),
+        "limits": (512, 1024, 32),
         "idle": 900,
         "summary": 60,
     }
@@ -981,12 +981,12 @@ def test_refused_connections_are_limited(capsys: pytest.CaptureFixture[str]) -> 
 def test_no_place_for_the_internet(
     slow_lookup: Callable[[str], list[str]], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Names that hang take all 16 places, but do not hold up mail."""
+    """Names that hang take all 32 places, but do not hold up mail."""
 
     async def run() -> None:
         async with gate_to(echo, resolve=slow_lookup) as (_, dovecot, _, internet):
             writers = []
-            for _ in range(16):
+            for _ in range(32):
                 _, writer = await connect(INNER, internet)
                 writer.write(GOOD)
                 writers.append(writer)
@@ -1041,8 +1041,31 @@ def test_most_data_from_the_internet(more: int) -> None:
 
 async def until_free(running: Gate, seconds: float) -> None:
     async with asyncio.timeout(seconds):
-        while running._free != [512, 1024, 16]:
+        while running._free != [512, 1024, 32]:
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("at", ["lookup", "dial"])
+def test_the_client_leaves_before_there_is_a_connection(
+    at: str, slow_lookup: Callable[[str], list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate notices it late, but not later than after the time for all addresses together."""
+    monkeypatch.setattr(gate, "INTERNET_SECONDS", 1.0)
+    addresses = ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"]
+    resolve = slow_lookup if at == "lookup" else lambda _: addresses
+
+    async def run() -> None:
+        async with running_gate(echo, resolve=resolve, dial=hang) as running:
+            _, writer = await connect(INNER, running.ports()[-1])
+            writer.write(GOOD)
+            await writer.drain()
+            writer.close()
+            async with asyncio.timeout(10):
+                while running._free[2] == 32:
+                    await asyncio.sleep(0.01)
+            await until_free(running, 1.5)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("half", [False, True])
@@ -1073,7 +1096,7 @@ def test_the_client_ends_a_connection_to_the_internet(target: str, half: bool) -
 
         async with running_gate(echo, resolve=lambda _: ["8.8.8.8"], dial=dial) as running:
             reader, writer = await tunnel(running.ports()[-1])
-            assert running._free[2] == 15
+            assert running._free[2] == 31
             if half:
                 writer.write_eof()
             else:
@@ -1186,12 +1209,12 @@ def test_stop_during_a_connection_to_the_internet(
                     assert await reader.readexactly(len(CONNECTED)) == CONNECTED
                 while at in ("lookup", "dial") and at not in reached:
                     await asyncio.sleep(0.01)
-                while running._free[2] == 16:
+                while running._free[2] == 32:
                     await asyncio.sleep(0.01)
             await asyncio.wait_for(running.stop(0), 5)
             with pytest.raises(ConnectionResetError):
                 await asyncio.wait_for(reader.read(), 10)
-            assert running._free == [512, 1024, 16]
+            assert running._free == [512, 1024, 32]
         server.close()
 
     asyncio.run(run())

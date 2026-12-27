@@ -32,6 +32,7 @@ from e2e import (
     Accounts,
     Background,
     accepted_by_postfix,
+    cgroup,
     connections_to,
     counted,
     gate_events,
@@ -85,8 +86,9 @@ credentials = deploy.credentials
 MAILCOW = "mcptest_mailcow-network"
 PROJECT = "label=com.docker.compose.project=mcptest"
 LABEL = ("--label", "com.docker.compose.project=mcptest")
-POSTFIX_IP, DOVECOT_IP = "10.249.77.253", "10.249.77.250"
+POSTFIX_IP, DOVECOT_IP, DNS_IP = "10.249.77.253", "10.249.77.250", "10.249.77.254"
 ALPINE = "python:3.13-alpine"
+UNBOUND = "mcptest-unbound-mailcow-1"
 OWN_PORTS = [110, 465, 993, 3128, 4190, 8080]
 
 
@@ -442,6 +444,104 @@ def stand_ins(installed: Installed) -> Iterator[None]:
             wait_until(lambda: "OK" in greeting(), 60)
 
 
+# Runs in the gate's network namespace and gives its loopback interface a public address and that of
+# mailcow's DNS server. So the gate finds a host on the internet here, and nobody else is affected.
+PUBLIC_IP, PUBLIC_NAME = "93.184.216.34", "client.example"
+SILENT = r"""
+import socket, subprocess, sys, threading
+
+for address in sys.argv[1:]:
+    subprocess.run(["ip", "address", "add", address + "/32", "dev", "lo"], check=True)
+
+def names():
+    dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    dns.bind((sys.argv[2], 53))
+    while True:
+        data, client = dns.recvfrom(4096)
+        question = data[12 : data.index(0, 12) + 5]
+        ipv4 = question[-4:-2] == bytes([0, 1])
+        head = data[:2] + bytes([0x81, 0x80, 0, 1, 0, ipv4, 0, 0, 0, 0])
+        record = bytes([0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]) + socket.inet_aton(sys.argv[1])
+        dns.sendto(head + question + (record if ipv4 else b""), client)
+
+threading.Thread(target=names, daemon=True).start()
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+server.bind((sys.argv[1], 443))
+server.listen(64)
+print("ready", flush=True)
+
+def serve(sock):
+    try:
+        if sock.recv(1) == b"D":
+            while True:
+                sock.sendall(bytes(65536))
+        threading.Event().wait()
+    except OSError:
+        pass
+
+while True:
+    threading.Thread(target=serve, args=(server.accept()[0],), daemon=True).start()
+"""
+
+# Asks for all hosts at once, then holds what it has got for a few seconds. In a tunnel, one side
+# sends as much as the gate allows, and the other does not read.
+TUNNELS = r"""
+import json, socket, sys, time
+
+hosts, kind = json.load(sys.stdin)
+address = socket.gethostbyname("mailcow-mcp-gate"), 3128
+socks = []
+for host in hosts:
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.settimeout(10)
+    sock.connect(address)
+    sock.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode())
+    socks.append(sock)
+answers = [sock.recv(19).decode() for sock in socks]
+for sock, answer in zip(socks, answers):
+    if " 200 " in answer:
+        sock.setblocking(False)
+        try:
+            sock.send(b"D" if kind == "D" else b"U" + bytes(64 * 1024 - 1))
+        except BlockingIOError:
+            pass
+if any(" 200 " in answer for answer in answers):
+    time.sleep(4)
+alive = 0
+for sock, answer in zip(socks, answers):
+    try:
+        alive += " 200 " in answer and sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+    except OSError:
+        pass
+print(json.dumps([[answer[9:12] for answer in answers], alive]))
+"""
+
+
+@contextmanager
+def silent_host() -> Iterator[None]:
+    """A host on the internet that the gate can reach by its name."""
+    name = "mcptest-flood-internet"
+    docker(
+        *("run", "-d", "--rm", "--init", "--name", name, "--network", f"container:{GATE}", *LABEL),
+        *("--cap-drop=ALL", "--cap-add=NET_ADMIN", "--memory=256m"),
+        *(ALPINE, "python3", "-c", SILENT, PUBLIC_IP, DNS_IP),
+    )
+    try:
+        wait_until(lambda: "ready" in docker("logs", name))
+        yield
+    finally:
+        docker("rm", "-f", name, check=False)
+
+
+def tunnels(hosts: list[str], kind: str = "") -> tuple[Counter[str], int]:
+    """Return the answers of the gate, and how many tunnels are still open after some seconds."""
+    command = ("exec", "-i", "mcptest-flood-addon")
+    statuses, alive = python(*command, code=TUNNELS, given=[hosts, kind])
+    return Counter(statuses), alive
+
+
 def greeting() -> str:
     try:
         with socket.create_connection((DOVECOT_IP, 143), 5) as sock:
@@ -455,7 +555,8 @@ def greeting() -> str:
 @pytest.mark.usefixtures("stand_ins")
 def test_memory_at_the_limits(kind: str) -> None:
     """The most that the add-on can have at a time, 256 requests and 112 connections for mail, do
-    not move, and all other places are taken by connections that are idle. If all 1,536 stalled,
+    not move, and all other places are taken by connections that are idle. All 32 for the internet
+    do not move either. If all 1,536 others stalled,
     which only somebody who took over the add-on could cause, 512 MB would not be enough."""
     web_stalled, mail_stalled = 256, 112
     note("gate before", **memory(GATE))
@@ -483,6 +584,18 @@ def test_memory_at_the_limits(kind: str) -> None:
         assert statuses == {503: more_web} and mail_too_many == 0
         assert {tuple(reply.all("Retry-After")) for reply in replies} == {("60",)}
         assert busy == more_web + more_mail
+        # The threads stay, so they are counted together with those for Dovecot.
+        with paused(UNBOUND):
+            slow, _ = tunnels([f"slow{number}.example.org" for number in range(32)])
+        threads = int(cgroup("pids.peak", GATE))
+        note("32 lookups that hang", answers=dict(slow), processes_and_threads=threads)
+        assert slow == {"502": 32}
+        assert 1 + 32 + 8 <= threads <= 50  # of 64. The health check comes and goes
+        with silent_host():
+            answers, alive = tunnels([PUBLIC_NAME] * 33, kind)
+        after = memory(GATE)
+        note("and 32 tunnels", answers=dict(answers), alive=alive, **after)
+        assert answers == {"200": 32, "503": 1} and alive == 32
         assert is_healthy(GATE)
     time.sleep(3)
     note("all closed", **memory(GATE))

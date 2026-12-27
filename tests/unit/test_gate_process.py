@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from mcp_site import accepts, free_socket, wait_until
 from mailcow_mcp import __version__, gate
 
 SCRIPT = str(Path(__file__).with_name("gate_process.py"))
-NEEDED = 2 * (512 + 1024 + 16) + 16 + 96
+NEEDED = 2 * (512 + 1024 + 32) + 32 + 96
 
 
 @pytest.fixture
@@ -183,6 +184,37 @@ def test_a_lookup_that_hangs_does_not_hold_up_the_end(
         process.communicate(timeout=20)
     timer.cancel()
     assert process.returncode == 0
+
+
+def test_threads(processes: list[subprocess.Popen[str]], ports: list[int], tmp_path: Path) -> None:
+    """The container may have 64, with the health check. The number must not depend on the number of
+    processors, as asyncio's own does."""
+    script = tmp_path / "slow.py"
+    script.write_text(
+        "import runpy, socket, sys, time\n"
+        "socket.getaddrinfo = lambda *_, **__: time.sleep(60)\n"
+        "import os\n"
+        "os.process_cpu_count = os.cpu_count = lambda: 64\n"
+        "sys.argv = sys.argv[1:]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    process = start([str(script), SCRIPT, *map(str, ports)])
+    processes.append(process)
+    wait_until(lambda: process.poll() is not None or accepts(ports[-1]), 30)
+    request = b"CONNECT client.example:443 HTTP/1.1\r\nHost: client.example:443\r\n\r\n"
+    clients = []
+    try:
+        for port in [ports[1]] * 60 + [ports[2]] * 40:
+            clients.append(socket.create_connection(("127.0.0.3", port), 10))
+            if port == ports[2]:
+                clients[-1].sendall(request)
+        threads = Path(f"/proc/{process.pid}/task")
+        wait_until(lambda: len(list(threads.iterdir())) >= 1 + 32 + 8, 10)
+        time.sleep(0.5)
+        assert len(list(threads.iterdir())) == 1 + 32 + 8
+    finally:
+        for client in clients:
+            client.close()
 
 
 def test_health_check(monkeypatch: pytest.MonkeyPatch) -> None:
