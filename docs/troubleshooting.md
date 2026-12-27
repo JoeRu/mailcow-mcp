@@ -88,7 +88,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | `MCP_ALLOW_FILTERS=false` has no effect | The add-on was installed before 0.3.0, and the line for it is missing in the Compose file. See [New settings](../README.md#new-settings) |
 | Mail is sorted, or answered, though the access has ended | Filters stay. See [below](#a-filter-that-nobody-wants-any-more) |
 | Filters, forwarding or automatic reply of the webmail stopped working | Another script is active. Ask the AI application to activate `sogo` again, or activate it in webmail |
-| Mail cannot be moved to a shared folder | On purpose, see the [roadmap](roadmap.md) |
+| Mail cannot be moved to a shared folder, or out of one | On purpose, see the [roadmap](roadmap.md) |
 | Many clients of one provider fail at once | Look whether the provider's address is banned: in the Fail2ban parameters of mailcow, and with `cscli decisions list` in CrowdSec. See [logs.md](logs.md#which-lines-are-for-crowdsec-and-netfilter) |
 
 ### A filter that nobody wants any more

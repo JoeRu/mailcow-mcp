@@ -32,6 +32,10 @@
   headers. It can still read, rename and delete them
 - Filters: a term of `:matches` that ends with a single backslash is refused, because it means nothing. Write the
   backslash twice to look for one
+- **Messages can no longer be moved out of folders that other people share, also not to the trash.** They would be
+  gone for everybody who uses the folder. 0.1.0 to 0.3.0 allowed this with "Organise", if the user may delete
+  messages there. If one message of a call is in such a folder, nothing is moved. Reading and marking work as before,
+  and users can still move such messages in their mail program. A right of its own for this is planned
 - Still an early version, not production ready
 
 ## 0.3.0 - 2026-12-25

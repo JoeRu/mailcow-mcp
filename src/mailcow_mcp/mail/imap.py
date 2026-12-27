@@ -400,6 +400,12 @@ _OWN_FOLDERS_TEXT = (
     "This folder is shared or belongs to another person. Only the user's own folders can be "
     "changed. Nothing was changed."
 )
+_SHARED_SOURCE_TEXT = (
+    "At least one message is in a folder that is shared or belongs to another person. Messages "
+    "cannot be moved out of it or to the trash here, because they would be gone for everybody who "
+    "uses that folder. Nothing was changed, also not for the other messages of this call. The "
+    "user can do it in a mail program."
+)
 _FOLDER_NAME_TEXT = (
     "The folder name is not valid. No level of it may be empty, '.' or '..', and it may not "
     "begin with ~, begin or end with a space, or contain *, % or invisible characters. Nothing "
@@ -1609,9 +1615,15 @@ class ImapSession:
             # Copying and deleting instead could lose mail.
             raise MailError("The mail server cannot move messages.")
 
+    def _check_sources(self, ids: Sequence[MessageId]) -> None:
+        """Refuse to take messages away from others who use the same folder."""
+        sources = [Folder(name, None, None, None) for name in {mid.folder for mid in ids}]
+        if len(self._own(sources)) < len(sources):
+            raise SharedFolder(_SHARED_SOURCE_TEXT)
+
     @_guarded
     def move(self, ids: Sequence[MessageId], target_folder: str) -> list[ItemResult]:
-        """Move messages to an existing folder other than Trash."""
+        """Move messages to an existing folder other than Trash. All folders must be own ones."""
         folder_bytes(target_folder)
         self._check_move()
         target = _canonical(target_folder)
@@ -1622,17 +1634,19 @@ class ImapSession:
             raise InvalidInput("The target is a Trash folder. Use the tool for trashing instead.")
         if not self._own([found]):
             raise SharedFolder
+        self._check_sources(ids)
         refuse = {target: "The message is already in the target folder."}
         return self._organise(ids, self._move_to(target), refuse)
 
     @_guarded
     def trash(self, ids: Sequence[MessageId]) -> list[ItemResult]:
-        """Move messages to Trash. Those in any Trash folder are refused."""
+        """Move messages from own folders to Trash. Those in any Trash folder are refused."""
         self._check_move()
         folders = self._folders()
         target = self._role_folder(folders, "trash")
         if target is None:
             raise NotFound("This mailbox has no Trash folder. Nothing was changed.")
+        self._check_sources(ids)
         text = "The message is already in Trash."
         refuse = {folder.name: text for folder in folders if folder.role == "trash"}
         return self._organise(ids, self._move_to(target), refuse)

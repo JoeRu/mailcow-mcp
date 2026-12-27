@@ -4,7 +4,7 @@ Plans, not promises. There are no dates.
 
 ## Version 2: organising mail (high priority)
 
-- Moving mail into shared folders, if the user has agreed to that folder explicitly. Version 0.1 refuses it, because a hostile mail could make the AI give messages to another person.
+- Moving mail into shared folders, if the user has agreed to that folder explicitly. Version 0.1 refuses it, because a hostile mail could make the AI give messages to another person. The same right is to allow moving mail out of shared folders, which 0.4.0 refuses, because it would be gone for everybody who uses the folder.
 - Moving and marking many messages at once, not only 50 per call
 - Labels
 - Filters together with a forwarding that exists already. Only one script can be active, and scripts with `redirect` are refused. So somebody who forwards mail in the webmail has to choose between that and filters made by the AI. Two ideas, nothing is decided:

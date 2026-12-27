@@ -261,6 +261,15 @@ def test_refused_folder_change(mcp: McpSite, token: str, capsys: Any) -> None:
     assert last(capsys) == ("delete_folder", 0, "shared_folder_refused")
 
 
+@pytest.mark.parametrize("tool", ["move_messages", "trash_messages"])
+def test_refused_move(tool: str, mcp: McpSite, token: str, capsys: Any) -> None:
+    method = tool.partition("_")[0]
+    mcp.mailbox.answers[method] = errors.SharedFolder("text")
+    more = {"folder": "Archive"} if method == "move" else {}
+    assert error(mcp.call(token, tool, {"ids": IDS} | more)) == "text"
+    assert last(capsys) == (tool, 0, "shared_folder_refused")
+
+
 def test_stopped_during_a_folder_change(
     tmp_path: Path, mailbox: Any, capsys: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

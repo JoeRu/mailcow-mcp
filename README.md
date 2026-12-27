@@ -750,7 +750,7 @@ A filter is stronger than the other tools: it works for every future mail, witho
 
 ### Limits
 
-- Moving mail works only within a user's own folders. Shared folders can be read.
+- Moving mail works only within a user's own folders, also to the trash. Messages in shared folders can be read and marked, but not moved out of them (since 0.4.0): they would be gone for everybody who uses the folder.
 - Folders can be created, renamed and deleted only among a user's own ones, and not the special ones, such as Inbox and Sent. **Deleting moves a folder to the trash** with everything in it. Only the user can delete it for good, in webmail or a mail program.
 - After renaming or deleting a folder, filter rules and mail programs still use its old name.
 - A new folder inside one that you share with others is shared with them, too.

@@ -122,7 +122,7 @@ A related, unlikely case: if the user has no folder with the exact name `Sent`, 
 
 **Fix.** Ask the server for its namespaces and refuse targets outside the user's own, at least by default. Ignore shared folders when choosing Sent, Drafts and Trash.
 
-**Done:** fixed in `2aa167b`. Messages, drafts and copies go only to folders of the user's own namespace. If the owner is not known, nothing is moved. Sent, Drafts and Trash are never a shared folder. Tried with two real accounts. Shared folders can still be read. **What remains:** a server that shows shared folders without announcing a namespace for them would not be recognised. mailcow does announce it.
+**Done:** fixed in `2aa167b`. Messages, drafts and copies go only to folders of the user's own namespace. If the owner is not known, nothing is moved. Sent, Drafts and Trash are never a shared folder. Tried with two real accounts. Shared folders can still be read. **What remains:** a server that shows shared folders without announcing a namespace for them would not be recognised. mailcow does announce it. **Added in 0.4.0:** until then, messages could be moved out of shared folders, also into the trash, if the user may delete there. They were then gone for everybody who uses the folder. This is now refused in the same way.
 
 ### F5 (Medium): a break-in into the container reaches more than documented
 

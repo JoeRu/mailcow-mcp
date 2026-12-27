@@ -1592,15 +1592,43 @@ class TestSharedFolders:
         note("Trash, Drafts, Sent", **counts)
         assert counts == {"e2e-guest": [1, 2, 1], "e2e-owner": [0, 0, 0]}
 
-    def test_shared_message_to_the_trash(
-        self, client: Connected, guest: Account, owner: Account, subject: str
+    @pytest.mark.parametrize("folder", ["Team", "Team/Archiv", "Trash", "INBOX"])
+    @pytest.mark.parametrize("tool", ["move_messages", "trash_messages"])
+    def test_nothing_is_taken_out(
+        self,
+        tool: str,
+        folder: str,
+        client: Connected,
+        guest: Account,
+        owner: Account,
+        subject: str,
+        running: Addon,
     ) -> None:
-        """Taking a message out of a shared folder is allowed. It lands in the user's trash."""
-        put(owner, "Team", simple(subject))
-        ids = {"ids": [message_id(client, self.shared(owner, "Team"), subject)]}
-        [trashed] = data(client.call("trash_messages", ids))["results"]
-        assert trashed["status"] == "done"
-        assert guest.count(subject, "Trash") == 1 and owner.count(subject, "Trash") == 0
+        """mailcow would allow it: the test does the same without the add-on."""
+        put(owner, folder, simple(subject))
+        put(guest, "INBOX", simple(subject))
+        source = self.shared(owner, folder)
+        shared = message_id(client, source, subject)
+        before = len(running.events("tool_call", outcome="shared_folder_refused"))
+        arguments: dict[str, Any] = {"ids": [message_id(client, "INBOX", subject), shared]}
+        if tool == "move_messages":
+            arguments["folder"] = self.OWN
+        text = error(client.call(tool, arguments))
+        note("taking out of a shared folder", text=repr(text))
+        assert "gone for everybody" in text and "Nothing was changed" in text
+        assert len(running.events("tool_call", outcome="shared_folder_refused")) == before + 1
+        assert owner.count(subject, folder) == 1 and guest.count(subject) == 1
+        assert guest.count(subject, self.OWN) == guest.count(subject, "Trash") == 0
+        marks = {"ids": [shared], "read": True, "flagged": True}
+        [marked] = data(client.call("set_flags", marks))["results"]
+        assert marked["status"] == "done"
+        session = guest.session()
+        [message] = find(session, subject, source)
+        session._imap.start(30)
+        session._client.select_folder(source)
+        session._client.move([message.id.uid], self.OWN)
+        session.close()
+        assert owner.count(subject, folder) == 0 and guest.count(subject, self.OWN) == 1
 
     def test_own_nested_folder(self, client: Connected, guest: Account, subject: str) -> None:
         put(guest, "INBOX", simple(subject))
