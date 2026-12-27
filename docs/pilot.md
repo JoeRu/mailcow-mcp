@@ -150,14 +150,17 @@ add_service() (
   OURS=docker-compose.mailcow-mcp.yml
   NEW=docker-compose.override.new.yml
   [ -d "$PILOT/backup" ] || fail "there is no backup yet"
-  if [ -e "$OURS" ]; then echo "the service is there already"; exit; fi
+  rm -f "$NEW"        # from a run that was interrupted
+  if [ -e "$OURS" ] && grep -qs "^[^#]*$OURS" "$F"; then echo "the service is there already"; exit; fi
   if grep -qsE '^include:|^ *mailcow-mcp:' "$F"; then fail "$F looks different. Add the file by hand."; fi
   if { printf 'include:\n  - %s\n\n' "$OURS"; if [ -e "$F" ]; then cat "$F"; fi; } > "$NEW" &&
     sed "s|ghcr.io/joeru/mailcow-mcp:latest|$IMAGE|" "$SRC/$OURS" > "$OURS" &&
     docker compose -f docker-compose.yml -f "$NEW" config --services | grep -qx mailcow-mcp-gate; then
-    cp "$NEW" "$F" && rm "$NEW" && echo "service added"
+    cp "$NEW" "$F" || fail "cannot write $F. Go back as in this step, before you do anything else."
+    rm "$NEW" && echo "service added"
   else
-    rm -f "$NEW" "$OURS"
+    rm -f "$NEW"
+    restore "$OURS" > /dev/null
     fail "$F looks different. Nothing was changed. Add the file by hand."
   fi
 )
@@ -225,7 +228,9 @@ fi
 ### 1.5 Check the network, the image and the address
 
 ```bash
-docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try && echo "network works"
+if [ "$(docker version -f '{{.Server.Version}}' | cut -d. -f1)" -ge 28 ] 2>/dev/null; then
+  docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try && echo "network works"
+else echo "STOP: Docker is older than 28, or does not answer"; fi
 docker pull "$IMAGE" && docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
 [ -n "$ADDRESS" ] && docker run --rm --network "${PROJECT}_mailcow-network" --ip "$ADDRESS" --entrypoint true "$IMAGE" && echo "address works"
 [ -n "$ADDRESS" ] && docker compose config -q && { docker compose config | grep -wF "$ADDRESS" || echo "address is not in the Compose files"; }

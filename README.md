@@ -40,8 +40,9 @@ cd /opt/mailcow-dockerized && (
   for f in docker-compose.override.yml docker-compose.mailcow-mcp.yml data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf; do
     if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
   done
+  [ "$(docker version -f '{{.Server.Version}}' | cut -d. -f1)" -ge 28 ] 2>/dev/null || stop "Docker is older than 28, or does not answer. For an older one, see the full installation"
   docker network create --internal --subnet "${INNER:-10.222.211.0/28}" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null &&
-    docker network rm mcp-try >/dev/null || stop "the network for the add-on cannot be created, see the message above. Either Docker is older than 28: see the full installation. Or another network uses ${INNER:-10.222.211.0/28}: set MCP_INNER_NETWORK in mailcow.conf to a free subnet. Or mcp-try is left from an earlier try: docker network rm mcp-try"
+    docker network rm mcp-try >/dev/null || stop "the network for the add-on cannot be created, see the message above. Either another network uses ${INNER:-10.222.211.0/28}: set MCP_INNER_NETWORK in mailcow.conf to a free subnet. Or mcp-try is left from an earlier try: docker network rm mcp-try"
   docker pull "$IMAGE" || stop "no image"
   docker run --rm --network "${PROJECT}_mailcow-network" --ip 172.22.1.211 --entrypoint true "$IMAGE" || stop "the address 172.22.1.211 is not free"
   if cp "$SRC/docker-compose.mailcow-mcp.yml" "$SRC/docker-compose.override.yml" . && docker compose up -d --wait mailcow-mcp; then echo "OK, go on with step 2"
@@ -159,7 +160,7 @@ Back up the files that you are going to change:
 ```bash
 BACKUP=/root/mailcow-mcp-backup-$(date +%F-%H%M%S)
 if [ -f mailcow.conf ] && mkdir -m 700 "$BACKUP"; then
-  for f in docker-compose.override.yml docker-compose.mailcow-mcp.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf; do
+  for f in docker-compose.override.yml docker-compose.mailcow-mcp.yml my-changes.yml mailcow.conf post_update_hook.sh data/conf/dovecot/extra.conf; do
     if [ -L "$f" ] && [ ! -e "$f" ]; then echo "STOP, symbolic link to a file that does not exist: $f"
     elif [ ! -e "$f" ]; then echo "does not exist: $f"
     elif cp -aL --parents "$f" "$BACKUP/" && cmp "$f" "$BACKUP/$f"; then echo "saved: $f"
@@ -177,14 +178,16 @@ Go on only if you see `saved: mailcow.conf` and no `STOP`.
 Nothing in mailcow changes yet. **Do not skip the first command:** if Docker cannot create the network later, mailcow does not start.
 
 ```bash
-docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try && echo "network works"
+if [ "$(docker version -f '{{.Server.Version}}' | cut -d. -f1)" -ge 28 ] 2>/dev/null; then
+  docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try && echo "network works"
+else echo "STOP: Docker is older than 28, or does not answer"; fi
 ```
 
-You must see `network works`. If not, Docker says why:
+You must see `network works`. If not:
 
 | Message | What to do |
 |---|---|
-| `unknown gateway mode isolated` | Docker is older than 28. Update it, or install [without the gate](#without-the-gate-for-docker-older-than-28) |
+| `STOP`, or `unknown gateway mode isolated` | Docker is too old. Update it, or install [without the gate](#without-the-gate-for-docker-older-than-28) |
 | `Pool overlaps with other one` | Another Docker network uses these addresses. Set `INNER` to a free subnet, for example `INNER=10.222.212.0/28`, and check again. Then add `MCP_INNER_NETWORK=<subnet>` to `mailcow.conf` |
 | `network with name mcp-try already exists` | It is left from an earlier try: `docker network rm mcp-try` |
 
@@ -230,7 +233,7 @@ docker compose ps mailcow-mcp mailcow-mcp-gate
 
 This also starts the gate. After a few seconds, both must be `healthy`.
 
-**If it fails,** remove both containers and their network:
+**If it says** `no such service: mailcow-mcp` or `Additional property include is not allowed`, Docker Compose is [older than 2.20.3](docs/troubleshooting.md#installation-and-operation). **If it fails,** remove both containers and their network:
 
 ```bash
 docker compose rm -sf mailcow-mcp mailcow-mcp-gate
@@ -281,12 +284,12 @@ Both files are needed. **If `nginx -t` reports an error, remove both files again
 
 ```bash
 docker compose ps mailcow-mcp mailcow-mcp-gate
-docker compose config --format json | jq -r '.services["mailcow-mcp"].networks | keys | if . == ["mailcow-mcp-inner"] then "isolated" else "STOP: the add-on is still in another network. Remove the service mailcow-mcp from docker-compose.override.yml" end'
+docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' "$(docker compose ps -q mailcow-mcp)"
 curl -s "https://$MAIL_HOST/.well-known/oauth-protected-resource/mcp"; echo
 curl -si -X POST "https://$MAIL_HOST/mcp" | grep -iE '^HTTP|^www-authenticate'
 ```
 
-You must see `healthy` twice, `isolated`, then JSON with `https://<your mailcow>/mcp`, then status 401 and a line `www-authenticate`.
+You must see `healthy` twice, then only one network, whose name ends with `_mailcow-mcp-inner`, then JSON with `https://<your mailcow>/mcp`, then status 401 and a line `www-authenticate`.
 
 One line `forwarding_inactive` from the first start is normal. **Wait 6 minutes** after the reload of Dovecot, then this must show nothing:
 
@@ -345,8 +348,8 @@ The file `mailcow-mcp-ai-providers.yaml` is optional, but recommended if CrowdSe
 `docker-compose.without-gate.yml` installs the add-on as version 0.3.0 did: one container, in mailcow's network. **It works, but without the protection of the gate,** see the [security notes](#security-notes). Follow the steps above with these changes:
 
 - Step 2: leave out the first command.
-- Step 3: copy only this file: `cp "$SRC/docker-compose.without-gate.yml" docker-compose.override.yml`. If you have a `docker-compose.override.yml` already, copy the block `mailcow-mcp:` to the end of its `services:` section instead, indented like your other services, and the lines `mailcow-mcp-data:` and `mailcow-mcp-secret:` into its `volumes:` section. If there is no `volumes:`, add it at the end.
-- In all commands of this page, leave out `mailcow-mcp-gate` and the network `mailcow-mcp-inner`. In step 7, also leave out the line that prints `isolated`.
+- Step 3: if you have no `docker-compose.override.yml`, copy only this file: `cp "$SRC/docker-compose.without-gate.yml" docker-compose.override.yml`. **If you have one, do not overwrite it:** copy the block `mailcow-mcp:` to the end of its `services:` section instead, indented like your other services, and the lines `mailcow-mcp-data:` and `mailcow-mcp-secret:` into its `volumes:` section. If there is no `volumes:`, add it at the end.
+- In all commands of this page, leave out `mailcow-mcp-gate` and the network `mailcow-mcp-inner`. In step 7, the network is `<project>_mailcow-network`.
 - Where this page names `docker-compose.mailcow-mcp.yml`, your lines are in `docker-compose.override.yml`.
 
 With Docker 28 or later, you can [switch to the gate](#switching-to-the-gate) at any time.
@@ -434,7 +437,7 @@ include:
 
 ## Updating
 
-Read the [changelog](CHANGELOG.md) first. It says what changes for your users. Then, in your mailcow directory:
+Read the [changelog](CHANGELOG.md) first. It says what changes for your users. The commands are for the add-on with the gate; [without it](#without-the-gate-for-docker-older-than-28), use `docker-compose.override.yml` and leave out `mailcow-mcp-gate`. In your mailcow directory:
 
 1. **Save the log if you want to keep it.** It goes away with the old containers:
 
@@ -558,7 +561,7 @@ docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tai
 
 In the test mailcow, `/mcp` was away for about 10 seconds during the switch. Nobody has to sign in again, and nothing changes in Dovecot and nginx.
 
-1. **Get the new files,** and set the variables of [step 1](#1-get-the-files-and-note-your-values) again. Then make the backup described there:
+1. **Get the new files,** and set the variables of [step 1](#1-get-the-files-and-note-your-values) again. Then make the backup described there. **Do not repeat it after step 3 below:** the way back needs your old files:
 
    ```bash
    git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.3.0
@@ -584,7 +587,7 @@ In the test mailcow, `/mcp` was away for about 10 seconds during the switch. Nob
 
    Have you changed something in the old block? If its line `image:` named a version, name one in the new file, 0.4.0 or later. A mount goes into [a file of your own](#settings). The settings in `mailcow.conf` stay as they are.
 
-4. **Check.** This must print `isolated`, and no error:
+4. **Check the files.** This must print `isolated`, and no error. Whether the running containers are isolated, step 7 of the installation shows afterwards:
 
    ```bash
    docker compose config -q
@@ -606,12 +609,32 @@ In the test mailcow, `/mcp` was away for about 10 seconds during the switch. Nob
 
 ### The way back
 
-If something does not work, go back. In the test mailcow, this took 8 to 12 seconds. `$BACKUP` is the directory from step 1 of the switch:
+If something does not work, go back. In the test mailcow, this took 8 to 12 seconds. **It restores the whole `docker-compose.override.yml`:** what you have added since the backup, for example for CrowdSec, you must add again.
+
+Find the backup from before the switch, and set `BACKUP` to its directory. If the first command shows several, take the last one:
 
 ```bash
-[ -f "$BACKUP/docker-compose.override.yml" ] && docker compose rm -sf mailcow-mcp mailcow-mcp-gate &&
-  command cp "$BACKUP/docker-compose.override.yml" . && rm docker-compose.mailcow-mcp.yml &&
-  docker compose up -d mailcow-mcp && docker network rm "${PROJECT}_mailcow-mcp-inner"
+grep -l '^ *mailcow-mcp:' /root/mailcow-mcp-backup-*/docker-compose.override.yml
+BACKUP=/root/mailcow-mcp-backup-<date>
+```
+
+If it shows none, for example because you began with the gate, there is no way back. Then do steps 4 and 5 of [Uninstalling](#uninstalling), without the line `sed`, and steps 3 and 4 of the installation [without the gate](#without-the-gate-for-docker-older-than-28). The data stays.
+
+```bash
+(
+  stop() { echo "STOP: $1"; exit 1; }
+  OLD=$BACKUP/docker-compose.override.yml
+  PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
+  grep -qs '^ *mailcow-mcp:' "$OLD" && ! grep -q '^[^#]*docker-compose\.mailcow-mcp\.yml' "$OLD" ||
+    stop "BACKUP is not set, or that backup is not from before the switch. Nothing was changed"
+  docker compose rm -sf mailcow-mcp mailcow-mcp-gate || stop "the containers were not removed. The files are unchanged"
+  command cp "$OLD" docker-compose.override.yml || stop "docker-compose.override.yml was not restored. Copy it from $BACKUP by hand"
+  rm -f docker-compose.mailcow-mcp.yml
+  docker compose config -q || stop "mailcow would not start like this. Correct docker-compose.override.yml now"
+  docker compose up -d mailcow-mcp || stop "the add-on did not start. See the message above"
+  docker network rm "${PROJECT}_mailcow-mcp-inner"
+  echo "the old add-on is back"
+)
 ```
 
 **An older image needs the old file:** 0.3.0 has no gate. And bring back the old hook, if you had one.
@@ -642,10 +665,10 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
    docker network rm "${PROJECT}_mailcow-mcp-inner"
    ```
 
-5. Take the two lines out of `docker-compose.override.yml`, or delete the file if nothing else is in it. Then delete our file, remove the settings, and check:
+5. Take the lines of the `include` out of `docker-compose.override.yml`, or delete the file if nothing else is in it. Then delete our file and the one with your changes to it, remove the settings, and check:
 
    ```bash
-   rm -f docker-compose.mailcow-mcp.yml
+   rm -f docker-compose.mailcow-mcp.yml my-changes.yml
    sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
    docker compose config -q
    ```
@@ -677,7 +700,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
    docker network ls | grep mailcow-mcp
    docker volume ls | grep mailcow-mcp
    docker image ls | grep mailcow-mcp
-   grep -rlE 'mailcow-mcp|mailcow_mcp|MCP_' docker-compose.override.yml docker-compose.mailcow-mcp.yml mailcow.conf post_update_hook.sh crowdsec data/conf/nginx data/conf/dovecot 2>/dev/null
+   grep -rlE 'mailcow-mcp|mailcow_mcp|MCP_' docker-compose.override.yml docker-compose.mailcow-mcp.yml my-changes.yml mailcow.conf post_update_hook.sh crowdsec data/conf/nginx data/conf/dovecot 2>/dev/null
    grep -F "${ADDRESS:?is not set}" data/conf/dovecot/extra.conf
    ```
 
@@ -757,8 +780,8 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - **With Manage filters, a hostile mail could make the AI create a filter.** It cannot forward, reject or delete mail, but it can hide it, for example in the trash or in a folder that nobody reads, and with **Send** answer automatically. Look [at the log](docs/logs.md#every-day) for changes, and set `MCP_ALLOW_FILTERS=false` where nobody needs it.
 - **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. They can get wrong addresses banned, and send data to the internet. But they do not get mailcow: the gate leads to none of its internal services, and Postfix asks for a password. They cannot change [the gate's log](docs/logs.md#every-day), so look there. Whoever takes over the gate as well can do as much as without it.
 - **Without the gate, treat all of mailcow as taken over then.** The container is in mailcow's network, where dockerapi, PHP-FPM and Postfix ask for no password. [Switch to the gate](#switching-to-the-gate) if you can. Until then, [watch the logs](docs/logs.md), and [pin the image](#updating).
-- **`mynetworks` in Postfix's `extra.cf` can undo a part of this.** If it contains all private addresses, such as `10.0.0.0/8`, Postfix trusts the add-on again and asks for no password. The network of the add-on, `10.222.211.0/28`, must not be part of what this shows: `docker compose exec postfix-mailcow postconf mynetworks`
-- **With Docker's normal settings, any container on the server can send mail through mailcow without a password,** with or without this add-on. It uses mailcow's published ports, and Postfix takes it for a part of mailcow's network.
+- **`mynetworks` in Postfix's `extra.cf` can undo a part of this.** Postfix asks no password from the addresses in it. Look: `docker compose exec postfix-mailcow postconf mynetworks`. Bad are `10.0.0.0/8` and any other entry that contains the add-on's network, `10.222.211.0/28` or your `MCP_INNER_NETWORK`, or a part of it.
+- **With Docker's normal settings, any container on the server can send mail through mailcow without a password,** with or without this add-on. It uses mailcow's published ports, and Postfix takes it for a part of mailcow's network. The add-on behind its gate is the exception: it cannot reach these ports.
 - **The sign-in page is one more place to try passwords**, also if you have closed the IMAP port to the internet. So step 5 and real client addresses matter.
 - **In two cases, a main password is accepted.** The add-on recognises it by trying a protocol that an app password for this purpose does not have: Sieve, or POP3 if **Manage filters** is ticked. So the main password gets in if Sieve is disabled for the mailbox, and with **Manage filters** if POP3 is disabled. In the second case, the page cannot tell it from an app password with Sieve, and says first not to use a main password. A third case is rare: if mailcow's PHP answers the POP3 check with an unusual error, such as 403 or 429, right after the other checks have worked, Dovecot reports a wrong password, and the add-on takes the main password for an app password. This was read in mailcow's source, not tested.
 - **Do not ban the servers of AI providers.** One address stands for all users of that provider. Normal refusals, such as expired tokens, come from there.

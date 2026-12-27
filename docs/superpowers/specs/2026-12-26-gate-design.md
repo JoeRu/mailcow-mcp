@@ -306,7 +306,7 @@ A test installs with the unchanged Compose file of 0.3.0 and runs the whole end-
 
 Voluntary. The README describes it:
 
-1. Look at the version: `docker version`. Docker 28 or later is needed.
+1. Look at the server's version: `docker version`. Docker 28 or later is needed. Step 2 alone does not show that: 27.5.1 refuses the network, but 24 to 26 may ignore the unknown mode without a message. Then the network would only be `internal`, and the host's own services reachable. **Untested.**
 2. Try out the network, which changes nothing in mailcow. If this fails, stop:
 
    ```bash

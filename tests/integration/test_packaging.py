@@ -344,8 +344,7 @@ def test_included_in_an_existing_file(tmp_path: Path) -> None:
 
 def kind_of(directory: Path) -> str:
     """What the README's check says about the files in this directory."""
-    commands = set(re.findall(r"^ *(docker compose config .*\| jq .*)$", README.read_text(), re.M))
-    [command] = commands  # in both places the same
+    [command] = re.findall(r"^ *(docker compose config .*\| jq .*)$", README.read_text(), re.M)
     clean = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
     env = clean | {"COMPOSE_PROJECT_NAME": "mcptest-merge"}
     done = subprocess.run(
@@ -598,6 +597,7 @@ def test_check_of_the_network(tmp_path: Path) -> None:
     """The first command in the header. It asks for the network of the file, and leaves none."""
     header, _, rest = GATED.read_text().partition("\nservices:\n")
     [command] = re.findall(r"^# +(docker network create .*)$", header, re.M)
+    assert header.index("docker version -f") < header.index("docker network create")
     [mode] = re.findall(r"^ +(com\.docker\.network\.\S+): (\S+)$", rest, re.M)
     [subnet] = re.findall(r"^ +- subnet: \$\{MCP_INNER_NETWORK:-(\S+)\}$", rest, re.M)
     assert "--internal" in command and "=".join(mode) in command
@@ -618,6 +618,11 @@ def test_both_start_without_any_right(project: Compose, tmp_path: Path) -> None:
     status, output = project("up", "-d", "--wait", "mailcow-mcp")
     assert status == 0, output
     wait_until(lambda: healthy(GATE))
+    # What the README's step 7 shows about the running container
+    [command] = re.findall(r"^docker inspect .*NetworkSettings.*$", README.read_text(), re.M)
+    command = command.replace("docker compose", f"docker compose -p {START}")
+    done = subprocess.run(["bash", "-c", command], cwd=tmp_path, capture_output=True, text=True)
+    assert done.stdout.split() == [INNER], done.stderr
     gate = state(GATE)
     assert gate["HostConfig"]["CapDrop"] == ["ALL"] and not gate["HostConfig"]["CapAdd"]
     assert gate["Mounts"] == []

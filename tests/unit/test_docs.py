@@ -140,6 +140,161 @@ def test_pilot_changes_nothing_if_compose_refuses(pilot: Pilot, existing: str | 
     assert pilot.files() == before
 
 
+def test_pilot_goes_on_after_an_interruption(pilot: Pilot) -> None:
+    """Our file is there, but nothing names it, and the one for the comparison was left."""
+    pilot.start()
+    before = pilot.files()
+    (pilot.mailcow / SERVICES).write_text("half")
+    (pilot.mailcow / "docker-compose.override.new.yml").write_text("half")
+    assert pilot("add_service") == "service added\n"
+    assert pilot.files().keys() == before.keys() | {OVERRIDE, SERVICES}
+    assert "mailcow-mcp-gate:" in pilot.files()[SERVICES]
+
+
+def test_pilot_keeps_our_file_if_it_was_there_before(pilot: Pilot) -> None:
+    (pilot.mailcow / SERVICES).write_text("mine")
+    before = pilot.files()
+    pilot.start()
+    assert "STOP" in pilot("add_service", REFUSES="1")
+    assert pilot.files() == before
+
+
+def test_pilot_says_if_it_cannot_write(pilot: Pilot) -> None:
+    pilot.start()
+    fail = 'cp() { case "$2" in docker-compose.override.yml) return 1;; esac; command cp "$@"; }'
+    said = pilot(f"{fail}; add_service")
+    assert "STOP: cannot write" in said and "service added" not in said
+    pilot(f"restore {OVERRIDE}; restore {SERVICES}")
+    assert not (pilot.mailcow / SERVICES).exists()
+
+
+# --- the check of Docker's version, before the network is tried
+
+DOCKER = """
+echo "$*" >>"$ASKED"
+if [ "$1" = version ]; then echo "$DOCKER_VERSION"; [ -n "$DOCKER_VERSION" ]; fi
+"""
+
+
+@pytest.mark.parametrize("page", ["README.md", "docs/pilot.md"])
+@pytest.mark.parametrize(
+    ("version", "enough"),
+    [("26.1.4", False), ("27.5.1", False), ("28.0.0", True), ("29.10.2", True), ("", False)],
+)
+def test_check_of_the_network(tmp_path: Path, page: str, version: str, enough: bool) -> None:
+    text = (REPO / page).read_text()
+    [block] = re.findall(r"^if \[ \"\$\(docker version.*?^else .*?; fi$", text, re.M | re.S)
+    env = stand_in(tmp_path, DOCKER) | {
+        "DOCKER_VERSION": version,
+        "ASKED": str(tmp_path / "asked"),
+        "INNER": "10.9.8.0/28",
+    }
+    done = subprocess.run([shell("bash"), "-c", block], env=env, capture_output=True, text=True)
+    asked = (tmp_path / "asked").read_text()
+    assert done.stderr == ""
+    if enough:
+        assert done.stdout.endswith("network works\n") and "--subnet 10.9.8.0/28 " in asked
+    else:
+        assert done.stdout.startswith("STOP: Docker is older than 28")
+        assert "network" not in asked
+
+
+# --- the way back from the gate
+
+OLD = """# With Docker 28 or later, use docker-compose.mailcow-mcp.yml instead
+services:
+    mailcow-mcp:
+      image: x
+"""
+NEW = f"include:\n  - {SERVICES}\n"
+BACK = """
+echo "$*" >>"$ASKED"
+[ -z "$FAIL" ] || case "$*" in *"$FAIL"*) echo "message of docker" >&2; exit 1;; esac
+"""
+
+
+class Back:
+    def __init__(self, directory: Path) -> None:
+        self.mailcow, self.backup = directory / "mailcow", directory / "backup"
+        for each in (self.mailcow, self.backup):
+            each.mkdir()
+        (self.mailcow / "mailcow.conf").write_text("COMPOSE_PROJECT_NAME=x\n")
+        (self.mailcow / OVERRIDE).write_text(NEW)
+        (self.mailcow / SERVICES).write_text("ours")
+        chapter = (REPO / "README.md").read_text().partition("\n### The way back\n")[2]
+        blocks = re.findall(r"^```bash\n(.*?)^```", chapter.partition("\n## ")[0], re.M | re.S)
+        self._find, self._block = blocks
+        self._asked = directory / "asked"
+        self._env = stand_in(directory, BACK) | {"ASKED": str(self._asked)}
+
+    def run(self, backup: str | None = None, fail: str = "") -> tuple[int, str]:
+        """In a new shell. Returns its exit code and what it says."""
+        env = self._env | {"FAIL": fail} | ({} if backup is None else {"BACKUP": backup})
+        command = [shell("bash"), "-c", self._block]
+        done = subprocess.run(command, cwd=self.mailcow, env=env, capture_output=True, text=True)
+        return done.returncode, done.stdout + done.stderr
+
+    def asked(self) -> list[str]:
+        return self._asked.read_text().splitlines() if self._asked.exists() else []
+
+    def find(self, directory: Path) -> str:
+        command = self._find.splitlines()[0].replace("/root/mailcow-mcp-backup-", f"{directory}/")
+        done = subprocess.run([shell("bash"), "-c", command], capture_output=True, text=True)
+        return done.stdout
+
+
+@pytest.fixture
+def back(tmp_path: Path) -> Back:
+    return Back(tmp_path)
+
+
+def test_way_back(back: Back) -> None:
+    (back.backup / OVERRIDE).write_text(OLD)
+    code, said = back.run(str(back.backup))
+    assert code == 0 and "the old add-on is back" in said
+    assert (back.mailcow / OVERRIDE).read_text() == OLD
+    assert not (back.mailcow / SERVICES).exists()
+    assert back.asked() == [
+        "compose rm -sf mailcow-mcp mailcow-mcp-gate",
+        "compose config -q",
+        "compose up -d mailcow-mcp",
+        "network rm x_mailcow-mcp-inner",
+    ]
+
+
+@pytest.mark.parametrize(
+    "backup",
+    [None, "", "/does-not-exist", NEW, OLD + NEW, "services:\n    crowdsec:\n      image: x\n"],
+    ids=["not set", "empty", "missing", "made after the switch", "both", "never had the old one"],
+)
+def test_way_back_with_the_wrong_backup(back: Back, backup: str | None) -> None:
+    """The included file must stay. Without it, all of mailcow would not start."""
+    if backup and "\n" in backup:
+        (back.backup / OVERRIDE).write_text(backup)
+        backup = str(back.backup)
+    code, said = back.run(backup)
+    assert code != 0 and "STOP: " in said and "Nothing was changed" in said
+    assert back.asked() == []
+    assert (back.mailcow / OVERRIDE).read_text() == NEW and (back.mailcow / SERVICES).exists()
+
+
+@pytest.mark.parametrize("fail", ["compose rm", "config -q", "up -d"])
+def test_way_back_shows_a_failure(back: Back, fail: str) -> None:
+    (back.backup / OVERRIDE).write_text(OLD)
+    code, said = back.run(str(back.backup), fail)
+    assert code != 0 and "STOP: " in said and "message of docker" in said
+    assert (fail == "compose rm") is (back.mailcow / SERVICES).exists()
+    assert fail != "config -q" or not any(" up " in each for each in back.asked())
+
+
+def test_backups_from_before_the_switch_are_found(back: Back, tmp_path: Path) -> None:
+    for name, text in (("1", OLD), ("2", OLD), ("3", NEW)):
+        (tmp_path / "all" / name).mkdir(parents=True)
+        (tmp_path / "all" / name / OVERRIDE).write_text(text)
+    found = back.find(tmp_path / "all").splitlines()
+    assert found == [str(tmp_path / "all" / name / OVERRIDE) for name in ("1", "2")]
+
+
 # --- the first block of logs.md
 
 MAIN = {"mailcow-network": {"ipv4_address": "172.22.1.211", "aliases": ["mailcow-mcp"]}}

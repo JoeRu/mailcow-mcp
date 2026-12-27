@@ -22,6 +22,7 @@ echo "$asked" >> "$ASKED"
 [ -z "$FAIL" ] || case "$asked" in *"$FAIL"*) exit 1;; esac
 """
 DOCKER = (
+    'if [ "$1" = version ]; then echo "$DOCKER_VERSION"; fi\n'
     'case "$*" in *doveconf*) grep ^login_trusted data/conf/dovecot/extra.conf;; esac\nexit 0\n'
 )
 
@@ -81,7 +82,7 @@ def run(request: pytest.FixtureRequest, mailcow: Path, tmp_path: Path) -> Run:
         (programs / name).write_text(STAND_IN + rest)
         (programs / name).chmod(0o755)
 
-    def run(step: int, fail: str = "") -> str:
+    def run(step: int, fail: str = "", version: str = "29.1.0") -> str:
         script = blocks[step - 1]
         script = script.replace("/opt/mailcow-dockerized", str(mailcow))
         script = script.replace("/opt/mailcow-mcp", str(tmp_path / "clone"))
@@ -91,6 +92,7 @@ def run(request: pytest.FixtureRequest, mailcow: Path, tmp_path: Path) -> Run:
             "HOME": str(tmp_path),
             "ASKED": str(tmp_path / "asked"),
             "FAIL": fail,
+            "DOCKER_VERSION": version,
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"url.{tmp_path / 'source'}.insteadOf",
             "GIT_CONFIG_VALUE_0": URL,
@@ -145,6 +147,25 @@ def test_network_is_tried_with_its_subnet(
     assert f"--subnet {own or default} " in (tmp_path / "asked").read_text()
 
 
+@pytest.mark.parametrize(
+    ("version", "enough"),
+    [("26.1.4", False), ("27.5.1", False), ("28.0.0", True), ("29.10.2", True), ("", False)],
+)
+def test_version_of_docker(
+    run: Run, mailcow: Path, tmp_path: Path, version: str, enough: bool
+) -> None:
+    """Before anything is changed. Older versions may create the network, but not isolated."""
+    before = contents(mailcow)
+    said = run(1, version=version)
+    asked = (tmp_path / "asked").read_text()
+    if enough:
+        assert "OK, go on with step 2" in said
+    else:
+        assert "STOP: Docker is older than 28" in said
+        assert contents(mailcow) == before
+        assert re.findall("^docker (\\S+)", asked, re.M) == ["version"]
+
+
 def test_clone_that_exists(run: Run, mailcow: Path, tmp_path: Path) -> None:
     before = contents(mailcow)
     clone = tmp_path / "clone"
@@ -196,7 +217,7 @@ def test_files_of_the_user(run: Run, mailcow: Path, tmp_path: Path, name: str, l
     [
         ("git clone", "files of the add-on are missing"),
         ("tag --points-at", "is not at v"),
-        ("docker network create", "older than 28"),
+        ("docker version", "older than 28"),
         ("docker network create", "MCP_INNER_NETWORK"),
         ("docker network rm", "docker network rm mcp-try"),
         ("docker pull", "no image"),

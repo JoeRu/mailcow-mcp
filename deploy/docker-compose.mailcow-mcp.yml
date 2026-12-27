@@ -3,15 +3,16 @@
 # Keep to this order. Docker Compose starts all of mailcow or, if a service in this file cannot
 # start, perhaps nothing. That would also happen during mailcow's next update.
 #
-# 1. In the mailcow directory, before you add the file. The first three commands must succeed, the
-#    last must print nothing: then the address is free. If IPV4_NETWORK in mailcow.conf is not
-#    172.22.1, change the address in the last two. The first one tries out a network like the one
-#    below and removes it again. If it fails, stop here: with this file, mailcow would not start.
-#    Docker's message says which of these it is:
-#    - Docker is older than 28.
+# 1. In the mailcow directory, before you add the file. The first command must show 28 or more. If
+#    not, stop here, even if the second one works: older versions may ignore "isolated" without a
+#    message. The next three must succeed, the last must print nothing: then the address is free. If
+#    IPV4_NETWORK in mailcow.conf is not 172.22.1, change the address in the last two. The second one
+#    tries out a network like the one below and removes it again. If it fails, stop here, too: with
+#    this file, mailcow would not start. Docker's message says which of these it is:
 #    - Another Docker network uses the subnet. Choose a free one for MCP_INNER_NETWORK in
 #      mailcow.conf, and try again with that one.
 #    - A network mcp-try is left from an earlier try. Remove it: docker network rm mcp-try
+#      docker version -f '{{.Server.Version}}'
 #      docker network create --internal --subnet 10.222.211.0/28 -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try
 #      docker pull ghcr.io/joeru/mailcow-mcp:latest
 #      docker run --rm --network mailcowdockerized_mailcow-network --ip 172.22.1.211 --entrypoint true ghcr.io/joeru/mailcow-mcp:latest

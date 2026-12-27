@@ -89,7 +89,22 @@ mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(put|acti
 gatelog | jq -r 'select(.event == "gate_connected") | .client' | sort | uniq -c | sort -rn
 ```
 
-Do you know all of them? **An unknown host is an alarm:** somebody who has taken over the add-on may be sending data there. They cannot remove these lines. There is one harmless reason: anybody can start a sign-in with an application of their own, and the add-on then fetches its description. In that case, nginx has a request for `/mcp/authorize` from the same moment, and `mcplog` a line `client_document_fetched` or `client_document_refused` with this host.
+Do you know all of them? **An unknown host is an alarm:** somebody who has taken over the add-on may be sending data there. They cannot change these lines, but can push old ones out with many new ones.
+
+There is a harmless reason, too: anybody can start a sign-in with an application of their own, and the add-on then fetches its description. Look for a request for `/mcp/authorize` in nginx's log at the same moment.
+
+- **There is none:** a strong alarm.
+- **There is one:** the harmless reason is more likely, but this proves nothing. An attacker can send such a request from outside, and it does not show the host. A line `client_document_fetched` in `mcplog` proves nothing either: it comes from the add-on itself.
+- **The host comes back again and again, or gets many connections:** it stays suspicious, whatever nginx shows.
+
+If in doubt, stop the add-on, but do not remove it. Save the logs before they are gone, and [compare them](#compare-with-mailcows-own-logs):
+
+```bash
+docker compose stop mailcow-mcp
+(umask 077; for NAME in mailcow-mcp-gate nginx-mailcow dovecot-mailcow postfix-mailcow; do
+  docker compose logs --no-log-prefix "$NAME" > "/root/$NAME-$(date +%F-%H%M%S).log"
+done)
+```
 
 **8. Memory and restarts:**
 
