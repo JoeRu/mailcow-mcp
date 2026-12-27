@@ -60,7 +60,7 @@ grep -rhs '^Unattended-Upgrade::Automatic-Reboot' /etc/apt/apt.conf.d
 ### 1.3 Get the files
 
 ```bash
-git clone --branch v0.4.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.4.1 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
 ### 1.4 Write down the values
@@ -88,7 +88,7 @@ cd "$MAILCOW" || return 1
 [ -f mailcow.conf ] || echo "mailcow.conf is missing! Run: restore mailcow.conf"
 PILOT=/root/mailcow-mcp-pilot
 SRC=/opt/mailcow-mcp/deploy
-IMAGE=ghcr.io/joeru/mailcow-mcp:0.4.0
+IMAGE=ghcr.io/joeru/mailcow-mcp:0.4.1
 MAIL_HOST=$(sed -n 's/^MAILCOW_HOSTNAME=//p' mailcow.conf)
 PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
 NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
@@ -289,7 +289,7 @@ This copies `docker-compose.mailcow-mcp.yml`, with the add-on and [its gate](../
 add_service
 ```
 
-If it prints `STOP`, add the file [by hand](../README.md#3-add-the-service), with the tag `0.4.0` instead of `latest`.
+If it prints `STOP`, add the file [by hand](../README.md#3-add-the-service), with the tag `0.4.1` instead of `latest`.
 
 Allow nothing more than organising at first, then check:
 
