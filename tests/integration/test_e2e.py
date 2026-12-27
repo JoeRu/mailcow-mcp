@@ -690,7 +690,10 @@ def test_deleted_app_password(
     # A rejected password of a tool call must not get the AI provider banned.
     lines = channel.wait(account.mailbox, 1)
     note("ban lines of the tool calls", lines=dict(lines))
-    assert set(lines) <= {ADDRESS, "10.249.77.1"}  # the latter is this test's own login
+    # Dovecot sees ADDRESS and Postfix, with the gate, the address in the inner network. Both are
+    # private, so netfilter never bans them. 10.249.77.1 is this test's own login.
+    private = {address for address in lines if re.fullmatch(seen_by_postfix(), address)}
+    assert set(lines) - private <= {ADDRESS, "10.249.77.1"}
 
 
 # --- 6. Large mail
