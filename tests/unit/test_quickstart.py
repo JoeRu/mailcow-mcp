@@ -121,14 +121,26 @@ def test_both_steps(run: Run, mailcow: Path, tmp_path: Path) -> None:
     assert contents(mailcow) == before | new
 
 
-@pytest.mark.parametrize("own", ["", "10.9.8.0/28"])
+@pytest.mark.parametrize(
+    ("line", "own"),
+    [
+        ("", ""),
+        ("MCP_INNER_NETWORK=", ""),
+        ("MCP_INNER_NETWORK=10.9.8.0/28", "10.9.8.0/28"),
+        ('MCP_INNER_NETWORK="10.9.8.0/28"', "10.9.8.0/28"),
+        ("MCP_INNER_NETWORK='10.9.8.0/28' # mine", "10.9.8.0/28"),
+        ("MCP_INNER_NETWORK=10.9.8.0/28  # not 10.9.7.0/28", "10.9.8.0/28"),
+        ("MCP_INNER_NETWORK=10.9.7.0/28\nMCP_INNER_NETWORK=10.9.8.0/28", "10.9.8.0/28"),
+    ],
+)
 def test_network_is_tried_with_its_subnet(
-    run: Run, mailcow: Path, tmp_path: Path, own: str
+    run: Run, mailcow: Path, tmp_path: Path, line: str, own: str
 ) -> None:
+    """The one that Compose reads from mailcow.conf."""
     text = (REPO / "deploy" / SERVICES).read_text()
     [default] = re.findall(r"\$\{MCP_INNER_NETWORK:-(\S+)\}", text)
     with (mailcow / "mailcow.conf").open("a") as conf:
-        conf.write(f"MCP_INNER_NETWORK={own}\n")
+        conf.write(f"{line}\n")
     run(1)
     assert f"--subnet {own or default} " in (tmp_path / "asked").read_text()
 

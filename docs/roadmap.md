@@ -14,9 +14,9 @@ Plans, not promises. There are no dates.
 - Recognising main passwords also if Sieve or POP3 is disabled for a mailbox
 - Faster search and conversations in large folders
 
-## Open question: a network of its own
+## A network of its own
 
-The container is in mailcow's network. Whoever takes it over also reaches services there that ask for no password: dockerapi, PHP-FPM and Postfix, and probably SOGo, which believes a header that names the user (read in mailcow's settings, not tried). A separate network with only nginx, Dovecot and Postfix would limit the damage. But containers of mailcow would have to join it, and Postfix must not trust it. Nothing is decided. Until then, [the logs](logs.md) can show a break-in, but not rule one out.
+Settled with 0.4.0: [the gate](../README.md#architecture), a second container, is the add-on's only way out ([design](superpowers/specs/2026-12-26-gate-design.md)). Known rest: whoever takes over the add-on can fill the gate's log with invented hosts, until old lines are gone. Installations [without the gate](../README.md#switching-to-the-gate) are as open as before.
 
 ## Later
 

@@ -123,15 +123,14 @@ services:
         # A sign-in ends after this many days without use
         MCP_REFRESH_TOKEN_DAYS: ${MCP_REFRESH_TOKEN_DAYS:-90}
         # Only if mailcow's certificate comes from a private CA: MCP_TLS_CA_FILE=/ca.pem in
-        # mailcow.conf, and the line for /ca.pem under "volumes" below
+        # mailcow.conf, and a mount for /ca.pem. Put that into a file of your own, see "Settings"
+        # in the README: this file is replaced when there is a new version of it.
         MCP_TLS_CA_FILE: ${MCP_TLS_CA_FILE:-}
       volumes:
         # Two volumes, so that a backup of the database does not contain the secret.
         # Both need a local file system with hard links and file locks, so no NFS or SMB.
         - mailcow-mcp-data:/data
         - mailcow-mcp-secret:/secret
-        # The CA certificate must be readable by all users (chmod 644).
-        # - ./data/assets/ssl/mailcow-mcp-ca.pem:/ca.pem:ro
       # No ports, and not in mailcow's network: only the gate talks to the service.
       networks:
         mailcow-mcp-inner:
@@ -164,8 +163,8 @@ networks:
         com.docker.network.bridge.gateway_mode_ipv4: isolated
       # Fixed, because Docker would otherwise choose. After an update of mailcow, it could take the
       # addresses of mailcow's own network, and mailcow would not start. Change it in mailcow.conf
-      # if another Docker network uses these. The same addresses in your LAN do no harm: the host
-      # itself gets none here.
+      # if another Docker network uses these. Try a new one first, as in step 1. The same addresses
+      # in your LAN do no harm: the host itself gets none here.
       ipam:
         config:
           - subnet: ${MCP_INNER_NETWORK:-10.222.211.0/28}

@@ -1,29 +1,40 @@
 # Troubleshooting
 
-Look at the log first: `docker compose logs --no-log-prefix --since 10m mailcow-mcp`. The events are explained in [logs.md](logs.md). `$PROJECT` and other variables are those of [step 1 of the installation](../README.md#1-get-the-files-and-note-your-values).
+Look at the logs first: `docker compose logs --no-log-prefix --since 10m mailcow-mcp mailcow-mcp-gate`. The events are explained in [logs.md](logs.md). `$PROJECT` and other variables are those of [step 1 of the installation](../README.md#1-get-the-files-and-note-your-values). If you have the add-on [without the gate](../README.md#without-the-gate-for-docker-older-than-28), leave out `mailcow-mcp-gate` in all commands.
 
 ## Installation and operation
 
 | Problem | Likely cause and solution |
 |---|---|
-| mailcow does not start | `docker compose rm -sf mailcow-mcp`, take the service and the two volumes out of `docker-compose.override.yml`, then `docker compose up -d` |
-| "Address already in use" at the start | Another container has the address. Choose another one as in step 2 of the installation, set `MCP_IPV4_ADDRESS`, and change `extra.conf` |
+| mailcow does not start | `docker compose rm -sf mailcow-mcp mailcow-mcp-gate`, take the lines `include:` and `- docker-compose.mailcow-mcp.yml` out of `docker-compose.override.yml`, then `docker compose up -d`. Without the gate, take out the service and the two volumes |
+| "unknown gateway mode isolated" | Docker is older than 28, perhaps after going back to an older version. Update it, or use the add-on [without the gate](../README.md#without-the-gate-for-docker-older-than-28). Until then, mailcow does not start either: see the line above |
+| "Pool overlaps with other one on this address space" | Another Docker network uses the subnet of the add-on. Choose a free one as in [step 2 of the installation](../README.md#2-check-the-network-the-image-and-the-address), set `MCP_INNER_NETWORK`, then `docker compose up -d mailcow-mcp` |
+| "conflicts with imported resource" | The service `mailcow-mcp` is in `docker-compose.override.yml` and in `docker-compose.mailcow-mcp.yml`. Take it out of the first, with its two volumes. Newer versions of Compose do not complain, but then the add-on is still in mailcow's network: the line that prints `isolated` in [step 7](../README.md#7-verify) finds that |
+| "Address already in use" at the start | If you are switching to the gate, the old container still has the address: `docker compose rm -sf mailcow-mcp`, then start again. Otherwise another container has it. Choose another one as in step 2 of the installation, set `MCP_IPV4_ADDRESS`, and change `extra.conf` |
 | `mailcow-mcp` restarts again and again | The log names a wrong setting in one line, such as `mailcow-mcp: MCP_MAX_PERMISSION must be read, organise or send` |
+| `mailcow-mcp-gate` restarts again and again, or is not `healthy` | Its log says why in one line. `No module named mailcow_mcp.gate`: the line `image:` names a version older than 0.4.0. `MCP_GATE_ADDRESS is not an address of this container`: run `docker compose up -d mailcow-mcp`. If it does not help, open an issue with this line |
 | Dovecot does not start | Mistake in `extra.conf`. Restore your backup, then `docker compose up -d dovecot-mailcow` |
 | nginx does not start | Remove `site.mailcow-mcp.custom` and `mailcow-mcp.conf` from `data/conf/nginx/`, then `docker compose restart nginx-mailcow` |
-| 503 at `/mcp` | The add-on is not running |
+| 503 at `/mcp` | The add-on or its gate is not running. If both run, the gate cannot reach the add-on: look for `gate_unreachable` with `addon` in its log. `gate_refused` with `busy` means too many connections at once. After a start, wait a minute |
+| 503 for about 45 seconds after a restart | The gate was restarted with `docker compose restart`, and waited for open connections. There is [a faster way](../README.md#updating) |
 | 503 only at `/mcp/signin` and `/mcp/authorize` | `mailcow-mcp.conf` is missing in `data/conf/nginx/` |
 | 504 | The add-on did not finish its answer. If a mail was being sent, look into **Sent** before you repeat it |
 | 404 at `/mcp` | `site.mailcow-mcp.custom` is missing, or nginx was not reloaded |
 | `forwarding_inactive` with `not_trusted` | Step 5 of the installation is missing, the address is wrong, or Dovecot was not reloaded |
 | `forwarding_inactive` with `check_failed` | Dovecot could not be reached, for example during a restart of mailcow. Watch whether it repeats |
-| `certificate` as reason or outcome | mailcow's certificate is not valid for `MAILCOW_HOSTNAME`. For a private CA, see below |
+| `certificate` as reason or outcome | mailcow's certificate is not valid for `MAILCOW_HOSTNAME`. For a private CA, see [below](#private-ca) |
 | `request_rejected` with `host_refused` | The client used another name than `MAILCOW_HOSTNAME`, or HTTPS has another port. Use that name, or set `MCP_PUBLIC_URL` |
 | `internal_error` | A fault of the add-on, or it needed too long to stop (`shutdown_timeout`). Please open an issue with this line |
 | `purge_incomplete` with `failed`, and `oauth_rejected` with `storage_unavailable`, again and again | The add-on cannot use its database, see [below](#damaged-database) |
 | A mailbox at its limit cannot send for much longer than an hour, or all connections are gone after a restart | The server's clock was wrong, see [below](#wrong-time) |
 
-**Private CA:** put its certificate into `data/assets/ssl/mailcow-mcp-ca.pem`, run `chmod 644` on it, remove the `#` before the line with `/ca.pem` in the Compose file, add `MCP_TLS_CA_FILE=/ca.pem` to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. AI clients must trust the certificate, too. Those of large providers accept only public CAs.
+### Private CA
+
+1. Put its certificate into `data/assets/ssl/mailcow-mcp-ca.pem`, and run `chmod 644` on it.
+2. Mount it with [a file of your own](../README.md#settings). Without the gate, remove the `#` before the line with `/ca.pem` in `docker-compose.override.yml` instead.
+3. Add `MCP_TLS_CA_FILE=/ca.pem` to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`.
+
+AI clients must trust the certificate, too. Those of large providers accept only public CAs.
 
 ### Damaged database
 

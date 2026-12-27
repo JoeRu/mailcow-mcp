@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.0 - not released yet
+
+- **The add-on can no longer reach mailcow's internal services.** It gets a network of its own, and a second small
+  container from the same image, the gate, is its only way out. The gate passes on IMAP, Sieve and POP3 to Dovecot,
+  mail to Postfix with a password, and HTTPS to public addresses. So whoever takes over the add-on no longer has
+  all of mailcow with it. "Architecture" in the README says why
+- **You do not have to do anything after the update.** Without a change of your Compose file, nothing changes: the
+  new image works with the old file as before, but without the protection of the gate
+- **To get the gate, follow "Switching to the gate" in the README.** `/mcp` is away for about ten seconds then,
+  nobody has to sign in again, and there is a way back. New installations have the gate from the beginning
+- **The gate needs Docker 28 or later and Docker Compose 2.20.3 or later.** For an older Docker, there is
+  `docker-compose.without-gate.yml`
+- The gate needs about 15 MB of memory when idle, and at most 512 MB
+- **If you use the update hook, copy the new one when you switch.** The old one updates only the add-on, not the gate
+- New files: `docker-compose.mailcow-mcp.yml` has the add-on and its gate, and `docker-compose.override.yml` only
+  names it. Changes of your own belong in a third file, see "Settings" in the README
+- New setting `MCP_INNER_NETWORK`: the subnet between the add-on and its gate, if another network uses the default,
+  `10.222.211.0/28`
+- With the gate, `MCP_IPV4_ADDRESS` is the gate's address. `extra.conf` and the files for nginx stay as they are
+- New in the log: the field `gate` in `started` says which kind you have. The gate has a log of its own with the
+  events `gate_started`, `gate_stopped`, `gate_connected`, `gate_refused`, `gate_unreachable` and `internal_error`.
+  The commands in `docs/logs.md` have changed: with the gate, copy them again
+- Still an early version, not production ready
+
 ## 0.3.0 - 2026-12-25
 
 - **Mail filters:** eight new tools list, read, check, store, activate, rename and delete the filters (Sieve) of a

@@ -24,6 +24,7 @@ NGINX = "ghcr.io/mailcow/nginx:1.30.9-1"
 OVERRIDE = DEPLOY / "docker-compose.override.yml"
 GATED = DEPLOY / "docker-compose.mailcow-mcp.yml"  # what the override includes
 WITHOUT_GATE = DEPLOY / "docker-compose.without-gate.yml"
+README = REPO / "README.md"
 RELEASED = REPO / "tests/integration/compose-0.3.0.yml"
 HOOK = DEPLOY / "post_update_hook.sh.example"
 BOTH_KINDS = pytest.mark.parametrize("file", [WITHOUT_GATE, OVERRIDE], ids=["alone", "gate"])
@@ -341,17 +342,39 @@ def test_included_in_an_existing_file(tmp_path: Path) -> None:
     assert config["volumes"] == alone["volumes"] | before["volumes"]
 
 
+def kind_of(directory: Path) -> str:
+    """What the README's check says about the files in this directory."""
+    commands = set(re.findall(r"^ *(docker compose config .*\| jq .*)$", README.read_text(), re.M))
+    [command] = commands  # in both places the same
+    clean = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+    env = clean | {"COMPOSE_PROJECT_NAME": "mcptest-merge"}
+    done = subprocess.run(
+        ["bash", "-c", command], cwd=directory, env=env, capture_output=True, text=True
+    )
+    return done.stdout.strip()
+
+
+def test_check_after_the_switch(tmp_path: Path) -> None:
+    """Whoever forgets to take out the old service must notice it. Newer versions of Compose merge
+    both, and the add-on would stay in mailcow's network. Older ones refuse the file."""
+    merged(tmp_path, OVERRIDE.read_text())
+    assert kind_of(tmp_path) == "isolated"
+    (tmp_path / OVERRIDE.name).write_text(OVERRIDE.read_text() + RELEASED.read_text())
+    config = subprocess.run(["docker", "compose", "config", "-q"], cwd=tmp_path)
+    said = kind_of(tmp_path)
+    assert said.startswith("STOP: ") if config.returncode == 0 else said == ""
+
+
 def test_changes_of_the_user_in_a_second_file(tmp_path: Path) -> None:
     ours = merged(tmp_path, OVERRIDE.read_text())
-    (tmp_path / "my-changes.yml").write_text(
-        "services:\n  mailcow-mcp:\n    volumes:\n      - ./my-ca.pem:/ca.pem:ro\n"
-    )
-    include = f"include: [{{path: [{GATED.name}, my-changes.yml]}}]\n"
+    settings = README.read_text().partition("\n## Settings\n")[2].partition("\n## ")[0]
+    changes, include = re.findall(r"^```yaml\n(.*?)^```", settings, re.M | re.S)
+    (tmp_path / "my-changes.yml").write_text(changes)
     config = merged(tmp_path, include)
     volumes = config["services"]["mailcow-mcp"]["volumes"]
     [mount] = [volume for volume in volumes if volume["target"] == "/ca.pem"]
     assert mount["type"] == "bind" and mount["read_only"] is True
-    assert mount["source"] == str(tmp_path / "my-ca.pem")
+    assert mount["source"] == str(tmp_path / "data/assets/ssl/mailcow-mcp-ca.pem")
     volumes.remove(mount)
     assert config == ours
 
