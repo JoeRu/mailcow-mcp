@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 - not released yet
+## 0.4.1 - 2026-12-27
 
 - **The network check before the gate now proves that two containers can really reach each other,** not only that the
   isolated network can be created. On some hosts a strict reverse-path filter together with
