@@ -609,3 +609,75 @@ def test_book_as_object(server: DavServer, session: DavSession) -> None:
     server.books["personal"] = (MAILBOX, {"a": card()})
     book: Any = Book("personal", "Personal", "own")
     assert names(session.cards(book)) == ["a"]
+
+
+# "#" and "?" would cut a step, and urlsplit drops tab and line breaks
+BROKEN = ["#x", "?x", "\t", "\n", "\r", "a\tb"]
+
+
+@pytest.mark.parametrize("extra", BROKEN)
+@pytest.mark.parametrize("step", ["", "a.vcf"])
+def test_href_of_a_card_that_would_be_cut(
+    step: str, extra: str, server: DavServer, session: DavSession
+) -> None:
+    """Not skipped, and not taken for the card with the shorter name."""
+    path = f"{server.base}personal/"
+    # whitespace at the ends of an href is stripped, so something follows it
+    href = f"{path}{step}{extra}" + ("" if extra.strip() == extra else "b")
+    server.answers[path] = (
+        207,
+        multistatus(response(path), response(href, card=card()), response(f"{path}z", card=card())),
+    )
+    found = list(session.cards("personal"))
+    assert [(each.name, each.card is None) for each in found] == [("", True), ("z", False)]
+
+
+@pytest.mark.parametrize("extra", ["#x", "?x", "a\tb", "a\nb"])
+def test_href_of_a_book_that_would_be_cut(
+    extra: str, server: DavServer, session: DavSession
+) -> None:
+    base = server.base
+    server.answers[base] = (
+        207,
+        multistatus(response(base), response(f"{base}{extra}"), response(f"{base}personal/")),
+    )
+    books = session.books()
+    assert sorted(book.name for book in books) == ["", "personal"]
+    with pytest.raises(Incomplete):
+        list(session.cards(next(book for book in books if not book.name)))
+    assert len(server.requests) == 1
+
+
+def test_book_name_that_cannot_be_encoded(server: DavServer, session: DavSession) -> None:
+    name = "secret\udcff"
+    for book in (name, Book(name, "title", "own")):
+        with pytest.raises(Incomplete) as incomplete:
+            list(session.cards(book))
+        assert incomplete.value.reason == "failed"
+        assert "secret" not in "".join(traceback.format_exception(incomplete.value))
+    for card_name in ("a.vcf", "a'"):
+        with pytest.raises(NotFound) as caught:
+            session.card(name, card_name)
+        assert "secret" not in "".join(traceback.format_exception(caught.value))
+    assert server.requests == [] and server.connections == 0
+
+
+def test_percent_in_a_mailbox_is_encoded(
+    certificate: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mailbox = "a%27b@example.org"
+    server = DavServer(certificate, mailbox)
+    monkeypatch.setattr(client, "PORT", server.server_address[1])
+    server.books = {"personal": (mailbox, {"a": card(), "a'": card()})}
+    try:
+        with DavSession(session_settings(server), mailbox, PASSWORD, 5) as session:
+            session.check()
+            [book] = session.books()
+            list(session.cards(book))
+            session.card("personal", "a")
+            session.card("personal", "a'")
+    finally:
+        server.close()
+    assert len(server.requests) == 5
+    for _, path, _ in server.requests:
+        assert path.startswith("/SOGo/dav/a%2527b@example.org/Contacts/")

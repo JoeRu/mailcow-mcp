@@ -65,15 +65,23 @@ def _step(name: str) -> str:
 
 
 def _steps(path: str) -> list[str]:
-    """Return the decoded steps of a path or URL."""
+    """Return the decoded steps of a path or URL, or [] if it cannot be read reliably."""
+    path = path.strip()
+    # urlsplit() would cut at the first two, and drop the others: another name would remain.
+    if any(char in path for char in "#?\t\r\n"):
+        return []
     try:
-        parts = urlsplit(path.strip()).path.strip("/").split("/")
+        parts = urlsplit(path).path.strip("/").split("/")
         return [unquote_to_bytes(part).decode() for part in parts]
     except ValueError:
         return []
 
 
 def _usable(book: str) -> bool:
+    try:
+        book.encode()  # or quote() would raise an error that holds the name
+    except UnicodeEncodeError:
+        return False
     return book not in ("", ".", "..") and not _BAD_BOOK.search(book)
 
 
