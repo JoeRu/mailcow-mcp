@@ -134,9 +134,22 @@ def curl(*args: str) -> list[str]:
     ]
 
 
+# The networks for documentation. From 10 on, as some tests name a low address themselves.
+# Shuffled: mailcow can still remember the addresses of the run before.
+UNUSED_ADDRESSES = [
+    f"{network}.{number}"
+    for network in ("192.0.2", "198.51.100", "203.0.113")
+    for number in range(10, 255)
+]
+secrets.SystemRandom().shuffle(UNUSED_ADDRESSES)
+
+
 def new_address() -> str:
-    """Return a client address for one test. nginx believes X-Forwarded-For from the host."""
-    return f"203.0.113.{secrets.randbelow(250) + 1}"
+    """Return a client address that no other test of this run gets.
+
+    nginx believes X-Forwarded-For from the host.
+    """
+    return UNUSED_ADDRESSES.pop()
 
 
 def from_address(address: str) -> dict[str, str]:
