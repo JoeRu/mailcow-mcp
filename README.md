@@ -181,14 +181,17 @@ Nothing in mailcow changes yet. **Do not skip the first command:** if Docker can
 if [ "$(docker version -f '{{.Server.Version}}' | cut -d. -f1)" -ge 28 ] 2>/dev/null; then
   if docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null; then
     docker pull "$IMAGE" >/dev/null
-    docker run -d --rm --name mcp-try-listen --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach-listen 8080 >/dev/null
-    ok=
-    for _ in 1 2 3 4 5 6 7 8; do
-      if docker run --rm --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach mcp-try-listen 8080 >/dev/null 2>&1; then ok=1; break; fi
-      sleep 1
-    done
-    docker rm -f mcp-try-listen >/dev/null 2>&1; docker network rm mcp-try >/dev/null
-    [ -n "$ok" ] && echo "network works" || echo "STOP: two containers cannot reach each other in the isolated network"
+    if docker run --rm --entrypoint python3 "$IMAGE" -c 'import mailcow_mcp.gate as g; raise SystemExit(0 if hasattr(g, "reach") else 1)' 2>/dev/null; then
+      docker run -d --rm --name mcp-try-listen --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach-listen 8080 >/dev/null
+      ok=
+      for _ in 1 2 3 4 5 6 7 8; do
+        if docker run --rm --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach mcp-try-listen 8080 >/dev/null 2>&1; then ok=1; break; fi
+        sleep 1
+      done
+      docker rm -f mcp-try-listen >/dev/null 2>&1
+      [ -n "$ok" ] && echo "network works" || echo "STOP: two containers cannot reach each other in the isolated network"
+    else echo "STOP: the image is older than 0.4.1 and cannot run this check; use 0.4.1 or later"; fi
+    docker network rm mcp-try >/dev/null
   else echo "STOP: the isolated network cannot be created, see the message above"; fi
 else echo "STOP: Docker is older than 28, or does not answer"; fi
 ```
@@ -201,6 +204,7 @@ You must see `network works`. If not:
 | `Pool overlaps with other one` | Another Docker network uses these addresses. Set `INNER` to a free subnet, for example `INNER=10.222.212.0/28`, and check again. Then add `MCP_INNER_NETWORK=<subnet>` to `mailcow.conf` |
 | `network with name mcp-try already exists` | It is left from an earlier try: `docker network rm mcp-try` |
 | `STOP: two containers cannot reach each other` | The isolated network exists, but the host drops traffic between two containers in it. Almost always a strict reverse-path filter on the host together with `net.bridge.bridge-nf-call-iptables=1`. Either install [without the gate](#without-the-gate-for-docker-older-than-28), or add a narrow exception on the host that lets the inner subnet (`$INNER`) reach itself |
+| `STOP: the image is older than 0.4.1` | `$IMAGE` points at an image from before this check existed. Set it to `latest` or a version `0.4.1` or later, then check again |
 
 ```bash
 docker pull "$IMAGE"
