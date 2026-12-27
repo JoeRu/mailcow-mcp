@@ -377,7 +377,7 @@ On 2026-12-26, on a virtual machine with mailcow 2026-12a, its real netfilter co
 |---|---|---|
 | The network without the check of the version | **26.1.4** | **Created without a message, and only `internal`.** The host had the gateway address, and a container reached SSH and a service on all addresses of the host through it. The README's check stops before that |
 | An update with `update.sh`, the 0.3.0 file and the 0.3.0 hook | 28.5.2 | The new image runs with the old file, `"gate":false`. Existing connections go on |
-| Switch as in the README | 28.5.2, 29.10.2 | `/mcp` away for at most 2.5 and 2.6 seconds, no new sign-in |
+| Switch as in the README | 28.5.2, 29.10.2 | `/mcp` away for at most 2.5 and 2.9 seconds, no new sign-in. The second value may include the later change to the add-on without the gate |
 | From the add-on: 38 ports of the machine's public addresses, its bridges, all of mailcow's containers and the internet, IPv4 and IPv6 | both | **Nothing answers.** A container in mailcow's network and one in Docker's default network reach the host's ports and the internet |
 | Names from the add-on, public and of mailcow | both | None is resolved |
 | All ports of the gate from the add-on | both | 110, 465, 993, 3128, 4190, and 8080, which is broken off and logged as `wrong_side` |

@@ -494,10 +494,10 @@ Do not use `docker compose restart` for the gate, not even with both names: it s
 git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.3.0
 ```
 
-**The old image stays on the disk,** in case you go back. Remove it by its ID when you do not need it any more:
+**The old image stays on the disk,** in case you go back. Remove it by its ID when you do not need it any more. The first command also finds old images that have lost their name; Docker 29 hides them without `-a`:
 
 ```bash
-docker image ls --digests | grep mailcow-mcp
+docker image ls -a --digests -f label=org.opencontainers.image.title=mailcow-mcp
 docker image rm <image ID>
 ```
 
@@ -688,10 +688,10 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
    ```bash
    docker volume rm "${PROJECT}_mailcow-mcp-data" "${PROJECT}_mailcow-mcp-secret"
    docker image rm "$IMAGE"
-   docker image ls | grep mailcow-mcp
+   docker image ls -a -f label=org.opencontainers.image.title=mailcow-mcp
    ```
 
-   Each update leaves the image before it on the disk. Remove all that are still listed, with `docker image rm <image ID>`. If you had a private CA, also delete `data/assets/ssl/mailcow-mcp-ca.pem`.
+   Each update leaves the image before it on the disk. It can be listed without a name. Remove all that are still listed, with `docker image rm <image ID>`. If you had a private CA, also delete `data/assets/ssl/mailcow-mcp-ca.pem`.
 
 8. Nothing must be left:
 
@@ -699,7 +699,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
    docker ps -a | grep mailcow-mcp
    docker network ls | grep mailcow-mcp
    docker volume ls | grep mailcow-mcp
-   docker image ls | grep mailcow-mcp
+   docker image ls -aq -f label=org.opencontainers.image.title=mailcow-mcp
    grep -rlE 'mailcow-mcp|mailcow_mcp|MCP_' docker-compose.override.yml docker-compose.mailcow-mcp.yml my-changes.yml mailcow.conf post_update_hook.sh crowdsec data/conf/nginx data/conf/dovecot 2>/dev/null
    grep -sF "${ADDRESS:?is not set}" data/conf/dovecot/extra.conf
    ```
@@ -761,7 +761,8 @@ A filter is stronger than the other tools: it works for every future mail, witho
 
 ### Not tested yet
 
-- the gate on more servers than two: the test mailcow with Docker 29.10.2, and on 2026-12-27 a separate machine with Docker 28.5.2 and 29.10.2, its firewall and its published ports. Both had Compose 5.8.1. With Compose 2.20.3 to 2.40.3, only whether it reads the files correctly was tried
+- the gate with a public certificate: on the separate machine of the next point, it came from a private CA
+- the gate on more servers than two: the test mailcow with Docker 29.10.2, and on 2026-12-27 a separate machine with Docker 28.5.2 and 29.10.2, its firewall and its published ports. Both had Compose 5.8.1. With Compose 2.20.3 to 2.40.3, only whether it reads the files correctly was tried. Docker 24 and 25 were not tried at all
 - the gate with a real AI application. On the separate machine, a script signed in with the published description of Claude Code, which the add-on fetched through the gate
 - a ban by CrowdSec, other than offline. netfilter banned a real IPv4 address with the finished gate, and an IPv6 address with a trial version of it, each after the tenth wrong password
 - real AI applications for more than a few hours. In a first pilot with version 0.1.0, Claude Code used all tools of that time, ChatGPT read and sent mail, and claude.ai signed in

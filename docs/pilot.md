@@ -577,10 +577,10 @@ docker compose config -q && echo "file is valid"
 ```bash
 docker volume rm "${PROJECT}_mailcow-mcp-data" "${PROJECT}_mailcow-mcp-secret"
 docker image rm "$IMAGE"
-docker image ls | grep mailcow-mcp
+docker image ls -a -f label=org.opencontainers.image.title=mailcow-mcp
 ```
 
-`$IMAGE` names only one version. If you have updated during the pilot, the last command still lists the image of the version before. Remove each one that it lists with `docker image rm <image ID>`.
+`$IMAGE` names only one version. If you have updated during the pilot, the last command still lists the image of the version before, perhaps without a name. Remove each one that it lists with `docker image rm <image ID>`.
 
 ## Part 5: compare
 
@@ -592,7 +592,7 @@ docker image ls | grep mailcow-mcp
 ```bash
 dry_run
 curl -sI "https://$MAIL_HOST/" | head -1
-LEFT=$(docker ps -a && docker network ls && docker volume ls && docker image ls) && { grep mailcow-mcp <<< "$LEFT" || echo "nothing left"; }
+LEFT=$(docker ps -a && docker network ls && docker volume ls && docker image ls -a -f label=org.opencontainers.image.title=mailcow-mcp --format 'mailcow-mcp image {{.ID}}') && { grep mailcow-mcp <<< "$LEFT" || echo "nothing left"; }
 docker compose exec nginx-mailcow nginx -t
 ```
 
