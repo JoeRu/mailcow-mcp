@@ -85,7 +85,6 @@ MAILCOW = "mcptest_mailcow-network"
 PROJECT = "label=com.docker.compose.project=mcptest"
 LABEL = ("--label", "com.docker.compose.project=mcptest")
 POSTFIX_IP, DOVECOT_IP = "10.249.77.253", "10.249.77.250"
-RELEASED = "ghcr.io/joeru/mailcow-mcp:0.3.0"
 ALPINE = "python:3.13-alpine"
 OWN_PORTS = [110, 465, 993, 3128, 4190, 8080]
 
@@ -251,7 +250,8 @@ def test_switch_and_way_back(
     installed: Installed, credentials: dict[str, str], tmp_path: Path
 ) -> None:
     """The way of an existing installation, with a client that signs in only once."""
-    released = Installed(tmp_path, "0.3.0", RELEASED)
+    image = run(str(REPO / "tests/integration/released_image.sh")).splitlines()[-1]
+    released = Installed(tmp_path, "0.3.0", image)
     old = Installed(tmp_path, "0.3.0", IMAGE)
     both = "mailcow-mcp", "mailcow-mcp-gate"
     said = []

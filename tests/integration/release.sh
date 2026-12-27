@@ -15,6 +15,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
 logs=${1:-/var/tmp/mcptest-logs/$(git rev-parse --short HEAD)}
 # Each part gets its own below. What the caller has set could leave tests out.
 unset MCPTEST_KIND MCPTEST_FORWARDING MCPTEST_IMAGE PYTEST_ADDOPTS
+tests/integration/released_image.sh >/dev/null || exit 1 # first, not after two hours
 mkdir -p "$logs" && uv sync --locked --quiet || exit 1
 failed=0
 

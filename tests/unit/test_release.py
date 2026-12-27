@@ -2,6 +2,8 @@
 
 import fcntl
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,19 +28,31 @@ sleep 60 & child=$!
 echo $child >>"$LOG/pids"
 wait
 """
+# Instead of docker. The image is there, can be pulled, cannot be pulled, or the pull hangs.
+DOCKER = """#!/bin/bash
+echo "$*" >>"$LOG/docker"
+case "$1 ${REGISTRY:-there}" in
+  "image there") ;;
+  "pull works") echo pulled ;;
+  "pull hangs") exec sleep 60 ;;
+  *) echo "no such image" >&2; exit 1 ;;
+esac
+"""
 type Start = Callable[..., subprocess.Popen[str]]
 
 
 @pytest.fixture
 def release(tmp_path: Path) -> Iterator[Start]:
-    """Start a copy of the script."""
+    """Start a copy of the scripts."""
     for name in ("tests/integration", "tests/unit", "bin", "logs"):
         (tmp_path / name).mkdir(parents=True)
     script = tmp_path / "tests/integration/release.sh"
-    script.write_text((INTEGRATION / script.name).read_text())
-    for path in (tmp_path / "bin/uv", tmp_path / "tests/integration/run.sh"):
-        path.write_text(PART)
-        path.chmod(0o755)
+    for name in (script.name, "released_image.sh"):
+        shutil.copy(INTEGRATION / name, script.parent)
+    stand_ins = {"bin/uv": PART, "tests/integration/run.sh": PART, "bin/docker": DOCKER}
+    for file, text in stand_ins.items():
+        (tmp_path / file).write_text(text)
+        (tmp_path / file).chmod(0o755)
     for n in range(5):
         (tmp_path / f"tests/unit/test_{n}.py").touch()
     started = []
@@ -98,6 +112,33 @@ def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None
     assert "kind=gate forwarding=1 " in isolation
     [compare] = [call for call in calls if "test_sieve_compare.py" in call]
     assert "kind= forwarding= " in compare
+
+
+@pytest.mark.parametrize("registry", ["there", "works"])
+def test_released_image_is_pulled_if_missing(release: Start, tmp_path: Path, registry: str) -> None:
+    """Exactly that image, and before anything else."""
+    process = release(REGISTRY=registry)
+    process.communicate(timeout=30)
+    assert process.returncode == 0 and len(lines(tmp_path / "calls")) == 16
+    calls = lines(tmp_path / "docker")
+    assert [call.split()[0] for call in calls] == ["image", "pull"][: 1 + (registry == "works")]
+    for call in calls:
+        assert re.search(r" ghcr\.io/joeru/mailcow-mcp:0\.3\.0@sha256:[0-9a-f]{64}$", call)
+
+
+@pytest.mark.parametrize("registry", ["refuses", "hangs"])
+def test_without_the_released_image_nothing_starts(
+    release: Start, tmp_path: Path, registry: str
+) -> None:
+    """Otherwise the part that needs it would fail after hours."""
+    script = tmp_path / "tests/integration/released_image.sh"
+    text = script.read_text()
+    assert "SECONDS + 50" in text and "sleep 10" in text
+    script.write_text(text.replace("SECONDS + 50", "SECONDS + 4").replace("sleep 10", "sleep 1"))
+    process = release(REGISTRY=registry)
+    output, _ = process.communicate(timeout=20)
+    assert process.returncode == 1 and "cannot get ghcr.io/joeru/mailcow-mcp:0.3.0@" in output
+    assert not (tmp_path / "calls").exists()
 
 
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])

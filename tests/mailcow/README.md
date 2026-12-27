@@ -88,8 +88,10 @@ free disk space and pulls Playwright's container image. `-s` shows what was meas
 MCPTEST_FORWARDING=1 uv run pytest -m e2e -s --tb=short tests/integration/test_e2e.py
 ```
 
-`tests/integration/release.sh` runs all tests with both kinds, which takes several hours. It writes one log for each part to
-`/var/tmp/mcptest-logs/<commit>`, or to the directory that you name:
+`tests/integration/release.sh` runs all tests with both kinds, which takes about four hours. It writes one log for each part to
+`/var/tmp/mcptest-logs/<commit>`, or to the directory that you name. First it pulls the image of version 0.3.0 if it is
+missing, and stops if it cannot get it. Do not start it when a job of the host that removes unused images will run
+meanwhile, such as `docker system prune`: the tests need images that no container uses all the time.
 
 ```sh
 tests/integration/release.sh
