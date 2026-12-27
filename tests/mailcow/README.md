@@ -69,7 +69,7 @@ mailcow's `down` and `up -d`, which gives all containers new IDs, but keeps the 
 `-s` shows what was measured. **If the add-on reaches anything but the gate, do not release:**
 
 ```sh
-MCPTEST_FORWARDING=1 uv run pytest -m deploy -s tests/integration/test_gate_deploy.py
+MCPTEST_FORWARDING=1 uv run pytest -m deploy -s --tb=short tests/integration/test_gate_deploy.py
 ```
 
 `tests/integration/test_sieve_compare.py` compares our rules for filters with Dovecot: it compiles generated

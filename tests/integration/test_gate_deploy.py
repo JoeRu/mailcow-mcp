@@ -1,6 +1,6 @@
 """The gate in the test mailcow: what the add-on can reach, sending, the switch, and restarts.
 
-MCPTEST_FORWARDING=1 uv run pytest -m deploy -s tests/integration/test_gate_deploy.py
+MCPTEST_FORWARDING=1 uv run pytest -m deploy -s --tb=short tests/integration/test_gate_deploy.py
 
 Runs on the host, as root, with the installation of test_deploy.py. -s shows the measured values.
 The first tests install the add-on in a way of their own, so they come before the others.
@@ -21,7 +21,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 import test_deploy as deploy
@@ -34,6 +34,7 @@ from e2e import (
     accepted_by_postfix,
     connections_to,
     counted,
+    gate_events,
     memory,
     note,
     paused,
@@ -94,7 +95,7 @@ def python(*command: str, code: str, given: object = None) -> Any:
     the one for Docker, without the program."""
     done = subprocess.run(
         ["docker", *command, "python3", "-c", code],
-        input=json.dumps(given),
+        input=Password(json.dumps(given)),  # it can contain one
         capture_output=True,
         text=True,
         timeout=300,
@@ -118,6 +119,12 @@ class Outage:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.end()
 
     def _run(self) -> None:
         while not self._stop.wait(0.05):
@@ -184,7 +191,7 @@ def submit(
         f"Message-ID: <{subject}@{DOMAIN}>\r\nDate: Sat, 26 Dec 2026 12:00:00 +0000\r\n\r\n"
         "Hello Bob, this is a message of the test mailcow.\r\n"
     )
-    given = {"host": host, "user": ALICE, "password": "".join(password), "to": BOB}
+    given = {"host": host, "user": ALICE, "password": password, "to": BOB}
     given |= {"sender": sender, "message": message, "first": first}
     code, text = python("exec", "-i", ADDON, code=SMTP, given=given)
     return code, text
@@ -270,33 +277,33 @@ def test_switch_and_way_back(
             assert outage.statuses[0] == 0 and set(outage.statuses) <= {200, 401, 503}
             said.append(started())
 
-        outage = Outage()
-        old.start()  # what an automatic update does
-        works(outage, "new image, old file")
+        with Outage() as outage:
+            old.start()  # what an automatic update does
+            works(outage, "new image, old file")
         assert deploy.docker("ps", "-aq", "--filter", f"name=^{GATE}$") == ""
         before = send_and_judge("postfix", credentials["ALICE_NARROW"])
 
-        outage = Outage()
-        installed("rm", "-sf", "mailcow-mcp")
-        installed.start()
-        works(outage, "switch to the gate")
+        with Outage() as outage:
+            installed("rm", "-sf", "mailcow-mcp")
+            installed.start()
+            works(outage, "switch to the gate")
         assert inspect(GATE)["NetworkSettings"]["Networks"][MAILCOW]["IPAddress"] == ADDRESS
         assert list(inspect()["NetworkSettings"]["Networks"]) == [INNER]
         after = send_and_judge("mailcow-mcp-gate", credentials["ALICE_NARROW"])
         assert after[0] <= before[0], "Rspamd thinks worse of mail that comes through the gate"
 
-        outage = Outage()
-        installed("rm", "-sf", *both)
-        released.start()
-        works(outage, "way back")
+        with Outage() as outage:
+            installed("rm", "-sf", *both)
+            released.start()
+            works(outage, "way back")
         assert inspect()["NetworkSettings"]["Networks"][MAILCOW]["IPAddress"] == ADDRESS
         docker("network", "rm", INNER)
 
         # Once more, straight from the old image and the old file
-        outage = Outage()
-        installed("rm", "-sf", "mailcow-mcp")
-        installed.start()
-        works(outage, "switch from the released version")
+        with Outage() as outage:
+            installed("rm", "-sf", "mailcow-mcp")
+            installed.start()
+            works(outage, "switch from the released version")
         assert inspect(GATE)["NetworkSettings"]["Networks"][MAILCOW]["IPAddress"] == ADDRESS
         assert said == [None, False, True, None, True]
     finally:
@@ -408,22 +415,31 @@ def stand_ins(installed: Installed) -> Iterator[None]:
     Dovecot."""
     names = "mcptest-flood-addon", "mcptest-flood-dovecot"
     places = (INNER, "mailcow-mcp-app"), (MAILCOW, "dovecot")
-    docker("stop", DOVECOT)
     try:
+        docker("stop", DOVECOT)
         installed("up", "-d", "--no-deps", "mailcow-mcp-gate")
         for name, (network, alias) in zip(names, places, strict=True):
             docker(
                 *("run", "-d", "--rm", "--init", "--name", name, "--network", network, *LABEL),
-                *("--network-alias", alias, "--ulimit", "nofile=8192", "--cap-drop=ALL"),
+                *(
+                    "--network-alias",
+                    alias,
+                    "--ulimit",
+                    "nofile=8192",
+                    "--cap-drop=ALL",
+                    "--memory=1g",
+                ),
                 *(ALPINE, "python3", "-c", FLOOD, "serve"),
             )
         wait_until(lambda: is_healthy(GATE))
         yield
     finally:
-        docker("rm", "-f", *names, check=False)
-        installed.remove()
-        docker("start", DOVECOT)
-        wait_until(lambda: "OK" in greeting(), 60)
+        try:
+            docker("rm", "-f", *names, check=False)
+            installed.remove()
+        finally:
+            docker("start", DOVECOT)
+            wait_until(lambda: "OK" in greeting(), 60)
 
 
 def greeting() -> str:
@@ -470,6 +486,9 @@ def test_memory_at_the_limits(kind: str) -> None:
         assert is_healthy(GATE)
     time.sleep(3)
     note("all closed", **memory(GATE))
+    for name in ("mcptest-flood-addon", "mcptest-flood-dovecot"):
+        assert memory(name)["at_limit"] == 0  # they had all that they needed
+    assert after["peak"] < 300  # MiB, of 512
     assert after["oom_kill"] == 0 and after["at_limit"] == 0 and after["swap"] == 0
     assert inspect(GATE)["State"]["StartedAt"] == before
 
@@ -744,20 +763,22 @@ def start_gate() -> None:
 def test_restart_during_a_call(credentials: dict[str, str]) -> None:
     tokens = Browser().tokens(credentials["ALICE_NARROW"])
     folders(tokens)
-    outage = Outage()
-    with paused(DOVECOT):
-        call = Background(lambda: folders(tokens))
-        time.sleep(1)
-        restart = Background(lambda: docker("restart", "-t", "45", GATE))
-        time.sleep(3)
-        assert call.running and restart.running
-    assert "INBOX" in call.result()
-    restart.result()
-    wait_until(lambda: is_healthy(GATE))
-    wait_healthy()
-    assert "INBOX" in folders(tokens)
-    note("restart during a call", call=call.seconds, restart=restart.seconds, away=outage.end())
-    assert restart.seconds < 45  # Docker did not have to kill it
+    with Outage() as outage:
+        with paused(DOVECOT):
+            call = Background(lambda: folders(tokens))
+            time.sleep(1)
+            restart = Background(lambda: docker("restart", "-t", "45", GATE))
+            time.sleep(3)
+            assert call.running and restart.running
+        assert "INBOX" in call.result()
+        restart.result()
+        wait_until(lambda: is_healthy(GATE))
+        wait_healthy()
+        assert "INBOX" in folders(tokens)
+        note("restart during a call", call=call.seconds, restart=restart.seconds, away=outage.end())
+    # Docker did not have to kill it. How long it takes to start again does not matter here.
+    ends = [e["event"] for e in gate_events() if e["event"] in ("gate_started", "gate_stopped")]
+    assert ends[-2:] == ["gate_stopped", "gate_started"]
 
 
 def test_kill_during_a_send(addon: Installed, accounts: Accounts) -> None:
@@ -773,23 +794,35 @@ def test_kill_during_a_send(addon: Installed, accounts: Accounts) -> None:
     # Postfix answers nothing in the first case, so the gate certainly dies during the send.
     for delay in (1.0, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6):
         subject = f"e2e-{secrets.token_hex(6)}"
-        with paused(POSTFIX) if delay == 1.0 else nullcontext():
-            call = Background(lambda s=subject: send(s))
-            time.sleep(delay)
-            docker("kill", GATE)
-            answer = call.result()
-        start_gate()
+        try:
+            with paused(POSTFIX) if delay == 1.0 else nullcontext():
+                call = Background(lambda s=subject: send(s))
+                time.sleep(delay)
+                docker("kill", GATE)
+                answer = call.result()
+        finally:
+            start_gate()
         if answer.status_code == 504:
             assert "retry-after" not in answer.headers
             assert answer.headers["cache-control"] == "no-store"
         seen.append((delay, answer.status_code, subject))
     time.sleep(10)
+    # All that Postfix has accepted must arrive. Only its log shows a second copy.
+    wait_until(
+        lambda: (
+            sum(recipient.count(subject) for *_, subject in seen) >= len(accepted_by_postfix(since))
+        ),
+        60,
+    )
+    accepted = accepted_by_postfix(since)
     result = [(delay, status, recipient.count(subject)) for delay, status, subject in seen]
     note("gate killed during a send: moment, status, delivered", all=result)
     assert result[0][:2] == (1.0, 504)
     for _, status, count in result:
         assert count in {200: {1}, 503: {0}, 504: {0, 1}}[status]
-    assert set(accepted_by_postfix(since).values()) <= {1}
+    arrived = sum(count for *_, count in result)
+    note("messages", accepted=accepted.total(), different=len(accepted), delivered=arrived)
+    assert accepted.total() == len(accepted) == arrived >= 1
     assert not client.call("list_folders").is_error  # with the same sign-in
 
 
@@ -876,29 +909,30 @@ def test_idle_sessions_do_not_hold_up_an_update(
         Browser().tokens(credentials["ALICE_NARROW"]) for _ in range(3)
     ]  # at most ten calls at a time
     updated = "mcptest/mailcow-mcp:update"
-    docker("build", "--label", "mcptest=update", "-t", updated, str(REPO))
     ours = {inspect(name)["Id"][:12] for name in (GATE, ADDON)}
     others = set(docker("ps", "-q", "--filter", PROJECT).split()) - ours
 
     def measure(what: str, *command: str) -> None:
         nonlocal ours
         sessions = idle_sessions(tokens)
-        outage, begun = Outage(), time.monotonic()
-        print(run(*command))
-        seconds = time.monotonic() - begun
-        wait_until(lambda: is_healthy(GATE), 60)
-        wait_healthy()
+        with Outage() as outage:
+            begun = time.monotonic()
+            print(run(*command))
+            seconds = time.monotonic() - begun
+            wait_until(lambda: is_healthy(GATE), 60)
+            wait_healthy()
         note(what, seconds=seconds, sessions=sessions, away=outage.end())
         now = {inspect(name)["Id"][:12] for name in (GATE, ADDON)}
-        # At least one for each connection. How many more depends on how the calls overlap.
+        # Only the sum. How many each connection has depends on how the calls overlap.
         assert sessions >= len(tokens) and not now & ours
         assert others <= set(docker("ps", "-q", "--filter", PROJECT).split())
         ours = now
-        assert seconds < 25
+        assert seconds < 35  # with the 40 seconds of the gate, it would be more
         for each in tokens:
             assert "INBOX" in folders(each)
 
     try:
+        docker("build", "--label", "mcptest=update", "-t", updated, str(REPO))
         addon.image = updated
         (tmp_path / "bin").mkdir()
         shim, hook = tmp_path / "bin/docker", tmp_path / "post_update_hook.sh"

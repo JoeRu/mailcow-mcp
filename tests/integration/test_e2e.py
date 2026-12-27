@@ -692,8 +692,12 @@ def test_deleted_app_password(
     note("ban lines of the tool calls", lines=dict(lines))
     # Dovecot sees ADDRESS and Postfix, with the gate, the address in the inner network. Both are
     # private, so netfilter never bans them. 10.249.77.1 is this test's own login.
-    private = {address for address in lines if re.fullmatch(seen_by_postfix(), address)}
-    assert set(lines) - private <= {ADDRESS, "10.249.77.1"}
+    services = rf"user {re.escape(account.mailbox)} with service (\w*) from IP (\S+)"
+    found = set(re.findall(services, "\n".join(channel.lines)))
+    [sending] = {address for service, address in found if service == "smtp"}
+    assert re.fullmatch(seen_by_postfix(), sending)
+    assert found - {("imap", "10.249.77.1")} == {("imap", ADDRESS), ("smtp", sending)}
+    assert set(lines) == {address for _, address in found}
 
 
 # --- 6. Large mail

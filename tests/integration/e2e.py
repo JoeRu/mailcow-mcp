@@ -633,14 +633,14 @@ def accepted_by_postfix(since: float) -> Counter[str]:
     """How often Postfix took over each message of the add-on, by Message-ID.
 
     The mailbox of a recipient does not show it: mailcow's Sieve filter drops a second message
-    with the same Message-ID. Other mail servers do not.
+    with the same Message-ID. Other mail servers do not. It includes what is not delivered yet.
     """
     log = docker("logs", "--since", f"{since:.3f}", POSTFIX)
     client = rf"smtpd\[\d+\]: (\w+): client=\S*\[{seen_by_postfix()}\]"
     ours = set(re.findall(client, log))
-    removed = set(re.findall(r"qmgr\[\d+\]: (\w+): removed", log))
+    accepted = set(re.findall(r"qmgr\[\d+\]: (\w+): from=", log))  # not if it was cut off
     ids = re.findall(r"cleanup\[\d+\]: (\w+): message-id=(\S+)", log)
-    return Counter(message for queued, message in ids if queued in ours & removed)
+    return Counter(message for queued, message in ids if queued in ours & accepted)
 
 
 def connections_to(address: str, port: int = 993) -> int:
