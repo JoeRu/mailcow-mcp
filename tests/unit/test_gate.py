@@ -1269,3 +1269,106 @@ def test_only_the_standard_library() -> None:
     ours = {name for name in names if name.startswith("mailcow_mcp.")}
     assert ours == {f"mailcow_mcp.{name}" for name in ("gate", "logging", "public_address")}
     assert {n.partition(".")[0] for n in names} - {"mailcow_mcp"} <= sys.stdlib_module_names
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def self_test(listen: Callable[[], int], connect_to: Callable[[], int]) -> None:
+    """Run both sides of the self-test. A refused attempt does not use up the listener's one."""
+    listened: list[int] = []
+    thread = threading.Thread(target=lambda: listened.append(listen()))
+    thread.start()
+    end = time.monotonic() + 5
+    while (code := connect_to()) and time.monotonic() < end:
+        time.sleep(0.01)
+    thread.join(15)
+    assert (code, listened) == (0, [0])
+
+
+def test_reach() -> None:
+    port = free_port()
+    self_test(lambda: gate.reach_listen(port), lambda: gate.reach("127.0.0.1", port))
+
+
+def test_reach_is_refused(capsys: pytest.CaptureFixture[str]) -> None:
+    start = time.monotonic()
+    assert gate.reach("127.0.0.1", free_port()) == 1
+    assert time.monotonic() - start < gate.REACH_SECONDS / 2
+    error = capsys.readouterr().err
+    assert error.startswith("mailcow-mcp-gate: reach: ")
+    assert error.count("\n") == 1
+
+
+@pytest.mark.parametrize("sent", [b"", b"x"])
+def test_reach_gets_a_wrong_answer(sent: bytes, capsys: pytest.CaptureFixture[str]) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(5)
+
+        def other() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.sendall(sent)
+
+        thread = threading.Thread(target=other)
+        thread.start()
+        assert gate.reach("127.0.0.1", server.getsockname()[1]) == 1
+        thread.join(5)
+    assert capsys.readouterr().err == (
+        "mailcow-mcp-gate: reach: no answer from the other container\n"
+    )
+
+
+def test_reach_a_name_that_cannot_be(capsys: pytest.CaptureFixture[str]) -> None:
+    assert gate.reach("a..b", 8080) == 1
+    assert capsys.readouterr().err.startswith("mailcow-mcp-gate: reach: ")
+
+
+def test_nobody_reaches_the_listener(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(gate, "REACH_SECONDS", 0.2)
+    start = time.monotonic()
+    assert gate.reach_listen(free_port()) == 1
+    assert time.monotonic() - start < 5
+    assert capsys.readouterr().err.startswith("mailcow-mcp-gate: reach-listen: ")
+
+
+PORT_RANGE = "the port must be a number from 1 to 65535"
+ONE_PORT = "--reach-listen takes one port"
+HOST_AND_PORT = "--reach takes a host and a port"
+USAGE = "arguments: --check | --reach-listen PORT | --reach HOST PORT"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["--reach-listen"], ONE_PORT),
+        (["--reach-listen", "8080", "more"], ONE_PORT),
+        (["--reach-listen", "notanumber"], PORT_RANGE),
+        (["--reach-listen", "0"], PORT_RANGE),
+        (["--reach-listen", "65536"], PORT_RANGE),
+        (["--reach"], HOST_AND_PORT),
+        (["--reach", "127.0.0.1"], HOST_AND_PORT),
+        (["--reach", "127.0.0.1", "8080", "more"], HOST_AND_PORT),
+        (["--reach", "127.0.0.1", "notanumber"], PORT_RANGE),
+        (["--reach", "127.0.0.1", "65536"], PORT_RANGE),
+        (["--unknown"], USAGE),
+    ],
+)
+def test_bad_arguments(
+    arguments: list[str], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert gate.main(arguments) == 1
+    assert capsys.readouterr().err == f"mailcow-mcp-gate: {message}\n"
+
+
+def test_reach_from_the_command_line() -> None:
+    port = str(free_port())
+    self_test(
+        lambda: gate.main(["--reach-listen", port]),
+        lambda: gate.main(["--reach", "127.0.0.1", port]),
+    )

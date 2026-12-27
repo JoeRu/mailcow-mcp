@@ -230,4 +230,6 @@ def test_unknown_argument(
     assert gate.main(["--chek"]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "mailcow-mcp-gate: the only argument is --check\n"
+    assert captured.err == (
+        "mailcow-mcp-gate: arguments: --check | --reach-listen PORT | --reach HOST PORT\n"
+    )
