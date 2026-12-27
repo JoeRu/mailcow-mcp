@@ -41,9 +41,17 @@ cd /opt/mailcow-dockerized && (
     if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
   done
   [ "$(docker version -f '{{.Server.Version}}' | cut -d. -f1)" -ge 28 ] 2>/dev/null || stop "Docker is older than 28, or does not answer. For an older one, see the full installation"
-  docker network create --internal --subnet "${INNER:-10.222.211.0/28}" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null &&
-    docker network rm mcp-try >/dev/null || stop "the network for the add-on cannot be created, see the message above. Either another network uses ${INNER:-10.222.211.0/28}: set MCP_INNER_NETWORK in mailcow.conf to a free subnet. Or mcp-try is left from an earlier try: docker network rm mcp-try"
   docker pull "$IMAGE" || stop "no image"
+  docker run --rm --entrypoint python3 "$IMAGE" -c 'import mailcow_mcp.gate as g; raise SystemExit(0 if hasattr(g, "reach") else 1)' 2>/dev/null || stop "the image is older than 0.4.1 and cannot run the network check; use 0.4.1 or later"
+  docker network create --internal --subnet "${INNER:-10.222.211.0/28}" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null || stop "the network for the add-on cannot be created, see the message above. Either another network uses ${INNER:-10.222.211.0/28}: set MCP_INNER_NETWORK in mailcow.conf to a free subnet. Or mcp-try is left from an earlier try: docker network rm mcp-try"
+  docker run -d --rm --name mcp-try-listen --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach-listen 8080 >/dev/null
+  reached=
+  for _ in 1 2 3 4 5 6 7 8; do
+    if docker run --rm --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach mcp-try-listen 8080 >/dev/null 2>&1; then reached=1; break; fi
+    sleep 1
+  done
+  docker rm -f mcp-try-listen >/dev/null 2>&1; docker network rm mcp-try >/dev/null
+  [ -n "$reached" ] || stop "two containers cannot reach each other in the isolated network: the host drops the traffic, almost always a strict reverse-path filter with net.bridge.bridge-nf-call-iptables=1. Install without the gate, or add a narrow host exception for the subnet ${INNER:-10.222.211.0/28}"
   docker run --rm --network "${PROJECT}_mailcow-network" --ip 172.22.1.211 --entrypoint true "$IMAGE" || stop "the address 172.22.1.211 is not free"
   if cp "$SRC/docker-compose.mailcow-mcp.yml" "$SRC/docker-compose.override.yml" . && docker compose up -d --wait mailcow-mcp; then echo "OK, go on with step 2"
   else
@@ -200,7 +208,7 @@ You must see `network works`. If not:
 
 | Message | What to do |
 |---|---|
-| `STOP`, or `unknown gateway mode isolated` | Docker is too old. Update it, or install [without the gate](#without-the-gate-for-docker-older-than-28) |
+| `STOP: Docker is older than 28`, or `unknown gateway mode isolated` | Docker is too old. Update it, or install [without the gate](#without-the-gate-for-docker-older-than-28) |
 | `Pool overlaps with other one` | Another Docker network uses these addresses. Set `INNER` to a free subnet, for example `INNER=10.222.212.0/28`, and check again. Then add `MCP_INNER_NETWORK=<subnet>` to `mailcow.conf` |
 | `network with name mcp-try already exists` | It is left from an earlier try: `docker network rm mcp-try` |
 | `STOP: two containers cannot reach each other` | The isolated network exists, but the host drops traffic between two containers in it. Almost always a strict reverse-path filter on the host together with `net.bridge.bridge-nf-call-iptables=1`. Either install [without the gate](#without-the-gate-for-docker-older-than-28), or add a narrow exception on the host that lets the inner subnet (`$INNER`) reach itself |
