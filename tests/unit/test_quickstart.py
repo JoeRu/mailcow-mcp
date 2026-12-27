@@ -218,10 +218,11 @@ def test_files_of_the_user(run: Run, mailcow: Path, tmp_path: Path, name: str, l
         ("git clone", "files of the add-on are missing"),
         ("tag --points-at", "is not at v"),
         ("docker version", "older than 28"),
-        ("docker network create", "MCP_INNER_NETWORK"),
-        ("docker network rm", "docker network rm mcp-try"),
         ("docker pull", "no image"),
-        ("docker run", "is not free"),
+        ("hasattr(", "older than 0.4.1"),  # "(" so that tmp_path does not match
+        ("docker network create", "MCP_INNER_NETWORK"),
+        ("reach mcp-try-listen", "cannot reach each other"),
+        ("172.22.1.211", "is not free"),
         ("override.yml .", "removed again"),
         ("compose up", "removed again"),
         ("docker compose", "removed again"),  # also what removes the container
@@ -235,8 +236,11 @@ def test_step_1_fails(run: Run, mailcow: Path, tmp_path: Path, fail: str, messag
     if "compose up" in asked:
         assert "compose rm -sf mailcow-mcp mailcow-mcp-gate\n" in asked
         assert "docker network rm x_mailcow-mcp-inner\n" in asked
-    elif fail.startswith("docker network"):
-        assert "docker pull" not in asked and "docker run" not in asked
+    elif fail == "docker network create":
+        # the image is pulled and the capability probe runs before the network is created,
+        # but the reach test (listener + connector) never starts, and nothing is installed.
+        assert "reach-listen" not in asked
+        assert "compose up" not in asked
     assert "OK, go on with step 2" in run(1)
 
 
