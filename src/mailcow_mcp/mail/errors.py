@@ -56,6 +56,17 @@ class SieveNotAllowed(MailError):
     default = "The mail server does not allow this password to manage filters."
 
 
+class ContactsNotAllowed(MailError):
+    """The login to DAV was refused. This does not say whether the password is wrong or only
+    lacks DAV."""
+
+    default = "The mail server does not allow this password to read contacts."
+
+
+class ContactsUnavailable(MailError):
+    default = "This mail server offers no contacts for this mailbox. Mail is not affected."
+
+
 class Uncertain(TemporaryFailure):
     """The connection was lost before the server confirmed a change."""
 

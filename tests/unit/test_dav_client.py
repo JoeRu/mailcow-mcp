@@ -1,0 +1,611 @@
+"""The DAV client against a CardDAV server on localhost."""
+
+import base64
+import socket
+import threading
+import time
+import traceback
+from collections.abc import Callable, Iterator
+from contextlib import suppress
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from typing import Any
+
+import pytest
+from dav_server import (
+    MAILBOX,
+    PASSWORD,
+    DavServer,
+    card,
+    multistatus,
+    response,
+    session_settings,
+)
+
+from mailcow_mcp import __version__
+from mailcow_mcp.dav import client
+from mailcow_mcp.dav.client import Book, DavSession, Found, Incomplete
+from mailcow_mcp.dav.vcard import parse
+from mailcow_mcp.mail.errors import (
+    CertificateInvalid,
+    ContactsNotAllowed,
+    ContactsUnavailable,
+    InvalidInput,
+    NotFound,
+    TemporaryFailure,
+    TooLarge,
+)
+
+
+@pytest.fixture
+def server(certificate: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[DavServer]:
+    server = DavServer(certificate)
+    monkeypatch.setattr(client, "PORT", server.server_address[1])
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def session(server: DavServer) -> Iterator[DavSession]:
+    with DavSession(session_settings(server), MAILBOX, PASSWORD, 5) as session:
+        yield session
+
+
+def vcard_text(name: str) -> str:
+    found = parse(card(name).encode())
+    assert found is not None
+    return found.name
+
+
+def raw(status: int, body: bytes, *headers: tuple[str, str]) -> Callable[..., None]:
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(status)
+        for name, value in headers:
+            handler.send_header(name, value)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    return answer
+
+
+def chunked(body: bytes, *, cut: bool = False) -> Callable[..., None]:
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(207)
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.end_headers()
+        for at in range(0, len(body), 100):
+            if cut and at >= len(body) // 2:
+                handler.wfile.flush()
+                handler.connection.shutdown(socket.SHUT_RDWR)
+                return
+            piece = body[at : at + 100]
+            handler.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+        handler.wfile.write(b"0\r\n\r\n")
+
+    return answer
+
+
+def names(found: Iterator[Found]) -> list[str]:
+    return [each.name for each in found]
+
+
+def test_a_quote_never_reaches_sogo(server: DavServer, session: DavSession) -> None:
+    """SOGo would answer with the card of somebody else, and status 200."""
+    unusual = ["c7.vcf'x", 'a"b', "a\\b", "a/../b", "%27", "ü.vcf", "a b"]
+    server.books["personal"] = (MAILBOX, {"c7.vcf": card("Other"), **{n: card(n) for n in unusual}})
+    for name in unusual:
+        assert session.card("personal", name).name == vcard_text(name)
+    with pytest.raises(NotFound):
+        session.card("personal", "gone'.vcf")
+    for book in ("per'sonal", 'a"b', "a\\b", "a/b", "..", "", "%27", ".", "a\nb", "a\x7fb"):
+        with pytest.raises(NotFound):
+            session.card(book, "c7.vcf")
+        with pytest.raises(Incomplete):
+            list(session.cards(book))
+    assert {path for _, path, _ in server.requests} == {f"{server.base}personal/"}
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "a\r\nb", "a?b", "a#b", ".hidden", "a.vcf\n"])
+def test_only_plain_names_are_asked_for(name: str, server: DavServer, session: DavSession) -> None:
+    server.books["personal"] = (MAILBOX, {"a.vcf": card()})
+    with pytest.raises(NotFound):
+        session.card("personal", name)
+    assert all(method == "PROPFIND" for method, _, _ in server.requests)
+
+
+def test_every_request_names_the_program(server: DavServer, session: DavSession) -> None:
+    server.books["personal"] = (MAILBOX, {"a.vcf": card(), "b'.vcf": card()})
+    [book] = session.books()
+    list(session.cards(book))
+    session.card("personal", "a.vcf")
+    session.card("personal", "b'.vcf")
+    with DavSession(session_settings(server), MAILBOX, PASSWORD, 5) as other:
+        other.check()
+    assert len(server.requests) == 5
+    for _, _, headers in server.requests:
+        assert headers["User-Agent"] == f"mailcow-mcp/{__version__}"
+        assert headers["Accept-Encoding"] == "identity"
+        assert headers["Host"].startswith("mail.example.org")
+    methods = [(method, headers.get("Depth")) for method, _, headers in server.requests]
+    assert methods == [
+        ("PROPFIND", "1"),
+        ("PROPFIND", "1"),
+        ("GET", None),
+        ("PROPFIND", "1"),
+        ("PROPFIND", "0"),
+    ]
+    for method, _, headers in server.requests:
+        if method == "PROPFIND":
+            assert headers["Content-Type"] == "text/xml; charset=utf-8"
+
+
+def test_kinds_and_order(server: DavServer, session: DavSession) -> None:
+    server.books = {
+        "alice_A_example_D_org_personal": ("alice@example.org", {}),
+        "example.org": ("nobody", {}),
+        "other.example": ("nobody", {}),  # another domain's list
+        "my.book": (MAILBOX, {}),
+        "personal": (MAILBOX, {}),
+    }
+    assert [(book.name, book.kind) for book in session.books()] == [
+        ("my.book", "own"),
+        ("personal", "own"),
+        ("example.org", "domain"),
+        ("alice_A_example_D_org_personal", "shared"),
+    ]
+
+
+def test_titles_and_owners(server: DavServer, session: DavSession) -> None:
+    base = server.base
+    server.answers[base] = (
+        207,
+        multistatus(
+            response(base, name="Contacts"),
+            response(f"{base}one/", name="Freunde & Familie"),
+            response(f"{base}two/"),
+        ),
+    )
+    books = session.books()
+    assert [(book.name, book.title, book.kind) for book in books] == [
+        ("one", "Freunde & Familie", "shared"),  # no owner
+        ("two", "two", "shared"),
+    ]
+    assert "Freunde" not in repr(books) and "one" not in repr(books)
+
+
+@pytest.mark.parametrize("mailbox", ["o'neil@example.org", "x/./y@example.org"])
+def test_mailbox_that_sogo_cannot_handle(mailbox: str, server: DavServer) -> None:
+    with pytest.raises(ContactsUnavailable):
+        DavSession(session_settings(server), mailbox, PASSWORD, 5)
+    assert server.connections == 0
+
+
+def test_what_cannot_be_used(server: DavServer) -> None:
+    settings = session_settings(server)
+    with pytest.raises(ContactsUnavailable):
+        DavSession(replace(settings, gate=None), MAILBOX, PASSWORD, 5)
+    with pytest.raises(InvalidInput):
+        DavSession(settings, MAILBOX, "secret\udcff", 5)
+    DavSession(settings, MAILBOX, PASSWORD, 5)
+    assert server.connections == 0
+
+
+@pytest.mark.parametrize(
+    ("mailbox", "step"),
+    [
+        ("a+b@example.org", "a%2Bb@example.org"),
+        ("a&b@example.org", "a%26b@example.org"),
+        ("a/b@example.org", "a%2Fb@example.org"),
+        ("a#b@example.org", "a%23b@example.org"),
+    ],
+)
+def test_mailbox_in_the_path(
+    mailbox: str, step: str, certificate: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = DavServer(certificate, mailbox)
+    monkeypatch.setattr(client, "PORT", server.server_address[1])
+    server.books = {"personal": (mailbox, {"a.vcf": card()})}
+    try:
+        with DavSession(session_settings(server), mailbox, PASSWORD, 5) as session:
+            [book] = session.books()
+            assert book.kind == "own"
+            assert names(session.cards(book)) == ["a.vcf"]
+    finally:
+        server.close()
+    assert server.requests[0][1] == f"/SOGo/dav/{step}/Contacts/"
+
+
+def test_cards_that_are_left_out_or_unreadable(server: DavServer, session: DavSession) -> None:
+    path = f"{server.base}personal/"
+    server.answers[path] = (
+        207,
+        multistatus(
+            response(path, name="personal"),
+            response(f"{path}list", card="BEGIN:VLIST\r\nEND:VLIST"),
+            response(f"{path}junk", card="junk"),
+            response(f"{path}none", status="404 Not Found", card=card()),
+            response(f"{path}good", card=card("Good")),
+        ),
+    )
+    found = list(session.cards("personal"))
+    assert [(each.name, each.card is None, each.too_large) for each in found] == [
+        ("junk", True, False),
+        ("none", True, False),
+        ("good", False, False),
+    ]
+    assert "Good" not in repr(found) and "good" not in repr(found)
+    # asked for by a name that is not plain, so the book is read
+    for name in ("gone'", "list'"):
+        with pytest.raises(NotFound):
+            session.card("personal", name)
+
+
+@pytest.mark.parametrize("text", ["junk", "BEGIN:VLIST\r\nEND:VLIST"])
+def test_plain_name_that_is_no_card(text: str, server: DavServer, session: DavSession) -> None:
+    server.books["personal"] = (MAILBOX, {"a": text, "a'": text})
+    for name in ("a", "a'"):
+        with pytest.raises(NotFound):
+            session.card("personal", name)
+
+
+# The rows of the table of requests
+
+Use = Callable[[DavSession], object]
+REQUESTS: dict[str, tuple[str, Use]] = {
+    "check": ("", lambda session: session.check()),
+    "books": ("", lambda session: session.books()),
+    "cards": ("personal/", lambda session: list(session.cards("personal"))),
+    "card": ("personal/a.vcf", lambda session: session.card("personal", "a.vcf")),
+    "unusual card": ("personal/", lambda session: session.card("personal", "a'")),
+}
+
+
+def outcome(session: DavSession, request: str) -> BaseException:
+    with pytest.raises(Exception) as caught:
+        REQUESTS[request][1](session)
+    error = caught.value
+    text = "".join(traceback.format_exception(error)) + repr(error) + repr(session)
+    login = base64.b64encode(f"{MAILBOX}:{PASSWORD}".encode()).decode()
+    assert PASSWORD not in text and login not in text
+    return error
+
+
+@pytest.mark.parametrize("request_", REQUESTS)
+def test_password_refused(request_: str, server: DavServer, session: DavSession) -> None:
+    server.password = "another one"
+    assert isinstance(outcome(session, request_), ContactsNotAllowed)
+
+
+@pytest.mark.parametrize("request_", REQUESTS)
+def test_wrong_certificate(request_: str, server: DavServer) -> None:
+    settings = replace(session_settings(server), mail_hostname="other.example.org")
+    with DavSession(settings, MAILBOX, PASSWORD, 5) as session:
+        assert isinstance(outcome(session, request_), CertificateInvalid)
+    assert server.requests == []
+
+
+@pytest.mark.parametrize("request_", REQUESTS)
+def test_no_answer(request_: str, server: DavServer, session: DavSession) -> None:
+    def hang_up(handler: BaseHTTPRequestHandler) -> None:
+        handler.close_connection = True
+
+    server.answers[server.base + REQUESTS[request_][0]] = hang_up
+    error = outcome(session, request_)
+    if request_ == "cards":
+        assert isinstance(error, Incomplete) and error.reason == "failed"
+    else:
+        assert type(error) is TemporaryFailure
+
+
+@pytest.mark.parametrize("request_", REQUESTS)
+def test_nobody_listens(request_: str, server: DavServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as closed:
+        port = closed.getsockname()[1]
+    monkeypatch.setattr(client, "PORT", port)
+    with DavSession(session_settings(server), MAILBOX, PASSWORD, 5) as session:
+        error = outcome(session, request_)
+    assert isinstance(error, Incomplete if request_ == "cards" else TemporaryFailure)
+
+
+@pytest.mark.parametrize(
+    ("request_", "status"),
+    [
+        (request_, status)
+        for request_ in REQUESTS
+        for status in (200, 207, 404, 500, 503)
+        if status != (200 if request_ == "card" else 207)  # that is the good one
+    ],
+)
+def test_status(request_: str, status: int, server: DavServer, session: DavSession) -> None:
+    server.answers[server.base + REQUESTS[request_][0]] = (status, b"<html>no</html>")
+    error = outcome(session, request_)
+    if request_ == "cards":
+        assert isinstance(error, Incomplete) and error.reason == "failed"
+    elif status == 404 and request_ in ("check", "books"):
+        assert type(error) is ContactsUnavailable
+    elif status == 404:
+        assert type(error) is NotFound
+        assert error.user_message == (
+            "The contact does not exist (any more), or it cannot be read here. Search again."
+        )
+    else:
+        assert type(error) is TemporaryFailure
+    server.answers.clear()
+    session.check()  # the next request works
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+@pytest.mark.parametrize("request_", REQUESTS)
+def test_no_redirect(request_: str, status: int, server: DavServer, session: DavSession) -> None:
+    location = ("Location", f"{server.base}elsewhere/")
+    server.answers[server.base + REQUESTS[request_][0]] = raw(status, b"", location)
+    error = outcome(session, request_)
+    assert isinstance(error, Incomplete if request_ == "cards" else TemporaryFailure)
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("request_", ["books", "cards", "unusual card"])
+def test_answer_that_is_not_xml(request_: str, server: DavServer, session: DavSession) -> None:
+    server.answers[server.base + REQUESTS[request_][0]] = (207, b"<html>")
+    error = outcome(session, request_)
+    assert isinstance(error, Incomplete if request_ == "cards" else TemporaryFailure)
+
+
+def test_one_connection(server: DavServer, session: DavSession) -> None:
+    server.books["personal"] = (MAILBOX, {"a": card(), "b": card(), "a'": card()})
+    session.check()
+    [book] = session.books()
+    list(session.cards(book))
+    session.card("personal", "a")
+    session.card("personal", "a'")
+    assert server.connections == 1
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_after_an_answer_that_was_not_read(
+    keep: bool, server: DavServer, session: DavSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client, "_PIECE", 500)
+    server.books["personal"] = (MAILBOX, {str(n): card() for n in range(20)})
+    found = session.cards("personal")
+    next(found)
+    if not keep:
+        del found
+    assert len(session.books()) == 1
+    assert server.connections == 2
+    if keep:
+        with pytest.raises(Incomplete) as caught:
+            list(found)
+        assert caught.value.reason == "failed"
+        session.check()
+        assert server.connections == 2
+
+
+def test_paths_as_a_server_may_write_them(server: DavServer, session: DavSession) -> None:
+    host = "https://mail.example.org/SOGo/d%61v/user%40example.org"
+    path = f"{server.base}personal/"
+    server.answers[path] = (
+        207,
+        multistatus(
+            response(f"{host}/Contacts/personal/", name="personal"),
+            response(f"{host}/Contacts/person%61l/%61.vcf", card=card()),
+            response(f"\n  {path}b.vcf \n ", card=card()),
+            response("/SOGo/dav/bob@example.org/Contacts/personal/c", card=card()),
+            response(f"{server.base}other/d", card=card()),
+            response(f"{path}e/f", card=card()),
+            response(f"{path}%ff", card=card()),
+        ),
+    )
+    found = list(session.cards("personal"))
+    assert [each.name for each in found] == ["a.vcf", "b.vcf", "", "", "", ""]
+    assert [each.card is None for each in found] == [False, False, True, True, True, True]
+
+
+def test_foreign_path_among_the_books(server: DavServer, session: DavSession) -> None:
+    host = "https://mail.example.org/SOGo/dav/user%40example.org"
+    server.answers[server.base] = (
+        207,
+        multistatus(
+            response(f"{host}/Contacts/", name="Contacts"),
+            response(f"{host}/Contacts/person%61l/"),
+            response("/SOGo/dav/bob@example.org/Contacts/secret/"),
+        ),
+    )
+    books = session.books()
+    assert [book.name for book in books] == ["personal", ""]
+    with pytest.raises(Incomplete):
+        list(session.cards(books[1]))
+    assert len(server.requests) == 1
+
+
+def test_no_books_at_all(server: DavServer, session: DavSession) -> None:
+    with pytest.raises(TemporaryFailure):
+        session.books()
+
+
+@pytest.mark.parametrize(("limit", "value"), [("MAX_BOOK", 3000), ("MAX_CARDS", 7)])
+def test_book_that_is_too_large(
+    limit: str, value: int, server: DavServer, session: DavSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client, limit, value)
+    monkeypatch.setattr(client, "_PIECE", 500)
+    server.books["personal"] = (MAILBOX, {str(n): card() for n in range(20)})
+    found: list[Found] = []
+    with pytest.raises(Incomplete) as caught:
+        for each in session.cards("personal"):
+            found.append(each)
+    assert caught.value.reason == "too_large"
+    assert 0 < len(found) < 20
+    if limit == "MAX_CARDS":
+        assert len(found) == 7
+    monkeypatch.undo()
+    monkeypatch.setattr(client, "PORT", server.server_address[1])
+    session.check()
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_chunked_answer(cut: bool, server: DavServer, session: DavSession) -> None:
+    path = f"{server.base}personal/"
+    body = multistatus(*[response(f"{path}{n}", card=card()) for n in range(10)])
+    server.answers[path] = chunked(body, cut=cut)
+    found: list[Found] = []
+    try:
+        for each in session.cards("personal"):
+            found.append(each)
+    except Incomplete as error:
+        assert cut and error.reason == "failed" and 0 < len(found) < 10
+    else:
+        assert not cut and len(found) == 10
+        session.check()
+        assert server.connections == 1
+
+
+def test_card_that_is_too_large(server: DavServer, session: DavSession) -> None:
+    big = card("Big", "NOTE:" + "x" * 1_200_000)
+    server.books["personal"] = (MAILBOX, {"a": big, "a'": big, "b": card()})
+    found = list(session.cards("personal"))
+    assert [(each.name, each.too_large, each.card is None) for each in found] == [
+        ("a", True, True),
+        ("a'", True, True),
+        ("b", False, False),
+    ]
+    for name in ("a", "a'"):
+        with pytest.raises(TooLarge):
+            session.card("personal", name)
+    assert session.card("personal", "b").name == "Anna Weber"
+
+
+@pytest.mark.parametrize("how", ["cut", "silence", "slow"])
+def test_part_of_a_book(how: str, server: DavServer) -> None:
+    """What has arrived is used, and nobody takes it for everything."""
+    path = f"{server.base}personal/"
+    body = multistatus(*[response(f"{path}{n}.vcf", card=card()) for n in range(10)])
+
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(207)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        if how == "slow":
+            for at in range(0, len(body), 40):
+                handler.wfile.write(body[at : at + 40])
+                time.sleep(0.05)
+            return
+        handler.wfile.write(body[:1500])
+        handler.wfile.flush()
+        if how == "cut":
+            handler.connection.shutdown(socket.SHUT_RDWR)
+        else:
+            time.sleep(3)
+
+    server.answers[path] = answer
+    found = []
+    started = time.monotonic()
+    session = DavSession(session_settings(server), MAILBOX, PASSWORD, 1.5)
+    with session, pytest.raises(Incomplete) as caught:
+        for each in session.cards("personal"):
+            found.append(each)
+    assert caught.value.reason == ("failed" if how == "cut" else "time")
+    assert found and time.monotonic() - started < 2.5
+
+
+def trickle(start: bytes, rest: bytes) -> Callable[..., None]:
+    """Send one byte after the other, each of them well within any timeout."""
+
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        handler.close_connection = True
+        with suppress(OSError):
+            handler.wfile.write(start)
+            for byte in rest:
+                handler.wfile.write(bytes([byte]))
+                time.sleep(0.1)
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        trickle(b"HTTP/1.1 207 Multi-Status\r\n", b"X-Slow: " + b"x" * 100),
+        trickle(b"HTTP/1.1 207 Multi-Status\r\nTransfer-Encoding: chunked\r\n\r\n", b"0" * 100),
+    ],
+    ids=["headers", "size of a chunk"],
+)
+def test_one_deadline_for_every_read(answer: Callable[..., None], server: DavServer) -> None:
+    server.answers[server.base] = answer
+    started = time.monotonic()
+    session = DavSession(session_settings(server), MAILBOX, PASSWORD, 1)
+    with session, pytest.raises(TemporaryFailure):
+        session.check()
+    assert time.monotonic() - started < 2
+
+
+def test_one_deadline_for_all_requests(server: DavServer) -> None:
+    server.books["personal"] = (MAILBOX, {})
+    with DavSession(session_settings(server), MAILBOX, PASSWORD, 0.5) as session:
+        session.check()
+        time.sleep(0.6)
+        with pytest.raises(Incomplete) as caught:
+            list(session.cards("personal"))
+        assert caught.value.reason == "time"
+        with pytest.raises(TemporaryFailure):
+            session.books()
+    assert len(server.requests) == 1 and server.connections == 1
+
+
+@pytest.mark.parametrize("how", ["no answer", "half an answer", "until the connection closes"])
+def test_interrupt(how: str, server: DavServer) -> None:
+    path = f"{server.base}personal/"
+    body = multistatus(*[response(f"{path}{n}", card=card()) for n in range(10)])
+    arrived, over = threading.Event(), threading.Event()
+
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        if how != "no answer":
+            handler.send_response(207)
+            if how == "half an answer":
+                handler.send_header("Content-Length", str(len(body)))
+            else:  # http.client forgets the socket of such an answer
+                handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(body[:1500])
+        arrived.set()
+        over.wait(10)
+
+    server.answers[path] = answer
+    with DavSession(session_settings(server), MAILBOX, PASSWORD, 10) as session:
+
+        def cut() -> None:
+            arrived.wait(5)
+            time.sleep(0.1)
+            session.interrupt()
+
+        thread = threading.Thread(target=cut)
+        thread.start()
+        started = time.monotonic()
+        with pytest.raises(Incomplete):
+            list(session.cards("personal"))
+        assert time.monotonic() - started < 1.0
+        thread.join()
+        over.set()
+        with pytest.raises(TemporaryFailure):
+            session.check()
+        with pytest.raises(Incomplete):
+            list(session.cards("personal"))
+    assert server.connections == 1
+
+
+def test_many_cards(server: DavServer) -> None:
+    server.books["personal"] = (MAILBOX, {f"{n}.vcf": card() for n in range(20_000)})
+    path = f"{server.base}personal/"
+    server.answers[path] = server.answer("PROPFIND", path, "1")  # made before the time runs
+    started = time.monotonic()
+    with DavSession(session_settings(server), MAILBOX, PASSWORD, 30) as session:
+        assert sum(each.card is not None for each in session.cards("personal")) == 20_000
+    assert time.monotonic() - started < 15
+
+
+def test_book_as_object(server: DavServer, session: DavSession) -> None:
+    server.books["personal"] = (MAILBOX, {"a": card()})
+    book: Any = Book("personal", "Personal", "own")
+    assert names(session.cards(book)) == ["a"]
