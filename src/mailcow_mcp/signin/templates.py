@@ -290,7 +290,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "sieve_not_allowed_link": "App-Passwort erneut eingeben",
         "dav_not_allowed": "Dieses App-Passwort erlaubt kein DAV",
         "dav_not_allowed_help": "„Kontakte lesen“ benötigt es. Es wurde nichts gespeichert. "
-        "Wählen Sie in mailcow unter „Erlaubte Protokolle“ des App-Passworts DAV, oder "
+        "Wählen Sie in mailcow unter „Zugelassene Protokolle“ des App-Passworts DAV, oder "
         "entfernen Sie das Häkchen bei „Kontakte lesen“.",
         "dav_not_allowed_link": "App-Passwort erneut eingeben",
         "contacts_unavailable": "Keine Kontakte für dieses Postfach",

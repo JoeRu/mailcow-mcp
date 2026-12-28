@@ -590,8 +590,8 @@ CONTACTS = {
         "password_help_contacts": "Für „Kontakte lesen“ wählen Sie auch DAV.",
         "dav_not_allowed": "Dieses App-Passwort erlaubt kein DAV",
         "dav_not_allowed_help": "„Kontakte lesen“ benötigt es. Es wurde nichts gespeichert. "
-        "Wählen Sie in mailcow unter „Erlaubte Protokolle“ des App-Passworts DAV, oder entfernen "
-        "Sie das Häkchen bei „Kontakte lesen“.",
+        "Wählen Sie in mailcow unter „Zugelassene Protokolle“ des App-Passworts DAV, oder "
+        "entfernen Sie das Häkchen bei „Kontakte lesen“.",
         "dav_not_allowed_link": "App-Passwort erneut eingeben",
         "contacts_unavailable": "Keine Kontakte für dieses Postfach",
         "contacts_unavailable_help": "Dieser Mailserver bietet für Ihr Postfach keine Kontakte. "
