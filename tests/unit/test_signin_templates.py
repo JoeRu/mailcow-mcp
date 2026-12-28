@@ -7,9 +7,16 @@ from typing import Any
 import pytest
 from starlette.requests import Request
 
-from mailcow_mcp.config import Permission
+from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.signin import templates
-from mailcow_mcp.signin.templates import Problem, SignInPage, choose_language, problem_page
+from mailcow_mcp.signin.method import Reason
+from mailcow_mcp.signin.templates import (
+    Problem,
+    SignInPage,
+    choose_language,
+    problem_page,
+    return_page,
+)
 
 EVIL = "\"'><script>alert(1)</script>&amp;{x}"
 
@@ -550,3 +557,172 @@ def test_a_missing_tick_is_marked_at_the_box(language: str, to_box: str, to_pass
 def test_the_box_is_marked_only_for_a_missing_tick(reason: str | None) -> None:
     [box] = Outline(render(reason=reason, allow_filters=True)[0]).find("input", id="filters")
     assert "aria-invalid" not in box and box["aria-describedby"] == "filters-help"
+
+
+# --- contacts
+
+CONTACTS = {
+    "en": {
+        "contacts": "Read contacts",
+        "contacts_help": "The application can search your address books and the address list of "
+        "your domain. What it finds goes to its provider. This needs an app password that also "
+        "allows DAV. <strong>DAV also opens your calendar.</strong> This add-on does not use it.",
+        "may_contacts": ", read contacts",
+        "password_help_contacts": "For “Read contacts”, also select DAV.",
+        "dav_not_allowed": "This app password does not allow DAV",
+        "dav_not_allowed_help": "“Read contacts” needs it. Nothing was stored. In mailcow, select "
+        "DAV under “Allowed protocols” of the app password, or remove the tick at “Read "
+        "contacts”.",
+        "dav_not_allowed_link": "Enter the app password again",
+        "contacts_unavailable": "No contacts for this mailbox",
+        "contacts_unavailable_help": "This mail server offers no contacts for your mailbox. "
+        "Nothing was stored. Remove the tick at “Read contacts” and sign in again. Mail works "
+        "without it.",
+        "contacts_unavailable_link": "Go to “Read contacts”",
+    },
+    "de": {
+        "contacts": "Kontakte lesen",
+        "contacts_help": "Die Anwendung kann Ihre Adressbücher und die Adressliste Ihrer Domain "
+        "durchsuchen. Was sie findet, geht an ihren Anbieter. Dafür muss das App-Passwort auch "
+        "DAV erlauben. <strong>DAV öffnet auch Ihren Kalender.</strong> Dieses Add-on nutzt ihn "
+        "nicht.",
+        "may_contacts": ", Kontakte lesen",
+        "password_help_contacts": "Für „Kontakte lesen“ wählen Sie auch DAV.",
+        "dav_not_allowed": "Dieses App-Passwort erlaubt kein DAV",
+        "dav_not_allowed_help": "„Kontakte lesen“ benötigt es. Es wurde nichts gespeichert. "
+        "Wählen Sie in mailcow unter „Erlaubte Protokolle“ des App-Passworts DAV, oder entfernen "
+        "Sie das Häkchen bei „Kontakte lesen“.",
+        "dav_not_allowed_link": "App-Passwort erneut eingeben",
+        "contacts_unavailable": "Keine Kontakte für dieses Postfach",
+        "contacts_unavailable_help": "Dieser Mailserver bietet für Ihr Postfach keine Kontakte. "
+        "Es wurde nichts gespeichert. Entfernen Sie das Häkchen bei „Kontakte lesen“ und melden "
+        "Sie sich erneut an. E-Mail funktioniert ohne.",
+        "contacts_unavailable_link": "Zu „Kontakte lesen“",
+    },
+}
+
+
+def summary_of(html: str) -> str:
+    [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
+    return str(summary)
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_texts_for_contacts(language: str) -> None:
+    texts = templates.TEXTS["en" if language == "en" else "de"]
+    assert {key: texts[key] for key in CONTACTS[language]} == CONTACTS[language]
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+@pytest.mark.parametrize("maximum", list(Permission))
+@pytest.mark.parametrize("filters", [False, True])
+def test_box_for_contacts(language: str, maximum: Permission, filters: bool) -> None:
+    text = CONTACTS[language]
+    html, _ = render(language, allow_contacts=True, allow_filters=filters, max_permission=maximum)
+    outline = Outline(html)
+    boxes = outline.find("input", type="checkbox")
+    assert [box["id"] for box in boxes][-1 - filters :] == ["filters"] * filters + ["contacts"]
+    box = boxes[-1]
+    assert (box["name"], box["value"]) == ("permission", "contacts")
+    assert "checked" not in box and box["aria-describedby"] == "contacts-help"
+    assert f'<label for="contacts">{text["contacts"]}</label>' in html
+    assert f'id="contacts-help">{text["contacts_help"]}</p>' in html
+    [password_help] = re.findall(r'id="password-help">(.*?)</p>', html)
+    assert password_help.endswith(f" {text['password_help_contacts']}")
+    [button] = outline.find("button", id="allow")
+    assert button["data-contacts"] == text["may_contacts"]
+    [box] = Outline(render(allow_contacts=True, contacts=True)[0]).find("input", id="contacts")
+    assert "checked" in box
+
+
+def test_script_follows_the_box_for_contacts() -> None:
+    html, response = render(allow_contacts=True, allow_filters=True)
+    [script] = re.findall("<script>(.*?)</script>", html, re.S)
+    assert 'c=document.getElementById("contacts")' in script
+    filters_then_contacts = r"b\.dataset\.filters:\"\"\)\s*\+\(c&&c\.checked\?b\.dataset\.contacts"
+    assert re.search(filters_then_contacts, script)
+    assert "[o,s,f,c]" in script
+    assert 'form.addEventListener("change"' not in script  # WebKit would drop clicks
+    assert "c.checked=" not in script
+    [digest] = hashes(html, "script")
+    assert f"script-src 'sha256-{digest}'" in response.headers["content-security-policy"]
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+@pytest.mark.parametrize(
+    "reason", ["smtp_not_allowed", "main_password", "sieve_not_ticked", "sieve_not_allowed"]
+)
+def test_errors_about_the_app_password_name_dav(language: str, reason: Reason) -> None:
+    sentence = CONTACTS[language]["password_help_contacts"]
+    changes: dict[str, Any] = {"reason": reason, "allow_contacts": True, "allow_filters": True}
+    summary = summary_of(render(language, contacts=True, **changes)[0])
+    assert f" {sentence}</p>" in summary
+    assert sentence not in summary_of(render(language, **changes)[0])
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_refusals_of_contacts(language: str) -> None:
+    text = CONTACTS[language]
+    html, response = render(language, reason="dav_not_allowed", allow_contacts=True, contacts=True)
+    summary = summary_of(html)
+    assert response.status_code == 200
+    assert f"<h2>{text['dav_not_allowed']}</h2>\n<p>{text['dav_not_allowed_help']}</p>" in summary
+    assert f'<a href="#password">{text["dav_not_allowed_link"]}</a>' in summary
+    [box] = Outline(html).find("input", id="contacts")
+    assert "aria-invalid" not in box
+
+    html, response = render(
+        language, reason="contacts_unavailable", allow_contacts=True, contacts=True
+    )
+    summary = summary_of(html)
+    outline = Outline(html)
+    assert response.status_code == 200
+    assert f"<p>{text['contacts_unavailable_help']}</p>" in summary
+    assert f'<a href="#contacts">{text["contacts_unavailable_link"]}</a>' in summary
+    [box] = outline.find("input", id="contacts")
+    assert box["aria-invalid"] == "true"
+    assert box["aria-describedby"] == "error contacts-help"
+    [password] = outline.find("input", id="password")
+    assert "aria-invalid" not in password and password["aria-describedby"] == "password-help"
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [("en", "only read, read contacts"), ("de", "nur lesen, Kontakte lesen")],
+)
+def test_page_after_the_signin_names_contacts(language: str, expected: str) -> None:
+    grant = Grant(Permission.READ, contacts=True)
+    response = return_page(request(language), "https://a.example/cb", "a.example", False, grant)
+    assert f"{expected}</p>" in bytes(response.body).decode()
+
+
+def test_without_contacts_the_page_is_that_of_0_4_0() -> None:
+    """Byte for byte, headers included. The digest was made with the templates of v0.4.0."""
+    digest = hashlib.sha256()
+
+    def add(response: Any) -> None:
+        start = repr((response.status_code, response.raw_headers)).encode()
+        digest.update(start + bytes(response.body))
+
+    reasons = (
+        *(None, "busy", "bad_credentials", "smtp_not_allowed", "main_password"),
+        *("sieve_not_allowed", "sieve_not_ticked", "temporary", "certificate"),
+    )
+    for language in ("en", "de"):
+        for maximum in Permission:
+            for allow_filters in (False, True):
+                for filters in (False, True):
+                    for reason in reasons:
+                        shown = page(
+                            max_permission=maximum,
+                            reason=reason,
+                            allow_filters=allow_filters,
+                            filters=filters,
+                        )
+                        add(shown.response(request(language)))
+        for permission in Permission:
+            for filters in (False, True):
+                url, host = "https://app.example.com/cb", "app.example.com"
+                grant = Grant(permission, filters)
+                add(return_page(request(language), url, host, False, grant))
+    assert digest.hexdigest() == "ec5af84c928fa17ff106c8370f278300e33c4d6280ba99c8aa583fed661a65e1"

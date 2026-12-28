@@ -131,6 +131,7 @@ def signin_routes(
             mail_hostname=settings.mail_hostname,
             max_permission=settings.max_permission,
             allow_filters=settings.allow_filters,
+            allow_contacts=settings.contacts_active,
         )
 
     async def check(
@@ -182,6 +183,7 @@ def signin_routes(
             page(pending_id, secret, view),
             permission=grant.permission,
             filters=grant.filters,
+            contacts=grant.contacts,
             mailbox=entered,
         )
         try:

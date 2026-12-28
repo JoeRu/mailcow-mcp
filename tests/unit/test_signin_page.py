@@ -157,6 +157,8 @@ def test_permissions_above_the_maximum(
         ("main_password", 200, "allows too much"),
         ("sieve_not_ticked", 200, "also allows Sieve"),
         ("sieve_not_allowed", 200, "does not allow Sieve"),
+        ("dav_not_allowed", 200, "does not allow DAV"),
+        ("contacts_unavailable", 200, "No contacts for this mailbox"),
         ("temporary", 200, "did not answer in time"),
         ("certificate", 200, "did not answer in time"),
     ],
@@ -605,4 +607,74 @@ def test_filters_that_the_server_does_not_allow(
         [summary] = re.findall(r'<div class="error".*?</div>', answer.text, re.S)
         assert "Sieve" in summary
         assert "Manage filters" not in summary and "Filter verwalten" not in summary
+    site.store.close()
+
+
+# --- contacts
+
+
+def contacts_site(tmp_path: Path, **changes: Any) -> Site:
+    return Site(tmp_path, **({"allow_contacts": True, "gate": "gate"} | changes))
+
+
+@pytest.mark.parametrize(
+    ("ticks", "permission", "filters", "shown"),
+    [
+        (["contacts"], Permission.READ, False, "only read, read contacts"),
+        (["organise", "contacts"], Permission.ORGANISE, False, "organise, read contacts"),
+        (
+            ["send", "filters", "contacts"],
+            Permission.SEND,
+            True,
+            "send, manage filters, read contacts",
+        ),
+    ],
+)
+def test_contacts_can_be_allowed(
+    ticks: list[str], permission: Permission, filters: bool, shown: str, tmp_path: Path
+) -> None:
+    site = contacts_site(tmp_path)
+    with site.http:
+        path, token, verifier = site.open()
+        answer = site.submit(path, token, permission=ticks)
+        assert f"{shown}</p>" in answer.text
+        tokens = site.redeem(query(returned(answer))["code"], verifier).json()
+        assert tokens["scope"] == " ".join(Grant(permission, filters, True).scopes)
+        assert site.method.contacts == [True]
+    site.store.close()
+
+
+@pytest.mark.parametrize(
+    "changes", [{"allow_contacts": False}, {"gate": None}, {"allow_contacts": False, "gate": None}]
+)
+def test_contacts_that_are_not_active(
+    changes: dict[str, Any], tmp_path: Path, capsys: Capture
+) -> None:
+    site = contacts_site(tmp_path, **changes)
+    with site.http:
+        path, token, _ = site.open()
+        assert "contacts" not in site.http.get(path).text
+        capsys.readouterr()
+        answer = site.submit(path, token, permission=["contacts"])
+        assert answer.status_code == 400
+        assert events(capsys) == [
+            {"event": "request_rejected", "ip": IP, "reason": "permission_refused"}
+        ]
+        assert site.method.calls == [] and site.rows("connections") == 0
+    site.store.close()
+
+
+def test_box_for_contacts_keeps_its_state(tmp_path: Path) -> None:
+    site = contacts_site(tmp_path)
+    with site.http:
+        path, token, _ = site.open()
+        assert ticked(site.http.get(path).text) == {"organise"}
+        assert 'id="contacts"' in site.http.get(path).text
+        site.method.reason = "dav_not_allowed"
+        answer = site.submit(path, token, permission=["contacts"])
+        assert ticked(answer.text) == {"contacts"}
+        # The result of a check is shared for 30 s, but not between different ticks.
+        site.method.reason = None
+        returned(site.submit(path, token))
+        assert site.method.contacts == [True, False]
     site.store.close()

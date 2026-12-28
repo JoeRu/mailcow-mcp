@@ -4,20 +4,25 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from dav_server import DavServer
 from sieve_server import Server as SieveServer
 from sieve_server import make_settings
 from starlette.requests import Request
 from test_mail_pop3 import Server as Pop3Server
 
 from mailcow_mcp.config import ConfigError, Grant, Permission, Settings
+from mailcow_mcp.dav import client as dav
 from mailcow_mcp.mail import pop3, sieve
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
+    ContactsNotAllowed,
+    ContactsUnavailable,
     CredentialsRejected,
     InvalidInput,
     MailError,
@@ -28,6 +33,7 @@ from mailcow_mcp.signin.address import canonical_mailbox, client_ip
 from mailcow_mcp.signin.method import AppPasswordMethod, SignInFailed, SignInForm
 
 REAL_POP3 = pop3.login_refused
+REAL_DAV = method.DavSession
 MAILBOX = "user@example.org"
 PASSWORD = "correct horse"
 IP = "203.0.113.7"
@@ -125,6 +131,8 @@ class Mailcow:
         self.sieve_timeout = 0.0
         self.pop3: Exception | bool = True
         self.pop3_timeout = 0.0
+        self.dav: Exception | None = None
+        self.dav_timeout = 0.0
         self.closed = 0
         self.wait: Callable[[], None] = lambda: None
 
@@ -163,6 +171,22 @@ class Mailcow:
             raise self.pop3
         return self.pop3
 
+    @contextmanager
+    def dav_session(
+        self, settings: Settings, mailbox: str, password: str, timeout: float
+    ) -> Iterator["Mailcow.Dav"]:
+        self.dav_timeout = timeout
+        yield Mailcow.Dav(self, mailbox, password)
+
+    class Dav:
+        def __init__(self, mailcow: "Mailcow", mailbox: str, password: str) -> None:
+            self.mailcow, self.login = mailcow, (mailbox, password)
+
+        def check(self) -> None:
+            self.mailcow.calls.append(("dav", *self.login))
+            if self.mailcow.dav:
+                raise self.mailcow.dav
+
 
 @pytest.fixture
 def mailcow(monkeypatch: pytest.MonkeyPatch) -> Mailcow:
@@ -171,6 +195,7 @@ def mailcow(monkeypatch: pytest.MonkeyPatch) -> Mailcow:
     monkeypatch.setattr(method, "check_login", mailcow.check_login)
     monkeypatch.setattr(method, "login_refused", mailcow.login_refused)
     monkeypatch.setattr(method.pop3, "login_refused", mailcow.pop3_refused)
+    monkeypatch.setattr(method, "DavSession", mailcow.dav_session)
     return mailcow
 
 
@@ -180,17 +205,23 @@ def settings() -> Settings:
 
 
 def verify(
-    settings: Settings, permission: Permission = Permission.SEND, filters: bool = False
+    settings: Settings,
+    permission: Permission = Permission.SEND,
+    filters: bool = False,
+    contacts: bool = False,
 ) -> Any:
-    form = SignInForm(MAILBOX, PASSWORD, Grant(permission, filters))
+    form = SignInForm(MAILBOX, PASSWORD, Grant(permission, filters, contacts))
     return asyncio.run(AppPasswordMethod(settings).verify(form, IP))
 
 
 def reason(
-    settings: Settings, permission: Permission = Permission.SEND, filters: bool = False
+    settings: Settings,
+    permission: Permission = Permission.SEND,
+    filters: bool = False,
+    contacts: bool = False,
 ) -> str:
     with pytest.raises(SignInFailed) as caught:
-        verify(settings, permission, filters)
+        verify(settings, permission, filters, contacts)
     assert PASSWORD not in repr(caught.value)
     return caught.value.reason
 
@@ -350,29 +381,38 @@ def test_time_limits(mailcow: Mailcow, settings: Settings, monkeypatch: pytest.M
 
 
 @pytest.mark.parametrize(
-    ("permission", "require", "filters", "limits"),
+    ("permission", "require", "filters", "contacts", "limits"),
     [
         # Without the tick, IMAP, SMTP and ManageSieve have what they had without filters,
         # and POP3 has what is left.
-        (Permission.READ, True, False, [30, None, 50, 50]),
-        (Permission.SEND, True, False, [30, 40, 50, 50]),
-        (Permission.SEND, False, False, [30, 50 - method.QUIT_TIMEOUT, None, None]),
+        (Permission.READ, True, False, False, [30, None, 50, 50, None]),
+        (Permission.SEND, True, False, False, [30, 40, 50, 50, None]),
+        (Permission.SEND, False, False, False, [30, 50 - method.QUIT_TIMEOUT, None, None, None]),
         # With the tick, the checks after IMAP share the other 20 s.
-        (Permission.SEND, True, True, [30, 50 - 2 * 20 / 3, 50 - 20 / 3, 50]),
-        (Permission.READ, True, True, [30, None, 40, 50]),
-        (Permission.SEND, False, True, [30, 40, 50, None]),
+        (Permission.SEND, True, True, False, [30, 50 - 2 * 20 / 3, 50 - 20 / 3, 50, None]),
+        (Permission.READ, True, True, False, [30, None, 40, 50, None]),
+        (Permission.SEND, False, True, False, [30, 40, 50, None, None]),
+        # With contacts, too, and SOGo comes last.
+        (Permission.READ, True, False, True, [30, None, 40, 40, 50]),
+        (Permission.SEND, True, False, True, [30, 50 - 2 * 20 / 3, 50 - 20 / 3, 50 - 20 / 3, 50]),
+        (Permission.READ, True, True, True, [30, None, 50 - 2 * 20 / 3, 50 - 20 / 3, 50]),
+        (Permission.SEND, True, True, True, [30, 35, 40, 45, 50]),
+        (Permission.READ, False, False, True, [30, None, None, None, 50]),
+        (Permission.SEND, False, False, True, [30, 40, None, None, 50]),
+        (Permission.SEND, False, True, True, [30, 50 - 2 * 20 / 3, 50 - 20 / 3, None, 50]),
     ],
 )
 def test_limit_of_each_check(
     permission: Permission,
     require: bool,
     filters: bool,
+    contacts: bool,
     limits: list[float | None],
     mailcow: Mailcow,
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """In seconds from the start, for IMAP, SMTP, ManageSieve and POP3. No time passes."""
+    """In seconds from the start, for IMAP, SMTP, ManageSieve, POP3 and SOGo. No time passes."""
     ends: list[float] = []
     timeout_at = asyncio.timeout_at
 
@@ -384,17 +424,25 @@ def test_limit_of_each_check(
     monkeypatch.setattr(method.asyncio, "timeout_at", record)
     # Accepted, so that POP3 is asked wherever it can be.
     mailcow.sieve = ACCEPTED
-    form = SignInForm(MAILBOX, PASSWORD, Grant(permission, filters))
+    form = SignInForm(MAILBOX, PASSWORD, Grant(permission, filters, contacts))
+    signin = AppPasswordMethod(replace(settings, require_app_password=require))
     try:
-        asyncio.run(
-            AppPasswordMethod(replace(settings, require_app_password=require)).verify(form, IP)
-        )
+        asyncio.run(signin.verify(form, IP))
     except SignInFailed as error:
         assert error.reason == "sieve_not_ticked"
-    imap, smtp, sieve, pop3 = limits
+        assert mailcow.dav_timeout == 0  # not asked after a refusal
+        if contacts:  # SOGo has its time in an attempt that ManageSieve does not end
+            asked, ends[:] = (mailcow.sieve_timeout, mailcow.pop3_timeout, list(ends)), []
+            mailcow.sieve = REFUSED
+            asyncio.run(signin.verify(form, IP))
+            mailcow.sieve_timeout, mailcow.pop3_timeout, ends[:] = asked
+    imap, smtp, sieve, pop3, sogo = limits
     assert ends == pytest.approx([end for end in (imap, smtp) if end is not None], abs=0.5)
     assert (mailcow.sieve_timeout or None) == (sieve and pytest.approx(sieve, abs=0.5))
     assert (mailcow.pop3_timeout or None) == (pop3 and pytest.approx(pop3, abs=0.5))
+    assert (mailcow.dav_timeout or None) == (sogo and pytest.approx(sogo, abs=0.5))
+    if sogo:  # even if all others use all of theirs
+        assert sogo - max(end for end in limits[:4] if end is not None) >= 5
 
 
 @pytest.mark.parametrize("filters", [False, True])
@@ -466,6 +514,114 @@ def test_waiting_imap_logins_do_not_use_the_threads_of_others(
     mailcow.wait = lambda: names.append(threading.current_thread().name)
     verify(settings)
     assert names[0].startswith("signin")
+
+
+# --- contacts
+
+
+@pytest.mark.parametrize("filters", [False, True])
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (ContactsNotAllowed(), "dav_not_allowed"),
+        (ContactsUnavailable(), "contacts_unavailable"),
+        (TemporaryFailure(), "temporary"),
+        (TimeoutError(), "temporary"),
+        (CertificateInvalid(), "certificate"),
+    ],
+)
+def test_contacts_are_checked_last(
+    answer: Exception, expected: str, filters: bool, mailcow: Mailcow, settings: Settings
+) -> None:
+    mailcow.sieve = not filters  # whether the login is refused
+    mailcow.dav = answer
+    assert reason(settings, filters=filters, contacts=True) == expected
+    assert mailcow.calls[-1] == ("dav", MAILBOX, PASSWORD)
+    mailcow.dav = None
+    assert verify(settings, filters=filters, contacts=True).mailbox == MAILBOX
+
+
+def test_mailbox_with_an_apostrophe(mailcow: Mailcow, settings: Settings) -> None:
+    """SOGo accepts the sign-in, but then has no books for it."""
+    form = SignInForm("o'neil@example.org", PASSWORD, Grant(Permission.READ, contacts=True))
+    with pytest.raises(SignInFailed, match="contacts_unavailable"):
+        asyncio.run(AppPasswordMethod(settings).verify(form, IP))
+    assert mailcow.calls == []
+    without = replace(form, grant=Grant(Permission.READ))
+    assert asyncio.run(AppPasswordMethod(settings).verify(without, IP))
+
+
+@pytest.mark.parametrize("filters", [False, True])
+def test_without_the_tick_sogo_is_never_asked(
+    filters: bool, mailcow: Mailcow, settings: Settings
+) -> None:
+    mailcow.sieve, mailcow.dav = not filters, AssertionError()
+    assert verify(settings, filters=filters)
+    assert "dav" not in [call[0] for call in mailcow.calls]
+
+
+@pytest.mark.parametrize(
+    ("step", "answer", "filters", "expected"),
+    [
+        ("imap", CredentialsRejected(), False, "bad_credentials"),
+        ("imap", TemporaryFailure(), False, "temporary"),
+        ("smtp", CredentialsRejected(), False, "smtp_not_allowed"),
+        ("sieve", TemporaryFailure(), False, "temporary"),
+        ("sieve", False, False, "sieve_not_ticked"),
+        ("sieve", True, True, "sieve_not_allowed"),
+        ("pop3", TemporaryFailure(), True, "temporary"),
+    ],
+)
+def test_earlier_refusals_end_before_sogo(
+    step: str, answer: Any, filters: bool, expected: str, mailcow: Mailcow, settings: Settings
+) -> None:
+    mailcow.sieve = not filters
+    setattr(mailcow, step, answer)
+    assert reason(settings, filters=filters, contacts=True) == expected
+    assert "dav" not in [call[0] for call in mailcow.calls]
+
+
+@pytest.mark.parametrize("filters", [False, True])
+def test_main_passwords_are_recognised_although_sogo_accepts_them(
+    filters: bool, mailcow: Mailcow, settings: Settings
+) -> None:
+    mailcow.sieve, mailcow.pop3 = ACCEPTED, ACCEPTED
+    assert reason(settings, filters=filters, contacts=True) == "main_password"
+    assert "dav" not in [call[0] for call in mailcow.calls]
+
+
+@pytest.mark.parametrize(
+    ("password", "status", "result"),
+    [
+        (PASSWORD, None, "ok"),
+        ("another", None, "dav_not_allowed"),
+        (PASSWORD, 404, "contacts_unavailable"),
+        (PASSWORD, 503, "temporary"),
+    ],
+)
+def test_sign_in_against_sogo(
+    password: str,
+    status: int | None,
+    result: str,
+    mailcow: Mailcow,
+    certificate: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = DavServer(certificate)
+    try:
+        server.password = password
+        if status:
+            server.answers[server.base] = (status, b"")
+        monkeypatch.setattr(method, "DavSession", REAL_DAV)
+        monkeypatch.setattr(dav, "PORT", server.server_address[1])
+        settings = replace(make_settings(certificate), gate="127.0.0.1")
+        if result == "ok":
+            assert verify(settings, contacts=True).mailbox == MAILBOX
+        else:
+            assert reason(settings, contacts=True) == result
+        assert [(used, path) for used, path, _ in server.requests] == [("PROPFIND", server.base)]
+    finally:
+        server.close()
 
 
 def test_passwords_do_not_show_in_repr() -> None:

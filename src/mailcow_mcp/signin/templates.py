@@ -66,6 +66,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "password_help_send_filters": "Do not use your main password. Create an app password for "
         "this application in mailcow. Under “Allowed protocols”, select only IMAP, plus SMTP if "
         "the application may send mail, and Sieve if you tick “Manage filters”.",
+        # A sentence at the end, instead of twice as many texts for the password.
+        "password_help_contacts": "For “Read contacts”, also select DAV.",
         "password_link": "Open app passwords in mailcow (new tab)",
         "permissions": "What the application may do",
         "read": "Read",
@@ -85,6 +87,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "password with Sieve. <strong>Filters keep working after the access has ended.</strong> "
         "Together with “Send”, they can also answer mail automatically, even after the access has "
         "ended. They cannot forward, reject or delete mail.",
+        "contacts": "Read contacts",
+        "contacts_help": "The application can search your address books and the address list of "
+        "your domain. What it finds goes to its provider. This needs an app password that also "
+        "allows DAV. <strong>DAV also opens your calendar.</strong> This add-on does not use it.",
         "lasting": "The access lasts until it is ended. This server keeps the app password "
         "stored encrypted. To end the access, delete the app password in mailcow.",
         "allow": "Allow access",
@@ -94,6 +100,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_organise": "read and organise",
         "may_send": "read, organise and send",
         "may_filters": ", manage filters",
+        "may_contacts": ", read contacts",
         "checking": "Checking…",
         "cancel": "Cancel",
         "bad_credentials": "Sign-in failed",
@@ -135,6 +142,16 @@ TEXTS: dict[Language, dict[str, str]] = {
         "select Sieve under “Allowed protocols” of the app password, or remove the tick at "
         "“Manage filters”.",
         "sieve_not_allowed_link": "Enter the app password again",
+        "dav_not_allowed": "This app password does not allow DAV",
+        "dav_not_allowed_help": "“Read contacts” needs it. Nothing was stored. In mailcow, "
+        "select DAV under “Allowed protocols” of the app password, or remove the tick at "
+        "“Read contacts”.",
+        "dav_not_allowed_link": "Enter the app password again",
+        "contacts_unavailable": "No contacts for this mailbox",
+        "contacts_unavailable_help": "This mail server offers no contacts for your mailbox. "
+        "Nothing was stored. Remove the tick at “Read contacts” and sign in again. Mail works "
+        "without it.",
+        "contacts_unavailable_link": "Go to “Read contacts”",
         "temporary": "The mail server did not answer in time",
         "temporary_help": "Your password could not be checked, and nothing was stored. Wait a "
         "moment and try again.",
@@ -192,6 +209,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "mailcow ein App-Passwort für diese Anwendung. Wählen Sie bei „Zugelassene Protokolle“ "
         "nur IMAP und zusätzlich SMTP, wenn die Anwendung E-Mails senden darf, und Sieve, wenn "
         "Sie „Filter verwalten“ ankreuzen.",
+        "password_help_contacts": "Für „Kontakte lesen“ wählen Sie auch DAV.",
         "password_link": "App-Passwörter in mailcow öffnen (neuer Tab)",
         "permissions": "Was die Anwendung darf",
         "read": "Lesen",
@@ -212,6 +230,11 @@ TEXTS: dict[Language, dict[str, str]] = {
         "App-Passwort mit Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet "
         "ist.</strong> Zusammen mit „Senden“ können sie auch automatisch antworten, auch nach dem "
         "Ende des Zugriffs. Die Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
+        "contacts": "Kontakte lesen",
+        "contacts_help": "Die Anwendung kann Ihre Adressbücher und die Adressliste Ihrer Domain "
+        "durchsuchen. Was sie findet, geht an ihren Anbieter. Dafür muss das App-Passwort auch "
+        "DAV erlauben. <strong>DAV öffnet auch Ihren Kalender.</strong> Dieses Add-on nutzt ihn "
+        "nicht.",
         "lasting": "Der Zugriff gilt, bis er beendet wird. Das App-Passwort wird auf diesem "
         "Server verschlüsselt gespeichert. Um den Zugriff zu beenden, müssen Sie das "
         "App-Passwort in mailcow löschen.",
@@ -222,6 +245,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_organise": "lesen und organisieren",
         "may_send": "lesen, organisieren und senden",
         "may_filters": ", Filter verwalten",
+        "may_contacts": ", Kontakte lesen",
         "checking": "Wird geprüft…",
         "cancel": "Abbrechen",
         "bad_credentials": "Anmeldung fehlgeschlagen",
@@ -264,6 +288,16 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Wählen Sie in mailcow beim App-Passwort unter „Zugelassene Protokolle“ Sieve aus, oder "
         "entfernen Sie das Häkchen bei „Filter verwalten“.",
         "sieve_not_allowed_link": "App-Passwort erneut eingeben",
+        "dav_not_allowed": "Dieses App-Passwort erlaubt kein DAV",
+        "dav_not_allowed_help": "„Kontakte lesen“ benötigt es. Es wurde nichts gespeichert. "
+        "Wählen Sie in mailcow unter „Erlaubte Protokolle“ des App-Passworts DAV, oder "
+        "entfernen Sie das Häkchen bei „Kontakte lesen“.",
+        "dav_not_allowed_link": "App-Passwort erneut eingeben",
+        "contacts_unavailable": "Keine Kontakte für dieses Postfach",
+        "contacts_unavailable_help": "Dieser Mailserver bietet für Ihr Postfach keine Kontakte. "
+        "Es wurde nichts gespeichert. Entfernen Sie das Häkchen bei „Kontakte lesen“ und melden "
+        "Sie sich erneut an. E-Mail funktioniert ohne.",
+        "contacts_unavailable_link": "Zu „Kontakte lesen“",
         "temporary": "Der Mailserver hat nicht rechtzeitig geantwortet",
         "temporary_help": "Ihr Passwort konnte nicht geprüft werden, und es wurde nichts "
         "gespeichert. Warten Sie einen Moment und versuchen Sie es erneut.",
@@ -357,6 +391,13 @@ b.form.addEventListener("submit",()=>{
 b.disabled=true;b.textContent=b.dataset.busy;timer=setTimeout(ready,60000)});
 addEventListener("pageshow",ready);
 """
+
+# Pages with a box for contacts follow it, too. The others keep their script.
+_CONTACTS_SCRIPT = (
+    _SCRIPT.replace('("filters");', '("filters"),c=document.getElementById("contacts");')
+    .replace('.filters:"")', '.filters:"")\n+(c&&c.checked?b.dataset.contacts:"")')
+    .replace("[o,s,f]", "[o,s,f,c]")
+)
 
 
 def _hash(text: str) -> str:
@@ -452,7 +493,11 @@ def _target(text: dict[str, str], host: str, loopback: bool) -> str:
 
 def _may(text: dict[str, str], grant: Grant) -> str:
     may = text[f"may_{grant.permission.name.lower()}"]
-    return may + text["may_filters"] if grant.filters else may
+    if grant.filters:
+        may += text["may_filters"]
+    if grant.contacts:
+        may += text["may_contacts"]
+    return may
 
 
 def return_page(
@@ -507,6 +552,9 @@ class SignInPage:
     allow_filters: bool = False
     filters: bool = False
     """Whether the box for filters is ticked."""
+    allow_contacts: bool = False
+    contacts: bool = False
+    """Whether the box for contacts is ticked."""
 
     def response(self, request: Request) -> Response:
         if self.reason == "certificate":  # the user cannot do anything about it
@@ -521,6 +569,8 @@ class SignInPage:
         )
         if self.allow_filters:
             labels += f' data-filters="{text["may_filters"]}"'
+        if self.allow_contacts:
+            labels += f' data-contacts="{text["may_contacts"]}"'
         body = "".join(
             [
                 f"<h1>{title}</h1>\n",
@@ -547,12 +597,16 @@ class SignInPage:
             # Log readers such as CrowdSec may count 403, so only for wrong passwords.
             {"bad_credentials": 403, "busy": 409}.get(self.reason or "", 200),
             form_action="'self'",
-            script=_SCRIPT,
+            script=_CONTACTS_SCRIPT if self.allow_contacts else _SCRIPT,
         )
 
-    def _box_is_wrong(self) -> bool:
-        """Whether the error is a missing tick for filters, not the app password."""
-        return self.reason == "sieve_not_ticked" and self.allow_filters
+    def _box_is_wrong(self) -> str | None:
+        """Return the box to change, if the error is one of a tick, not of the app password."""
+        if self.reason == "sieve_not_ticked" and self.allow_filters:
+            return "filters"
+        if self.reason == "contacts_unavailable" and self.allow_contacts:
+            return "contacts"
+        return None
 
     def _hidden(self) -> str:
         return f'<input type="hidden" name="csrf" value="{escape(self.csrf)}">\n'
@@ -566,15 +620,23 @@ class SignInPage:
             link_key += "_off"
         elif self.filters and self.reason in ("smtp_not_allowed", "main_password"):
             help_key += "_filters"
+        help_text = text[help_key]
+        # These say what an app password must allow.
+        if self.contacts and self.reason in (
+            "smtp_not_allowed",
+            "main_password",
+            "sieve_not_ticked",
+            "sieve_not_allowed",
+        ):
+            help_text += f" {text['password_help_contacts']}"
         link = ""
         if self.reason not in _NOT_ABOUT_FIELDS:
             field = "mailbox" if self.reason == "bad_credentials" else "password"
-            if self._box_is_wrong():
-                field = "filters"
+            field = self._box_is_wrong() or field
             link = f'<p><a href="#{field}">{text[link_key]}</a></p>\n'
         return (
             '<div class="error" id="error" role="alert" tabindex="-1" autofocus>\n'
-            f"<h2>{text[self.reason]}</h2>\n<p>{text[help_key]}</p>\n{link}</div>\n"
+            f"<h2>{text[self.reason]}</h2>\n<p>{help_text}</p>\n{link}</div>\n"
         )
 
     def _client(self, text: dict[str, str]) -> str:
@@ -613,6 +675,9 @@ class SignInPage:
             password_help += "_send"
         if self.allow_filters:
             password_help += "_filters"
+        help_text = text[password_help]
+        if self.allow_contacts:
+            help_text += f" {text['password_help_contacts']}"
         return (
             f'<div class="field">\n<label for="mailbox">{text["mailbox"]}</label>\n'
             '<input type="email" id="mailbox" name="mailbox" required maxlength="254" '
@@ -622,7 +687,7 @@ class SignInPage:
             '<input type="password" id="password" name="password" required autocomplete="off" '
             f'aria-describedby="{described}"{password_state}>\n'
             f'<p class="help" id="password-help">'
-            f"{text[password_help]}</p>\n"
+            f"{help_text}</p>\n"
             f'<p><a href="https://{escape(self.mail_hostname)}/user#AppPasswds" target="_blank" '
             f'rel="noopener noreferrer">{text["password_link"]}</a></p>\n</div>\n'
         )
@@ -639,12 +704,17 @@ class SignInPage:
                 state = f' name="permission" value="{name}"'
                 state += " checked" if level <= self.permission else ""
             choices += self._choice(text, name, state)
-        if self.allow_filters:
-            state = ' name="permission" value="filters"' + (" checked" if self.filters else "")
-            if self._box_is_wrong():
-                choices += self._choice(text, "filters", f'{state} aria-invalid="true"', "error ")
+        for name, offered, ticked in (
+            ("filters", self.allow_filters, self.filters),
+            ("contacts", self.allow_contacts, self.contacts),
+        ):
+            if not offered:
+                continue
+            state = f' name="permission" value="{name}"' + (" checked" if ticked else "")
+            if self._box_is_wrong() == name:
+                choices += self._choice(text, name, f'{state} aria-invalid="true"', "error ")
             else:
-                choices += self._choice(text, "filters", state)
+                choices += self._choice(text, name, state)
         return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"
 
     def _choice(self, text: dict[str, str], name: str, state: str, error: str = "") -> str:

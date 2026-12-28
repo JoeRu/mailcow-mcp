@@ -6,9 +6,12 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from mailcow_mcp.config import ConfigError, Grant, Permission, Settings
+from mailcow_mcp.dav.client import DavSession, is_supported
 from mailcow_mcp.mail import pop3
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
+    ContactsNotAllowed,
+    ContactsUnavailable,
     CredentialsRejected,
     InvalidInput,
     MailError,
@@ -16,6 +19,7 @@ from mailcow_mcp.mail.errors import (
 from mailcow_mcp.mail.imap import ImapSession
 from mailcow_mcp.mail.sieve import login_refused
 from mailcow_mcp.mail.smtp import QUIT_TIMEOUT, check_login
+from mailcow_mcp.mail.tls import in_thread
 
 # nginx waits 60 s for an answer.
 TOTAL_SECONDS = 50.0
@@ -29,6 +33,8 @@ Reason = Literal[
     "main_password",
     "sieve_not_allowed",
     "sieve_not_ticked",
+    "dav_not_allowed",
+    "contacts_unavailable",
     "temporary",
     "certificate",
 ]
@@ -87,18 +93,24 @@ class AppPasswordMethod:
         deadline = loop.time() + TOTAL_SECONDS
         send = form.grant.permission >= Permission.SEND
         filters = form.grant.filters
+        contacts = form.grant.contacts
+        if contacts and not is_supported(form.mailbox):
+            raise SignInFailed("contacts_unavailable")
         need_app_password = self._settings.require_app_password
         # ManageSieve tells main passwords apart, and filters need it. With filters, or if
         # ManageSieve accepts, POP3 has to tell them apart.
         ask_sieve = need_app_password or filters
         # IMAP always has its time: a delayed wrong password must still count as one, or
-        # nobody gets banned. With filters, POP3 must answer, so the checks after IMAP share
-        # the rest. Without them, it only explains a refusal and takes what is left.
+        # nobody gets banned. With filters, POP3 must answer, and with contacts SOGo, so the
+        # checks after IMAP share the rest. Without filters, POP3 only explains a refusal and
+        # takes what is left.
+        ask_pop3 = filters and need_app_password
         share = 0.0
-        if filters:
-            later = send + ask_sieve + need_app_password
+        if filters or contacts:
+            later = send + ask_sieve + ask_pop3 + contacts
             share = min(LATER_SECONDS, (TOTAL_SECONDS - IMAP_SECONDS) / later)
-        pop3_reserve = share if need_app_password else 0.0
+        dav_reserve = share * contacts
+        pop3_reserve = share * ask_pop3 + dav_reserve
 
         imap_deadline = loop.time() + IMAP_SECONDS
 
@@ -116,8 +128,8 @@ class AppPasswordMethod:
                 await loop.run_in_executor(self._threads, imap)
             if send:
                 rejected = "smtp_not_allowed"
-                if filters:
-                    reserve = share + pop3_reserve
+                if filters or contacts:
+                    reserve = max(QUIT_TIMEOUT, share * ask_sieve + pop3_reserve)
                 else:
                     reserve = LATER_SECONDS if need_app_password else QUIT_TIMEOUT
                 async with asyncio.timeout_at(deadline - reserve):
@@ -133,16 +145,33 @@ class AppPasswordMethod:
                 if filters and not accepted:
                     refusal = "sieve_not_allowed"
                 elif need_app_password and accepted:
-                    refusal = await self._ask_pop3(form, client_ip, deadline - loop.time())
+                    refusal = await self._ask_pop3(
+                        form, client_ip, deadline - dav_reserve - loop.time()
+                    )
+            if contacts and not refusal:
+                await self._ask_sogo(form, deadline - loop.time())
         except (CredentialsRejected, InvalidInput):
             raise SignInFailed(rejected) from None
         except (CertificateInvalid, ConfigError):  # ConfigError: the additional CA file
             raise SignInFailed("certificate") from None
+        except ContactsNotAllowed:
+            raise SignInFailed("dav_not_allowed") from None
+        except ContactsUnavailable:
+            raise SignInFailed("contacts_unavailable") from None
         except (MailError, TimeoutError):
             raise SignInFailed("temporary") from None
         if refusal:
             raise SignInFailed(refusal)
         return VerifiedMailbox(form.mailbox, form.password)
+
+    async def _ask_sogo(self, form: SignInForm, timeout: float) -> None:
+        """Ask whether the password may read contacts. Raises MailError."""
+
+        def check(timeout: float) -> None:
+            with DavSession(self._settings, form.mailbox, form.password, timeout) as session:
+                session.check()
+
+        await in_thread(check, timeout, self._threads)
 
     async def _ask_pop3(self, form: SignInForm, client_ip: str, timeout: float) -> Reason | None:
         """Judge a password that ManageSieve accepted. Return None if the sign-in may go on."""
