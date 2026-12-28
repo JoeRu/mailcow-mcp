@@ -659,7 +659,7 @@ Contacts are off. **An update alone changes nothing:** there is no new box on th
 
 The commands below have not yet been run against a live mailcow with contacts.
 
-1. **You need the gate.** If you do not have it, [switch to the gate](#switching-to-the-gate) first. Without it, contacts stay off, and the log shows `contacts_inactive`.
+1. **You need the gate.** If you do not have it, [switch to the gate](#switching-to-the-gate) first. Without it, contacts stay off.
 2. **Update the add-on**, see [Updating](#updating). Both containers need the new image. A new installation from the files of this version has the lines of the next point already.
 3. **Older Compose file? Add three lines** to `docker-compose.mailcow-mcp.yml`. Under `environment:` of `mailcow-mcp-gate`:
 
@@ -827,7 +827,7 @@ It works only if all three are true: the admin allows it, the user ticked it, an
 - No calendar yet. See the [roadmap](docs/roadmap.md).
 - Contacts can only be read: no adding, changing or deleting. There are no distribution lists and no photos.
 - A search looks only at the first 20 e-mail addresses of a contact. "Mueller" does not find "Müller".
-- Contacts do not work with `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf`, not even the sign-in with them: it ends with "try again". Mail is not affected.
+- Contacts are not supported with `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf`. This was not tried.
 - Mailboxes with an apostrophe (`'`) in their name have no contacts, because SOGo cannot handle them.
 
 ### Not tested yet

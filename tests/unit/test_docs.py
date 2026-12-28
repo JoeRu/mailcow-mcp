@@ -378,14 +378,16 @@ def test_searches_for_contacts_are_counted(tmp_path: Path, name: str) -> None:
         return json.dumps(event)
 
     first, second = ("a1", "one@example.org"), ("b2", "two@example.org")
+    # The busier connection is the second by name, and the lines of both alternate: so the
+    # command needs both of its sorts.
     lines = [
         call("find_contacts", *second),
         call("find_contacts", *first),
         "no JSON",
         call("search_messages", *first),
-        call("get_contact", *second),
-        call("find_contacts", *first),
-        call("find_contacts", *first),
+        call("get_contact", *first),
+        call("find_contacts", *second),
+        call("find_contacts", *second),
         json.dumps({"event": "started", "tool": "find_contacts"}),
     ]
     (tmp_path / "log").write_text("\n".join(lines) + "\n")
@@ -393,7 +395,7 @@ def test_searches_for_contacts_are_counted(tmp_path: Path, name: str) -> None:
     done = subprocess.run([shell(name), "-c", block], env=env, capture_output=True, text=True)
     assert done.stderr == ""
     counted = [line.split() for line in done.stdout.splitlines()]
-    assert counted == [["3", *first], ["1", *second]]
+    assert counted == [["3", *second], ["1", *first]]
 
 
 # --- links and names
