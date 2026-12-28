@@ -56,8 +56,12 @@ _BAD_BOOK = re.compile(r"""["'\\/%\0-\x1f\x7f]""")
 
 
 def is_supported(mailbox: str) -> bool:
-    """Whether SOGo can handle the name of a mailbox. With a quote, all books are missing."""
-    return "'" not in mailbox and "/./" not in mailbox
+    """Whether SOGo can handle the name of a mailbox.
+
+    With a quote, all books are missing, and with "/" the own ones. With "#" or "?" SOGo writes
+    some paths unencoded, and with "~" it cannot store or read a card.
+    """
+    return not any(char in mailbox for char in "'#/?~")
 
 
 def _step(name: str) -> str:

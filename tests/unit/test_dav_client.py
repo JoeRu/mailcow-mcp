@@ -175,7 +175,7 @@ def test_titles_and_owners(server: DavServer, session: DavSession) -> None:
     assert "Freunde" not in repr(books) and "one" not in repr(books)
 
 
-@pytest.mark.parametrize("mailbox", ["o'neil@example.org", "x/./y@example.org"])
+@pytest.mark.parametrize("mailbox", [f"o{char}neil@example.org" for char in "'#/?~"])
 def test_mailbox_that_sogo_cannot_handle(mailbox: str, server: DavServer) -> None:
     with pytest.raises(ContactsUnavailable):
         DavSession(session_settings(server), mailbox, PASSWORD, 5)
@@ -197,8 +197,8 @@ def test_what_cannot_be_used(server: DavServer) -> None:
     [
         ("a+b@example.org", "a%2Bb@example.org"),
         ("a&b@example.org", "a%26b@example.org"),
-        ("a/b@example.org", "a%2Fb@example.org"),
-        ("a#b@example.org", "a%23b@example.org"),
+        ("a$b@example.org", "a%24b@example.org"),
+        ("a|b@example.org", "a%7Cb@example.org"),
     ],
 )
 def test_mailbox_in_the_path(
