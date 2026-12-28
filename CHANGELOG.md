@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 - not released yet
+## 0.5.0 - 2026-12-28
 
 - **You do not have to do anything after the update, and nothing changes without the new setting.** The sign-in page
   and the tools stay as before

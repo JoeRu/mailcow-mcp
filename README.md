@@ -2,7 +2,7 @@
 
 Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-dockerized) server connect their own AI client to their mailbox, over the Model Context Protocol (MCP). It adds two small containers through `docker-compose.override.yml`. No file that mailcow tracks is changed.
 
-> **Early version 0.4, not production ready.** Test it with a separate mailbox first, and read [what has not been tested](#not-tested-yet).
+> **Early version 0.5, not production ready.** Test it with a separate mailbox first, and read [what has not been tested](#not-tested-yet).
 
 > **What the AI reads leaves your server.** The text and attachments of every mail that an AI client opens go to the provider of that AI, and so do the contacts that it finds, if you allow contacts. Tell your users.
 
@@ -27,7 +27,7 @@ The commands are for a standard mailcow in `/opt/mailcow-dockerized` that has no
 **1. Start the add-on.** Run this as root:
 
 ```bash
-[ -e /opt/mailcow-mcp ] || git clone --branch v0.4.1 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+[ -e /opt/mailcow-mcp ] || git clone --branch v0.5.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 cd /opt/mailcow-dockerized && (
   SRC=/opt/mailcow-mcp/deploy
   IMAGE=ghcr.io/joeru/mailcow-mcp:latest
@@ -36,7 +36,7 @@ cd /opt/mailcow-dockerized && (
   INNER=$(sed -n "s/^MCP_INNER_NETWORK=[ \"']*\([0-9./]*\).*/\1/p" mailcow.conf | tail -n 1)
   stop() { echo "STOP: $1"; exit 1; }
   [ -d "$SRC" ] || stop "the files of the add-on are missing"
-  git -C "$SRC" tag --points-at HEAD | grep -qxF v0.4.1 || stop "/opt/mailcow-mcp is not at v0.4.1. Get that version there, or move the directory away"
+  git -C "$SRC" tag --points-at HEAD | grep -qxF v0.5.0 || stop "/opt/mailcow-mcp is not at v0.5.0. Get that version there, or move the directory away"
   [ "${NET:-172.22.1}" = 172.22.1 ] || stop "mailcow uses another network"
   for f in docker-compose.override.yml docker-compose.mailcow-mcp.yml data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf; do
     if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
@@ -140,7 +140,7 @@ bash
 ```
 
 ```bash
-git clone --branch v0.4.1 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.5.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
 Go to your mailcow directory. Change the path if yours is different:
@@ -518,7 +518,7 @@ Do not use `docker compose restart` for the gate, not even with both names: it s
 **Files from this repository:** if files in `deploy/` have changed, copy them again as above. **Do not copy `docker-compose.override.yml` alone:** since 0.4.0 it names a second file, and without that, all of mailcow does not start. If you do not have the gate yet, follow [Switching to the gate](#switching-to-the-gate). To copy files, or to use the pilot guide of the new version, get the new tag in your clone:
 
 ```bash
-git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.4.1
+git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.5.0
 ```
 
 **The old image stays on the disk,** in case you go back. **Keep the one that is running and the one before it,** and remove older ones by their ID. The first command lists all of them, also those that have lost their name; Docker 29 hides these without `-a`. The second shows the ID of the one that is running, the third the version of any of them:
@@ -533,7 +533,7 @@ docker image rm <image ID>
 Good to know:
 
 - mailcow's `update.sh` also fetches the image that your Compose file names.
-- **`latest` installs whatever the project publishes, unchecked.** To decide yourself, name a version, such as `ghcr.io/joeru/mailcow-mcp:0.4.1`, or, safest, the digest of the image that you have tested. Then updates happen only when you change the line:
+- **`latest` installs whatever the project publishes, unchecked.** To decide yourself, name a version, such as `ghcr.io/joeru/mailcow-mcp:0.5.0`, or, safest, the digest of the image that you have tested. Then updates happen only when you change the line:
 
   ```bash
   docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
@@ -593,7 +593,7 @@ In the test mailcow, `/mcp` was away for about 10 seconds during the switch. Nob
 1. **Get the new files,** and set the variables of [step 1](#1-get-the-files-and-note-your-values) again. Then make the backup described there. **Do not repeat it after step 3 below:** the way back needs your old files:
 
    ```bash
-   git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.4.1
+   git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.5.0
    ```
 
 2. **Try the network** with the first command of [step 2](#2-check-the-network-the-image-and-the-address). It must print `network works`. Then see whether the image has a gate:

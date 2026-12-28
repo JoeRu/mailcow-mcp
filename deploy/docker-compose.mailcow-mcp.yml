@@ -42,7 +42,7 @@ services:
 
     mailcow-mcp-gate:
       # One line for both containers. Another tag than "latest" pins a version, for example
-      # ghcr.io/joeru/mailcow-mcp:0.4.1
+      # ghcr.io/joeru/mailcow-mcp:0.5.0
       image: &image ghcr.io/joeru/mailcow-mcp:latest
       pull_policy: missing
       restart: always
