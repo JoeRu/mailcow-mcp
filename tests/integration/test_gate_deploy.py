@@ -49,6 +49,7 @@ from kinds import (
     IMAGE,
     INNER,
     REPO,
+    STACK,
     WITH_GATE,
     WRITTEN,
     Installed,
@@ -631,7 +632,10 @@ def test_down_and_up(installed: Installed, credentials: dict[str, str]) -> None:
         tokens = Browser().tokens(credentials["ALICE_NARROW"])
         assert "INBOX" in folders(tokens)
         before, containers = volumes(), names()
-        assert subnets() == expected and len(containers) == 12
+        # With SOGo on (stack.sh sogo on) there are SOGo and memcached, too
+        assert subnets() == expected and len(containers) == (
+            14 if (STACK / "sogo").exists() else 12
+        )
         begun = time.monotonic()
         installed("down")
         down = time.monotonic()

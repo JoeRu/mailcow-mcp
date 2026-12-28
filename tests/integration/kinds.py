@@ -65,10 +65,18 @@ class Installed:
     """The add-on's Compose files in the test mailcow. Every call goes through compose_addon, which
     checks the result first. Only the image and the CA are different from what an admin has."""
 
-    def __init__(self, directory: Path, kind: str = KIND, image: str = IMAGE) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        kind: str = KIND,
+        image: str = IMAGE,
+        gate_image: str | None = None,
+    ) -> None:
+        """gate_image is for a gate of another version than the add-on."""
         self.kind = kind
         self.services = ["mailcow-mcp"]
         self.image = image
+        self.gate_image = gate_image
         self._env: dict[str, str] = {}
         self._overlay = directory / "overlay.yml"
         if kind == "gate":
@@ -84,6 +92,8 @@ class Installed:
         """Write what Compose reads. Return what it gets with -f."""
         image = {"image": self.image, "pull_policy": "never"}
         services: dict[str, Any] = {name: dict(image) for name in self.services}
+        if self.gate_image and "mailcow-mcp-gate" in services:
+            services["mailcow-mcp-gate"]["image"] = self.gate_image
         services["mailcow-mcp"] |= {
             "environment": {"MCP_TLS_CA_FILE": "/ca.pem"} | self._env,
             "volumes": [f"{STACK / 'ca.pem'}:/ca.pem:ro"],

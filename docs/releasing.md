@@ -11,7 +11,7 @@ For maintainers.
    tests/integration/release.sh
    ```
 
-   It runs everything with both kinds of the add-on: with the gate, and with the unchanged Compose file of 0.3.0. **Both must pass.** An image that is published as `latest` reaches live servers with their next automatic update, often at the next weekend, without anybody looking, and many of them still have the old file. So release early in the week.
+   It runs everything with both kinds of the add-on: with the gate, and with the unchanged Compose file of 0.3.0. The parts for contacts switch SOGo on for themselves. They pull the image of 0.4.0, need 40 GB of free disk space and 8 GB of free memory, and leave the domain `big.example` with 1,000 mailboxes in the test mailcow. **Both must pass.** An image that is published as `latest` reaches live servers with their next automatic update, often at the next weekend, without anybody looking, and many of them still have the old file. So release early in the week.
 
    From 0.5.0 on, also try the gate of the version before with the new add-on, and the reverse. Installations can have such a mix until their next update. The ports and answers of the gate may be added to, but not changed.
 5. When the CI has passed on `main`, push the tag, such as `v0.1.0`. The CI builds and scans the images, publishes them, and creates the release.

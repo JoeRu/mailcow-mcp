@@ -73,6 +73,11 @@ for job in "${jobs[@]}"; do wait "$job" || failed=1; done
 # These change the test mailcow, so one after another. Nothing else runs meanwhile, because some
 # measure times.
 alone mailcow-forwarding env MCPTEST_FORWARDING=1 tests/integration/run.sh
+# Contacts need SOGo, which the other parts do without.
+part sogo-on tests/mailcow/stack.sh sogo on || failed=1
+part contacts tests/integration/run.sh tests/integration/test_dav.py tests/integration/test_contacts.py || failed=1
+installed contacts gate 1 -m deploy tests/integration/test_contacts_deploy.py
+part sogo-off tests/mailcow/stack.sh sogo off || failed=1
 for kind in 0.3.0 gate; do
   for forwarding in "" 1; do installed deploy "$kind" "$forwarding" -m deploy tests/integration/test_deploy.py; done
   [ "$kind" != gate ] || installed isolation "$kind" 1 -m deploy -s tests/integration/test_gate_deploy.py

@@ -44,12 +44,13 @@ type Start = Callable[..., subprocess.Popen[str]]
 @pytest.fixture
 def release(tmp_path: Path) -> Iterator[Start]:
     """Start a copy of the scripts."""
-    for name in ("tests/integration", "tests/unit", "bin", "logs"):
+    for name in ("tests/integration", "tests/mailcow", "tests/unit", "bin", "logs"):
         (tmp_path / name).mkdir(parents=True)
     script = tmp_path / "tests/integration/release.sh"
     for name in (script.name, "released_image.sh"):
         shutil.copy(INTEGRATION / name, script.parent)
     stand_ins = {"bin/uv": PART, "tests/integration/run.sh": PART, "bin/docker": DOCKER}
+    stand_ins["tests/mailcow/stack.sh"] = PART
     for file, text in stand_ins.items():
         (tmp_path / file).write_text(text)
         (tmp_path / file).chmod(0o755)
@@ -97,12 +98,13 @@ def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None
     """Whatever the caller has set. Otherwise a part would be missing, but reported as ok."""
     process = release(MCPTEST_KIND="0.3.0", MCPTEST_FORWARDING="1", PYTEST_ADDOPTS="-k nothing")
     output, _ = process.communicate(timeout=30)
-    assert process.returncode == 0 and output.count("ok      ") == 16 and "FAILED" not in output
+    assert process.returncode == 0 and output.count("ok      ") == 20 and "FAILED" not in output
     calls = lines(tmp_path / "calls")
-    assert len(calls) == 16 and all(" more= " in call for call in calls)
+    assert len(calls) == 20 and all(" more= " in call for call in calls)
     assert [call.partition(" more=")[0] for call in calls if call.startswith("run.sh")] == [
         "run.sh kind= forwarding=",
         "run.sh kind= forwarding=1",
+        "run.sh kind= forwarding=",
     ]
     found = [call.split()[1:3] for call in calls if "test_deploy.py" in call]
     assert found == [
@@ -112,6 +114,17 @@ def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None
     assert "kind=gate forwarding=1 " in isolation
     [compare] = [call for call in calls if "test_sieve_compare.py" in call]
     assert "kind= forwarding= " in compare
+    # SOGo is on only for the parts of the contacts, which come before the end-to-end tests
+    on, off = (
+        next(i for i, c in enumerate(calls) if c.endswith(f" sogo {state}"))
+        for state in ("on", "off")
+    )
+    contacts, deployed = calls[on + 1 : off]
+    assert contacts.startswith("run.sh ") and contacts.endswith(
+        "tests/integration/test_dav.py tests/integration/test_contacts.py"
+    )
+    assert "kind=gate forwarding=1 " in deployed and "test_contacts_deploy.py" in deployed
+    assert off < next(i for i, c in enumerate(calls) if "test_e2e.py" in c)
 
 
 @pytest.mark.parametrize("registry", ["there", "works"])
@@ -119,7 +132,7 @@ def test_released_image_is_pulled_if_missing(release: Start, tmp_path: Path, reg
     """Exactly that image, and before anything else."""
     process = release(REGISTRY=registry)
     process.communicate(timeout=30)
-    assert process.returncode == 0 and len(lines(tmp_path / "calls")) == 16
+    assert process.returncode == 0 and len(lines(tmp_path / "calls")) == 20
     calls = lines(tmp_path / "docker")
     assert [call.split()[0] for call in calls] == ["image", "pull"][: 1 + (registry == "works")]
     for call in calls:

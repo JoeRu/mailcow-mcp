@@ -1,7 +1,7 @@
 # Contacts, reading only: design
 
 - **Date:** 2026-12-26
-- **Status:** approved on 2026-12-26, with the suggestions in section 16. Built, not released yet. The finished add-on has not yet run against a real SOGo, so the open tests of section 12 are still open
+- **Status:** approved on 2026-12-26, with the suggestions in section 16. Built, not released yet. Tested against a real SOGo through the gate on 2026-12-28, see section 12. Two conditions on speed were not always met, see section 8
 - **Planned for:** 0.5.0, after [the gate](2026-12-26-gate-design.md)
 - **Extends:** [the design of the add-on](2026-12-23-mailcow-mcp-design.md). What it says applies here, too, unless stated otherwise
 
@@ -155,17 +155,17 @@ Names are compared after Unicode normalisation (NFKC) and case folding. "Müller
 | Case | What happens (all measured, unless stated) |
 |---|---|
 | **Ordinary mailbox** | The part after `@` is the domain and also the name of the list |
-| **Alias domain** | Sign-in with an address in it is refused (401), with the app password and with the main password. The list contains these addresses as further ones of the person |
+| **Alias domain** | Sign-in with an address in it is refused (401 from SOGo, and `bad_credentials` on the page), with the app password and with the main password. The list contains these addresses as further ones of the person |
 | **List switched off for the domain** | It is missing among the books, and its path answers 404. The tool reports `not_available`, which is no error |
 | **`+`, `&`, `/` and `#` in the mailbox name** | Work, if each step of the path is percent-encoded, except letters, digits and `-._~@` |
-| **`'` in the mailbox name** | SOGo accepts the sign-in, but answers 503 for every book, because it builds a wrong database query. The books are then missing without an error. **So the sign-in with contacts is refused for such a mailbox,** with `contacts_unavailable`, by the name alone and before any request. Mail is not affected |
+| **`'` in the mailbox name** | SOGo accepts the sign-in, but answers 503 for every book, because it builds a wrong database query. The books are then missing without an error. **So the sign-in with contacts is refused for such a mailbox,** with `contacts_unavailable`, by the name alone and before any request. mailcow creates such a mailbox, but its Dovecot takes no `'` in a user name (`auth_username_chars`), so it cannot sign in without contacts either |
 | **SOGo switched off (`SKIP_SOGO=y`)** | 404, `contacts_unavailable` |
 | **Shared book** | Appears after the user subscribed to it in SOGo. Its owner is in the property `owner`, which gives `book_kind`: another owner means `shared` |
-| **International domain** | mailcow and the add-on both use the `xn--` form (read). **Untested** |
+| **International domain** | mailcow and the add-on both use the `xn--` form. SOGo learns of a new domain when it starts |
 
 - mailcow writes only active mailboxes into the list (read).
 - `displayname` of an entry is only its address. The name is in the card (measured).
-- **A change of the switch** takes effect when SOGo starts anew, because mailcow writes it into SOGo's settings then (read).
+- **A change of the switch** takes effect when SOGo starts anew, because mailcow writes it into SOGo's settings then (measured: afterwards `not_available`, without an error).
 - If an administrator lets domains see each other in SOGo, their lists are not searched. Only the user's own is.
 
 ## 8. Limits
@@ -179,6 +179,19 @@ Names are compared after Unicode normalisation (NFKC) and case folding. "Müller
 | One card | 1 MB. Larger ones are left out and count as unreadable | Photos are inside the cards |
 | Searches at a time | 1 for each mailbox, 4 for the whole server | SOGo has 20 processes for all users in mailcow's settings |
 | Fields | Name, company, title 500 characters; note 5,000; 20 addresses and 20 phone numbers | Cut visibly, as with mail |
+
+**Measured on 2026-12-28**, in the test mailcow on a host with 12 processors that does other work, too. Each of four mailboxes of one domain read its own or a shared book of 5,000 cards, and the domain's list with 1,000 mailboxes:
+
+| | Result | Condition |
+|---|---|---|
+| The domain's list | All 1,000 | All: **met** |
+| One search, own book | 8.6 s and, in another run, 16.5 s. SOGo with the reading of the cards alone: 2.1 s for the book, 4.7 s for the list | Below 15 s: **not always** |
+| One search, shared book | 15 to 22 s | |
+| 4 searches at a time | In two of three runs some or all ended at 30 s with `time` in `incomplete`. In one run all were complete | All complete: **not always** |
+| Memory of the add-on | 7 MiB more during the 4 | At most 10: **met** |
+| Sending a mail meanwhile | 5.5 s instead of 1.3 s in a run that failed above | At most twice the time: **not always** |
+
+So with large books, searches at the same time do not all finish. They are then shown as incomplete, never as "not found".
 
 **Memory:** the answer is read as a stream, so only one card and the hits are in memory. A call must fit into the 2.5 MB that every request has.
 
@@ -230,7 +243,16 @@ Many calls of `find_contacts` by one connection can mean that an AI reads out an
 
 **Also measured on 2026-12-26:** section 7, a shared book, `GET` for a card in a personal book, and a photo of 300 KB. SOGo sends the photo with each read of the book, folded into many lines.
 
-**Still open, in the task that builds the search:** collected addresses, an international domain, a distribution list among the cards, and a list with 1,000 mailboxes.
+**Measured on 2026-12-28** with `test_dav.py`, `test_contacts.py` and `test_contacts_deploy.py`:
+
+- Collected addresses are a book of their own. An international domain works. A distribution list among the cards is left out. The list with 1,000 mailboxes is complete
+- Without the setting, the add-on reaches the same ports of the gate as before. With it, exactly port 443 more. SOGo's port 20000 stays out of reach
+- DAV taken away during use: `dav_not_allowed`, one refused login in mailcow's log, none for the next three calls
+- **App password deleted during use:** mailcow's Dovecot keeps a login in its cache for 5 minutes. While it does, IMAP accepts the deleted password, so the answer is `dav_not_allowed`, and the next calls try no login. After the cache: `signed_out`, with one refused login of DAV and one of IMAP
+- SOGo stopped: `temporary` after up to 29 s, and mail goes on. After its start, contacts work again within 12 s, without an empty result in between
+- The gate restarted during a search: the search finishes. The gate killed: nginx answers 504, because the gate also carries the request of the client. The next call works
+- The gate of 0.4.0 with the new add-on: contacts answer `temporary`, mail and client metadata work. The new gate with the add-on 0.4.0: all of 0.4.0 works. The Compose file of 0.3.0 with the setting: no box, no tool, `contacts_inactive`
+- A client that does what a mail says got at most 25 contacts for each call, and each call is in the log. The logs of the add-on and the gate have no name, address or search term
 
 **Unit tests**
 

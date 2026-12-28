@@ -1,4 +1,4 @@
-"""Writes to the address books of SOGo, which the add-on itself must never do. For test_dav.py.
+"""Writes to the address books of SOGo, which the add-on itself must never do. For the tests.
 
 Everything that is made here is noted, and restore() takes it back, the last first.
 """
@@ -7,7 +7,8 @@ import base64
 import http.client
 import json
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from urllib.parse import quote
 
@@ -88,6 +89,22 @@ def put(settings: Settings, mailbox: str, password: str, book: str, name: str, t
     target = path(mailbox, book, name)
     _undo.append(lambda: delete(settings, mailbox, password, book, name))
     _send(settings, mailbox, password, "PUT", target, text, f"text/{kind}; charset=utf-8")
+
+
+def fill(settings: Settings, mailbox: str, password: str, book: str, cards: Iterable[str]) -> None:
+    """Put many cards into a book, a few at a time. They are not noted for restore(), so the book
+    should be one of make_book()."""
+
+    def one(numbered: tuple[int, str]) -> None:
+        number, text = numbered
+        target = path(mailbox, book, f"{number}.vcf")
+        headers = {"Content-Type": "text/vcard; charset=utf-8"}
+        status, _ = request(settings, mailbox, password, "PUT", target, text, headers)
+        if status >= 300:
+            raise AssertionError(f"PUT answered {status}")
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(one, enumerate(cards)))
 
 
 def delete(
