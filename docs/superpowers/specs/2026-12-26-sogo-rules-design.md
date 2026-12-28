@@ -94,9 +94,15 @@ Each has a box of its own on the sign-in page, below the right that it belongs t
 
 **For administrators:** `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` and `MCP_ALLOW_SHARED_FOLDERS`, all `true` by default. That only shows the box. With `false` it is missing, and existing connections lose the right.
 
-**The risk of a forwarding is the largest.** A hostile mail can try to make the AI create one. It then sends future mail to a stranger, without the AI, and goes on after the app password was deleted. The box says so. If it is ticked, this remains:
+**The risk of a forwarding is the largest.** A hostile mail can try to make the AI create one. It then sends future mail to a stranger, without the AI, and goes on after the app password was deleted. The box says so.
 
-- The address must be written out in the script. At most 10 forwardings in a script.
+**Decided by the user on 2026-12-28: the allowed targets are set when the box is ticked.** Below the box, the user writes out the address or addresses a forwarding may go to. A `redirect` is accepted only to a listed address, written out literally. So a hostile mail can no longer send mail to an address the user did not approve: an attack would need the app password as well, and with the app password the attacker can set a forwarding in mailcow or SOGo directly, where the add-on cannot help anyway.
+
+If the box is ticked, this remains:
+
+- At least one target is required; a ticked box with no valid address has no effect, and the right is not granted. At most 10 forwardings in a script, each to a listed address.
+- The listed targets belong to the connection, like the other rights. They are **never written to the log** and are set only on the sign-in page. A new target needs a new sign-in.
+- Taking over an existing forwarding from SOGo does not need the right or a listed target: the identical-rule exception (section 5) accepts it because it is already in SOGo's own script, which only the user can write.
 - The result of `put` and `activate` names each address that is new, and says if no copy stays in the mailbox. The tools are marked as destructive, so that applications ask first.
 - The log has an event for each change that adds a forwarding, with the number, not the address.
 
@@ -135,3 +141,4 @@ The README names only programs that were tried with the test mailcow. Candidates
 |---|---|---|
 | 1 | Are the three critical rights in section 6 the right ones? | Yes |
 | 2 | May the AI leave out a taken-over forwarding without the right to forward? | Yes, and the result names it |
+| 3 | May the AI forward to any address once the right is ticked? | No (added 2026-12-28). Only to the addresses the user listed when ticking the box. A ticked box with no address has no effect |
