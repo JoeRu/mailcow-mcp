@@ -15,6 +15,7 @@ from mailcow_mcp.mail.sieve_rules import (
     ScriptRefused,
     available,
     check_script,
+    read_forwards,
     read_script,
 )
 
@@ -1088,3 +1089,163 @@ def test_a_stored_script_above_the_limit_can_be_read() -> None:
     text = headers(101, *["x"] * 100)
     too_much(text)
     assert read_script(text) == Script((), replies=False)
+
+
+# --- forwarding and deleting, with the rights for them
+
+REDIR = 'require ["copy"];\nif header :contains "subject" "x" { redirect :copy "a@b.example"; }\n'
+REDIR_NOCOPY = 'if header :contains "subject" "x" { redirect "a@b.example"; }\n'
+LISTED = ("a@b.example",)
+NOT_LISTED = "this filter forwards to an address that was not allowed for this connection."
+
+
+def test_redirect_refused_with_no_target_list() -> None:
+    with pytest.raises(ScriptRefused, match='"redirect" is not allowed'):
+        check_script(REDIR, frozenset(), may_send=True)
+
+
+def test_redirect_allowed_only_to_a_listed_target() -> None:
+    check_script(REDIR, frozenset(), may_send=True, forward_to=LISTED)
+    with pytest.raises(ScriptRefused) as caught:
+        check_script(
+            'if true { redirect "evil@attacker.example"; }\n',
+            frozenset(),
+            may_send=True,
+            forward_to=LISTED,
+        )
+    assert caught.value.user_message == f"Line 1: {NOT_LISTED}"
+
+
+@pytest.mark.parametrize("address", ["A@B.Example", "a@b.example"])
+def test_the_case_of_a_forwarding_address_does_not_count(address: str) -> None:
+    check_script(f'redirect "{address}";', (), may_send=True, forward_to=LISTED)
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["\u212a@b.example", "a@b.example ", "A <a@b.example>", "a@b.example\nx@evil.example"],
+)
+def test_a_forwarding_address_that_only_looks_listed(address: str) -> None:
+    with pytest.raises(ScriptRefused, match="not allowed for this connection"):
+        check_script(
+            f'redirect "{address}";', (), may_send=True, forward_to=("k@b.example", *LISTED)
+        )
+
+
+def test_redirect_from_a_variable_is_refused_even_when_listed() -> None:
+    bad = 'require ["variables"];\nset "x" "a@b.example";\nif true { redirect "${x}"; }\n'
+    with pytest.raises(ScriptRefused):
+        check_script(bad, frozenset(), may_send=True, forward_to=LISTED)
+    with pytest.raises(ScriptRefused, match="must be written out, not built from a variable"):
+        check_script('redirect "${x}";', (), may_send=True, forward_to=("${x}",))
+
+
+@pytest.mark.parametrize(
+    "extension",
+    ["variables", "encoded-character", "include", "vnd.dovecot.pipe", "vnd.dovecot.execute",
+     "editheader", "enotify"],
+)  # fmt: skip
+def test_the_rights_allow_no_other_extension(extension: str) -> None:
+    with pytest.raises(ScriptRefused, match="is not allowed"):
+        check_script(
+            f'require "{extension}";', (), may_send=True, allow_delete=True, forward_to=LISTED
+        )
+
+
+@pytest.mark.parametrize("word", ["pipe", "execute", "addheader", "deleteheader", "notify"])
+def test_the_rights_allow_no_other_command(word: str) -> None:
+    with pytest.raises(ScriptRefused, match=f'"{word}" is not allowed'):
+        check_script(f'{word} "x";', (), may_send=True, allow_delete=True, forward_to=LISTED)
+
+
+def forwardings(count: int) -> tuple[str, tuple[str, ...]]:
+    addresses = tuple(f"a{i}@b.example" for i in range(count))
+    script = "".join(
+        f'if header :contains "subject" "{i}" {{ redirect "{address}"; }}\n'
+        for i, address in enumerate(addresses)
+    )
+    return script, addresses
+
+
+def test_at_most_ten_forwardings() -> None:
+    script, addresses = forwardings(10)
+    check_script(script, (), may_send=True, forward_to=addresses)
+    script, addresses = forwardings(11)
+    with pytest.raises(ScriptRefused, match=r"^Line 11: at most 10 forwardings"):
+        check_script(script, (), may_send=True, forward_to=addresses)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "if true { discard; }",
+        'require "reject"; reject "no";',
+        'require "ereject"; ereject "no";',
+    ],
+)
+def test_discard_and_reject_need_delete_right(script: str) -> None:
+    with pytest.raises(ScriptRefused):
+        check_script(script, (), may_send=True)
+    with pytest.raises(ScriptRefused):
+        check_script(script, (), may_send=True, forward_to=LISTED)
+    check_script(script, (), may_send=True, allow_delete=True)
+
+
+def test_the_delete_right_is_named_when_another_right_is_there() -> None:
+    with pytest.raises(ScriptRefused, match="may delete or reject mail"):
+        check_script("discard;", (), may_send=True, forward_to=LISTED)
+
+
+def test_the_delete_right_allows_no_forwarding() -> None:
+    with pytest.raises(ScriptRefused, match='"redirect" is not allowed'):
+        check_script(REDIR, (), may_send=True, allow_delete=True)
+
+
+def test_forwards_report_whether_a_copy_stays() -> None:
+    assert read_forwards(REDIR) == [("a@b.example", True)]  # :copy
+    assert read_forwards(REDIR_NOCOPY) == [("a@b.example", False)]
+
+
+@pytest.mark.parametrize(
+    ("script", "stays"),
+    [
+        ('redirect "a@b.example"; keep;', True),
+        ('fileinto "x"; redirect "a@b.example";', True),
+        ('redirect "a@b.example"; stop; keep;', False),
+        ('redirect "a@b.example"; if true { keep; }', False),
+        ('keep; if true { redirect "a@b.example"; }', False),
+        ('if true { redirect "a@b.example"; } else { keep; }', False),
+        ('redirect :copy "a@b.example"; discard;', False),
+        ('redirect :copy "a@b.example"; stop; discard;', True),
+        ('redirect "a@b.example"; discard; keep;', True),
+    ],
+)
+def test_where_a_copy_stays(script: str, stays: bool) -> None:
+    assert read_forwards(script) == [("a@b.example", stays)]
+
+
+def test_forwards_are_read_in_order_and_only_from_texts_written_out() -> None:
+    script = 'if true { redirect "a@b.example"; } redirect :copy "c@d.example";'
+    assert read_forwards(script) == [("a@b.example", False), ("c@d.example", True)]
+    with pytest.raises(ScriptRefused, match="variable"):
+        read_forwards('redirect "${x}";')
+
+
+def test_what_is_available_with_the_rights() -> None:
+    offered = ALLOWED_EXTENSIONS | {"reject", "ereject"}
+    nothing = available(offered, may_send=True)
+    assert {"redirect", "discard", "reject", "ereject"} <= set(nothing.refused)
+    assert not {"redirect", "discard", "reject", "ereject"} & set(nothing.commands)
+
+    forward = available(offered, may_send=True, can_forward=True)
+    assert "redirect" in forward.commands and "redirect" not in forward.refused
+    assert {"discard", "reject", "ereject"} <= set(forward.refused)
+
+    delete = available(offered, may_send=True, allow_delete=True)
+    assert {"discard", "reject", "ereject"} <= set(delete.commands)
+    assert {"reject", "ereject"} <= set(delete.extensions)
+    assert not {"discard", "reject", "ereject"} & set(delete.refused)
+    assert "redirect" in delete.refused
+
+    lacking = available(ALLOWED_EXTENSIONS, may_send=True, allow_delete=True)
+    assert "discard" in lacking.commands and "reject" not in lacking.commands

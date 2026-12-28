@@ -1,8 +1,9 @@
 """What a filter script may contain (docs/superpowers/specs/2026-12-25-sieve-filters-design.md, 5).
 
 A filter works for every future mail and stays when the access has ended. So a script is read
-here before it is stored or activated, and only what is listed below is allowed. Where Dovecot
-could read a script differently, it is refused, even if RFC 5228 allows it.
+here before it is stored or activated, and only what is listed below is allowed. Forwarding and
+deleting are allowed only with the right for it, and forwarding only to the listed addresses.
+Where Dovecot could read a script differently, it is refused, even if RFC 5228 allows it.
 
 Texts from a script never go into an error. An error names a word only if it is in our own list.
 """
@@ -38,6 +39,7 @@ _MAX_ALL_NAMES = 600  # headers in all tests of a script
 _MAX_DIFFERENT_NAMES = 50  # headers in a script
 _MAX_FLAGS = 100  # in one command or test, and different ones in a script
 _MAX_FLAG = 100  # characters
+_MAX_FORWARDS = 10  # redirect actions in a script
 
 ALLOWED_EXTENSIONS = frozenset(
     {
@@ -56,6 +58,10 @@ ALLOWED_EXTENSIONS = frozenset(
         "vacation",
     }
 )
+
+
+# Also allowed with the right to delete.
+_DELETE_EXTENSIONS = frozenset({"reject", "ereject"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +145,14 @@ _COMMANDS = {
         "days",
         'add ":days 7" to "vacation", or another number of days between two replies.',
     ),
+}
+
+# Refused without the right for it, see _Parser._critical_rule.
+_REDIRECT = _Rule((_Value.STRING,), {":copy": _Tag("copy")})
+_DELETING = {
+    "discard": _Rule(),
+    "reject": _Rule((_Value.STRING,)),
+    "ereject": _Rule((_Value.STRING,)),
 }
 
 # not, allof and anyof have a grammar of their own, see _Parser.
@@ -225,6 +239,8 @@ _NEEDS = {
     "currentdate": "date",
     "duplicate": "duplicate",
     "hasflag": "imap4flags",
+    "reject": "reject",
+    "ereject": "ereject",
 }
 _ALLOWED_WORDS = frozenset({"if", "elsif", "else", "not", "allof", "anyof"}).union(
     _COMMANDS, _TESTS, *(rule.tags for rule in (*_COMMANDS.values(), *_TESTS.values()))
@@ -401,13 +417,30 @@ class _Parser:
     """Reads a whole script, also the parts that can never run.
 
     stored: it exists already, so the newer limits do not apply. See read_script().
+    allow_delete and forward_to are the rights of the connection. any_target accepts a redirect
+    to every address, only to report them. See read_forwards().
     """
 
-    def __init__(self, script: str, *, stored: bool = False) -> None:
+    def __init__(
+        self,
+        script: str,
+        *,
+        stored: bool = False,
+        allow_delete: bool = False,
+        forward_to: Collection[str] = (),
+        known_rules: Collection[object] = (),
+        any_target: bool = False,
+    ) -> None:
         self._tokens = _tokenize(script)
         self._position = 0
         self.targets: list[tuple[int, str]] = []  # line and folder
         self.reply_line: int | None = None
+        # Line, address, and whether a copy of the mail stays in the mailbox
+        self.forwards: list[tuple[int, str, bool]] = []
+        self._allow_delete = allow_delete
+        self._forward_to = frozenset(address.lower() for address in forward_to)
+        self._any_target = any_target
+        self._known_rules = known_rules  # not used yet
         self._searches = 0  # see _MAX_SEARCHES
         self._regex_cost = 0  # see _MAX_REGEX_COST
         self._stored = stored
@@ -443,6 +476,8 @@ class _Parser:
             for name in self._read_strings():
                 if name in ALLOWED_EXTENSIONS:
                     continue
+                if self._allow_delete and name in _DELETE_EXTENSIONS:
+                    continue
                 # Dovecot distinguishes capital letters here.
                 if (known := name.lower()) in _REFUSED_EXTENSIONS:
                     _refuse(line, f'the extension "{known}" is not allowed.')
@@ -451,6 +486,9 @@ class _Parser:
 
     def _read_commands(self, depth: int) -> None:
         after_if = False
+        # What this block does, to say whether a forwarded mail also stays
+        redirects: list[int] = []  # positions in self.forwards
+        kept = cancelled = stopped = False  # cancelled: the implicit keep
         while self._next.kind is _Kind.WORD:
             command = self._take()
             if command.text in ("if", "elsif", "else"):
@@ -464,9 +502,7 @@ class _Parser:
                 after_if = command.text != "else"
                 continue
             after_if = False
-            rule = _COMMANDS.get(command.text)
-            if not rule:
-                self._refuse_word(command, "command")
+            rule = _COMMANDS.get(command.text) or self._critical_rule(command)
             arguments = self._read_arguments(rule, command.line)
             self._expect(";")
             if command.text == "fileinto":
@@ -474,6 +510,46 @@ class _Parser:
                 self.targets.append((command.line, folder))
             elif command.text == "vacation" and self.reply_line is None:
                 self.reply_line = command.line
+            elif command.text == "redirect":
+                [[address]] = arguments.values
+                self._check_target(command.line, address)
+                redirects.append(len(self.forwards))
+                self.forwards.append((command.line, address, ":copy" in arguments.tags))
+            if not stopped:
+                kept = kept or command.text in ("keep", "fileinto")
+                cancelled = cancelled or command.text in _DELETING
+                stopped = command.text == "stop"
+        for position in redirects:
+            line, address, copy = self.forwards[position]
+            self.forwards[position] = line, address, kept or (copy and not cancelled)
+
+    def _critical_rule(self, command: _Token) -> _Rule:
+        """Return the rule for a command that needs a right. Refuse all other words."""
+        if command.text == "redirect" and (self._forward_to or self._any_target):
+            return _REDIRECT
+        if rule := _DELETING.get(command.text):
+            if self._allow_delete:
+                return rule
+            # Without any such right, the error stays the one for a word that is never allowed.
+            if self._forward_to:
+                _refuse(
+                    command.line,
+                    "this filter may delete or reject mail, which this connection is not allowed "
+                    "to do.",
+                )
+        self._refuse_word(command, "command")
+
+    def _check_target(self, line: int, address: str) -> None:
+        """Refuse a redirect unless its address is written out and listed."""
+        if "${" in address:
+            _refuse(line, "a forwarding address must be written out, not built from a variable.")
+        # Only ASCII, because other letters can become ASCII ones in small letters.
+        listed = address.isascii() and address.lower() in self._forward_to
+        if not listed and not self._any_target:
+            _refuse(
+                line,
+                "this filter forwards to an address that was not allowed for this connection.",
+            )
 
     def _read_test(self, depth: int) -> None:
         test = self._take()
@@ -708,19 +784,27 @@ class Available(NamedTuple):
     refused: list[str]  # the words that an error may name
 
 
-def available(offered: Collection[str], *, may_send: bool) -> Available:
+def available(
+    offered: Collection[str],
+    *,
+    may_send: bool,
+    allow_delete: bool = False,
+    can_forward: bool = False,
+) -> Available:
     """Return what is allowed here and also offered by the server, as extensions."""
     replies = frozenset() if may_send else frozenset({"vacation"})
-    extensions = ALLOWED_EXTENSIONS.intersection(offered) - replies
+    deleting = _DELETE_EXTENSIONS if allow_delete else frozenset()
+    extensions = (ALLOWED_EXTENSIONS | deleting).intersection(offered) - replies
+    critical = [*(_DELETING if allow_delete else ()), *(("redirect",) if can_forward else ())]
 
     def usable(*words: str) -> list[str]:
         return sorted(word for word in words if word not in _NEEDS or _NEEDS[word] in extensions)
 
     return Available(
         sorted(extensions),
-        usable("require", "if", "elsif", "else", *_COMMANDS),
+        usable("require", "if", "elsif", "else", *_COMMANDS, *critical),
         usable("not", "allof", "anyof", *_TESTS),
-        sorted(_REFUSED_WORDS | _REFUSED_EXTENSIONS | replies),
+        sorted((_REFUSED_WORDS | _REFUSED_EXTENSIONS | replies) - {*critical, *deleting}),
     )
 
 
@@ -735,9 +819,37 @@ def read_script(text: str) -> Script:
     return Script(folders, replies=parser.reply_line is not None)
 
 
-def check_script(text: str, folders: Collection[str], *, may_send: bool) -> None:
-    """Raise ScriptRefused unless this mailbox may use the script. folders are the user's own."""
-    parser = _Parser(text)
+def read_forwards(text: str) -> list[tuple[str, bool]]:
+    """Return the address of each redirect, and whether a copy of the mail stays.
+
+    A copy stays if the same block keeps or files the mail, or the redirect has :copy and the block
+    does not discard or reject it. Raise ScriptRefused if the script contains anything that is not
+    allowed with any right.
+    """
+    parser = _Parser(text, stored=True, allow_delete=True, any_target=True)
+    return [(address, copy_stays) for _, address, copy_stays in parser.forwards]
+
+
+def check_script(
+    text: str,
+    folders: Collection[str],
+    *,
+    may_send: bool,
+    allow_delete: bool = False,
+    forward_to: Collection[str] = (),
+    known_rules: Collection[object] = (),
+) -> None:
+    """Raise ScriptRefused unless this mailbox may use the script. folders are the user's own.
+
+    allow_delete and forward_to are the rights of the connection. Without an address in
+    forward_to, nothing may be forwarded.
+    """
+    parser = _Parser(
+        text, allow_delete=allow_delete, forward_to=forward_to, known_rules=known_rules
+    )
+    if len(parser.forwards) > _MAX_FORWARDS:
+        line = sorted(line for line, _, _ in parser.forwards)[_MAX_FORWARDS]
+        _refuse(line, f"at most {_MAX_FORWARDS} forwardings are allowed in one filter.")
     if parser.reply_line is not None and not may_send:
         _refuse(
             parser.reply_line,
