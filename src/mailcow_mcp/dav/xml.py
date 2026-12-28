@@ -55,13 +55,13 @@ def _allowed(reference: re.Match[str]) -> str:
 
 
 class _Cleaner:
-    """Takes out of an answer what would make the parser refuse all of it: bytes that are not
-    UTF-8 are replaced, characters and references that XML does not allow are dropped. Neither
-    adds a "<" or a "&", so no markup can come out of it.
+    """Takes out of an answer what would make the parser refuse all of it: characters and
+    references that XML does not allow. That adds no "<" and no "&", so no markup can come out
+    of it. What is not UTF-8 raises UnicodeDecodeError.
     """
 
     def __init__(self) -> None:
-        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._decoder = codecs.getincrementaldecoder("utf-8")()
         self._waiting = ""
 
     def feed(self, piece: bytes, final: bool = False) -> bytes:
@@ -210,5 +210,10 @@ def read(pieces: Iterable[bytes]) -> Iterator[Entry]:
         yield from reader.take()
     except expat.ExpatError as error:
         raise BadAnswer from error
+    except UnicodeDecodeError:
+        pass  # it holds the bytes, so it must not be chained
+    else:
+        return
     finally:
         reader.close()
+    raise BadAnswer

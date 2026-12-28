@@ -21,7 +21,7 @@ def test_cut_anywhere() -> None:
 def test_refused() -> None:
     good = multistatus(response("/a/x", card=card()))
     for bad in (
-        *(b"", b"<a/>", good[:-5], good + b"<x/>"),
+        *(b"", b"<a/>", good[:-5], good + b"<x/>", good.replace(b"Anna", b"\xff")),
         *(b"<!DOCTYPE a>" + good[39:], b'<!DOCTYPE a [<!ENTITY b "c">]>' + good[39:]),
         *(good.replace(b"Anna", b"&b;"), b'<D:multistatus xmlns:D="DAV:">' + b"<x>" * 30),
     ):
@@ -39,12 +39,20 @@ def test_twenty_levels_at_most() -> None:
         list(read([nested(21)]))
 
 
-def test_read_as_utf_8_whatever_it_declares() -> None:
-    """A byte that is not UTF-8 is replaced. It must not cost the other entries."""
+def test_latin_1_is_refused() -> None:
     data = multistatus(response("/a/x", name="Änna")).decode()
     for text in (data, data.replace('encoding="utf-8"', 'encoding="iso-8859-1"')):
-        [entry] = read([text.encode("latin-1")])
-        assert entry.values["name"].decode() == "\ufffdnna"
+        with pytest.raises(BadAnswer):
+            list(read([text.encode("latin-1")]))
+
+
+def test_a_refusal_keeps_no_part_of_the_answer() -> None:
+    """A UnicodeDecodeError would carry the bytes, and with them a contact."""
+    data = multistatus(response("/a/x", name="Anna")).replace(b"Anna", b"Anna\xff")
+    for pieces in ([data], [data[: data.index(b"\xff")] + b"\xc3"]):
+        with pytest.raises(BadAnswer) as caught:
+            list(read(pieces))
+        assert caught.value.__context__ is None and caught.value.__cause__ is None
 
 
 def test_characters_cut_anywhere() -> None:

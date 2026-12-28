@@ -249,7 +249,6 @@ def test_characters_that_xml_does_not_allow(server: DavServer, session: DavSessi
         "good": "Grüße ]]> <b> & €",
         "control": "a\x01\x0b\x1fb",
         "noncharacter": "a\ufffe\uffffb",
-        "byte": "aXb",
         "references": "aREFb",
         "emoji": "aPAIRb",
         "last": "too",
@@ -258,7 +257,6 @@ def test_characters_that_xml_does_not_allow(server: DavServer, session: DavSessi
         *(response(path + name, card=card(name, f"NOTE:{note}")) for name, note in notes.items())
     )
     # as SOGo writes them
-    body = body.replace(b"aXb", b"a\xffb")
     body = body.replace(b"REF", b"&#1;&#xB;&#65534;&#xFFFF;&#56832;&#55357;")
     body = body.replace(b"PAIR", b"&#55357;&#56832;")
     server.answers[path] = (207, body)
@@ -267,7 +265,6 @@ def test_characters_that_xml_does_not_allow(server: DavServer, session: DavSessi
         "good": "Grüße ]]> <b> & €",
         "control": "ab",
         "noncharacter": "ab",
-        "byte": "a\ufffdb",
         "references": "ab",
         "emoji": "a\U0001f600b",
         "last": "too",
