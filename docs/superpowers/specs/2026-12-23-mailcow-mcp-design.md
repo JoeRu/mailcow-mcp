@@ -267,7 +267,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `stopped` | The service ended in good order. Otherwise `internal_error` with `shutdown_timeout`, or nothing if it was killed | none |
 | `signin_failed` | A sign-in was refused | the user's |
 | `signin_ok` | A connection was created | the user's |
-| `connection_created` | The same. Fields: `connection`, `mailbox`, `permission`, `filters`, and `client`: the host that published the client's metadata document, or `unverified` for a client that registered itself; then also `client_id` as in `client_registered` | not logged |
+| `connection_created` | The same. Fields: `connection`, `mailbox`, `permission`, `filters`, `contacts`, and `client`: the host that published the client's metadata document, or `unverified` for a client that registered itself; then also `client_id` as in `client_registered` | not logged |
 | `connection_refreshed` | A client exchanged a refresh token | not logged |
 | `client_registered` | A client registered itself (DCR). Field `client_id` | the user's or the AI provider's |
 | `client_document_fetched` | A client's metadata document was fetched. Field `client`: its host | not logged |

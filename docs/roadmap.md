@@ -5,7 +5,12 @@ Plans, not promises. There are no dates.
 ## Next
 
 1. **0.4.0:** the gate, a second container between the add-on and mailcow ([design](superpowers/specs/2026-12-26-gate-design.md)). Done.
-2. **0.5.0, one large release:** what is listed under "Version 2" below, critical rights that the user can switch on ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)), contacts, read only ([design](superpowers/specs/2026-12-26-contacts-design.md)), and the calendar, reading and writing ([draft](superpowers/specs/2026-12-26-calendar-design.md)). For the mail features there is a [draft](superpowers/specs/2026-12-26-mail-organisation-design.md), too.
+2. **0.5.0, one large release:** what is listed under "Version 2" below, critical rights that the user can switch on ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)), contacts, read only ([design](superpowers/specs/2026-12-26-contacts-design.md)), and the calendar, reading and writing ([draft](superpowers/specs/2026-12-26-calendar-design.md)). For the mail features there is a [draft](superpowers/specs/2026-12-26-mail-organisation-design.md), too. Contacts, read only, are built, but not released yet.
+
+## Later
+
+- Adding contacts, with a permission and a design of its own. An address in an existing contact should never be replaced: a hostile mail could redirect all later mail to somebody else.
+- Contacts with `NGINX_USE_PROXY_PROTOCOL=y`
 
 ## Version 2: organising mail (high priority)
 

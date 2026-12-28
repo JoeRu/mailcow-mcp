@@ -1,7 +1,7 @@
 # A network of its own, with a gate: design
 
 - **Date:** 2026-12-26
-- **Status:** approved on 2026-12-26, with the suggestions in section 15 and the integration by `include` in section 7
+- **Status:** approved on 2026-12-26, with the suggestions in section 15 and the integration by `include` in section 7. Built and released in 0.4.0 on 2026-12-27. The port to nginx for contacts is built, not released yet
 - **Planned for:** 0.4.0, before [contacts](2026-12-26-contacts-design.md)
 - **Extends:** [the design of the add-on](2026-12-23-mailcow-mcp-design.md). What it says applies here, too, unless stated otherwise
 

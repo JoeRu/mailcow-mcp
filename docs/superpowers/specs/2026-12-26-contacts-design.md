@@ -1,7 +1,7 @@
 # Contacts, reading only: design
 
 - **Date:** 2026-12-26
-- **Status:** approved on 2026-12-26, with the suggestions in section 16
+- **Status:** approved on 2026-12-26, with the suggestions in section 16. Built, not released yet. The finished add-on has not yet run against a real SOGo, so the open tests of section 12 are still open
 - **Planned for:** 0.5.0, after [the gate](2026-12-26-gate-design.md)
 - **Extends:** [the design of the add-on](2026-12-23-mailcow-mcp-design.md). What it says applies here, too, unless stated otherwise
 

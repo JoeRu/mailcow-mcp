@@ -4,7 +4,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 
 > **Early version 0.4, not production ready.** Test it with a separate mailbox first, and read [what has not been tested](#not-tested-yet).
 
-> **What the AI reads leaves your server.** The text and attachments of every mail that an AI client opens go to the provider of that AI. Tell your users.
+> **What the AI reads leaves your server.** The text and attachments of every mail that an AI client opens go to the provider of that AI, and so do the contacts that it finds, if you allow contacts. Tell your users.
 
 ## What this does
 
@@ -12,6 +12,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 - **Organise:** mark, move, move to the trash, save drafts, manage folders
 - **Send:** send, reply and forward. Off unless the user ticks it, and admins can forbid it
 - **Manage filters:** read, create, change and delete the user's mail filters (Sieve). Off unless the user ticks it, and admins can forbid it. [Filters that forward, reject or delete mail are refused](#filters)
+- **Read contacts:** find people in the user's address books and in the address list of the domain, and read their details. Nothing can be changed. **Off** until the admin allows it, [see below](#switching-contacts-on)
 - **App passwords only:** users sign in on a page of your own server with an [app password](#create-an-app-password). Main passwords are refused
 - **No new open port, no DNS record, no API key:** everything goes through mailcow's nginx, at `https://<your mailcow>/mcp`
 - **Kept apart from mailcow:** the add-on is in a network of its own. [A gate](#architecture) passes on only what it needs
@@ -97,12 +98,13 @@ Your browser ──HTTPS────> (signs in once,      │      │      │
                           with app password)   │ gate │      │ mailcow-mcp │
 Dovecot (IMAP, Sieve, POP3) <───────TLS─────── │      │ <─── │             │
 Postfix (SMTP, with a password) <───TLS─────── │      │      └─────────────┘
-Public web servers <───────────────HTTPS────── └──────┘
+Public web servers <───────────────HTTPS────── │      │
+mailcow's nginx (contacts, if on) <──HTTPS──── └──────┘
 
 └────────────── mailcow's network ────────────────┘  └── its own network ──┘
 ```
 
-**Why there is a gate.** mailcow's containers trust each other: in their network, one can send mail as anybody or control other containers, without a password. That is mailcow's design, and fine for its own parts. But this add-on is not part of mailcow, and it talks to AI providers on the internet. So it does not get that trust. It is in a network of its own, and the gate, a second small container from the same image, passes on only what is needed: IMAP, Sieve and POP3 to Dovecot, sending to Postfix with a password, and HTTPS to public addresses. If somebody takes over the add-on, it does not reach mailcow's internal services. [Some risks remain](#security-notes).
+**Why there is a gate.** mailcow's containers trust each other: in their network, one can send mail as anybody or control other containers, without a password. That is mailcow's design, and fine for its own parts. But this add-on is not part of mailcow, and it talks to AI providers on the internet. So it does not get that trust. It is in a network of its own, and the gate, a second small container from the same image, passes on only what is needed: IMAP, Sieve and POP3 to Dovecot, sending to Postfix with a password, and HTTPS to public addresses. Only if you allow contacts, it also passes HTTPS on to mailcow's nginx, which serves mailcow's public website and SOGo's address books. If somebody takes over the add-on, it does not reach mailcow's internal services. [Some risks remain](#security-notes).
 
 Neither container has root rights, access to Docker or a published port. The add-on keeps its connections in one volume and the secret for them in another. The gate stores nothing.
 
@@ -359,10 +361,10 @@ With Docker 28 or later, you can [switch to the gate](#switching-to-the-gate) at
 For each user:
 
 1. Sign in to mailcow with the mailbox and open **App passwords**.
-2. Create one, for example with the name `Claude`. Under **Allowed protocols**, choose only **IMAP**, plus **SMTP** if the AI may send, plus **Sieve** if it may manage filters.
+2. Create one, for example with the name `Claude`. Under **Allowed protocols**, choose only **IMAP**, plus **SMTP** if the AI may send, plus **Sieve** if it may manage filters, plus **DAV** (CardDAV/CalDAV) if it may read contacts. **DAV also opens the calendar.** mailcow has one switch for both.
 3. Copy the password. mailcow shows it only once.
 
-Do not add other protocols. mailcow ticks some for you, so look at all of them. An app password with Sieve is refused if **Manage filters** is not ticked on the sign-in page, and one with Sieve and POP3 always.
+Do not add other protocols. mailcow ticks some for you, so look at all of them. An app password with Sieve is refused if **Manage filters** is not ticked on the sign-in page, and one with Sieve and POP3 always. One with DAV is accepted without a tick at **Read contacts**, but then it opens more than the add-on needs.
 
 ## Connect an AI client
 
@@ -392,6 +394,7 @@ Then enter `/mcp` in Claude Code and sign in.
 | Organise | mark, move, trash, drafts, folders | on |
 | Send | send, reply, forward. Includes Organise | **off** |
 | Manage filters | read, create, change and delete mail filters. Can be combined with each of the others. **[Filters stay when the access ends](#filters)** | **off** |
+| Read contacts | [find people and read their details](#contacts). Can be combined with each of the others. Shown only if the admin [has switched contacts on](#switching-contacts-on). Needs an app password with DAV, **which also opens the calendar** | **off** |
 
 The check takes 3 to 5 seconds, longer during an attack. The page is valid for 10 minutes and only in the browser that opened it. To change the permission later, disconnect and connect again.
 
@@ -405,6 +408,7 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 |---|---|---|
 | `MCP_MAX_PERMISSION` | `send` | The most that users can allow: `read`, `organise` or `send`. Also limits existing connections |
 | `MCP_ALLOW_FILTERS` | `true` | Let users allow the management of filters. `false` also takes it from existing connections. **Installed before 0.3.0?** Then it needs [a new line in the Compose file](#new-settings) first |
+| `MCP_ALLOW_CONTACTS` | `false` | Let users allow reading [contacts](#contacts). Needs the gate. `false` also takes it from existing connections. See [Switching contacts on](#switching-contacts-on) |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
 | `MCP_ATTACHMENT_MAX_MB` | `5` | Largest attachment that an AI client gets, at most 20 |
@@ -641,6 +645,54 @@ If it shows none, for example because you began with the gate, there is no way b
 
 **An older image needs the old file:** 0.3.0 has no gate. And bring back the old hook, if you had one.
 
+## Switching contacts on
+
+Contacts are off. **An update alone changes nothing:** there is no new box on the sign-in page and no new tool. [What the AI can do with them](#contacts) is described below.
+
+**Before you switch them on:**
+
+- **The address list of your domain contains all active mailboxes of the domain.** So it is useful even if nobody keeps contacts in SOGo. Every user who ticks the box can search it.
+- **What is found goes to the provider of the AI.** That includes data of colleagues who do not know about it. Tell your users.
+- You can switch the list off for each domain in mailcow: **Global Address List** in the settings of the domain. The change takes effect when SOGo is started again. The users' own address books are still searched.
+- Users need an app password with DAV, **which also opens their calendar.**
+- Read the [security notes](#security-notes).
+
+The commands below have not yet been run against a live mailcow with contacts.
+
+1. **You need the gate.** If you do not have it, [switch to the gate](#switching-to-the-gate) first. Without it, contacts stay off, and the log shows `contacts_inactive`.
+2. **Update the add-on**, see [Updating](#updating). Both containers need the new image. A new installation from the files of this version has the lines of the next point already.
+3. **Older Compose file? Add three lines** to `docker-compose.mailcow-mcp.yml`. Under `environment:` of `mailcow-mcp-gate`:
+
+   ```yaml
+        MCP_ALLOW_CONTACTS: ${MCP_ALLOW_CONTACTS:-false}
+        HTTPS_PORT: ${HTTPS_PORT:-443}
+   ```
+
+   and under `environment:` of `mailcow-mcp`:
+
+   ```yaml
+        MCP_ALLOW_CONTACTS: ${MCP_ALLOW_CONTACTS:-false}
+   ```
+
+   Or copy the file again, as in [New settings](#new-settings). `HTTPS_PORT` is mailcow's own setting. The gate needs it if your mailcow does not use port 443 for HTTPS.
+4. **Allow contacts** in `mailcow.conf`, then start:
+
+   ```
+   MCP_ALLOW_CONTACTS=true
+   ```
+
+   ```bash
+   docker compose config -q && docker compose up -d mailcow-mcp
+   docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tail -n 1
+   ```
+
+   The line must show `"allow_contacts":true`.
+5. **Each user** creates an app password with DAV, or adds DAV to the present one. Then they disconnect, connect again and tick **Read contacts**.
+
+### Switching contacts off again
+
+Set `MCP_ALLOW_CONTACTS=false` in `mailcow.conf`, then `docker compose up -d mailcow-mcp`. All connections lose the permission at once. Mail stays. Users can then take DAV away from their app passwords again. Going back to the version before is possible, too: older versions ignore permissions that they do not know. This was read in the code, and tried only with filters.
+
 ## Uninstalling
 
 If you are in a new shell, start `bash`, go to the mailcow directory and set the variables of [step 1](#1-get-the-files-and-note-your-values) again. If you chose another address, set `ADDRESS` to it.
@@ -671,7 +723,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
 
    ```bash
    rm -f docker-compose.mailcow-mcp.yml my-changes.yml
-   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
+   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|ALLOW_CONTACTS|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
    docker compose config -q
    ```
 
@@ -748,6 +800,17 @@ A filter is stronger than the other tools: it works for every future mail, witho
 
 **For admins:** do not add `variables` or `encoded-character` to `sieve_implicit_extensions` in Dovecot. mailcow does not. Scripts could then use them without naming them, and a folder name could become another one after the add-on's check.
 
+### Contacts
+
+With **Read contacts**, the AI has two tools. Both only read.
+
+- **`find_contacts`** searches the user's own address books in SOGo, the address list of the domain, and the books that others share with the user, once the user has subscribed to them in SOGo. Each word of the query must appear in the name, an e-mail address or the company, in any order, ignoring case. It returns at most 25 people, with name, e-mail addresses, company and the book.
+- **`get_contact`** reads one of them: also phone numbers, postal addresses, nickname, title, birthday and note. It says whether there is a photo, but does not pass it on.
+
+No tool lists a whole address book, and no tool changes anything. The add-on keeps no copy: each search reads the books again. If a book could not be read completely, the answer says so.
+
+It works only if all three are true: the admin allows it, the user ticked it, and the app password allows DAV. Connections that exist already do not get it by an update.
+
 ### Limits
 
 - Moving mail works only within a user's own folders, also to the trash. Messages in shared folders can be read and marked, but not moved out of them (since 0.4.0): they would be gone for everybody who uses the folder.
@@ -761,7 +824,11 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - If the connection breaks while a mail is being sent, the answer is that it may have been sent. Look into **Sent** before you repeat it. The add-on never repeats a send by itself.
 - After `doveadm reload`, the first sign-in with **Send** may fail once.
 - Clients need MCP 2026-07-28 or 2025-11-25. The version 2025-03-26 is not supported.
-- No calendar or contacts yet. See the [roadmap](docs/roadmap.md).
+- No calendar yet. See the [roadmap](docs/roadmap.md).
+- Contacts can only be read: no adding, changing or deleting. There are no distribution lists and no photos.
+- A search looks only at the first 20 e-mail addresses of a contact. "Mueller" does not find "Müller".
+- Contacts do not work with `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf`, not even the sign-in with them: it ends with "try again". Mail is not affected.
+- Mailboxes with an apostrophe (`'`) in their name have no contacts, because SOGo cannot handle them.
 
 ### Not tested yet
 
@@ -773,6 +840,7 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - the [Quickstart](#quickstart) with the published files and image of this version. On the separate machine, both steps were run with Docker 29.10.2, with a copy of the files, an image from a local registry and the certificate of a private CA
 - claude.ai and ChatGPT with the tools for folders and filters
 - filters together with a real SOGo
+- contacts with the finished add-on in a mailcow. The way to SOGo was measured with a real SOGo before the add-on was built. The add-on's own tests use stand-ins. Also not tried: an international domain, and a real AI application with contacts
 - the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
 - going back by more than one version
 - IPv6, apart from signing in, single calls of tools, and netfilter's count and ban
@@ -782,10 +850,13 @@ A filter is stronger than the other tools: it works for every future mail, witho
 ## Security notes
 
 - **A mail can contain instructions for the AI.** The add-on marks mail content as untrusted and removes much hidden text, but the AI decides. With **Send**, a hostile mail could make it forward mail to strangers. Use `MCP_MAX_PERMISSION=organise` where nobody needs to send, and let the AI application ask before each change.
+- **With Read contacts, a hostile mail can make the AI read out contacts bit by bit,** and send them away, for example with **Send**. The permission makes that slower: it is off, a search returns at most 25 people, and no tool lists a book. **It does not prevent it.** Look [at the log](docs/logs.md#every-day) for many searches, and keep `MCP_ALLOW_CONTACTS=false` where nobody needs it.
+- **Text in a contact can contain instructions, too.** Others write into shared books and into the address list. The add-on marks all of it as untrusted.
 - **With Manage filters, a hostile mail could make the AI create a filter.** It cannot forward, reject or delete mail, but it can hide it, for example in the trash or in a folder that nobody reads, and with **Send** answer automatically. Look [at the log](docs/logs.md#every-day) for changes, and set `MCP_ALLOW_FILTERS=false` where nobody needs it.
-- **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. But the add-on does not reach mailcow's internal services: the gate leads to none of them, and Postfix asks for a password. So nobody can control mailcow's containers or send mail as anybody from there. What remains:
+- **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. But the add-on does not reach mailcow's internal services: the gate leads to none of them, and Postfix asks for a password. **With contacts, the gate also leads to mailcow's public website,** through nginx, but never to SOGo itself. So nobody can control mailcow's containers or send mail as anybody from there. What remains:
   - **The add-on's pages are on mailcow's own web address.** A taken-over add-on could show a page that acts with the mailcow session of whoever opens it, or asks for the main password. If that is an admin, all of mailcow is open. **So do not open the add-on's pages in a browser that is signed in to mailcow as admin.** Use a private window.
-  - **It can guess passwords and give any client address.** A ban then hits others, not the attacker.
+  - **It can guess passwords and give any client address.** A ban then hits others, not the attacker. With contacts, this works through nginx, too.
+  - **With contacts, the app passwords that are used meanwhile open DAV.** DAV can also change contacts and calendar, although the add-on itself only reads.
   - **It reaches the server's own public web address,** like anybody on the internet. But mailcow's nginx may believe a client address that the add-on sends there. This was read in mailcow's template, not tried.
   - **It can send data to the internet.** Nobody can change [the gate's log](docs/logs.md#every-day) from the add-on, so look there. It names only hosts that were really connected. Names that do not resolve or are not public are only counted, and data can leave inside such names.
   - Whoever takes over the gate as well can do as much as without it.

@@ -359,6 +359,43 @@ def test_first_block_of_the_logs(tmp_path: Path, name: str, kind: str) -> None:
         assert run("fromaddon", SENT["gate"] + "\n") == ""  # of another proxy
 
 
+# --- the count of searches for contacts in logs.md
+
+SEARCHES = """
+[ "$*" = "compose logs --no-log-prefix --since 24h mailcow-mcp" ] || exit 1
+cat "$LOG"
+"""
+
+
+@pytest.mark.parametrize("name", ["bash", "zsh"])
+def test_searches_for_contacts_are_counted(tmp_path: Path, name: str) -> None:
+    shell("jq")
+    blocks = re.findall(r"```bash\n(.*?)```", (REPO / "docs/logs.md").read_text(), re.DOTALL)
+    [block] = [each for each in blocks if "find_contacts" in each]
+
+    def call(tool: str, connection: str, mailbox: str) -> str:
+        event = {"event": "tool_call", "connection": connection, "mailbox": mailbox, "tool": tool}
+        return json.dumps(event)
+
+    first, second = ("a1", "one@example.org"), ("b2", "two@example.org")
+    lines = [
+        call("find_contacts", *second),
+        call("find_contacts", *first),
+        "no JSON",
+        call("search_messages", *first),
+        call("get_contact", *second),
+        call("find_contacts", *first),
+        call("find_contacts", *first),
+        json.dumps({"event": "started", "tool": "find_contacts"}),
+    ]
+    (tmp_path / "log").write_text("\n".join(lines) + "\n")
+    env = stand_in(tmp_path, SEARCHES) | {"LOG": str(tmp_path / "log")}
+    done = subprocess.run([shell(name), "-c", block], env=env, capture_output=True, text=True)
+    assert done.stderr == ""
+    counted = [line.split() for line in done.stdout.splitlines()]
+    assert counted == [["3", *first], ["1", *second]]
+
+
 # --- links and names
 
 

@@ -66,6 +66,9 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | "This password also allows Sieve" | **If it is your main password, do not use it here:** create an app password instead. The page cannot tell the two apart if POP3 is disabled for the mailbox. If it is an app password, tick **Manage filters** if the application may manage filters. If not, create one without Sieve |
 | "This app password does not allow Sieve" | **Manage filters** is ticked. Allow Sieve for the app password in mailcow, or remove the tick. If you have just allowed it, wait up to 5 minutes, because Dovecot remembers passwords. If it still fails, an admin may have disabled Sieve for the mailbox |
 | "This app password cannot send mail" | SMTP is not allowed for it. Create another one, or remove the tick at **Send** |
+| "This app password does not allow DAV" | **Read contacts** is ticked. Select DAV under **Allowed protocols** of the app password in mailcow, or remove the tick |
+| "No contacts for this mailbox" | **Read contacts** is ticked, but SOGo offers none: SOGo is switched off (`SKIP_SOGO=y` in `mailcow.conf`), or the mailbox name has an apostrophe (`'`). Remove the tick. Mail works |
+| "The mail server did not answer in time", only with a tick at **Read contacts** | See [Contacts](#contacts) |
 | "The mail server did not answer in time" | Try again. It can happen once after `doveadm reload`. If it repeats, look for many `signin_failed` and for `forwarding_inactive` |
 | "This sign-in is no longer valid" | More than 10 minutes, or another browser. Start again in the AI application |
 | "Sign-in not possible", and the server is not set up completely | nginx did not pass on the address of the user. Copy both nginx files again |
@@ -75,7 +78,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 
 | Problem | Likely cause and solution |
 |---|---|
-| A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION` or `MCP_ALLOW_FILTERS` forbids it. Disconnect and connect again |
+| A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION`, `MCP_ALLOW_FILTERS` or `MCP_ALLOW_CONTACTS` forbids it. Disconnect and connect again. For contacts, see [Contacts](#contacts) |
 | The AI does not find a new tool after an update | The application can keep the list of tools that it loaded before. First try to refresh the list in the application, or disconnect and connect again. If that does not help, delete the connector in the application and create it again. ChatGPT needed this after the update to 0.2.0, claude.ai did not. The tools for filters always need a new sign-in with **Manage filters** ticked |
 | The client has to sign in again | The app password was deleted, the connection was unused for 90 days, or a refresh token was used twice (`refresh_reused`) |
 | "Too many requests for this mailbox are running" | About ten slow requests at once. Try again |
@@ -90,6 +93,31 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | Filters, forwarding or automatic reply of the webmail stopped working | Another script is active. Ask the AI application to activate `sogo` again, or activate it in webmail |
 | Mail cannot be moved to a shared folder, or out of one | On purpose, see the [roadmap](roadmap.md) |
 | Many clients of one provider fail at once | Look whether the provider's address is banned: in the Fail2ban parameters of mailcow, and with `cscli decisions list` in CrowdSec. See [logs.md](logs.md#which-lines-are-for-crowdsec-and-netfilter) |
+
+## Contacts
+
+**Is it on?** The line `started` must show `"allow_contacts":true`:
+
+```bash
+docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tail -n 1
+```
+
+This was not run against a live mailcow with contacts yet.
+
+| Problem | Likely cause and solution |
+|---|---|
+| No box **Read contacts** on the sign-in page | `allow_contacts` is `false` in `started`. `MCP_ALLOW_CONTACTS=true` is missing in `mailcow.conf`, or the Compose file does not pass it on, see [Switching contacts on](../README.md#switching-contacts-on). If the log has `contacts_inactive` with `no_gate`, there is no gate: [switch to it](../README.md#switching-to-the-gate). The file for installations without a gate does not pass the setting on, so then there is no such line either. If the field is missing, the image is older than contacts |
+| Sign-in with contacts, or a tool, answers "try again" | The add-on could not reach SOGo. Look for `gate_unreachable` with `nginx` in the gate's log. **If the gate's log has nothing,** the gate may not listen for it: its image is older than the add-on's, or its lines `MCP_ALLOW_CONTACTS` and `HTTPS_PORT` are missing. Then `docker compose up -d mailcow-mcp`. A wrong `HTTPS_PORT` stops contacts, and the gate says `HTTPS_PORT is no port`. With `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf`, contacts do not work |
+| `certificate` as reason or outcome | nginx's certificate is not valid for `MAILCOW_HOSTNAME`, as for mail |
+| "The app password of this connection does not allow reading contacts (any more)" (`dav_not_allowed`) | DAV was taken from the app password or the mailbox. Allow it again, and wait 10 minutes, or connect again with another app password. If the password was deleted, the connection ends instead |
+| "This mail server offers no contacts for this mailbox" (`contacts_unavailable`) | SOGo answers for this mailbox with "not found", for example because it is switched off |
+| "The contact does not exist (any more), or it cannot be read here" (`not_found`) | It was deleted or moved. Search again |
+| "The contact is larger than this server allows" (`too_large`) | The card is larger than 1 MB, often because of its photo |
+| "The query needs at least 2 characters besides spaces" (`invalid_input`) | Ask for more of the name |
+| "This connection does not have the permission 'Read contacts'" (`permission_denied`) | Connect again and tick it. If the text names `MCP_ALLOW_CONTACTS`, the administrator does not allow it |
+| Nobody is found, although the person exists | Words must be in the name, an e-mail address or the company. "Mueller" does not find "Müller". Only the first 20 e-mail addresses of a contact are searched. A shared address book is only searched after the user has subscribed to it in SOGo |
+| The answer has `incomplete` | Some books were not searched completely, so a person can be missing. The reason: `time`, more than 30 seconds; `too_large`, more than 50 MB or 20,000 cards; `failed`, SOGo did not give the book; `unreadable_cards`, some cards could not be read; `too_many_books`, only 20 books are searched |
+| The address list of the domain is missing (`domain_list` is `not_available`) | It is switched off for the domain: **Global Address List** in the domain's settings in mailcow. A change takes effect when SOGo is started again. Or the mailbox has no list. `failed` means that it is there but could not be read |
 
 ### A filter that nobody wants any more
 

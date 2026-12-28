@@ -262,7 +262,7 @@ In mailcow, create a mailbox such as `mcp-test@example.org`. Send it a few mails
 | `mcp-send` | IMAP, SMTP |
 | `mcp-filter` | IMAP, SMTP, Sieve |
 
-**Untick all other protocols,** also DAV and POP3: mailcow ticks them for you, and the add-on refuses an app password that allows too much.
+**Untick all other protocols,** also DAV and POP3: mailcow ticks them for you, and the add-on refuses an app password that allows too much. The pilot does not test [contacts](../README.md#switching-contacts-on), which would need DAV.
 
 ## Part 2: install
 

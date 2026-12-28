@@ -116,6 +116,8 @@ Whoever uses the test mailcow holds the lock `/var/tmp/mcptest/lock`. Other test
 - `netfilter-mailcow` is an inert container. `dockerapi` is a stub without a Docker socket;
   php-fpm does not start without an answer from it.
 - acme, watchdog, ofelia, dockerapi, clamd, olefy, sogo, memcached and postfix-tlspol are not started.
+- There is no option to start SOGo yet. So the tools for contacts are only tested with stand-ins, in
+  `tests/unit/dav_server.py`. A run against a real SOGo is still open.
 - `up` checks the merged Compose configuration and refuses to start if any of this is not the case.
 - The check has a list of the settings that a service may have. If it refuses a new one, find out what the setting
   allows before you add it in `stack.sh`.

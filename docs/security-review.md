@@ -247,3 +247,16 @@ This list is from the review. Since then, F4 was tried with two real accounts, a
 - GitHub settings such as tag protection and access rights.
 - Accounts with two-factor authentication, external identity providers, and IPv6.
 - How well certain AI models resist instructions in mail.
+
+## Since the review: contacts (0.5.0)
+
+**Not part of this review.** The [design](superpowers/specs/2026-12-26-contacts-design.md) says what is allowed and why. Each change was reviewed by an AI on its own. The tests use stand-ins for SOGo. The finished add-on has not yet run against a real SOGo.
+
+Contacts are off unless the admin allows them, the user ticks them and the app password allows DAV. What they change for an attacker:
+
+- **A new way to nginx.** The gate passes one more port from the add-on to mailcow's nginx, only if contacts are allowed. It never leads to SOGo's own port, which believes a header that names the user (read). For whoever takes over the add-on, this opens mailcow's website, which is public anyway. nginx believes a client address that is sent there, because the gate's address is private (read). So others can be banned this way, too, as already with Dovecot.
+- **The stored app password allows DAV.** DAV also opens the calendar, and it can write. The add-on only reads. Whoever takes over the add-on can change contacts and appointments with the passwords that are used meanwhile.
+- **A hostile mail can make the AI read out contacts bit by bit.** The permission makes that slower but does not prevent it.
+- **Other people's data.** The address list of the domain contains all active mailboxes, and what is found goes to the provider of the AI.
+- **nginx's log** now has requests of the add-on with the mailbox and the name of a card, see [logs.md](logs.md#compare-with-mailcows-own-logs).
+

@@ -1,6 +1,6 @@
 # Reading the logs
 
-The add-on writes one line of JSON for each event. Passwords, tokens, subjects, folder names, search terms, recipients, mail text and the names and texts of filters are never logged. **Mailbox and IP addresses are:** they are personal data, so remove them before you post a log in public.
+The add-on writes one line of JSON for each event. Passwords, tokens, subjects, folder names, search terms, recipients, mail text and the names and texts of filters are never logged. Nor are the names, addresses and IDs of contacts, or the names of address books. **Mailbox and IP addresses are:** they are personal data, so remove them before you post a log in public.
 
 ```json
 {"event":"signin_failed","ip":"203.0.113.7","mailbox":"user@example.org","reason":"bad_credentials","time":"2026-12-24T10:15:02.113Z"}
@@ -49,10 +49,10 @@ A normal day:
 **2. New connections.** Do you know all of them?
 
 ```bash
-mcplog | jq -c 'select(.event == "connection_created") | {time, mailbox, permission, filters, client, connection}'
+mcplog | jq -c 'select(.event == "connection_created") | {time, mailbox, permission, filters, contacts, client, connection}'
 ```
 
-`client` is the host that published the application's description, or `unverified` if the application registered itself. Neither proves who it is. `filters` says whether the application may manage filters.
+`client` is the host that published the application's description, or `unverified` if the application registered itself. Neither proves who it is. `filters` says whether the application may manage filters, `contacts` whether it may read contacts.
 
 **3. Failed sign-ins,** by address and reason:
 
@@ -83,7 +83,18 @@ mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(put|acti
 
 `ok` and `uncertain` are changes, `filter_refused` is an attempt. **If `filter_refused` repeats, ask the user:** a mail may have told the AI to set up a forwarding. The log does not say what a filter contains. The user sees that [in mailcow](troubleshooting.md#a-filter-that-nobody-wants-any-more).
 
-**7. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
+**7. Searches for contacts** by connection in the last 24 hours. More than 30 are unusual: an AI may be reading out an address book, perhaps because a mail told it to. Ask the user.
+
+```bash
+# Searches for contacts by connection in the last 24 hours. More than 30 are unusual.
+docker compose logs --no-log-prefix --since 24h mailcow-mcp |
+  jq -rR 'fromjson? | select(.event == "tool_call" and .tool == "find_contacts") | "\(.connection) \(.mailbox)"' |
+  sort | uniq -c | sort -rn
+```
+
+This command was tried with a made-up log only, not yet against a live mailcow.
+
+**8. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
 
 ```bash
 gatelog | jq -r 'select(.event == "gate_connected") | .client' | sort | uniq -c | sort -rn
@@ -116,7 +127,7 @@ done)
 
 A stopped add-on comes back with `docker compose up -d`, also through an update of mailcow. If the suspicion stays, take it out of the Compose files, as in [Uninstalling](../README.md#uninstalling), but keep its volumes until you have looked into it.
 
-**8. Memory and restarts:**
+**9. Memory and restarts:**
 
 ```bash
 for ID in $(docker compose ps -aq mailcow-mcp "$WAY"); do
@@ -155,8 +166,9 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 
 | Event | Meaning | What to do |
 |---|---|---|
-| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate | |
-| `signin_ok`, `connection_created` | A user connected an application | Check that you know it |
+| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate, `allow_contacts` whether users can allow reading contacts. It is `false` without a gate | |
+| `signin_ok`, `connection_created` | A user connected an application. `filters` and `contacts` say what it may do besides its level | Check that you know it |
+| `contacts_inactive` | Contacts are allowed by the setting but stay off, at the start. `no_gate`: there is no gate | [Switch to the gate](../README.md#switching-to-the-gate), or remove the setting |
 | `connection_refreshed` | An application renewed its access, about once an hour in use | |
 | `connection_ended` | A connection was deleted. `credentials_rejected`: the app password was deleted. `revoked`: disconnected in the application. `expired`: not used for long. `refresh_reused`, `code_reused`: a token was used twice | For the last two, ask the user |
 | `signin_failed` | A sign-in was refused | See above |
@@ -177,10 +189,10 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 | `gate_started`, `gate_stopped` | The gate started, or stopped in good order | |
 | `gate_connected` | It connected the add-on with a host on the internet, see `client` | See [Every day](#every-day) |
 | `gate_refused` | It refused a connection. `address_refused`: the host is not public. `request_malformed`: the add-on asked in a wrong way. `wrong_side`: a container used a port that is not for it. `busy`: too many at once | The first two can come from anybody who starts a sign-in with an invented address. **Many `address_refused` are an alarm,** see [every day](#every-day). **`wrong_side` is never normal:** find out which container it is |
-| `gate_unreachable` | A target did not answer, see `target`: `addon`, `dovecot`, `postfix` or `internet` | Normal during a restart. `internet` can also be a wrong host in somebody's sign-in. **Many of these are an alarm,** see [every day](#every-day) |
+| `gate_unreachable` | A target did not answer, see `target`: `addon`, `dovecot`, `postfix`, `nginx` (only for contacts) or `internet` | Normal during a restart. `internet` can also be a wrong host in somebody's sign-in. **Many of these are an alarm,** see [every day](#every-day) |
 | `internal_error` | A fault of the gate | Please report it with this line |
 
-The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox.
+The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox. `dav_not_allowed` means the same for DAV and contacts, and `contacts_unavailable` that the server offers no contacts for this mailbox.
 
 ## Compare with mailcow's own logs
 
@@ -233,6 +245,14 @@ docker compose logs --no-log-prefix --since 24h nginx-mailcow | grep -E '"(GET|P
 ```
 
 This shows how often each address got which status. 401 is normal at the start of each connection.
+
+**With contacts, nginx's own log names people.** The add-on reads SOGo through nginx, so nginx logs the path of each request. **The path has the mailbox, and for one contact also the name of the card. In the address list of the domain, that name is the address of a person.** mailcow logs the same for every phone that syncs contacts. So remove these lines, too, before you post a log in public.
+
+The add-on names itself in each request. This shows its requests. It has not yet been run against a live mailcow:
+
+```bash
+docker compose logs --no-log-prefix --since 24h nginx-mailcow | grep -F '"mailcow-mcp/'
+```
 
 **Refused sign-ins that are normal.** To recognise a main password, the add-on tries Sieve at each sign-in, or POP3 if the user has ticked **Manage filters**. For a good app password, mailcow refuses that and logs `Login denied for user ... with service sieve` or `... pop3`, with the user's address. netfilter does not count these lines, only `Login failed`.
 

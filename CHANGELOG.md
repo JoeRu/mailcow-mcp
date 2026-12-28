@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0 - not released yet
+
+- **You do not have to do anything after the update, and nothing changes without the new setting.** The sign-in page
+  and the tools stay as before
+- **Contacts, read only.** Two new tools, `find_contacts` and `get_contact`, find people in the user's address books
+  in SOGo and in the address list of the domain. Nothing can be added, changed or deleted
+- **Off by default.** It needs the new setting `MCP_ALLOW_CONTACTS=true`, the gate, the new tick **Read contacts** and
+  an app password with DAV. **DAV also opens the calendar**
+- **The address list of the domain contains all active mailboxes, and what is found goes to the provider of the AI.**
+  Read "Switching contacts on" in the README before you allow it
+- With contacts, the gate also leads to mailcow's website, through nginx
+- To switch contacts on with an older Compose file, three new lines are needed in `docker-compose.mailcow-mcp.yml`,
+  see "Switching contacts on" in the README
+- **An old gate with the new add-on:** contacts answer "try again" until the gate is updated, too. Mail works
+- New in the log: the field `contacts` in `connection_created`, `allow_contacts` in `started`, the event
+  `contacts_inactive`, the outcomes and sign-in reasons `dav_not_allowed` and `contacts_unavailable`, and the target
+  `nginx` in the gate's log. nginx's own log gets the mailbox and, for one contact, the name of its card.
+  `docs/logs.md` has a command to count the searches
+
 ## 0.4.0 - 2026-12-27
 
 - **The add-on can no longer reach mailcow's internal services.** It gets a network of its own, and a second small
