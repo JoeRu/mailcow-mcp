@@ -1,7 +1,7 @@
 # Contacts, reading only: design
 
 - **Date:** 2026-12-26
-- **Status:** approved on 2026-12-26, with the suggestions in section 16. Built, not released yet. Tested against a real SOGo through the gate on 2026-12-28, see section 12. Two conditions on speed were not always met, see section 8
+- **Status:** approved on 2026-12-26, with the suggestions in section 16. Built, not released yet. Tested against a real SOGo through the gate on 2026-12-28, see section 12. Three conditions on speed were not always met, see section 8
 - **Planned for:** 0.5.0, after [the gate](2026-12-26-gate-design.md)
 - **Extends:** [the design of the add-on](2026-12-23-mailcow-mcp-design.md). What it says applies here, too, unless stated otherwise
 
@@ -185,13 +185,13 @@ Names are compared after Unicode normalisation (NFKC) and case folding. "Müller
 | | Result | Condition |
 |---|---|---|
 | The domain's list | All 1,000 | All: **met** |
-| One search, own book | 8.6 s and, in another run, 16.5 s. SOGo with the reading of the cards alone: 2.1 s for the book, 4.7 s for the list | Below 15 s: **not always** |
-| One search, shared book | 15 to 22 s | |
-| 4 searches at a time | In two of three runs some or all ended at 30 s with `time` in `incomplete`. In one run all were complete | All complete: **not always** |
-| Memory of the add-on | 7 MiB more during the 4 | At most 10: **met** |
-| Sending a mail meanwhile | 5.5 s instead of 1.3 s in a run that failed above | At most twice the time: **not always** |
+| One search, own book | 8.6 to 16.5 s. SOGo with the reading of the cards alone: 1.8 to 2.1 s for the book, 4.7 to 11.3 s for the list | Below 15 s: **not always** |
+| One search, shared book | 9 to 22 s | |
+| 4 searches at a time | In two of four runs some or all ended at 30 s with `time` in `incomplete`. In the other two all were complete | All complete: **not always** |
+| Memory of the add-on | 7 to 8 MiB more during the 4 | At most 10: **met** |
+| Sending a mail meanwhile | From the usual time up to 5.5 s instead of 1.3 s | At most twice the time: **not always** |
 
-So with large books, searches at the same time do not all finish. They are then shown as incomplete, never as "not found".
+So with large books, searches at the same time do not always finish. They are then shown as incomplete, never as "not found". The times depend on what else the host does, so the release script reports the three rows on speed and does not fail on them. It does fail on the domain's list and on the memory.
 
 **Memory:** the answer is read as a stream, so only one card and the hits are in memory. A call must fit into the 2.5 MB that every request has.
 
@@ -250,7 +250,8 @@ Many calls of `find_contacts` by one connection can mean that an AI reads out an
 - DAV taken away during use: `dav_not_allowed`, one refused login in mailcow's log, none for the next three calls
 - **App password deleted during use:** mailcow's Dovecot keeps a login in its cache for 5 minutes. While it does, IMAP accepts the deleted password, so the answer is `dav_not_allowed`, and the next calls try no login. After the cache: `signed_out`, with one refused login of DAV and one of IMAP
 - SOGo stopped: `temporary` after up to 29 s, and mail goes on. After its start, contacts work again within 12 s, without an empty result in between
-- The gate restarted during a search: the search finishes. The gate killed: nginx answers 504, because the gate also carries the request of the client. The next call works
+- The gate restarted during a search: the search finishes. **A graceful restart does not observably give the result with `incomplete` or `temporary`,** as the gate lets open connections finish. The gate killed: nginx answers 504, because the gate also carries the request of the client. The next call works
+- SOGo killed during a search, which cuts only the way to the address books: the result says `incomplete`
 - The gate of 0.4.0 with the new add-on: contacts answer `temporary`, mail and client metadata work. The new gate with the add-on 0.4.0: all of 0.4.0 works. The Compose file of 0.3.0 with the setting: no box, no tool, `contacts_inactive`
 - A client that does what a mail says got at most 25 contacts for each call, and each call is in the log. The logs of the add-on and the gate have no name, address or search term
 

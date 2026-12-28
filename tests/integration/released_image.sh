@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Prints the name of the released image that test_gate_deploy.py switches from and back to. Pulls
-# it if it is missing, for at most 50 seconds.
+# Prints the names of the released images that release.sh needs, one a line: first the one that
+# test_gate_deploy.py switches from and back to, then the last one without contacts, for
+# test_contacts_deploy.py. Pulls what is missing, for at most 50 seconds each.
 set -euo pipefail
-image=ghcr.io/joeru/mailcow-mcp:0.3.0@sha256:052d47adec099d9bbb5b63b47d535c6084d762cb050a4f1a349f094a64ca52a6
+images=(
+  ghcr.io/joeru/mailcow-mcp:0.3.0@sha256:052d47adec099d9bbb5b63b47d535c6084d762cb050a4f1a349f094a64ca52a6
+  ghcr.io/joeru/mailcow-mcp:0.4.0@sha256:69466ae4a7bb2eb678f37874bac38ee341c4878d5dd82b298c1fff4918ec8ffe
+)
 
-end=$((SECONDS + 50))
-until docker image inspect "$image" >/dev/null 2>&1 ||
-  timeout --foreground $((end - SECONDS + 1)) docker pull -q "$image" >&2; do
-  sleep 10 # connections to the registry sometimes break
-  ((SECONDS < end)) || { echo "cannot get $image" >&2; exit 1; }
+for image in "${images[@]}"; do
+  end=$((SECONDS + 50))
+  until docker image inspect "$image" >/dev/null 2>&1 ||
+    timeout --foreground $((end - SECONDS + 1)) docker pull -q "$image" >&2; do
+    sleep 10 # connections to the registry sometimes break
+    ((SECONDS < end)) || { echo "cannot get $image" >&2; exit 1; }
+  done
 done
-echo "$image"
+printf '%s\n' "${images[@]}"

@@ -108,6 +108,9 @@ def new_mailbox(settings: Settings, local: str) -> tuple[str, str]:
 
 
 def test_mailbox_with_a_quote_in_its_name(dav: Settings) -> None:
+    other, password = new_mailbox(dav, f"mcp-{secrets.token_hex(3)}")
+    for contacts in (True, False):  # the same without a quote signs in
+        assert sign_in(dav, other, password, contacts=contacts) == "ok"
     mailbox, password = new_mailbox(dav, "o'neil")
     assert sign_in(dav, mailbox, password, contacts=True) == "contacts_unavailable"
     # mailcow creates such a mailbox, but its Dovecot takes no "'" in a user name
@@ -201,9 +204,8 @@ def alias_domain(dav: Settings) -> Iterator[None]:
 @pytest.mark.usefixtures("alias_domain")
 def test_alias_domain(dav: Settings, credentials: dict[str, str]) -> None:
     other = f"alice@{ALIAS_DOMAIN}"
-    refused = sign_in(dav, other, credentials["ALICE_DAV"], contacts=True)
-    print(f"sign-in with the alias domain: {refused}")
-    assert refused != "ok"
+    for name in ("ALICE_DAV", "ALICE_MAIN"):  # an app password and the main password
+        assert sign_in(dav, other, credentials[name], contacts=True) == "bad_credentials", name
     found = find(dav, BOB, credentials["BOB_DAV"], ALICE)
     [alice] = [each for each in found["contacts"] if each["book_kind"] == "domain"]
     assert {ALICE, other} <= set(alice["untrusted_emails"])
