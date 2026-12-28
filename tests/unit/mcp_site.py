@@ -348,15 +348,23 @@ async def issue_tokens(
     password: str = PASSWORD,
     filters: bool = False,
     contacts: bool = False,
+    grant: Grant | None = None,
 ) -> dict[str, Any]:
-    """Sign in without the page and return the token response."""
+    """Sign in without the page and return the token response.
+
+    grant: for rights that the other arguments cannot express. It replaces them.
+    """
     verifier = secrets.token_urlsafe(32)
     digest = hashlib.sha256(verifier.encode()).digest()
     challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
     client = Documents().clients[CLIENT_URL]
     started = await provider.authorize(client, CALLBACK, None, challenge)
     url = await provider.finish_signin(
-        started.pending_id, started.secret, mailbox, password, Grant(permission, filters, contacts)
+        started.pending_id,
+        started.secret,
+        mailbox,
+        password,
+        grant or Grant(permission, filters, contacts),
     )
     tokens: dict[str, Any] = await provider.exchange_code(
         CLIENT_URL, query(url)["code"], verifier, CALLBACK

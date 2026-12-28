@@ -808,13 +808,16 @@ def available(
     )
 
 
-def read_script(text: str) -> Script:
+def read_script(
+    text: str, *, allow_delete: bool = False, forward_to: Collection[str] = ()
+) -> Script:
     """Read a stored script. Raise ScriptRefused if it contains anything that is not allowed.
 
-    The rules that came with 0.4.0 do not apply here, because a script that is older must remain
+    allow_delete and forward_to are the rights of the connection, as for check_script(). The
+    rules that came with 0.4.0 do not apply here, because a script that is older must remain
     replaceable. check_script() has them, too.
     """
-    parser = _Parser(text, stored=True)
+    parser = _Parser(text, stored=True, allow_delete=allow_delete, forward_to=forward_to)
     folders = tuple(folder for _, folder in parser.targets)
     return Script(folders, replies=parser.reply_line is not None)
 

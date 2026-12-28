@@ -292,7 +292,18 @@ class ChangedScript(Result):
     ]
 
 
-class StoredScript(ChangedScript):
+class _ScriptInUse(ChangedScript):
+    new_forwardings: Annotated[
+        tuple[str, ...],
+        Field(description="Addresses to which the filter now forwards mail, and did not before."),
+    ] = ()
+    no_copy: Annotated[
+        bool,
+        Field(description="True: for a new forwarding, no copy of the mail stays in the mailbox."),
+    ] = False
+
+
+class StoredScript(_ScriptInUse):
     active: Annotated[
         bool, Field(description="True: this is the active script, so the change works at once.")
     ]
@@ -301,7 +312,7 @@ class StoredScript(ChangedScript):
     ] = None
 
 
-class ActivatedScript(ChangedScript):
+class ActivatedScript(_ScriptInUse):
     untrusted_previous_name: Annotated[
         str | None, Field(description="The script that was active before. Absent if none was.")
     ] = None
