@@ -51,6 +51,9 @@ services:
       entrypoint: ["python3", "-m", "mailcow_mcp.gate"]
       environment:
         MCP_GATE_ADDRESS: ${MCP_IPV4_ADDRESS:-${IPV4_NETWORK:-172.22.1}.211}
+        # Contacts: opens the way to mailcow's own website, for SOGo's address books.
+        MCP_ALLOW_CONTACTS: ${MCP_ALLOW_CONTACTS:-false}
+        HTTPS_PORT: ${HTTPS_PORT:-443}
       # No ports: only mailcow's nginx and the add-on talk to the gate.
       networks:
         mailcow-network:
@@ -110,6 +113,8 @@ services:
         MCP_MAX_PERMISSION: ${MCP_MAX_PERMISSION:-send}
         # Let users allow the management of their mail filters: true or false
         MCP_ALLOW_FILTERS: ${MCP_ALLOW_FILTERS:-true}
+        # Let users allow reading contacts. The address list of the domain is part of it.
+        MCP_ALLOW_CONTACTS: ${MCP_ALLOW_CONTACTS:-false}
         # Refuse main passwords and app passwords that allow too much
         MCP_REQUIRE_APP_PASSWORD: ${MCP_REQUIRE_APP_PASSWORD:-true}
         # Let clients register themselves (DCR). Some need it, newer ones do not.

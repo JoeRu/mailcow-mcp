@@ -238,7 +238,11 @@ def test_gate(tmp_path: Path) -> None:
     assert "com.docker.network.bridge.name" not in json.dumps(config)
     assert gate["image"] == addon["image"] and gate["pull_policy"] == "missing"
     assert gate["entrypoint"] == ["python3", "-m", "mailcow_mcp.gate"]
-    assert gate["environment"] == {"MCP_GATE_ADDRESS": "172.22.1.211"}
+    assert gate["environment"] == {
+        "MCP_GATE_ADDRESS": "172.22.1.211",
+        "MCP_ALLOW_CONTACTS": "false",
+        "HTTPS_PORT": "443",
+    }
     assert gate["dns"] == ["172.22.1.254"] and "dns" not in addon
     assert gate["sysctls"] == {"net.ipv4.ip_forward": "0"}
     assert gate["restart"] == "always" and gate["stop_grace_period"] == "45s"
@@ -286,6 +290,22 @@ def test_subnet_of_the_inner_network(tmp_path: Path) -> None:
     assert subnet("MCP_INNER_NETWORK=10.9.8.0/28\n") == IPv4Network("10.9.8.0/28")
 
 
+@pytest.mark.parametrize(
+    ("conf", "allowed", "port"),
+    [
+        ("", "false", "443"),
+        ("MCP_ALLOW_CONTACTS=\nHTTPS_PORT=\n", "false", "443"),
+        ("MCP_ALLOW_CONTACTS=true\nHTTPS_PORT=8443\n", "true", "8443"),
+    ],
+)
+def test_contacts_settings(conf: str, allowed: str, port: str, tmp_path: Path) -> None:
+    services = merged(tmp_path, OVERRIDE.read_text(), CONF + conf)["services"]
+    gate, addon = services["mailcow-mcp-gate"], services["mailcow-mcp"]
+    assert addon["environment"]["MCP_ALLOW_CONTACTS"] == allowed
+    assert gate["environment"]["MCP_ALLOW_CONTACTS"] == allowed
+    assert gate["environment"]["HTTPS_PORT"] == port
+
+
 def split(config: dict[str, Any]) -> tuple[dict[str, str], str]:
     """Return the settings of the add-on and the address in mailcow's network."""
     services = config["services"]
@@ -293,7 +313,15 @@ def split(config: dict[str, Any]) -> tuple[dict[str, str], str]:
     if gate := services.get("mailcow-mcp-gate"):
         assert settings.pop("MCP_GATE") == "mailcow-mcp-gate"
         address = gate["networks"]["mailcow-network"]["ipv4_address"]
-        assert gate["environment"] == {"MCP_GATE_ADDRESS": address}
+        # Only with the gate. test_contacts_settings looks at the values.
+        contacts = settings.pop("MCP_ALLOW_CONTACTS")
+        assert gate["environment"].keys() == {
+            "MCP_GATE_ADDRESS",
+            "MCP_ALLOW_CONTACTS",
+            "HTTPS_PORT",
+        }
+        assert gate["environment"]["MCP_GATE_ADDRESS"] == address
+        assert gate["environment"]["MCP_ALLOW_CONTACTS"] == contacts
         return settings, address
     return settings, services["mailcow-mcp"]["networks"]["mailcow-network"]["ipv4_address"]
 

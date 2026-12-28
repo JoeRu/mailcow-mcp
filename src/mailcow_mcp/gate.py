@@ -94,6 +94,22 @@ ROUTES = (
     Route(465, "inner", "postfix", "postfix", 10465, header=True),
 )
 
+CONTACTS_PORT = 443
+"""Only with MCP_ALLOW_CONTACTS."""
+_TRUE = frozenset(["true", "1", "yes", "y"])  # as in config.py, which loads libraries
+
+
+def routes(env: Mapping[str, str]) -> tuple[Route, ...]:
+    """Return the ports to open. A wrong setting for contacts must not take away mail."""
+    if env.get("MCP_ALLOW_CONTACTS", "").lower() not in _TRUE:
+        return ROUTES
+    port = env.get("HTTPS_PORT") or "443"
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+        print("mailcow-mcp-gate: HTTPS_PORT is no port, so contacts do not work", file=sys.stderr)
+        return ROUTES
+    return (*ROUTES, Route(CONTACTS_PORT, "inner", "nginx", "nginx", int(port)))
+
+
 LOOPBACK = IPv4Network("127.0.0.0/8")
 
 # With these and PIECE, the gate needs up to 223 MiB, with the kernel, if all 256 requests and 112
@@ -577,7 +593,7 @@ async def _run(address: str) -> None:
     stopped = asyncio.Event()
     for number in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(number, stopped.set)
-    gate = Gate(address)
+    gate = Gate(address, routes=routes(os.environ))
     await gate.start()
     log_event("gate_started", version=__version__)
     await stopped.wait()

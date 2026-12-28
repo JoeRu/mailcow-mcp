@@ -24,7 +24,11 @@ NEEDED = 2 * (512 + 1024 + 32) + 32 + 96
 @pytest.fixture
 def ports() -> list[int]:
     """For the add-on, Dovecot and the internet."""
-    sockets = [free_socket() for _ in range(3)]
+    return free_ports(3)
+
+
+def free_ports(count: int) -> list[int]:
+    sockets = [free_socket() for _ in range(count)]
     numbers = [sock.getsockname()[1] for sock in sockets]
     for sock in sockets:
         sock.close()
@@ -32,10 +36,13 @@ def ports() -> list[int]:
 
 
 def start(
-    command: list[str], address: str | None = "127.0.0.2", files: tuple[int, int] | None = None
+    command: list[str],
+    address: str | None = "127.0.0.2",
+    files: tuple[int, int] | None = None,
+    settings: dict[str, str] | None = None,
 ) -> subprocess.Popen[str]:
     """files: the soft and the hard limit of open files."""
-    env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(Path(SCRIPT).parent)}
+    env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(Path(SCRIPT).parent), **(settings or {})}
     if address is not None:
         env["MCP_GATE_ADDRESS"] = address
     if files:
@@ -59,9 +66,14 @@ def processes() -> Iterator[list[subprocess.Popen[str]]]:
 
 
 def run_gate(
-    processes: list[subprocess.Popen[str]], ports: list[int], files: tuple[int, int] | None = None
+    processes: list[subprocess.Popen[str]],
+    ports: list[int],
+    files: tuple[int, int] | None = None,
+    contacts: int | None = None,
+    settings: dict[str, str] | None = None,
 ) -> subprocess.Popen[str]:
-    process = start([SCRIPT, *map(str, ports)], files=files)
+    more = [] if contacts is None else [contacts]
+    process = start([SCRIPT, *map(str, [*ports, *more])], files=files, settings=settings)
     processes.append(process)
     # The last port, so all are open
     wait_until(lambda: process.poll() is not None or accepts(ports[-1]), 30)
@@ -97,6 +109,30 @@ def test_process(
         {"event": "gate_started", "version": __version__},
         {"event": "gate_stopped", "version": __version__},
     ]
+
+
+@pytest.mark.parametrize(
+    ("settings", "is_open"),
+    [({}, False), ({"MCP_ALLOW_CONTACTS": "false"}, False), ({"MCP_ALLOW_CONTACTS": "true"}, True)],
+)
+def test_port_for_contacts(
+    settings: dict[str, str], is_open: bool, processes: list[subprocess.Popen[str]]
+) -> None:
+    *ports, contacts = free_ports(4)
+    run_gate(processes, ports, contacts=contacts, settings=settings)
+    assert accepts(contacts) == is_open
+
+
+def test_wrong_https_port(processes: list[subprocess.Popen[str]]) -> None:
+    """Mail works, and one line says why contacts do not."""
+    *ports, contacts = free_ports(4)
+    settings = {"MCP_ALLOW_CONTACTS": "true", "HTTPS_PORT": "x"}
+    process = run_gate(processes, ports, contacts=contacts, settings=settings)
+    assert all(map(accepts, ports)) and not accepts(contacts)
+    process.terminate()
+    _, err = process.communicate(timeout=30)
+    assert process.returncode == 0
+    assert err == "mailcow-mcp-gate: HTTPS_PORT is no port, so contacts do not work\n"
 
 
 @pytest.mark.parametrize("address", [None, "", "mail", "fd00::1", "192.0.2.1"])

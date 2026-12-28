@@ -31,7 +31,7 @@ StorageReason = Literal["registrations", "signins"]
 PurgeReason = Literal["blocked", "failed"]
 ForwardingReason = Literal["not_trusted", "certificate", "check_failed"]
 GateReason = Literal["address_refused", "request_malformed", "wrong_side", "busy"]
-GateTarget = Literal["addon", "dovecot", "postfix", "internet"]
+GateTarget = Literal["addon", "dovecot", "postfix", "nginx", "internet"]
 ContactsReason = Literal["no_gate"]
 Outcome = Literal[
     "ok",

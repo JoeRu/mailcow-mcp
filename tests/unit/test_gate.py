@@ -13,13 +13,14 @@ import time
 from asyncio import StreamReader, StreamWriter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from ipaddress import IPv4Network
 from typing import Any
 
 import pytest
 import real_ports
 
-from mailcow_mcp import gate
+from mailcow_mcp import config, gate
 from mailcow_mcp.gate import Gate, GateError, Route
 
 # The gate's address in mailcow's network, and the one in the inner network. A client normally
@@ -118,10 +119,36 @@ def test_the_targets() -> None:
 
 
 def test_no_test_can_open_the_real_ports() -> None:
-    assert {route.port for route in gate.ROUTES} | {gate.INTERNET_PORT} == real_ports.PORTS
+    other = {gate.INTERNET_PORT, gate.CONTACTS_PORT}
+    assert {route.port for route in gate.ROUTES} | other == real_ports.PORTS
     for port in real_ports.PORTS:
         with pytest.raises(RuntimeError):
             sys.audit("socket.bind", None, ("0.0.0.0", port))  # what bind() does first
+
+
+@pytest.mark.parametrize("value", [*config._BOOLEANS, "TRUE", "Yes", "", "x"])
+def test_contacts_setting_means_the_same_as_in_the_add_on(value: str) -> None:
+    opened = len(gate.routes({"MCP_ALLOW_CONTACTS": value})) > len(gate.ROUTES)
+    assert opened == config._BOOLEANS.get(value.lower(), False)
+
+
+def test_way_to_nginx(capsys: pytest.CaptureFixture[str]) -> None:
+    env = {"MCP_ALLOW_CONTACTS": "true"}
+    assert gate.routes(env) == (*gate.ROUTES, Route(443, "inner", "nginx", "nginx", 443))
+    assert gate.routes(env | {"HTTPS_PORT": ""}) == gate.routes(env)
+    assert gate.routes(env | {"HTTPS_PORT": "8443"})[-1].to == 8443
+    assert gate.routes(env | {"HTTPS_PORT": "65535"})[-1].to == 65535
+    assert capsys.readouterr() == ("", "")
+    for bad in ("0", "65536", "70000", "x", "127.0.0.1:443", "８４４３", "443\n"):
+        assert gate.routes(env | {"HTTPS_PORT": bad}) == gate.ROUTES
+        line = "mailcow-mcp-gate: HTTPS_PORT is no port, so contacts do not work\n"
+        assert capsys.readouterr() == ("", line)
+
+
+def test_https_port_alone_opens_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    for port in ("8443", "x"):
+        assert gate.routes({"HTTPS_PORT": port}) == gate.ROUTES
+    assert capsys.readouterr() == ("", "")
 
 
 def test_the_defaults() -> None:
@@ -349,6 +376,43 @@ def test_dovecot_is_missing(capsys: pytest.CaptureFixture[str]) -> None:
         {"event": "gate_unreachable", "target": "dovecot", "count": 1},
         {"event": "gate_unreachable", "target": "dovecot", "count": 2},
     ]
+
+
+def nobody_at_nginx(monkeypatch: pytest.MonkeyPatch) -> Route:
+    """The route to nginx, on any free port and to where nothing listens."""
+    monkeypatch.setattr(gate, "CONTACTS_PORT", 0)  # never the real one
+    route = gate.routes({"MCP_ALLOW_CONTACTS": "true"})[-1]
+    return replace(route, host="127.0.0.1", to=1)
+
+
+def test_nginx_is_missing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    route = nobody_at_nginx(monkeypatch)
+
+    async def run() -> None:
+        running = new_gate(1, routes=(route,))
+        await running.start()
+        await assert_broken(INNER, running.ports()[0])
+        await running.stop(1)
+
+    asyncio.run(run())
+    assert logged(capsys) == [{"event": "gate_unreachable", "target": "nginx", "count": 1}]
+
+
+def test_wrong_side_for_nginx(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    route = nobody_at_nginx(monkeypatch)
+
+    async def run() -> None:
+        running = new_gate(1, routes=(route,))
+        await running.start()
+        await assert_broken(OUTER, running.ports()[0])
+        await running.stop(1)
+
+    asyncio.run(run())
+    assert logged(capsys) == [{"event": "gate_refused", "reason": "wrong_side", "count": 1}]
 
 
 def test_wrong_side(capsys: pytest.CaptureFixture[str]) -> None:
