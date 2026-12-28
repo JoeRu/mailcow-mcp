@@ -37,6 +37,7 @@ class Permission(enum.IntEnum):
 
 
 _FILTERS_SCOPE = "mail:filters"
+_CONTACTS_SCOPE = "contacts:read"
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,21 +47,28 @@ class Grant:
     permission: Permission
     filters: bool = False
     """Manage filter rules. Apart from the levels, and can be combined with each."""
+    contacts: bool = False
+    """Read contacts. Apart from the levels, too."""
 
     @property
     def scopes(self) -> tuple[str, ...]:
-        return self.permission.scopes + ((_FILTERS_SCOPE,) if self.filters else ())
+        filters = (_FILTERS_SCOPE,) if self.filters else ()
+        contacts = (_CONTACTS_SCOPE,) if self.contacts else ()
+        return self.permission.scopes + filters + contacts
 
     @classmethod
     def from_scopes(cls, scopes: Iterable[str]) -> Self | None:
-        """Return None without a level: filters alone are no grant."""
+        """Return None without a level: filters or contacts alone are no grant."""
         found = set(scopes)
         permission = Permission.from_scopes(found)
-        return None if permission is None else cls(permission, _FILTERS_SCOPE in found)
+        if permission is None:
+            return None
+        return cls(permission, _FILTERS_SCOPE in found, _CONTACTS_SCOPE in found)
 
     def limited(self, maximum: "Grant") -> "Grant":
         permission = min(self.permission, maximum.permission)
-        return Grant(permission, self.filters and maximum.filters)
+        filters = self.filters and maximum.filters
+        return Grant(permission, filters, self.contacts and maximum.contacts)
 
 
 _BOOLEANS = {
@@ -193,6 +201,7 @@ class Settings:
     require_app_password: bool
     allow_dcr: bool
     allow_filters: bool
+    allow_contacts: bool
     send_limit_per_hour: int
     max_recipients: int
     attachment_max_bytes: int
@@ -210,9 +219,14 @@ class Settings:
     listen_port: int = 8080
 
     @property
+    def contacts_active(self) -> bool:
+        """Contacts need the gate: they are read only through it."""
+        return self.allow_contacts and self.gate is not None
+
+    @property
     def max_grant(self) -> Grant:
         """The most that users can allow."""
-        return Grant(self.max_permission, self.allow_filters)
+        return Grant(self.max_permission, self.allow_filters, self.contacts_active)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Self:
@@ -229,6 +243,7 @@ class Settings:
             require_app_password=_boolean(env, "MCP_REQUIRE_APP_PASSWORD", True),
             allow_dcr=_boolean(env, "MCP_ALLOW_DCR", True),
             allow_filters=_boolean(env, "MCP_ALLOW_FILTERS", True),
+            allow_contacts=_boolean(env, "MCP_ALLOW_CONTACTS", False),
             send_limit_per_hour=_number(env, "MCP_SEND_LIMIT_PER_HOUR", 20, minimum=0),
             max_recipients=_number(env, "MCP_MAX_RECIPIENTS", 20),
             attachment_max_bytes=_megabytes(env, "MCP_ATTACHMENT_MAX_MB", 5, MAX_ATTACHMENT_MB),

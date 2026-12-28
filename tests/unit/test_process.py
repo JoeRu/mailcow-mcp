@@ -82,6 +82,7 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         "require_app_password": True,
         "allow_dcr": True,
         "allow_filters": True,
+        "allow_contacts": False,
         "send_limit_per_hour": 20,
         "max_recipients": 20,
         "attachment_max_mb": 5,
@@ -116,6 +117,27 @@ def test_started_says_that_there_is_a_gate(tmp_path: Path) -> None:
         assert process.stdout
         line = json.loads(process.stdout.readline())
     assert (line["event"], line["gate"]) == ("started", True)
+
+
+def test_contacts_without_a_gate_stay_off(tmp_path: Path) -> None:
+    env = environment(tmp_path, free_port(), MCP_ALLOW_CONTACTS="true")
+    with running(env) as process:
+        assert process.stdout
+        started, inactive = (json.loads(process.stdout.readline()) for _ in range(2))
+    assert (started["event"], started["allow_contacts"]) == ("started", False)
+    del inactive["time"]
+    assert inactive == {"event": "contacts_inactive", "reason": "no_gate"}
+
+
+def test_contacts_with_a_gate(tmp_path: Path) -> None:
+    env = environment(tmp_path, free_port(), MCP_ALLOW_CONTACTS="true", MCP_GATE="gate")
+    with running(env) as process:
+        assert process.stdout
+        started = json.loads(process.stdout.readline())
+        process.send_signal(signal.SIGTERM)
+        out, _ = process.communicate(timeout=30)
+    assert (started["event"], started["allow_contacts"]) == ("started", True)
+    assert "contacts_inactive" not in out
 
 
 def test_port_in_use(tmp_path: Path) -> None:

@@ -50,3 +50,16 @@ def test_scopes_above_the_maximum_are_not_listed(settings: Settings) -> None:
 def test_filters_are_not_listed_if_not_allowed(settings: Settings) -> None:
     scopes = server_metadata(replace(settings, allow_filters=False))["scopes_supported"]
     assert scopes == ["mail:read", "mail:organise", "mail:send", "offline_access"]
+
+
+@pytest.mark.parametrize(
+    ("allowed", "gate", "listed"),
+    [(True, "gate", True), (True, None, False), (False, "gate", False)],
+)
+def test_contacts_are_listed_only_with_the_setting_and_the_gate(
+    allowed: bool, gate: str | None, listed: bool, settings: Settings
+) -> None:
+    changed = replace(settings, allow_contacts=allowed, gate=gate)
+    scopes = server_metadata(changed)["scopes_supported"]
+    before = ["mail:read", "mail:organise", "mail:send", "mail:filters"]
+    assert scopes == before + ["contacts:read"] * listed + ["offline_access"]

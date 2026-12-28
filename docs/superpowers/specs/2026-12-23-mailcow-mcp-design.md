@@ -279,6 +279,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `tool_call` | A tool ran | not logged |
 | `connection_ended` | A connection was deleted, with the reason | not logged |
 | `forwarding_inactive` | See above | none |
+| `contacts_inactive` | Contacts are allowed by the setting but stay off, at startup. Field: `reason` | none |
 | `purge_incomplete` | Expired data could not be removed completely; tried again after a minute. Field `reason` | none |
 | `internal_error` | Something unexpected happened. Field `detail`: kind and place of the error, or the library that reported one, never its text | none |
 
@@ -298,11 +299,13 @@ Reasons of `connection_ended`: `credentials_rejected`, `revoked`, `code_reused`,
 
 Reasons of `forwarding_inactive`: `not_trusted`, `certificate`, `check_failed`.
 
+Reasons of `contacts_inactive`: `no_gate`.
+
 Reasons of `storage_limit_reached`: `registrations`, `signins`.
 
 Reasons of `purge_incomplete`: `blocked`, `failed`.
 
-Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `shared_folder_refused`, `folder_exists`, `filter_refused`, `script_exists`, `sieve_not_allowed`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `certificate`, `storage_unavailable`, `internal_error`.
+Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `shared_folder_refused`, `folder_exists`, `filter_refused`, `script_exists`, `sieve_not_allowed`, `dav_not_allowed`, `contacts_unavailable`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `certificate`, `storage_unavailable`, `internal_error`.
 
 Events that may carry an AI provider's address must not lead to bans by default; the README says so.
 

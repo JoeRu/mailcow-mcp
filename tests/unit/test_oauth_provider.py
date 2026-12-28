@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from oauth_server import (
@@ -330,6 +331,66 @@ def test_switching_filters_off_applies_to_existing_connections(
     assert refreshed["scope"] == "mail:read mail:organise"
     # The grant itself is unchanged.
     assert scopes_of(server, server.provider, str(refreshed["access_token"])) == full
+
+
+CONTACTS = {"allow_contacts": True, "gate": "gate"}
+
+
+def tokens_with_contacts(server: OAuthServer) -> dict[str, str]:
+    pending, verifier = server.start()
+    grant = Grant(Permission.READ, contacts=True)
+    url = server.call(
+        server.provider.finish_signin, pending, server.secret(pending), MAILBOX, PASSWORD, grant
+    )
+    tokens: dict[str, str] = server.redeem(query(url)["code"], verifier).json()
+    return tokens
+
+
+def test_connection_of_an_earlier_version_has_no_contacts(tmp_path: Path) -> None:
+    server = OAuthServer(tmp_path, **CONTACTS)
+    with server.http:
+        tokens = tokens_with_filters(server)  # what 0.4.0 stored
+        scopes = scopes_of(server, server.provider, tokens["access_token"])
+        assert scopes == ["mail:read", "mail:organise", "mail:filters"]
+        refreshed = server.refresh(tokens["refresh_token"]).json()
+        assert refreshed["scope"] == "mail:read mail:organise mail:filters"
+    server.store.close()
+
+
+@pytest.mark.parametrize("gone", [{"allow_contacts": False}, {"gate": None}])
+def test_contacts_that_are_switched_off_apply_to_existing_connections(
+    gone: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = OAuthServer(tmp_path, **CONTACTS)
+    with server.http:
+        tokens = tokens_with_contacts(server)
+        created = [e for e in events(capsys, routine=True) if e["event"] == "connection_created"]
+        assert [(e["filters"], e["contacts"]) for e in created] == [(False, True)]
+        full = ["mail:read", "contacts:read"]
+        assert tokens["scope"] == " ".join(full)
+        assert scopes_of(server, server.provider, tokens["access_token"]) == full
+        off = server.make_provider(replace(server.settings, **gone))
+        assert scopes_of(server, off, tokens["access_token"]) == full[:1]
+        refreshed = server.call(off.refresh, CLIENT_URL, tokens["refresh_token"])
+        assert refreshed["scope"] == "mail:read"
+        # The grant itself is unchanged.
+        assert scopes_of(server, server.provider, str(refreshed["access_token"])) == full
+    server.store.close()
+
+
+@pytest.mark.parametrize("changes", [{}, {"allow_contacts": True}, {"gate": "gate"}])
+def test_contacts_that_are_not_active_are_a_programming_error(
+    changes: dict[str, Any], tmp_path: Path
+) -> None:
+    server = OAuthServer(tmp_path, **changes)
+    with server.http:
+        pending, _ = server.start()
+        with pytest.raises(ValueError):
+            signin = (pending, server.secret(pending), MAILBOX, PASSWORD)
+            grant = Grant(Permission.READ, contacts=True)
+            server.call(server.provider.finish_signin, *signin, grant)
+        assert server.call(server.provider.pending, pending, server.secret(pending))
+    server.store.close()
 
 
 def test_filters_that_are_not_allowed_are_a_programming_error(tmp_path: Path) -> None:

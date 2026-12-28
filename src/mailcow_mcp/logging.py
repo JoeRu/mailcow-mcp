@@ -32,6 +32,7 @@ PurgeReason = Literal["blocked", "failed"]
 ForwardingReason = Literal["not_trusted", "certificate", "check_failed"]
 GateReason = Literal["address_refused", "request_malformed", "wrong_side", "busy"]
 GateTarget = Literal["addon", "dovecot", "postfix", "internet"]
+ContactsReason = Literal["no_gate"]
 Outcome = Literal[
     "ok",
     "partial",  # some messages could not be changed
@@ -46,6 +47,8 @@ Outcome = Literal[
     "filter_refused",  # the script contains something that is not allowed
     "script_exists",
     "sieve_not_allowed",  # by the app password
+    "dav_not_allowed",  # by the app password
+    "contacts_unavailable",  # this mailbox has none
     "signed_out",
     "not_found",
     "stale_id",
@@ -79,6 +82,7 @@ _FIELDS = frozenset(
         "detail",
         "permission",
         "filters",
+        "contacts",
         "client",
         "size",
         "recipient_count",
@@ -90,6 +94,7 @@ _FIELDS = frozenset(
         "require_app_password",
         "allow_dcr",
         "allow_filters",
+        "allow_contacts",
         "send_limit_per_hour",
         "max_recipients",
         "attachment_max_mb",

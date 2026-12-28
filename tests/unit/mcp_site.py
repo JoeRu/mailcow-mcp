@@ -347,6 +347,7 @@ async def issue_tokens(
     mailbox: str = MAILBOX,
     password: str = PASSWORD,
     filters: bool = False,
+    contacts: bool = False,
 ) -> dict[str, Any]:
     """Sign in without the page and return the token response."""
     verifier = secrets.token_urlsafe(32)
@@ -355,7 +356,7 @@ async def issue_tokens(
     client = Documents().clients[CLIENT_URL]
     started = await provider.authorize(client, CALLBACK, None, challenge)
     url = await provider.finish_signin(
-        started.pending_id, started.secret, mailbox, password, Grant(permission, filters)
+        started.pending_id, started.secret, mailbox, password, Grant(permission, filters, contacts)
     )
     tokens: dict[str, Any] = await provider.exchange_code(
         CLIENT_URL, query(url)["code"], verifier, CALLBACK
@@ -436,16 +437,19 @@ class McpSite(HttpSite):
         permission: Permission = Permission.SEND,
         mailbox: str = MAILBOX,
         filters: bool = False,
+        contacts: bool = False,
     ) -> dict[str, Any]:
-        return asyncio.run(issue_tokens(self.provider, permission, mailbox, filters=filters))
+        issued = issue_tokens(self.provider, permission, mailbox, PASSWORD, filters, contacts)
+        return asyncio.run(issued)
 
     def token(
         self,
         permission: Permission = Permission.SEND,
         mailbox: str = MAILBOX,
         filters: bool = False,
+        contacts: bool = False,
     ) -> str:
-        access: str = self.tokens(permission, mailbox, filters)["access_token"]
+        access: str = self.tokens(permission, mailbox, filters, contacts)["access_token"]
         return access
 
     def connection(self, token: str) -> str:

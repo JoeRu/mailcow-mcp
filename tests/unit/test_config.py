@@ -22,6 +22,7 @@ def test_hostname_alone_gives_every_default() -> None:
         require_app_password=True,
         allow_dcr=True,
         allow_filters=True,
+        allow_contacts=False,
         send_limit_per_hour=20,
         max_recipients=20,
         attachment_max_bytes=5 * 1024 * 1024,
@@ -56,6 +57,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         MCP_REQUIRE_APP_PASSWORD="false",
         MCP_ALLOW_DCR="false",
         MCP_ALLOW_FILTERS="false",
+        MCP_ALLOW_CONTACTS="true",
         MCP_SEND_LIMIT_PER_HOUR="7",
         MCP_MAX_RECIPIENTS="8",
         MCP_ATTACHMENT_MAX_MB="9",
@@ -74,6 +76,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         require_app_password=False,
         allow_dcr=False,
         allow_filters=False,
+        allow_contacts=True,
         send_limit_per_hour=7,
         max_recipients=8,
         attachment_max_bytes=9 * 1024 * 1024,
@@ -98,6 +101,7 @@ def test_empty_strings_count_as_unset() -> None:
         "MCP_MAX_PERMISSION",
         "MCP_REQUIRE_APP_PASSWORD",
         "MCP_ALLOW_DCR",
+        "MCP_ALLOW_CONTACTS",
         "MCP_SEND_LIMIT_PER_HOUR",
         "MCP_MAX_RECIPIENTS",
         "MCP_ATTACHMENT_MAX_MB",
@@ -212,6 +216,7 @@ def test_other_numbers_must_be_positive(name: str) -> None:
 
 
 BOOLEANS = ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR", "MCP_ALLOW_FILTERS"]
+BOOLEANS += ["MCP_ALLOW_CONTACTS"]
 
 
 @pytest.mark.parametrize("name", BOOLEANS)
@@ -406,9 +411,33 @@ def test_every_accepted_url_is_what_pydantic_makes_of_it() -> None:
 
 @pytest.mark.parametrize("permission", list(Permission))
 @pytest.mark.parametrize("filters", [False, True])
-def test_grant_round_trip(permission: Permission, filters: bool) -> None:
-    grant = Grant(permission, filters)
+@pytest.mark.parametrize("contacts", [False, True])
+def test_grant_round_trip(permission: Permission, filters: bool, contacts: bool) -> None:
+    grant = Grant(permission, filters, contacts)
     assert Grant.from_scopes(reversed(grant.scopes)) == grant
+    assert ("contacts:read" in grant.scopes) == contacts
+
+
+def test_contacts_alone_are_no_grant() -> None:
+    assert Grant.from_scopes(["contacts:read"]) is None
+
+
+def test_contacts_come_after_filters() -> None:
+    assert Grant(Permission.READ, True, True).scopes == (
+        "mail:read",
+        "mail:filters",
+        "contacts:read",
+    )
+
+
+@pytest.mark.parametrize(
+    ("allowed", "gate", "active"),
+    [("true", "gate", True), ("true", "", False), ("false", "gate", False), ("", "gate", False)],
+)
+def test_contacts_need_the_setting_and_the_gate(allowed: str, gate: str, active: bool) -> None:
+    settings = load(MCP_ALLOW_CONTACTS=allowed, MCP_GATE=gate)
+    assert settings.contacts_active is active
+    assert settings.max_grant == Grant(Permission.SEND, True, active)
 
 
 def test_filters_alone_are_no_grant() -> None:
@@ -419,6 +448,9 @@ def test_limits_apply_separately() -> None:
     full = Grant(Permission.SEND, True)
     assert full.limited(Grant(Permission.READ, True)) == Grant(Permission.READ, True)
     assert full.limited(Grant(Permission.SEND, False)) == Grant(Permission.SEND, False)
+    everything = Grant(Permission.SEND, True, True)
+    assert everything.limited(everything) == everything
+    assert everything.limited(full) == full
 
 
 def test_filters_are_allowed_unless_switched_off() -> None:

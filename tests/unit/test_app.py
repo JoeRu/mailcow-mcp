@@ -139,6 +139,15 @@ def test_401_names_the_scopes(allowed: bool, tmp_path: Path, mailbox: Any) -> No
     assert f'scope="{scopes}"' in challenge
 
 
+def test_401_names_contacts_with_the_setting_and_the_gate(tmp_path: Path, mailbox: Any) -> None:
+    settings = make_settings(tmp_path, MCP_ALLOW_CONTACTS="true", MCP_GATE="gate")
+    site = McpSite(settings, mailbox)
+    with site.serve():
+        challenge = site.rpc(None, LIST).headers["www-authenticate"]
+    site.store.close()
+    assert 'scope="mail:read mail:organise mail:send mail:filters contacts:read"' in challenge
+
+
 def test_expired_token(mcp: McpSite, capsys: Capture) -> None:
     token = mcp.token()
     assert mcp.rpc(token, LIST).status_code == 200
@@ -566,6 +575,7 @@ def test_libraries_cannot_write_to_the_log(library_logs: None, capsys: Capture) 
         ("request_rejected", get_args(event_log.RequestReason)),
         ("connection_ended", get_args(event_log.EndReason)),
         ("forwarding_inactive", get_args(event_log.ForwardingReason)),
+        ("contacts_inactive", get_args(event_log.ContactsReason)),
         ("purge_incomplete", get_args(event_log.PurgeReason)),
         ("storage_limit_reached", get_args(event_log.StorageReason)),
         ("tool_call", get_args(event_log.Outcome)),

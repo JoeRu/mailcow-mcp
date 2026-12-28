@@ -70,18 +70,20 @@ async def _read(request: Request) -> Parameters:
 
 
 def _grant(form: Parameters, maximum: Grant) -> Grant:
-    """Return what was ticked. The highest level includes the others; filters are apart from
-    the levels. Raises _Refused."""
-    permission, filters = Permission.READ, False
+    """Return what was ticked. The highest level includes the others; filters and contacts are
+    apart from the levels. Raises _Refused."""
+    permission, filters, contacts = Permission.READ, False, False
     for value in form.get_all("permission"):
         level = _TICKS.get(value)
         if value == "filters" and maximum.filters:
             filters = True
+        elif value == "contacts" and maximum.contacts:
+            contacts = True
         elif level is not None and level <= maximum.permission:
             permission = max(permission, level)
         else:
             raise _Refused("permission_refused", Problem.FOREIGN, 400)
-    return Grant(permission, filters)
+    return Grant(permission, filters, contacts)
 
 
 def _password_possible(password: str) -> bool:

@@ -850,6 +850,58 @@ def test_metadata_of_the_resource_lists_filters_if_allowed(
     assert document["scopes_supported"] == scopes + ["mail:filters"] * allowed
 
 
+# --- the permission for contacts
+
+CONTACTS = {"MCP_ALLOW_CONTACTS": "true", "MCP_GATE": "gate"}
+
+
+def contacts_tool() -> access.Tool[Any]:
+    return filter_tool(name="test_contacts", filters=False, contacts=True)
+
+
+@pytest.mark.parametrize("granted", [False, True])
+def test_contact_tool_needs_its_permission(
+    granted: bool, tmp_path: Path, mailbox: Any, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+) -> None:
+    monkeypatch.setitem(server.TOOLS, "test_contacts", contacts_tool())
+    site = McpSite(make_settings(tmp_path, **CONTACTS), mailbox)
+    token = site.token(Permission.READ, contacts=granted)
+    with site.serve():
+        listed = site.client(lambda client: client.list_tools(), MODES[0], token)
+        answer = site.call(token, "test_contacts")
+    site.store.close()
+    assert [tool.name for tool in listed.tools] == READ + ["test_contacts"] * granted
+    (event,) = tool_calls(capsys)
+    assert event["outcome"] == ("ok" if granted else "permission_denied")
+    if not granted:
+        text = error(answer)
+        assert "'Read contacts'" in text and "connect it again" in text
+        assert "administrator" not in text
+
+
+@pytest.mark.parametrize(
+    "gone", [{"MCP_ALLOW_CONTACTS": "false"}, {"MCP_GATE": ""}], ids=["setting", "gate"]
+)
+def test_contacts_switched_off_and_on_again(
+    gone: dict[str, str], tmp_path: Path, mailbox: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(server.TOOLS, "test_contacts", contacts_tool())
+    before = McpSite(make_settings(tmp_path, **CONTACTS), mailbox)
+    token = before.token(Permission.READ, contacts=True)
+    after = McpSite(make_settings(tmp_path, **CONTACTS | gone), mailbox)
+    with after.serve():
+        listed = after.client(lambda client: client.list_tools(), MODES[0], token)
+        text = error(after.call(token, "test_contacts"))
+    assert [tool.name for tool in listed.tools] == READ
+    assert "'Read contacts'" in text and "administrator" in text
+    assert "MCP_ALLOW_CONTACTS" in text
+    again = McpSite(make_settings(tmp_path, **CONTACTS), mailbox)
+    with again.serve():
+        listed = again.client(lambda client: client.list_tools(), MODES[0], token)
+    before.store.close()
+    assert [tool.name for tool in listed.tools] == READ + ["test_contacts"]
+
+
 @pytest.mark.parametrize(
     ("changes", "sent", "outcome"),
     [(False, False, "cancelled"), (True, False, "cancelled"), (True, True, "ok")],

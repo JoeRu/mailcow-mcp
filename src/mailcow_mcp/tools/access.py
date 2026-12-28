@@ -81,6 +81,8 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (ScriptRefused, "filter_refused"),
     (errors.InvalidInput, "invalid_input"),
     (errors.SieveNotAllowed, "sieve_not_allowed"),
+    (errors.ContactsNotAllowed, "dav_not_allowed"),
+    (errors.ContactsUnavailable, "contacts_unavailable"),
     (errors.CredentialsRejected, "signed_out"),
     (errors.StaleId, "stale_id"),
     (errors.NotFound, "not_found"),
@@ -134,7 +136,9 @@ def require(tool: "Tool[Any]", granted: Grant | None, maximum: Grant) -> Grant:
     level = tool.permission
     if granted is None or granted.permission < level:
         raise _denied(_PERMISSIONS[level], level <= maximum.permission, "MCP_MAX_PERMISSION")
-    raise _denied("Manage filters", maximum.filters, "MCP_ALLOW_FILTERS")
+    if tool.filters and not granted.filters:
+        raise _denied("Manage filters", maximum.filters, "MCP_ALLOW_FILTERS")
+    raise _denied("Read contacts", maximum.contacts, "MCP_ALLOW_CONTACTS")
 
 
 # --- Work that goes on without its client
@@ -701,6 +705,8 @@ class Tool[A: Arguments]:
     """What to add if it is certain that nothing happened."""
     filters: bool = False
     """Whether it needs the permission for filters, too."""
+    contacts: bool = False
+    """Whether it needs the permission for contacts, too."""
     changes: bool = False
     """Whether it changes something. Always so above READ."""
 
@@ -709,7 +715,9 @@ class Tool[A: Arguments]:
             object.__setattr__(self, "changes", True)
 
     def allowed(self, grant: Grant) -> bool:
-        return self.permission <= grant.permission and (grant.filters or not self.filters)
+        filters = grant.filters or not self.filters
+        contacts = grant.contacts or not self.contacts
+        return self.permission <= grant.permission and filters and contacts
 
 
 def _describe(error: Exception, tool: Tool[Any] | None, begun: bool = True) -> tuple[Outcome, str]:

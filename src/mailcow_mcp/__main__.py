@@ -10,7 +10,7 @@ from typing import Any
 from mailcow_mcp import __version__
 from mailcow_mcp.app import HttpServer, create_app
 from mailcow_mcp.config import ConfigError, Settings
-from mailcow_mcp.logging import log_event, replace_library_logs
+from mailcow_mcp.logging import ContactsReason, log_event, replace_library_logs
 from mailcow_mcp.tools.access import Stopping
 
 STOP_SECONDS = 38.0
@@ -79,6 +79,7 @@ def main() -> int:
         require_app_password=settings.require_app_password,
         allow_dcr=settings.allow_dcr,
         allow_filters=settings.allow_filters,
+        allow_contacts=settings.contacts_active,
         send_limit_per_hour=settings.send_limit_per_hour,
         max_recipients=settings.max_recipients,
         attachment_max_mb=settings.attachment_max_bytes // 1024**2,
@@ -86,6 +87,9 @@ def main() -> int:
         refresh_token_days=settings.refresh_token_days,
         gate=settings.gate is not None,
     )
+    if settings.allow_contacts and not settings.contacts_active:
+        reason: ContactsReason = "no_gate"
+        log_event("contacts_inactive", reason=reason)
     try:
         server.run([sock])
     finally:  # uvicorn repeats the signal, which ends the process
