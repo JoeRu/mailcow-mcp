@@ -20,6 +20,7 @@ from mcp_types import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from mailcow_mcp.dav.client import BookKind as BookKind
 from mailcow_mcp.logging import Outcome
 from mailcow_mcp.mail import ids
 from mailcow_mcp.mail.errors import InvalidInput
@@ -308,6 +309,57 @@ class ActivatedScript(ChangedScript):
 
 class DeletedScript(ChangedScript):
     untrusted_previous_script: Annotated[str, Field(description="The text that was deleted.")]
+
+
+# --- Contacts
+
+
+class ContactItem(BaseModel):
+    id: str
+    untrusted_name: str | None = None
+    untrusted_emails: list[str]
+    untrusted_company: str | None = None
+    untrusted_book: str
+    book_kind: BookKind
+
+
+class IncompleteBook(BaseModel):
+    untrusted_book: str
+    reason: Literal["time", "too_large", "failed", "unreadable_cards", "too_many_books"]
+
+
+class FoundContacts(Result):
+    contacts: list[ContactItem]
+    more: Annotated[bool, Field(description="There are more contacts that fit.")]
+    domain_list: Annotated[
+        Literal["searched", "not_available", "failed"],
+        Field(description="Whether the address list of the user's domain was searched."),
+    ]
+    incomplete: Annotated[
+        list[IncompleteBook], Field(description="Address books that were not searched completely.")
+    ]
+
+
+class LabelledValue(BaseModel):
+    kind: Literal["work", "home", "mobile", "fax", "pager", "other"]
+    untrusted_text: str
+
+
+class Contact(Result):
+    id: str
+    untrusted_name: str | None = None
+    untrusted_emails: list[str]
+    untrusted_company: str | None = None
+    untrusted_nickname: str | None = None
+    untrusted_title: str | None = None
+    untrusted_phones: list[LabelledValue]
+    untrusted_postal_addresses: list[LabelledValue]
+    untrusted_birthday: str | None = None
+    untrusted_note: str | None = None
+    has_photo: bool
+
+
+# --- What a tool returns
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

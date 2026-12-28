@@ -602,11 +602,12 @@ def stopped_during_a_call(
     arguments: dict[str, Any],
     begun: Callable[[], object],
     filters: bool = False,
+    contacts: bool = False,
 ) -> Iterator[list[Any]]:
     """Stop the server while a client waits for a call. Afterwards, the list has the answer."""
     answers: list[Any] = []
     with site.serve():
-        token = site.token(filters=filters)
+        token = site.token(filters=filters, contacts=contacts)
         thread = threading.Thread(
             target=lambda: answers.append(site.post_call(token, tool, arguments))
         )

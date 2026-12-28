@@ -14,6 +14,7 @@ from mcp_types import CallToolResult, ToolAnnotations
 from starlette.concurrency import run_in_threadpool
 
 from mailcow_mcp.config import Grant, Permission, Settings
+from mailcow_mcp.dav.client import DavSession
 from mailcow_mcp.limits import Limits
 from mailcow_mcp.logging import Outcome, log_event, log_internal_error
 from mailcow_mcp.mail import errors
@@ -41,6 +42,12 @@ SIEVE_REFUSED_SECONDS = 600.0
 towards a ban of this server's address."""
 FILTER_SECONDS = 30.0
 """How long a whole call of a filter tool may take, with all waiting."""
+CONTACTS_AT_ONCE = 4
+"""Calls of contact tools for the whole server: SOGo has few processes for all users."""
+CONTACT_SECONDS = 30.0
+"""Like FILTER_SECONDS, for contact tools."""
+ANSWER_SECONDS = 1.0
+"""Kept from the time of a contact call, for returning what was found."""
 MAX_CALLS = 10
 """At the same time for one mailbox, so that it cannot use up threads or memory. A call lasts
 until its answer is sent."""
@@ -60,6 +67,12 @@ _SIEVE_REFUSED = (
     "to allow Sieve for an app password in mailcow and then connect this server again in the AI "
     "application, with 'Manage filters'. Without a new connection, this server tries again only "
     "after 10 minutes. Nothing was changed."
+)
+_DAV_REFUSED = (
+    "The app password of this connection does not allow reading contacts (any more). The user "
+    "has to allow DAV (CardDAV/CalDAV) for an app password in mailcow and then connect this "
+    "server again in the AI application, with 'Read contacts'. Without a new connection, this "
+    "server tries again only after 10 minutes."
 )
 _STORAGE = "This server's storage is not available at the moment. Try again later."
 _INTERNAL = "An internal error occurred. The administrator can find it in the log."
@@ -237,19 +250,21 @@ class _Lent:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._session: ImapSession | ScriptSession | None = None
+        self._session: ImapSession | ScriptSession | DavSession | None = None
         self._abandoned = False
         self.begun = False
         """Whether a thread works on it. Before that, the call only waits."""
 
-    def use(self, session: ImapSession | ScriptSession | None) -> None:
+    def use(self, session: ImapSession | ScriptSession | DavSession | None) -> None:
         with self._lock:
             self.begun = True
             self._session = session
             if self._abandoned:
                 raise _Abandoned
 
-    def lend[S: (ImapSession, ScriptSession), T](self, session: S, use: Callable[[S], T]) -> T:
+    def lend[S: (ImapSession, ScriptSession, DavSession), T](
+        self, session: S, use: Callable[[S], T]
+    ) -> T:
         """Call use with a session that abandon() can cut meanwhile."""
         self.use(session)
         try:
@@ -269,7 +284,8 @@ class _Lent:
 
 @dataclass(slots=True)
 class _Refusal:
-    """By ManageSieve, which does not say whether the password is wrong or only lacks Sieve."""
+    """By ManageSieve or DAV, which do not say whether the password is wrong or only lacks
+    the right."""
 
     when: float
     confirmed: bool = False
@@ -279,7 +295,7 @@ class _Refusal:
 
 
 class Mailboxes:
-    """Runs blocking work with an IMAP or ManageSieve session in threads of its own."""
+    """Runs blocking work with an IMAP, ManageSieve or DAV session in threads of its own."""
 
     def __init__(
         self,
@@ -297,6 +313,7 @@ class Mailboxes:
         self._threads = CapacityLimiter(THREADS)
         self._copy_threads = CapacityLimiter(COPY_THREADS)
         self._sieve_threads = CapacityLimiter(SIEVE_THREADS)
+        self._dav_threads = CapacityLimiter(CONTACTS_AT_ONCE)
         self._calls = Unfinished()
         self._sessions = Turns(pool.max_sessions)
         """By connection. Calls wait here and not in the pool, where they would need a thread."""
@@ -304,6 +321,8 @@ class Mailboxes:
         self._sieve_turns = Turns(1)
         """By mailbox. A tool looks before it changes something, and no other call of ours may
         change it in between."""
+        self._dav_turns = Turns(1)
+        """By mailbox, so that one cannot occupy SOGo with several searches."""
         self._password_turns = Turns(1)
         """By connection. Dovecot delays all logins of our address after refused ones."""
         self.running: dict[str, int] = {}
@@ -315,8 +334,10 @@ class Mailboxes:
         """Connections whose password was rejected for a copy. Their next call ends them."""
         self.sieve_refused: dict[str, _Refusal] = {}
         """Connections whose password ManageSieve refused."""
+        self.dav_refused: dict[str, _Refusal] = {}
+        """Connections whose password DAV refused."""
         self._filtering: dict[str, set[_Lent]] = {}
-        """Running ManageSieve sessions by connection. The pool does the same for IMAP."""
+        """Running ManageSieve and DAV sessions by connection. The pool does the same for IMAP."""
         self._filtering_lock = threading.Lock()
 
     def _check_connected(self, credentials: Credentials) -> None:
@@ -442,6 +463,62 @@ class Mailboxes:
             await self._look_at_password(credentials, refusal, room, deadline)
         raise errors.SieveNotAllowed(_SIEVE_REFUSED)
 
+    async def run_dav[T](
+        self,
+        credentials: Credentials,
+        use: Callable[[DavSession], T],
+        room: Room,
+        deadline: float,
+    ) -> T:
+        """Call use with a new DAV session, whose own deadline is ANSWER_SECONDS earlier.
+
+        If this is cancelled, the deadline passes or the connection ends, the session is cut.
+        This raises what run() does, or ConnectionEnded.
+
+        Like run_sieve(), it asks IMAP after DAV has refused the password, and raises
+        ContactsNotAllowed if IMAP accepts it, for some time without another login.
+        """
+        connection_id = credentials.connection_id
+
+        def work() -> T:
+            lent.use(None)
+            self._check_connected(credentials)
+            left = deadline - ANSWER_SECONDS - time.monotonic()
+            if left <= 0:
+                raise errors.TemporaryFailure
+            try:
+                with DavSession(
+                    self._settings, credentials.mailbox, credentials.password, left
+                ) as session:
+                    self._check_connected(credentials)
+                    return lent.lend(session, use)
+            except errors.ContactsNotAllowed:  # not known before the first request
+                self.dav_refused[connection_id] = _Refusal(self._clock())
+                self._forget_if_ended(connection_id)
+                raise
+
+        async def in_turn() -> T:
+            with room.used():
+                async with self._soon(self._dav_turns, credentials.mailbox):
+                    refusal = self.dav_refused.get(connection_id)
+                    if refusal and 0 <= self._clock() - refusal.when < SIEVE_REFUSED_SECONDS:
+                        raise errors.ContactsNotAllowed
+                    return await to_thread.run_sync(work, limiter=self._dav_threads)
+
+        lent = _Lent()
+        self._count(credentials.mailbox, room)
+        with self._filtered(connection_id, lent):
+            try:
+                return await self._watched(in_turn(), lent, deadline)
+            except _Abandoned:  # by end(), because in all other cases nobody waits any more
+                raise ConnectionEnded from None
+            except errors.ContactsNotAllowed:
+                pass
+        refusal = self.dav_refused.get(connection_id)  # None if the connection has ended
+        if refusal and not refusal.confirmed:
+            await self._look_at_password(credentials, refusal, room, deadline)
+        raise errors.ContactsNotAllowed(_DAV_REFUSED)
+
     @contextmanager
     def _filtered(self, connection_id: str, lent: _Lent) -> Iterator[None]:
         """Let end() find a call while it runs."""
@@ -533,9 +610,11 @@ class Mailboxes:
         """Remove what is remembered about a connection that has ended."""
         self.rejected.discard(connection_id)
         self.sieve_refused.pop(connection_id, None)
+        self.dav_refused.pop(connection_id, None)
 
     def end(self, connection_id: str) -> None:
-        """Forget a connection that has ended, and cut its filter calls. From any thread."""
+        """Forget a connection that has ended, and cut its filter and contact calls. From any
+        thread."""
         self.forget(connection_id)
         with self._filtering_lock:
             running = list(self._filtering.get(connection_id, ()))
@@ -649,7 +728,7 @@ class Call:
     """What the connection may do now, limited by the administrator's maximum."""
     known: Known = field(default_factory=Known, repr=False)
     deadline: float | None = None
-    """Of time.monotonic(). Only filter tools have one."""
+    """Of time.monotonic(). Only filter and contact tools have one."""
 
     @property
     def settings(self) -> Settings:
@@ -663,6 +742,13 @@ class Call:
         assert self.deadline is not None
         return await self.services.mailboxes.run_sieve(
             self.credentials, use, self.room, self.known, self.deadline
+        )
+
+    async def contacts[T](self, use: Callable[[DavSession], T]) -> T:
+        """Call use with a new DAV session, which reads the address books."""
+        assert self.deadline is not None
+        return await self.services.mailboxes.run_dav(
+            self.credentials, use, self.room, self.deadline
         )
 
     def begin(self, answer: Answer) -> None:
@@ -775,7 +861,9 @@ async def call_tool(
     tool = tools.get(name)
     connection: str | None = None
     known = Known()
-    deadline = started + FILTER_SECONDS if tool and tool.filters else None
+    deadline = None
+    if tool and (tool.filters or tool.contacts):
+        deadline = started + (FILTER_SECONDS if tool.filters else CONTACT_SECONDS)
 
     async def run() -> Answer:
         nonlocal connection
@@ -796,10 +884,11 @@ async def call_tool(
         except errors.CredentialsRejected:
             outcome, text = await services.end(credentials)
             raise ToolError(outcome, f"{text} {tool.not_done}".strip()) from None
-        except (errors.TemporaryFailure, errors.SieveNotAllowed):
+        except (errors.TemporaryFailure, errors.SieveNotAllowed, errors.ContactsNotAllowed):
             # The end of the connection cuts its sessions, which looks like a failure.
             is_connected = services.provider.is_connected
-            if tool.filters and not await run_in_threadpool(is_connected, connection):
+            cut = tool.filters or tool.contacts
+            if cut and not await run_in_threadpool(is_connected, connection):
                 raise ConnectionEnded from None
             raise
 

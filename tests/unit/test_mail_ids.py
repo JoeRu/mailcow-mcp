@@ -3,7 +3,15 @@ import base64
 import pytest
 
 from mailcow_mcp.mail.errors import InvalidInput
-from mailcow_mcp.mail.ids import MessageId, decode, encode
+from mailcow_mcp.mail.ids import (
+    ContactId,
+    MessageId,
+    decode,
+    decode_contact,
+    encode,
+    encode_contact,
+    to_text,
+)
 
 IDS = [
     MessageId("INBOX", 1, 1),
@@ -78,3 +86,52 @@ def test_error_does_not_repeat_the_input() -> None:
 
 def test_repr_hides_the_folder() -> None:
     assert "Entw" not in repr(IDS[1])
+
+
+CONTACTS = [
+    ContactId("personal", "A1-B2.vcf"),
+    ContactId("example.org", "a.weber@example.org"),
+    ContactId("Freunde & Größe", "x'y\"z\\/%.vcf"),
+    ContactId("b" * 999, "c" * 1000),
+]
+
+
+@pytest.mark.parametrize("contact", CONTACTS)
+def test_contact_round_trip(contact: ContactId) -> None:
+    text = encode_contact(contact)
+    assert decode_contact(text) == contact
+    assert text.replace("-", "").replace("_", "").isalnum()
+
+
+@pytest.mark.parametrize("step", ["", ".", "..", "a\0b", "a\r\n", "a\x7f", "a\x85", "\ud800"])
+def test_steps_that_no_contact_can_have(step: str) -> None:
+    for contact in (ContactId(step, "a"), ContactId("a", step)):
+        with pytest.raises(InvalidInput):
+            encode_contact(contact)
+
+
+def test_contact_that_is_too_long() -> None:
+    with pytest.raises(InvalidInput):
+        encode_contact(ContactId("b" * 1000, "c" * 1000))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"", bytes(4), bytes(4) + b"a", bytes(4) + b"\0a", bytes(4) + b"a\0..", bytes(4) + b"a\0\xff"],
+)
+def test_contact_ids_that_were_made_up(payload: bytes) -> None:
+    with pytest.raises(InvalidInput):
+        decode_contact(to_text(payload))
+
+
+def test_message_and_contact_ids_are_not_taken_for_each_other() -> None:
+    for contact in CONTACTS:
+        with pytest.raises(InvalidInput):
+            decode(encode_contact(contact))
+    for mid in IDS:
+        with pytest.raises(InvalidInput):
+            decode_contact(encode(mid))
+
+
+def test_repr_hides_the_contact() -> None:
+    assert "vcf" not in repr(CONTACTS[0]) and "personal" not in repr(CONTACTS[0])
