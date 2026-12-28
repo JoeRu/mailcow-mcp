@@ -848,7 +848,8 @@ def test_metadata_of_the_resource_lists_filters_if_allowed(
         document = site.request("GET", "/.well-known/oauth-protected-resource/mcp").json()
     site.store.close()
     scopes = ["mail:read", "mail:organise", "mail:send"]
-    assert document["scopes_supported"] == scopes + ["mail:filters"] * allowed
+    critical = ["mail:filters:forward", "mail:filters:delete"] * allowed + ["mail:shared"]
+    assert document["scopes_supported"] == scopes + ["mail:filters"] * allowed + critical
 
 
 # --- the permission for contacts

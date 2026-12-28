@@ -78,3 +78,10 @@ def test_long_values_are_cut(capsys: pytest.CaptureFixture[str]) -> None:
     log_event("client_document_refused", client="a" * 5000, reason="b" * 300)
     record = json.loads(capsys.readouterr().out)
     assert record["client"] == "a" * 300 and record["reason"] == "b" * 300
+
+
+def test_the_critical_right_settings_may_be_logged(capsys: pytest.CaptureFixture[str]) -> None:
+    log_event("started", allow_forward=True, allow_delete=False, allow_shared=True)
+    record = json.loads(capsys.readouterr().out)
+    assert (record["allow_forward"], record["allow_delete"]) == (True, False)
+    assert record["allow_shared"] is True

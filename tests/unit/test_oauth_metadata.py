@@ -7,6 +7,8 @@ from mailcow_mcp.oauth.metadata import server_metadata
 
 URL = "https://mail.example.org/mcp"
 
+CRITICAL = ("mail:filters:forward", "mail:filters:delete", "mail:shared")
+
 
 @pytest.fixture
 def settings() -> Settings:
@@ -21,7 +23,9 @@ def test_lists_exactly_what_the_server_does(settings: Settings) -> None:
         "registration_endpoint": f"{URL}/register",
         "revocation_endpoint": f"{URL}/revoke",
         "scopes_supported": [
-            *("mail:read", "mail:organise", "mail:send", "mail:filters", "offline_access")
+            *("mail:read", "mail:organise", "mail:send", "mail:filters"),
+            *CRITICAL,
+            "offline_access",
         ],
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
@@ -43,13 +47,16 @@ def test_scopes_above_the_maximum_are_not_listed(settings: Settings) -> None:
     assert server_metadata(limited)["scopes_supported"] == [
         "mail:read",
         "mail:filters",
+        "mail:filters:forward",
+        "mail:filters:delete",
         "offline_access",
     ]
 
 
 def test_filters_are_not_listed_if_not_allowed(settings: Settings) -> None:
     scopes = server_metadata(replace(settings, allow_filters=False))["scopes_supported"]
-    assert scopes == ["mail:read", "mail:organise", "mail:send", "offline_access"]
+    levels = ["mail:read", "mail:organise", "mail:send"]
+    assert scopes == [*levels, "mail:shared", "offline_access"]
 
 
 @pytest.mark.parametrize(
@@ -62,4 +69,4 @@ def test_contacts_are_listed_only_with_the_setting_and_the_gate(
     changed = replace(settings, allow_contacts=allowed, gate=gate)
     scopes = server_metadata(changed)["scopes_supported"]
     before = ["mail:read", "mail:organise", "mail:send", "mail:filters"]
-    assert scopes == before + ["contacts:read"] * listed + ["offline_access"]
+    assert scopes == before + ["contacts:read"] * listed + [*CRITICAL, "offline_access"]
