@@ -16,7 +16,7 @@ from helpers import ALICE, BOB, DOMAIN, Password, _call, api
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.dav import xml
-from mailcow_mcp.dav.client import DavSession, Found, Incomplete, is_supported
+from mailcow_mcp.dav.client import DavSession, Found, is_supported
 from mailcow_mcp.mail.errors import ContactsNotAllowed, NotFound
 
 pytestmark = [pytest.mark.mailcow, pytest.mark.sogo]
@@ -115,14 +115,18 @@ def test_a_quote_gives_no_other_card(dav: Settings, alice: str) -> None:
             session.card("personal", "q1.vcf'x")
 
 
-def test_sogo_still_answers_a_quote_with_another_card(dav: Settings, alice: str) -> None:
-    """Without the client. If this fails, SOGo has changed and the protection can be looked at."""
-    books.put(dav, ALICE, alice, "personal", "q1.vcf", vcard("q1"))
-    target = books.path(ALICE, "personal") + "/q1.vcf%27x"
+def test_sogo_still_answers_a_quote_with_another_card(dav: Settings, alice: str, book: str) -> None:
+    """Without the client. If this fails, SOGo has changed and the protection can be looked at.
+
+    SOGo answers with the first card of the book by name, which may also be a deleted one. So the
+    book is a new one.
+    """
+    books.put(dav, ALICE, alice, book, "a.vcf", vcard("somebody else"))
+    books.put(dav, ALICE, alice, book, "q1.vcf", vcard("q1"))
+    target = books.path(ALICE, book) + "/q1.vcf%27x"
     status, body = books.request(dav, ALICE, alice, "GET", target)
-    # There is no card of that name. What comes may even be one that was deleted.
     assert status == 200
-    assert body.startswith((b"BEGIN:VCARD", b"BEGIN:VLIST"))
+    assert b"UID:somebody else" in body and b"UID:q1" not in body
 
 
 def test_a_shared_book(dav: Settings, alice: str, book: str, credentials: dict[str, str]) -> None:
@@ -161,6 +165,7 @@ def test_without_a_user_agent_sogo_shows_one_book(dav: Settings, alice: str) -> 
         agent=None,
     )
     assert status == 207
+    assert b"/Contacts/personal/" in body
     assert f"/Contacts/{DOMAIN}/".encode() not in body
 
 
@@ -188,8 +193,8 @@ def test_mailbox_with_a_special_character(char: str, dav: Settings) -> None:
         "active": 1,
         "force_pw_update": 0,
     }
-    api(dav, "add/mailbox", data)
     books.later(lambda: api(dav, "delete/mailbox", [address]))
+    api(dav, "add/mailbox", data)
     assert is_supported(address)
     found = kinds(dav, address, password)
     assert found == {"personal": "own", DOMAIN: "domain"}
@@ -256,15 +261,21 @@ def test_control_characters_by_name(dav: Settings, alice: str, book: str) -> Non
         assert session.card(book, "ctl.vcf").note == "xyz ]]> end"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=Incomplete,
-    reason="SOGo writes control characters into its XML as they are, so the whole book fails",
-)
 def test_control_characters_in_a_book(dav: Settings, alice: str, book: str) -> None:
-    books.put(dav, ALICE, alice, book, "ctl.vcf", vcard("ctl", CONTROL))
-    [found] = cards(dav, ALICE, alice, book)
-    assert found.card is not None
+    """SOGo writes these into its XML, which does not allow them: control characters as they are,
+    U+FFFF and each half of an emoji as a reference. The book is read all the same."""
+    notes = {
+        "a.vcf": "Grüße ]]> <b> & c",
+        "ctl.vcf": "x\x01y\x0bz\x1f\ufffe\uffff end",
+        "emoji.vcf": "party \U0001f600",
+        "z.vcf": "after them",
+    }
+    for name, note in notes.items():
+        books.put(dav, ALICE, alice, book, name, vcard(name, f"NOTE:{note}\r\n"))
+    found = {each.name: each.card for each in cards(dav, ALICE, alice, book)}
+    assert {name: card.note for name, card in found.items() if card} == notes | {
+        "ctl.vcf": "xyz end"
+    }
 
 
 def test_collected_addresses(dav: Settings, alice: str) -> None:
@@ -303,8 +314,8 @@ def test_domain_with_umlauts(dav: Settings) -> None:
         "active": 1,
         "force_pw_update": 0,
     }
-    api(dav, "add/mailbox", data)
     books.later(lambda: api(dav, "delete/mailbox", [address]))
+    api(dav, "add/mailbox", data)
     status, _ = books.request(
         dav, address, password, "PROPFIND", books.path(address) + "/", headers={"Depth": "0"}
     )

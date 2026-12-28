@@ -21,7 +21,7 @@ def test_cut_anywhere() -> None:
 def test_refused() -> None:
     good = multistatus(response("/a/x", card=card()))
     for bad in (
-        *(b"", b"<a/>", good[:-5], good + b"<x/>", good.replace(b"Anna", b"\xff")),
+        *(b"", b"<a/>", good[:-5], good + b"<x/>"),
         *(b"<!DOCTYPE a>" + good[39:], b'<!DOCTYPE a [<!ENTITY b "c">]>' + good[39:]),
         *(good.replace(b"Anna", b"&b;"), b'<D:multistatus xmlns:D="DAV:">' + b"<x>" * 30),
     ):
@@ -39,11 +39,26 @@ def test_twenty_levels_at_most() -> None:
         list(read([nested(21)]))
 
 
-def test_latin_1_is_refused() -> None:
+def test_read_as_utf_8_whatever_it_declares() -> None:
+    """A byte that is not UTF-8 is replaced. It must not cost the other entries."""
     data = multistatus(response("/a/x", name="Änna")).decode()
     for text in (data, data.replace('encoding="utf-8"', 'encoding="iso-8859-1"')):
-        with pytest.raises(BadAnswer):
-            list(read([text.encode("latin-1")]))
+        [entry] = read([text.encode("latin-1")])
+        assert entry.values["name"].decode() == "\ufffdnna"
+
+
+def test_characters_cut_anywhere() -> None:
+    """Also between the two halves of a surrogate pair and inside a character."""
+    data = multistatus(response("/a/x", name="ü€PAIR.CR&#1;\x01"))
+    data = data.replace(b"PAIR", b"&#55357;&#56832;&#xD83D;&#xde00;&#55357;x&#1;")
+    data = data.replace(b"CR", b"&#13;")  # a legal reference stays one
+    expected = "ü€\U0001f600\U0001f600x.\r&#1;"
+    for pieces in (
+        *([data[:at], data[at:]] for at in range(len(data))),
+        [data[at : at + 1] for at in range(len(data))],
+    ):
+        [entry] = read(pieces)
+        assert entry.values["name"].decode() == expected
 
 
 def test_several_propstat() -> None:

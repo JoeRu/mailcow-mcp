@@ -242,6 +242,47 @@ def test_cards_that_are_left_out_or_unreadable(server: DavServer, session: DavSe
             session.card("personal", name)
 
 
+def test_characters_that_xml_does_not_allow(server: DavServer, session: DavSession) -> None:
+    """SOGo puts them into its answer, raw or as a reference. No card may hide another."""
+    path = f"{server.base}personal/"
+    notes = {
+        "good": "Grüße ]]> <b> & €",
+        "control": "a\x01\x0b\x1fb",
+        "noncharacter": "a\ufffe\uffffb",
+        "byte": "aXb",
+        "references": "aREFb",
+        "emoji": "aPAIRb",
+        "last": "too",
+    }
+    body = multistatus(
+        *(response(path + name, card=card(name, f"NOTE:{note}")) for name, note in notes.items())
+    )
+    # as SOGo writes them
+    body = body.replace(b"aXb", b"a\xffb")
+    body = body.replace(b"REF", b"&#1;&#xB;&#65534;&#xFFFF;&#56832;&#55357;")
+    body = body.replace(b"PAIR", b"&#55357;&#56832;")
+    server.answers[path] = (207, body)
+    found = {each.name: each.card.note for each in session.cards("personal") if each.card}
+    assert found == {
+        "good": "Grüße ]]> <b> & €",
+        "control": "ab",
+        "noncharacter": "ab",
+        "byte": "a\ufffdb",
+        "references": "ab",
+        "emoji": "a\U0001f600b",
+        "last": "too",
+    }
+
+
+def test_href_is_split_before_it_is_decoded(server: DavServer, session: DavSession) -> None:
+    """ "%2F" is a part of a name, not a step of a path."""
+    path = f"{server.base}personal/"
+    server.answers[path] = (207, multistatus(response(f"{path}x%2Fy", card=card())))
+    assert [(each.name, each.card is None) for each in session.cards("personal")] == [
+        ("x/y", False)
+    ]
+
+
 @pytest.mark.parametrize("text", ["junk", "BEGIN:VLIST\r\nEND:VLIST"])
 def test_plain_name_that_is_no_card(text: str, server: DavServer, session: DavSession) -> None:
     server.books["personal"] = (MAILBOX, {"a": text, "a'": text})

@@ -1,5 +1,7 @@
 """Reads the multistatus answer of a CardDAV server while it arrives."""
 
+import codecs
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -21,6 +23,58 @@ _PROPERTIES = {
     _OWNER: "owner",
     "urn:ietf:params:xml:ns:carddav address-data": "card",
 }
+
+# SOGo writes what XML does not allow, as it is or as a reference, and a character beyond U+FFFF
+# as two references, one for each half of its surrogate pair.
+_NOT_XML = "[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]"
+_ILLEGAL = re.compile(_NOT_XML)
+_HIGH = r"&#(5(?:5(?:29[6-9]|[3-9]\d\d)|6(?:[0-2]\d\d|3[01]\d))|x[Dd][89ABab][0-9A-Fa-f]{2});"
+_LOW = (
+    r"&#(5(?:6(?:3[2-9]\d|[4-9]\d\d)|7(?:[0-2]\d\d|3(?:[0-3]\d|4[0-3])))"
+    r"|x[Dd][C-Fc-f][0-9A-Fa-f]{2});"
+)
+_PAIR = re.compile(_HIGH + _LOW)
+_REFERENCE = re.compile("&#(x[0-9A-Fa-f]{1,8}|[0-9]{1,10});")
+# What could change with the next piece: the beginning of a reference, and a first half before it.
+_UNFINISHED = re.compile(rf"(?:{_HIGH})?(?:&#?x?[0-9A-Fa-f]{{0,8}})?\Z")
+_LONGEST = 24  # characters that may have to wait for the next piece
+
+
+def _number(reference: str) -> int:
+    return int(reference[1:], 16) if reference.startswith("x") else int(reference)
+
+
+def _join(pair: re.Match[str]) -> str:
+    high, low = _number(pair[1]), _number(pair[2])
+    return f"&#{0x10000 + (high - 0xD800) * 0x400 + low - 0xDC00};"
+
+
+def _allowed(reference: re.Match[str]) -> str:
+    number = _number(reference[1])
+    return "" if number > 0x10FFFF or _ILLEGAL.match(chr(number)) else reference[0]
+
+
+class _Cleaner:
+    """Takes out of an answer what would make the parser refuse all of it: bytes that are not
+    UTF-8 are replaced, characters and references that XML does not allow are dropped. Neither
+    adds a "<" or a "&", so no markup can come out of it.
+    """
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._waiting = ""
+
+    def feed(self, piece: bytes, final: bool = False) -> bytes:
+        text = self._waiting + self._decoder.decode(piece, final)
+        cut = len(text)
+        if not final:
+            found = _UNFINISHED.search(text, max(0, cut - _LONGEST))
+            assert found is not None  # it also matches nothing
+            cut = found.start()
+        text, self._waiting = text[:cut], text[cut:]
+        if "&#" in text:
+            text = _REFERENCE.sub(_allowed, _PAIR.sub(_join, text))
+        return _ILLEGAL.sub("", text).encode()
 
 
 class BadAnswer(Exception):
@@ -147,12 +201,12 @@ def read(pieces: Iterable[bytes]) -> Iterator[Entry]:
     Raises BadAnswer, also after entries were yielded: only the end of the iteration shows that
     the answer was complete.
     """
-    reader = _Reader()
+    reader, cleaner = _Reader(), _Cleaner()
     try:
         for piece in pieces:
-            reader.parser.Parse(piece, False)
+            reader.parser.Parse(cleaner.feed(piece), False)
             yield from reader.take()
-        reader.parser.Parse(b"", True)
+        reader.parser.Parse(cleaner.feed(b"", final=True), True)
         yield from reader.take()
     except expat.ExpatError as error:
         raise BadAnswer from error

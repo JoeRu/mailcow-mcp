@@ -828,7 +828,7 @@ It works only if all three are true: the admin allows it, the user ticked it, an
 - Contacts can only be read: no adding, changing or deleting. There are no distribution lists and no photos.
 - A search looks only at the first 20 e-mail addresses of a contact. "Mueller" does not find "Müller".
 - Contacts are not supported with `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf`. This was not tried.
-- Mailboxes with an apostrophe (`'`) in their name have no contacts, because SOGo cannot handle them.
+- Mailboxes with `'`, `#`, `/`, `?` or `~` in their address have no contacts, because SOGo cannot handle them. Mail works.
 
 ### Not tested yet
 

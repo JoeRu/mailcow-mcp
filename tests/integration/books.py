@@ -158,7 +158,11 @@ def collect_addresses(settings: Settings, mailbox: str, password: str) -> None:
     """Switch on that SOGo keeps the addresses written to, which makes the book "collected"."""
 
     def off() -> None:
-        _web(mailbox, password, {"SOGoMailAddOutgoingAddresses": 0})
+        _web(
+            mailbox,
+            password,
+            {"SOGoMailAddOutgoingAddresses": 0, "SOGoSelectedAddressBook": "personal"},
+        )
         delete(settings, mailbox, password, "collected")
 
     _undo.append(off)

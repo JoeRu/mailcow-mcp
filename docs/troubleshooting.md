@@ -67,7 +67,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | "This app password does not allow Sieve" | **Manage filters** is ticked. Allow Sieve for the app password in mailcow, or remove the tick. If you have just allowed it, wait up to 5 minutes, because Dovecot remembers passwords. If it still fails, an admin may have disabled Sieve for the mailbox |
 | "This app password cannot send mail" | SMTP is not allowed for it. Create another one, or remove the tick at **Send** |
 | "This app password does not allow DAV" | **Read contacts** is ticked. Select DAV under **Allowed protocols** of the app password in mailcow, or remove the tick |
-| "No contacts for this mailbox" | **Read contacts** is ticked, but SOGo offers none: SOGo is switched off (`SKIP_SOGO=y` in `mailcow.conf`), or the mailbox name has an apostrophe (`'`). Remove the tick. Mail works |
+| "No contacts for this mailbox" | **Read contacts** is ticked, but SOGo offers none: SOGo is switched off (`SKIP_SOGO=y` in `mailcow.conf`), or the address has one of `'`, `#`, `/`, `?` or `~`, which SOGo cannot handle. Remove the tick. Mail works |
 | "The mail server did not answer in time", only with a tick at **Read contacts** | See [Contacts](#contacts) |
 | "The mail server did not answer in time" | Try again. It can happen once after `doveadm reload`. If it repeats, look for many `signin_failed` and for `forwarding_inactive` |
 | "This sign-in is no longer valid" | More than 10 minutes, or another browser. Start again in the AI application |
