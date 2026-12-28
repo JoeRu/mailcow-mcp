@@ -1,0 +1,4 @@
+# Used instead of docker-compose.sogo.yml while SOGo is off, see stack.sh.
+services:
+  sogo-mailcow: { profiles: [never] }
+  memcached-mailcow: { profiles: [never] }

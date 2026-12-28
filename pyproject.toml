@@ -34,6 +34,7 @@ markers = [
     "deploy: installs the add-on in the test stack, see test_deploy.py",
     "docker: needs only Docker",
     "e2e: the whole add-on in the test stack, see test_e2e.py",
+    "sogo: needs SOGo in the test stack (stack.sh sogo on); also marked mailcow",
 ]
 
 [tool.ruff]

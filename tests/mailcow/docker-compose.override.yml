@@ -123,8 +123,6 @@ services:
   dockerapi-mailcow: { profiles: [never] }
   clamd-mailcow: { profiles: [never] }
   olefy-mailcow: { profiles: [never] }
-  sogo-mailcow: { profiles: [never] }
-  memcached-mailcow: { profiles: [never] }
   postfix-tlspol-mailcow: { profiles: [never] }
 
 networks:

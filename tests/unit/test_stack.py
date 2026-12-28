@@ -559,3 +559,98 @@ def test_up_refuses_while_a_test_runs(docker: Docker, tmp_path: Path) -> None:
         done, calls = docker(UP)
     assert done.returncode != 0 and "tests are running" in done.stderr
     assert not any(" up " in each or " pull " in each for each in calls)
+
+
+# --- SOGo as an option
+
+SOGO_SERVICES = ["memcached-mailcow", "sogo-mailcow"]
+
+
+def with_sogo() -> Config:
+    config = mailcow()
+    for name in SOGO_SERVICES:
+        config["services"][name] = {"image": "x", "networks": {"mailcow-network": None}}
+    return config
+
+
+def sogo_stack(tmp_path: Path, on: bool) -> Path:
+    """The stack of the fixture "docker" with a mailcow.conf, and SOGo on or off."""
+    stack = tmp_path / "stack"
+    (stack / "mailcow").mkdir()
+    (stack / "mailcow/mailcow.conf").write_text(f"A=1\nSKIP_SOGO={'n' if on else 'y'}\nB=2\n")
+    if on:
+        (stack / "sogo").touch()
+    return stack
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_compose_files_follow_sogo(docker: Docker, tmp_path: Path, on: bool) -> None:
+    sogo_stack(tmp_path, on)
+    done, calls = docker("compose config")
+    assert done.returncode == 0, done.stderr
+    used = [Path(word).name for word in calls[0].split() if word.endswith(".yml")]
+    third = "docker-compose.sogo.yml" if on else "docker-compose.no-sogo.yml"
+    assert used == ["docker-compose.yml", "docker-compose.override.yml", third]
+    assert (tmp_path / "env").read_text() == "MCP_INNER_NETWORK=10.249.87.0/24\n"
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_services_follow_sogo(docker: Docker, tmp_path: Path, on: bool) -> None:
+    sogo_stack(tmp_path, on)
+    done, _ = docker("services")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == SERVICES + (SOGO_SERVICES if on else [])
+
+
+def test_sogo_is_refused_while_it_is_off(docker: Docker, tmp_path: Path) -> None:
+    stack = sogo_stack(tmp_path, False)
+    done, _ = docker("check_config", with_sogo())
+    assert done.returncode != 0 and "unexpected set of services" in done.stderr
+    (stack / "sogo").touch()
+    done, _ = docker("check_config", with_sogo())
+    assert done.returncode == 0, done.stderr
+    done, _ = docker("check_config", mailcow())
+    assert done.returncode != 0 and "unexpected set of services" in done.stderr
+
+
+# What would need more than a stand-in: the host's resources and the running mailcow
+SOGO_RUNS = "check_resources() { :; }; ready() { :; }; curl() { :; }; cmd_sogo"
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_sogo_on_and_off(docker: Docker, tmp_path: Path, on: bool) -> None:
+    stack = sogo_stack(tmp_path, not on)
+    word, skip = ("on", "n") if on else ("off", "y")
+    done, calls = docker(f"{SOGO_RUNS} {word}", with_sogo() if on else mailcow())
+    assert done.returncode == 0, done.stderr
+    assert (stack / "sogo").exists() is on
+    assert (stack / "mailcow/mailcow.conf").read_text() == f"A=1\nSKIP_SOGO={skip}\nB=2\n"
+    assert calls[-1] == "locked" and calls[-2].endswith(" up -d")
+    removed = [each for each in calls if each.endswith(" rm -sf sogo-mailcow memcached-mailcow")]
+    # Removed while the files still name them
+    assert [("docker-compose.sogo.yml" in each) for each in removed] == ([] if on else [True])
+
+
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("word", ["", "maybe", "on off"])
+def test_sogo_with_another_word(docker: Docker, tmp_path: Path, word: str, on: bool) -> None:
+    stack = sogo_stack(tmp_path, on)
+    before = (stack / "mailcow/mailcow.conf").read_text()
+    done, calls = docker(f"{SOGO_RUNS} '{word}'", with_sogo())
+    assert done.returncode != 0 and "sogo on|off" in done.stderr
+    assert calls == [] and (stack / "sogo").exists() is on
+    assert (stack / "mailcow/mailcow.conf").read_text() == before
+
+
+@pytest.mark.parametrize("word", ["on", "off"])
+def test_sogo_waits_for_nobody(docker: Docker, tmp_path: Path, word: str) -> None:
+    stack = sogo_stack(tmp_path, word == "off")
+    before = (stack / "mailcow/mailcow.conf").read_text()
+    for kind in (fcntl.LOCK_SH, fcntl.LOCK_EX):
+        with (stack / "lock").open("a") as file:
+            fcntl.flock(file, kind)
+            done, calls = docker(f"{SOGO_RUNS} {word}", with_sogo())
+        assert done.returncode != 0 and "a test is running" in done.stderr
+        assert all(each.startswith("ps ") for each in calls)
+        assert (stack / "sogo").exists() is (word == "off")
+        assert (stack / "mailcow/mailcow.conf").read_text() == before

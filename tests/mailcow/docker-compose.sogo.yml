@@ -1,0 +1,12 @@
+# Used instead of docker-compose.no-sogo.yml while SOGo is on, see stack.sh.
+services:
+  sogo-mailcow:
+    restart: on-failure:5
+    mem_limit: 2g
+
+  memcached-mailcow:
+    restart: on-failure:5
+    mem_limit: 128m
+
+  redis-mailcow:
+    mem_limit: 512m

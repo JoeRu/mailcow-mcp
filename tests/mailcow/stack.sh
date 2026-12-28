@@ -19,17 +19,24 @@ DIR=$(realpath -m -- "$REQUESTED_DIR")
 CHECKOUT=$DIR/mailcow
 MARKER=$DIR/.mcptest-stack
 CREDENTIALS=$DIR/credentials.env
+SOGO=$DIR/sogo # exists while SOGo is part of the stack
 LABEL=label=com.docker.compose.project=$PROJECT
 
 log() { printf '[mcptest] %s\n' "$*"; }
 die() { printf '[mcptest] ERROR: %s\n' "$*" >&2; exit 1; }
 
+services() {
+  if [ -e "$SOGO" ]; then echo "$SERVICES memcached-mailcow sogo-mailcow"; else echo "$SERVICES"; fi
+}
+
 # An empty environment, so that nothing exported in the caller's shell can
 # override mailcow.conf or enable a compose profile. The subnet is for the add-on's file.
 compose() {
+  local sogo=no-sogo
+  [ ! -e "$SOGO" ] || sogo=sogo
   env -i PATH="$PATH" HOME="$HOME" MCP_INNER_NETWORK="$INNER.0/24" docker compose -p "$PROJECT" \
-    --project-directory "$CHECKOUT" \
-    -f "$CHECKOUT/docker-compose.yml" -f "$HERE/docker-compose.override.yml" "$@"
+    --project-directory "$CHECKOUT" -f "$CHECKOUT/docker-compose.yml" \
+    -f "$HERE/docker-compose.override.yml" -f "$HERE/docker-compose.$sogo.yml" "$@"
 }
 
 # Decides whether a directory may be used. It only reads, and explains a refusal.
@@ -115,7 +122,7 @@ GATE_SETTINGS="cap_drop command dns entrypoint environment healthcheck image log
 
 # Succeeds if a merged configuration, given on stdin, is isolated from the host.
 stack_is_safe() {
-  jq -e --arg services "$SERVICES" --arg net "$NET.0/24" --arg bridge "$BRIDGE" --arg project "$PROJECT" \
+  jq -e --arg services "$(services)" --arg net "$NET.0/24" --arg bridge "$BRIDGE" --arg project "$PROJECT" \
     --arg checkout "$CHECKOUT/" --arg settings "$MAILCOW_SETTINGS" '
     def must(cond; msg): if cond then . else error(msg) end;
     must(.name == $project; "wrong project name")
@@ -433,6 +440,31 @@ cmd_status() {
   if [ -e "$CHECKOUT/mailcow.conf" ] && ready; then log "ready"; else log "not ready"; fi
 }
 
+cmd_sogo() { # on or off. The address books are in MySQL and stay.
+  local reason skip
+  case ${1:-} in on) skip=n ;; off) skip=y ;; *) die "usage: $0 sogo on|off" ;; esac
+  reason=$(check_dir ours "$REQUESTED_DIR") || die "$reason"
+  check_stack_dir
+  exec 9>>"$DIR/lock"
+  flock -n 9 || die "a test is running"
+  if [ "$1" = on ]; then
+    check_resources
+    touch "$SOGO"
+  else
+    if [ -e "$SOGO" ]; then compose rm -sf sogo-mailcow memcached-mailcow; fi
+    rm -f "$SOGO"
+  fi
+  sed -i "s/^SKIP_SOGO=.*/SKIP_SOGO=$skip/" "$CHECKOUT/mailcow.conf"
+  check_config
+  compose up -d
+  local deadline=$((SECONDS + 300))
+  until ready && { [ "$1" = off ] || curl -so /dev/null -m 5 "http://$NET.248:20000/SOGo/"; }; do
+    [ "$SECONDS" -lt "$deadline" ] || die "not ready after 5 minutes"
+    sleep 3
+  done
+  log "SOGo is $1"
+}
+
 # Calls the mailcow API and fails unless every returned message is a success.
 api() { # path [json]
   local body args=(-H "@$DIR/api-header")
@@ -474,7 +506,8 @@ cmd_seed() {
     sed -n 's/^API_KEY=/X-API-Key: /p' "$CHECKOUT/mailcow.conf" >"$DIR/api-header"
     # What is there stays: an older stack may lack only some of them.
     [ ! -e "$CREDENTIALS" ] || cp -- "$CREDENTIALS" "$CREDENTIALS.new"
-    for name in ALICE_MAIN ALICE_NARROW ALICE_IMAPONLY ALICE_BROAD ALICE_SIEVE BOB_MAIN BOB_NARROW; do
+    for name in ALICE_MAIN ALICE_NARROW ALICE_IMAPONLY ALICE_BROAD ALICE_SIEVE ALICE_DAV ALICE_SIEVE_DAV \
+      BOB_MAIN BOB_NARROW BOB_DAV; do
       grep -qs "^$name=" "$CREDENTIALS.new" || echo "$name=$(random)" >>"$CREDENTIALS.new"
     done
     mv "$CREDENTIALS.new" "$CREDENTIALS"
@@ -500,7 +533,11 @@ cmd_seed() {
   add_app_password alice broad "$ALICE_BROAD" \
     '["imap_access","smtp_access","pop3_access","sieve_access","dav_access","eas_access"]'
   add_app_password alice sieve "$ALICE_SIEVE" '["imap_access","smtp_access","sieve_access"]'
+  add_app_password alice dav "$ALICE_DAV" '["imap_access","smtp_access","dav_access"]'
+  add_app_password alice sievedav "$ALICE_SIEVE_DAV" \
+    '["imap_access","smtp_access","sieve_access","dav_access"]'
   add_app_password bob narrow "$BOB_NARROW" '["imap_access","smtp_access"]'
+  add_app_password bob dav "$BOB_DAV" '["imap_access","smtp_access","dav_access"]'
   log "seeded, passwords are in $CREDENTIALS"
 }
 
@@ -512,8 +549,9 @@ case ${1:-} in
   down) cmd_down ;;
   status) cmd_status ;;
   seed) cmd_seed ;;
+  sogo) cmd_sogo "${2:-}" ;;
   *)
-    echo "usage: $0 up|down|status|seed" >&2
+    echo "usage: $0 up|down|status|seed|sogo on|off" >&2
     exit 2
     ;;
 esac

@@ -6,6 +6,7 @@ A throwaway mailcow for the integration tests. It is not a way to install mailco
 tests/mailcow/stack.sh up       # about 5 minutes the first time (pulls images), safe to repeat
 tests/mailcow/stack.sh seed     # test domain, mailboxes, app passwords; safe to repeat
 tests/mailcow/stack.sh status
+tests/mailcow/stack.sh sogo on  # or off; see below
 tests/mailcow/stack.sh down     # removes containers, volumes, networks and data; keeps images
 ```
 
@@ -22,6 +23,7 @@ Needs root, Docker with Compose 2.40 or later, `git`, `jq`, `openssl`, `curl`, `
 | IMAP, ManageSieve | `dovecot` = `10.249.77.250` |
 | SMTP | `postfix` = `10.249.77.253` |
 | Web and API | `nginx`; `up` prints its address |
+| SOGo, only while it is on | `sogo` = `10.249.77.248` |
 | Mailboxes | `alice@mcptest.example` (alias `alice-alias@`), `bob@mcptest.example` (no ManageSieve) |
 
 Everything generated is in `${MCPTEST_DIR:-/var/tmp/mcptest}`, readable by root only:
@@ -40,6 +42,23 @@ docker ps -aq --filter $L | xargs -r docker rm -fv
 docker volume ls -q --filter $L | xargs -r docker volume rm
 docker network ls -q --filter $L | xargs -r docker network rm
 ```
+
+## SOGo
+
+SOGo is off unless you turn it on. It takes about 2.5 GB of memory with memcached and Redis.
+
+```sh
+tests/mailcow/stack.sh sogo on   # starts SOGo and memcached, waits until SOGo answers
+tests/mailcow/stack.sh sogo off  # removes both containers; the address books are in MySQL and stay
+```
+
+While it is on, the file `sogo` exists in the directory of the stack, and every command of `stack.sh` includes
+SOGo. Both refuse while a test runs. Of the app passwords, `ALICE_DAV` and `BOB_DAV` allow IMAP, SMTP and DAV,
+and `ALICE_SIEVE_DAV` allows Sieve as well. An older stack gets them with `stack.sh seed`.
+
+`run.sh` leaves out the tests marked `sogo` while SOGo is off.
+
+## Tests
 
 `tests/integration/run.sh` runs the integration tests. Run other test clients in a container on the network:
 
@@ -115,8 +134,9 @@ Whoever uses the test mailcow holds the lock `/var/tmp/mcptest/lock`. Other test
 - Mail to other domains is accepted and discarded (`mcptest-no-outbound-mail` in the Postfix log).
 - `netfilter-mailcow` is an inert container. `dockerapi` is a stub without a Docker socket;
   php-fpm does not start without an answer from it.
-- acme, watchdog, ofelia, dockerapi, clamd, olefy, sogo, memcached and postfix-tlspol are not started.
-- There is no option to start SOGo yet. So the tools for contacts are only tested with stand-ins, in
+- acme, watchdog, ofelia, dockerapi, clamd, olefy and postfix-tlspol are not started. SOGo and memcached only
+  with `sogo on`.
+- The tools for contacts are so far only tested with stand-ins, in
   `tests/unit/dav_server.py`. A run against a real SOGo is still open.
 - `up` checks the merged Compose configuration and refuses to start if any of this is not the case.
 - The check has a list of the settings that a service may have. If it refuses a new one, find out what the setting

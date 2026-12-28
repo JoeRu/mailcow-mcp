@@ -8,6 +8,8 @@
 # With MCPTEST_FORWARDING=1, Dovecot trusts the address of the test container during the run
 # (login_trusted_networks in extra.conf). Refuses to start if extra.conf exists.
 #
+# The tests marked "sogo" run only while SOGo is on (stack.sh sogo on).
+#
 # Waits for other tests: with MCPTEST_FORWARDING=1 for all of them, otherwise only for those that
 # change the test mailcow.
 set -eu
@@ -27,6 +29,9 @@ flock -n $kind 9 || {
     flock $kind 9
 }
 [ -r "$stack/ca.pem" ] || { echo "the test mailcow was removed" >&2; exit 1; }
+
+marks="mailcow and not sogo"
+[ ! -e "$stack/sogo" ] || marks=mailcow
 
 case $image in
     *alpine*) libc=musl ;;
@@ -82,4 +87,4 @@ docker run --rm --network mcptest_mailcow-network ${address:+--ip "$address"} \
     -e MCPTEST_FORWARDING="${MCPTEST_FORWARDING:-}" \
     -e PYTHONPATH=/site -e PYTHONDONTWRITEBYTECODE=1 \
     -w /repo "$image" \
-    python3 -m pytest -p no:cacheprovider -m mailcow --tb=short tests/integration "$@"
+    python3 -m pytest -p no:cacheprovider -m "$marks" --tb=short tests/integration "$@"
