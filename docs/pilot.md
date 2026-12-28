@@ -60,7 +60,7 @@ grep -rhs '^Unattended-Upgrade::Automatic-Reboot' /etc/apt/apt.conf.d
 ### 1.3 Get the files
 
 ```bash
-git clone --branch v0.4.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.4.1 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
 ### 1.4 Write down the values
@@ -88,7 +88,7 @@ cd "$MAILCOW" || return 1
 [ -f mailcow.conf ] || echo "mailcow.conf is missing! Run: restore mailcow.conf"
 PILOT=/root/mailcow-mcp-pilot
 SRC=/opt/mailcow-mcp/deploy
-IMAGE=ghcr.io/joeru/mailcow-mcp:0.4.0
+IMAGE=ghcr.io/joeru/mailcow-mcp:0.4.1
 MAIL_HOST=$(sed -n 's/^MAILCOW_HOSTNAME=//p' mailcow.conf)
 PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
 NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
@@ -229,7 +229,20 @@ fi
 
 ```bash
 if [ "$(docker version -f '{{.Server.Version}}' | cut -d. -f1)" -ge 28 ] 2>/dev/null; then
-  docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try && echo "network works"
+  if docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null; then
+    docker pull "$IMAGE" >/dev/null
+    if docker run --rm --entrypoint python3 "$IMAGE" -c 'import mailcow_mcp.gate as g; raise SystemExit(0 if hasattr(g, "reach") else 1)' 2>/dev/null; then
+      docker run -d --rm --name mcp-try-listen --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach-listen 8080 >/dev/null
+      ok=
+      for _ in 1 2 3 4 5 6 7 8; do
+        if docker run --rm --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach mcp-try-listen 8080 >/dev/null 2>&1; then ok=1; break; fi
+        sleep 1
+      done
+      docker rm -f mcp-try-listen >/dev/null 2>&1
+      [ -n "$ok" ] && echo "network works" || echo "STOP: two containers cannot reach each other in the isolated network"
+    else echo "STOP: the image is older than 0.4.1 and cannot run this check; use 0.4.1 or later"; fi
+    docker network rm mcp-try >/dev/null
+  else echo "STOP: the isolated network cannot be created, see the message above"; fi
 else echo "STOP: Docker is older than 28, or does not answer"; fi
 docker pull "$IMAGE" && docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
 [ -n "$ADDRESS" ] && docker run --rm --network "${PROJECT}_mailcow-network" --ip "$ADDRESS" --entrypoint true "$IMAGE" && echo "address works"
@@ -289,7 +302,7 @@ This copies `docker-compose.mailcow-mcp.yml`, with the add-on and [its gate](../
 add_service
 ```
 
-If it prints `STOP`, add the file [by hand](../README.md#3-add-the-service), with the tag `0.4.0` instead of `latest`.
+If it prints `STOP`, add the file [by hand](../README.md#3-add-the-service), with the tag `0.4.1` instead of `latest`.
 
 Allow nothing more than organising at first, then check:
 

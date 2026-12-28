@@ -19,6 +19,14 @@
   `nginx` in the gate's log. nginx's own log gets the mailbox and, for one contact, the name of its card.
   `docs/logs.md` has a command to count the searches
 
+## 0.4.1 - 2026-12-27
+
+- **The network check before the gate now proves that two containers can really reach each other,** not only that the
+  isolated network can be created. On some hosts a strict reverse-path filter together with
+  `net.bridge.bridge-nf-call-iptables=1` lets the network be created but drops the traffic inside it, so the gate
+  could pass nothing on and `/mcp` answered 503. The check in the README catches this before you switch. If it does,
+  install without the gate, or add a narrow exception on the host for the inner subnet
+
 ## 0.4.0 - 2026-12-27
 
 - **The add-on can no longer reach mailcow's internal services.** It gets a network of its own, and a second small

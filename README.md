@@ -27,7 +27,7 @@ The commands are for a standard mailcow in `/opt/mailcow-dockerized` that has no
 **1. Start the add-on.** Run this as root:
 
 ```bash
-[ -e /opt/mailcow-mcp ] || git clone --branch v0.4.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+[ -e /opt/mailcow-mcp ] || git clone --branch v0.4.1 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 cd /opt/mailcow-dockerized && (
   SRC=/opt/mailcow-mcp/deploy
   IMAGE=ghcr.io/joeru/mailcow-mcp:latest
@@ -36,15 +36,23 @@ cd /opt/mailcow-dockerized && (
   INNER=$(sed -n "s/^MCP_INNER_NETWORK=[ \"']*\([0-9./]*\).*/\1/p" mailcow.conf | tail -n 1)
   stop() { echo "STOP: $1"; exit 1; }
   [ -d "$SRC" ] || stop "the files of the add-on are missing"
-  git -C "$SRC" tag --points-at HEAD | grep -qxF v0.4.0 || stop "/opt/mailcow-mcp is not at v0.4.0. Get that version there, or move the directory away"
+  git -C "$SRC" tag --points-at HEAD | grep -qxF v0.4.1 || stop "/opt/mailcow-mcp is not at v0.4.1. Get that version there, or move the directory away"
   [ "${NET:-172.22.1}" = 172.22.1 ] || stop "mailcow uses another network"
   for f in docker-compose.override.yml docker-compose.mailcow-mcp.yml data/conf/dovecot/extra.conf data/conf/nginx/site.mailcow-mcp.custom data/conf/nginx/mailcow-mcp.conf; do
     if [ -e "$f" ] || [ -L "$f" ]; then stop "$f exists already"; fi
   done
   [ "$(docker version -f '{{.Server.Version}}' | cut -d. -f1)" -ge 28 ] 2>/dev/null || stop "Docker is older than 28, or does not answer. For an older one, see the full installation"
-  docker network create --internal --subnet "${INNER:-10.222.211.0/28}" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null &&
-    docker network rm mcp-try >/dev/null || stop "the network for the add-on cannot be created, see the message above. Either another network uses ${INNER:-10.222.211.0/28}: set MCP_INNER_NETWORK in mailcow.conf to a free subnet. Or mcp-try is left from an earlier try: docker network rm mcp-try"
   docker pull "$IMAGE" || stop "no image"
+  docker run --rm --entrypoint python3 "$IMAGE" -c 'import mailcow_mcp.gate as g; raise SystemExit(0 if hasattr(g, "reach") else 1)' 2>/dev/null || stop "the image is older than 0.4.1 and cannot run the network check; use 0.4.1 or later"
+  docker network create --internal --subnet "${INNER:-10.222.211.0/28}" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null || stop "the network for the add-on cannot be created, see the message above. Either another network uses ${INNER:-10.222.211.0/28}: set MCP_INNER_NETWORK in mailcow.conf to a free subnet. Or mcp-try is left from an earlier try: docker network rm mcp-try"
+  docker run -d --rm --name mcp-try-listen --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach-listen 8080 >/dev/null
+  reached=
+  for _ in 1 2 3 4 5 6 7 8; do
+    if docker run --rm --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach mcp-try-listen 8080 >/dev/null 2>&1; then reached=1; break; fi
+    sleep 1
+  done
+  docker rm -f mcp-try-listen >/dev/null 2>&1; docker network rm mcp-try >/dev/null
+  [ -n "$reached" ] || stop "two containers cannot reach each other in the isolated network: the host drops the traffic, almost always a strict reverse-path filter with net.bridge.bridge-nf-call-iptables=1. Install without the gate, or add a narrow host exception for the subnet ${INNER:-10.222.211.0/28}"
   docker run --rm --network "${PROJECT}_mailcow-network" --ip 172.22.1.211 --entrypoint true "$IMAGE" || stop "the address 172.22.1.211 is not free"
   if cp "$SRC/docker-compose.mailcow-mcp.yml" "$SRC/docker-compose.override.yml" . && docker compose up -d --wait mailcow-mcp; then echo "OK, go on with step 2"
   else
@@ -132,7 +140,7 @@ bash
 ```
 
 ```bash
-git clone --branch v0.4.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.4.1 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
 Go to your mailcow directory. Change the path if yours is different:
@@ -181,7 +189,20 @@ Nothing in mailcow changes yet. **Do not skip the first command:** if Docker can
 
 ```bash
 if [ "$(docker version -f '{{.Server.Version}}' | cut -d. -f1)" -ge 28 ] 2>/dev/null; then
-  docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try && docker network rm mcp-try && echo "network works"
+  if docker network create --internal --subnet "$INNER" -o com.docker.network.bridge.gateway_mode_ipv4=isolated mcp-try >/dev/null; then
+    docker pull "$IMAGE" >/dev/null
+    if docker run --rm --entrypoint python3 "$IMAGE" -c 'import mailcow_mcp.gate as g; raise SystemExit(0 if hasattr(g, "reach") else 1)' 2>/dev/null; then
+      docker run -d --rm --name mcp-try-listen --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach-listen 8080 >/dev/null
+      ok=
+      for _ in 1 2 3 4 5 6 7 8; do
+        if docker run --rm --network mcp-try --entrypoint python3 "$IMAGE" -m mailcow_mcp.gate --reach mcp-try-listen 8080 >/dev/null 2>&1; then ok=1; break; fi
+        sleep 1
+      done
+      docker rm -f mcp-try-listen >/dev/null 2>&1
+      [ -n "$ok" ] && echo "network works" || echo "STOP: two containers cannot reach each other in the isolated network"
+    else echo "STOP: the image is older than 0.4.1 and cannot run this check; use 0.4.1 or later"; fi
+    docker network rm mcp-try >/dev/null
+  else echo "STOP: the isolated network cannot be created, see the message above"; fi
 else echo "STOP: Docker is older than 28, or does not answer"; fi
 ```
 
@@ -189,9 +210,11 @@ You must see `network works`. If not:
 
 | Message | What to do |
 |---|---|
-| `STOP`, or `unknown gateway mode isolated` | Docker is too old. Update it, or install [without the gate](#without-the-gate-for-docker-older-than-28) |
+| `STOP: Docker is older than 28`, or `unknown gateway mode isolated` | Docker is too old. Update it, or install [without the gate](#without-the-gate-for-docker-older-than-28) |
 | `Pool overlaps with other one` | Another Docker network uses these addresses. Set `INNER` to a free subnet, for example `INNER=10.222.212.0/28`, and check again. Then add `MCP_INNER_NETWORK=<subnet>` to `mailcow.conf` |
 | `network with name mcp-try already exists` | It is left from an earlier try: `docker network rm mcp-try` |
+| `STOP: two containers cannot reach each other` | The isolated network exists, but the host drops traffic between two containers in it. Almost always a strict reverse-path filter on the host together with `net.bridge.bridge-nf-call-iptables=1`. Either install [without the gate](#without-the-gate-for-docker-older-than-28), or add a narrow exception on the host that lets the inner subnet (`$INNER`) reach itself |
+| `STOP: the image is older than 0.4.1` | `$IMAGE` points at an image from before this check existed. Set it to `latest` or a version `0.4.1` or later, then check again |
 
 ```bash
 docker pull "$IMAGE"
@@ -495,7 +518,7 @@ Do not use `docker compose restart` for the gate, not even with both names: it s
 **Files from this repository:** if files in `deploy/` have changed, copy them again as above. **Do not copy `docker-compose.override.yml` alone:** since 0.4.0 it names a second file, and without that, all of mailcow does not start. If you do not have the gate yet, follow [Switching to the gate](#switching-to-the-gate). To copy files, or to use the pilot guide of the new version, get the new tag in your clone:
 
 ```bash
-git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.4.0
+git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.4.1
 ```
 
 **The old image stays on the disk,** in case you go back. **Keep the one that is running and the one before it,** and remove older ones by their ID. The first command lists all of them, also those that have lost their name; Docker 29 hides these without `-a`. The second shows the ID of the one that is running, the third the version of any of them:
@@ -510,7 +533,7 @@ docker image rm <image ID>
 Good to know:
 
 - mailcow's `update.sh` also fetches the image that your Compose file names.
-- **`latest` installs whatever the project publishes, unchecked.** To decide yourself, name a version, such as `ghcr.io/joeru/mailcow-mcp:0.4.0`, or, safest, the digest of the image that you have tested. Then updates happen only when you change the line:
+- **`latest` installs whatever the project publishes, unchecked.** To decide yourself, name a version, such as `ghcr.io/joeru/mailcow-mcp:0.4.1`, or, safest, the digest of the image that you have tested. Then updates happen only when you change the line:
 
   ```bash
   docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
@@ -570,7 +593,7 @@ In the test mailcow, `/mcp` was away for about 10 seconds during the switch. Nob
 1. **Get the new files,** and set the variables of [step 1](#1-get-the-files-and-note-your-values) again. Then make the backup described there. **Do not repeat it after step 3 below:** the way back needs your old files:
 
    ```bash
-   git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.4.0
+   git -C /opt/mailcow-mcp fetch --tags && git -C /opt/mailcow-mcp checkout v0.4.1
    ```
 
 2. **Try the network** with the first command of [step 2](#2-check-the-network-the-image-and-the-address). It must print `network works`. Then see whether the image has a gate:

@@ -33,6 +33,7 @@ Streams = tuple[StreamReader, StreamWriter]
 PIECE = 24 * 1024
 CONNECT_SECONDS = 5.0
 CHECK_SECONDS = 4.0
+REACH_SECONDS = 10.0  # the connectivity self-test: connect, and the listener's accept
 
 INTERNET_PORT = 3128
 REQUEST_SECONDS = 5.0
@@ -560,6 +561,47 @@ def check(port: int = 8080) -> int:
         return 1
 
 
+def reach_listen(port: int) -> int:
+    """Self-test listener: accept one connection, send one byte, so a second container can prove it
+    reaches this one over the inner network. 0 on success, 1 if nobody connects in time."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(("0.0.0.0", port))
+            server.listen(1)
+            server.settimeout(REACH_SECONDS)
+            conn, _ = server.accept()
+            with conn:
+                conn.sendall(b"R")
+        return 0
+    except OSError as error:
+        print(f"mailcow-mcp-gate: reach-listen: {error}", file=sys.stderr)
+        return 1
+
+
+def reach(host: str, port: int) -> int:
+    """Self-test connector: 0 if it reaches a reach_listen() on host:port and gets its byte. Prints
+    one line and returns 1 on refusal, timeout or a wrong/empty answer."""
+    try:
+        with socket.create_connection((host, port), REACH_SECONDS) as sock:
+            sock.settimeout(REACH_SECONDS)
+            if sock.recv(1) == b"R":
+                return 0
+        print("mailcow-mcp-gate: reach: no answer from the other container", file=sys.stderr)
+        return 1
+    except (OSError, UnicodeError) as error:  # UnicodeError: a name that cannot be
+        print(f"mailcow-mcp-gate: reach: {error}", file=sys.stderr)
+        return 1
+
+
+def _read_port(text: str) -> int:
+    """Raises GateError."""
+    with suppress(ValueError):
+        if 0 < (port := int(text)) < 65536:
+            return port
+    raise GateError("the port must be a number from 1 to 65535")
+
+
 def read_address(env: Mapping[str, str]) -> str:
     """Return the gate's own address in mailcow's network. Raises GateError.
 
@@ -607,8 +649,17 @@ def main(arguments: list[str]) -> int:
     if arguments == ["--check"]:
         return check()
     try:
-        if arguments:
-            raise GateError("the only argument is --check")
+        match arguments:
+            case ["--reach-listen", port]:
+                return reach_listen(_read_port(port))
+            case ["--reach-listen", *_]:
+                raise GateError("--reach-listen takes one port")
+            case ["--reach", host, port]:
+                return reach(host, _read_port(port))
+            case ["--reach", *_]:
+                raise GateError("--reach takes a host and a port")
+            case [_, *_]:
+                raise GateError("arguments: --check | --reach-listen PORT | --reach HOST PORT")
         address = read_address(os.environ)
         _allow_open_files()
         # Not asyncio.run(), which waits for lookups, too
