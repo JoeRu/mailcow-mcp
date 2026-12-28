@@ -51,6 +51,7 @@ FOLDERS = [
 ]
 ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft", *FOLDERS]
 SEND = ["send_message"]
+CONTACT_TOOLS = ["find_contacts", "get_contact"]
 FILTERS = [
     "list_sieve_scripts",
     "get_sieve_script",
@@ -870,7 +871,8 @@ def test_contact_tool_needs_its_permission(
         listed = site.client(lambda client: client.list_tools(), MODES[0], token)
         answer = site.call(token, "test_contacts")
     site.store.close()
-    assert [tool.name for tool in listed.tools] == READ + ["test_contacts"] * granted
+    found = [*CONTACT_TOOLS, "test_contacts"] if granted else []
+    assert [tool.name for tool in listed.tools] == READ + found
     (event,) = tool_calls(capsys)
     assert event["outcome"] == ("ok" if granted else "permission_denied")
     if not granted:
@@ -899,7 +901,7 @@ def test_contacts_switched_off_and_on_again(
     with again.serve():
         listed = again.client(lambda client: client.list_tools(), MODES[0], token)
     before.store.close()
-    assert [tool.name for tool in listed.tools] == READ + ["test_contacts"]
+    assert [tool.name for tool in listed.tools] == READ + CONTACT_TOOLS + ["test_contacts"]
 
 
 @pytest.mark.parametrize(
