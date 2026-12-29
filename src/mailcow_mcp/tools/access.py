@@ -482,12 +482,15 @@ class Mailboxes:
         credentials: Credentials,
         use: Callable[[DavSession], T],
         room: Room,
+        known: "Known",
         deadline: float,
     ) -> T:
         """Call use with a new DAV session, whose own deadline is ANSWER_SECONDS earlier.
+        use calls known.begin() before a change.
 
-        If this is cancelled, the deadline passes or the connection ends, the session is cut.
-        This raises what run() does, or ConnectionEnded.
+        If this is cancelled, the deadline passes or the connection ends, the session is cut and
+        no change is begun any more. If one was, this raises Uncertain, or else what run() does,
+        or ConnectionEnded.
 
         Like run_sieve(), it asks IMAP after DAV has refused the password, and raises
         ContactsNotAllowed if IMAP accepts it, for some time without another login.
@@ -523,9 +526,11 @@ class Mailboxes:
         self._count(credentials.mailbox, room)
         with self._filtered(connection_id, lent):
             try:
-                return await self._watched(in_turn(), lent, deadline)
+                return await self._watched(in_turn(), lent, deadline, known)
             except _Abandoned:  # by end(), because in all other cases nobody waits any more
-                raise ConnectionEnded from None
+                if known.give_up():
+                    raise ConnectionEnded from None
+                raise errors.Uncertain from None
             except errors.ContactsNotAllowed:
                 pass
         refusal = self.dav_refused.get(connection_id)  # None if the connection has ended
@@ -759,14 +764,14 @@ class Call:
         )
 
     async def contacts[T](self, use: Callable[[DavSession], T]) -> T:
-        """Call use with a new DAV session, which reads the address books."""
+        """Call use with a new DAV session."""
         assert self.deadline is not None
         return await self.services.mailboxes.run_dav(
-            self.credentials, use, self.room, self.deadline
+            self.credentials, use, self.room, self.known, self.deadline
         )
 
     def begin(self, answer: Answer) -> None:
-        """To be called in a thread right before a change of a filter is sent.
+        """To be called in a thread right before a change of a filter or contact is sent.
 
         answer is for the case that its result remains unknown. Raises if the access has ended
         or the call was given up. Then nothing may be sent.

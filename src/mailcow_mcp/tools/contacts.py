@@ -1,9 +1,9 @@
 """Tools that find people (docs/superpowers/specs/2026-12-26-contacts-design.md).
 
-Nothing is changed and nothing is kept between two calls. Everything that comes from an address
-book is in a field whose name begins with "untrusted_": others write into shared books and into
-the list of the domain, and a card may hold what a mail said. An incomplete search is never shown
-as "not found".
+Only the tools that write change something, and nothing is kept between two calls. Everything that
+comes from an address book is in a field whose name begins with "untrusted_": others write into
+shared books and into the list of the domain, and a card may hold what a mail said. An incomplete
+search is never shown as "not found".
 """
 
 import heapq
@@ -12,13 +12,15 @@ from typing import Annotated, Any
 from unicodedata import normalize
 
 from mcp_types import ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from mailcow_mcp.config import Permission
+from mailcow_mcp.dav import vcard_write
 from mailcow_mcp.dav.client import Book, DavSession, Incomplete
-from mailcow_mcp.dav.vcard import MAX_VALUES, Card, Value
+from mailcow_mcp.dav.vcard import MAX_VALUES, Card, Kind, Value
+from mailcow_mcp.dav.vcard_write import WriteFields
 from mailcow_mcp.mail import ids
-from mailcow_mcp.mail.errors import InvalidInput, TemporaryFailure
+from mailcow_mcp.mail.errors import InvalidInput, NotWritable, TemporaryFailure, Uncertain
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.access import Call, Tool
 from mailcow_mcp.tools.results import Answer, Arguments
@@ -181,6 +183,96 @@ async def get_contact(call: Call, arguments: OneContact) -> Answer:
         untrusted_note=results.cut(card.note, _MAX_NOTE) or None,
         has_photo=card.has_photo,
         notes=[results.UNTRUSTED, _LEFT_OUT] if card.more else [results.UNTRUSTED],
+    )
+    return Answer(result=result, count=1)
+
+
+# --- Writing
+
+_NOT_KNOWN = (
+    "It is not known whether the contact was created. Look for it with find_contacts before "
+    "trying again, or it may be there twice."
+)
+
+
+class _FieldValue(BaseModel):
+    text: Annotated[str, Field(min_length=1, max_length=_MAX_TEXT)]
+    kind: Kind = "other"
+
+
+class CreateContact(Arguments):
+    name: Annotated[str, Field(min_length=1, max_length=_MAX_TEXT)]
+    book: Annotated[
+        str,
+        Field(
+            max_length=5500,
+            description="Name of an own address book. Leave empty for the personal one.",
+        ),
+    ] = ""
+    emails: list[Annotated[str, Field(max_length=_MAX_TEXT)]] = []
+    phones: list[_FieldValue] = []
+    addresses: list[_FieldValue] = []
+    nickname: Annotated[str, Field(max_length=_MAX_TEXT)] = ""
+    title: Annotated[str, Field(max_length=_MAX_TEXT)] = ""
+    company: Annotated[str, Field(max_length=_MAX_TEXT)] = ""
+    note: Annotated[str, Field(max_length=_MAX_NOTE)] = ""
+    birthday: Annotated[str, Field(max_length=_MAX_TEXT)] = ""
+
+
+def _as_fields(a: CreateContact) -> WriteFields:
+    for group in (a.emails, a.phones, a.addresses):
+        if len(group) > MAX_VALUES:
+            raise InvalidInput(f"At most {MAX_VALUES} of each kind.")
+    return WriteFields(
+        name=a.name,
+        emails=a.emails,
+        phones=[Value(v.kind, v.text) for v in a.phones],
+        addresses=[Value(v.kind, v.text) for v in a.addresses],
+        nickname=a.nickname,
+        title=a.title,
+        company=a.company,
+        note=a.note,
+        birthday=a.birthday,
+    )
+
+
+def _default_book(session: DavSession) -> str:
+    """The own book that SOGo calls personal, else the first own one."""
+    own = [book.name for book in session.books() if book.kind == "own"]
+    if not own:
+        raise NotWritable
+    return "personal" if "personal" in own else own[0]
+
+
+async def create_contact(call: Call, arguments: CreateContact) -> Answer:
+    fields = _as_fields(arguments)
+    uid = vcard_write.new_uid()
+    name = f"{uid}.vcf"
+    try:
+        data = vcard_write.build(fields, uid)
+    except vcard_write.BadWrite:
+        raise InvalidInput("A value cannot be written to a contact.") from None
+
+    def run(session: DavSession) -> str:
+        # writable() also approves the book: without it, the session refuses to write.
+        book = session.writable(arguments.book or _default_book(session))
+        unknown = results.CreatedContact(
+            id="", untrusted_name=None, created=False, notes=[_NOT_KNOWN]
+        )
+        call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
+        session.create(book.name, name, data)
+        return book.name
+
+    try:
+        book = await call.contacts(run)
+    except Uncertain:
+        if call.known.answer is None:
+            raise
+        return call.known.answer
+    result = results.CreatedContact(
+        id=ids.encode_contact(ids.ContactId(book, name)),
+        untrusted_name=_cut(arguments.name),
+        notes=[results.UNTRUSTED],
     )
     return Answer(result=result, count=1)
 

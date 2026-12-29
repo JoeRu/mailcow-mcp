@@ -1,5 +1,6 @@
 """The tools for contacts, over HTTP with the SDK's client, and a CardDAV server behind them."""
 
+import asyncio
 import re
 import threading
 import time
@@ -25,11 +26,11 @@ from mcp_site import (
 )
 from oauth_server import PASSWORD, events
 
-from mailcow_mcp.config import Permission
+from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.dav import client, vcard
-from mailcow_mcp.dav.client import Book, Found
+from mailcow_mcp.dav.client import Book, DavSession, Found
 from mailcow_mcp.mail import errors, ids
-from mailcow_mcp.tools import access, contacts
+from mailcow_mcp.tools import access, contacts, results
 
 DOMAIN = MAILBOX.split("@")[1]
 TOOLS = {"find_contacts": {"query": "weber"}, "get_contact": {"id": "x"}}
@@ -552,3 +553,206 @@ def test_nothing_of_a_contact_in_the_log(
     assert counts == [2, 0, 1, 0, 0]
     assert not re.search("secret", output.out + output.err)
     assert identifier not in output.out + output.err
+
+
+# --- creating
+
+PUT_UNKNOWN = "not known whether the contact was created"
+
+
+def new_call(mcp: McpSite, token: str, seconds: float = 30) -> access.Call:
+    """A call as a write tool gets it. The tools are called directly."""
+    return access.Call(
+        mcp.services,
+        mcp.provider.credentials(token),
+        mcp.services.memory.room(),
+        Grant(Permission.READ, contacts=True, write=True),
+        deadline=time.monotonic() + seconds,
+    )
+
+
+def create(mcp: McpSite, token: str, **arguments: Any) -> results.Answer:
+    parsed = results.parse_arguments(contacts.CreateContact, {"name": "Eve Example"} | arguments)
+
+    async def run() -> results.Answer:  # a room is made only in an event loop
+        return await contacts.create_contact(new_call(mcp, token), parsed)
+
+    return asyncio.run(run())
+
+
+def created(answer: results.Answer) -> results.CreatedContact:
+    assert isinstance(answer.result, results.CreatedContact)
+    return answer.result
+
+
+def writes(dav: DavServer) -> list[str]:
+    return [path for method, path, _ in dav.requests if method in ("PUT", "DELETE")]
+
+
+def test_create_contact_puts_and_returns_an_id(mcp: McpSite, dav: DavServer, token: str) -> None:
+    dav.books = {"personal": (MAILBOX, {})}
+    answer = create(
+        mcp,
+        token,
+        emails=["eve@example.org"],
+        phones=[{"kind": "mobile", "text": "+49 1"}],
+        addresses=[{"text": "Street 1"}],
+        nickname="Evie",
+        title="Boss",
+        company="ACME",
+        note="hi",
+        birthday="1980-01-02",
+    )
+    result = created(answer)
+    assert result.created is True and result.untrusted_name == "Eve Example"
+    assert (answer.count, answer.outcome) == (1, "ok")
+    ((name, text),) = dav.books["personal"][1].items()
+    assert name.endswith(".vcf") and f"UID:{name.removesuffix('.vcf')}\r\n" in text
+    assert result.id == contact_id("personal", name)
+    card = vcard.parse(text.encode())
+    assert card is not None and card.name == "Eve Example"
+    assert card.emails == ["eve@example.org"] and card.company == "ACME"
+    assert card.phones == [vcard.Value("mobile", "+49 1")]
+    assert card.addresses == [vcard.Value("other", "Street 1")]
+    (put,) = [headers for method, _, headers in dav.requests if method == "PUT"]
+    assert put["If-None-Match"] == "*"
+
+
+@pytest.mark.parametrize(
+    ("books", "chosen"),
+    [(["work", "personal"], "personal"), (["work", "other"], "work")],
+)
+def test_create_in_the_default_book(
+    books: list[str], chosen: str, mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    dav.books = {"bobs": ("bob@example.org", {})} | {book: (MAILBOX, {}) for book in books}
+    create(mcp, token)
+    assert [book for book, (_, cards) in dav.books.items() if cards] == [chosen]
+
+
+def test_create_in_a_given_own_book(mcp: McpSite, dav: DavServer, token: str) -> None:
+    dav.books = {"personal": (MAILBOX, {}), "work": (MAILBOX, {})}
+    create(mcp, token, book="work")
+    assert len(dav.books["work"][1]) == 1 and dav.books["personal"][1] == {}
+
+
+@pytest.mark.parametrize("book", [DOMAIN, "shared", "gone", "a/b", ".."])
+def test_create_in_a_book_that_is_not_writable(
+    book: str, mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    dav.books = {
+        "personal": (MAILBOX, {}),
+        DOMAIN: ("nobody", {}),
+        "shared": ("bob@example.org", {}),
+    }
+    with pytest.raises(errors.NotWritable):
+        create(mcp, token, book=book)
+    assert writes(dav) == []
+
+
+def test_create_without_an_own_book(mcp: McpSite, dav: DavServer, token: str) -> None:
+    dav.books = {DOMAIN: ("nobody", {}), "shared": ("bob@example.org", {})}
+    with pytest.raises(errors.NotWritable):
+        create(mcp, token)
+    assert writes(dav) == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"emails": ["a@example.org"] * 21},
+        {"phones": [{"text": "1"}] * 21},
+        {"addresses": [{"text": "1"}] * 21},
+        {"name": ""},
+        {"name": "x" * 501},
+        {"company": "x" * 501},
+        {"title": "x" * 501},
+        {"nickname": "x" * 501},
+        {"birthday": "x" * 501},
+        {"note": "x" * 5001},
+        {"emails": ["x" * 501]},
+        {"phones": [{"text": ""}]},
+        {"phones": [{"text": "1", "kind": "boat"}]},
+        {"note": "a\ud800"},
+    ],
+)
+def test_create_refuses_arguments(
+    arguments: dict[str, Any], mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    dav.books = {"personal": (MAILBOX, {})}
+    with pytest.raises(errors.InvalidInput):
+        create(mcp, token, **arguments)
+    assert writes(dav) == []
+
+
+def test_create_accepts_the_largest_values(mcp: McpSite, dav: DavServer, token: str) -> None:
+    dav.books = {"personal": (MAILBOX, {})}
+    answer = create(mcp, token, name="x" * 500, note="x" * 5000, emails=["a@example.org"] * 20)
+    assert created(answer).untrusted_name == "x" * 500
+
+
+def test_create_with_an_unknown_result(
+    mcp: McpSite, dav: DavServer, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A PUT that got no clear answer is neither a success nor safe to repeat."""
+    dav.books = {"personal": (MAILBOX, {})}
+
+    def fail(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(500)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    monkeypatch.setattr(contacts.vcard_write, "new_uid", lambda: "fixed")
+    dav.answers[f"{dav.base}personal/fixed.vcf"] = fail
+    answer = create(mcp, token)
+    assert (answer.count, answer.outcome) == (0, "uncertain")
+    assert created(answer).created is False and noted(answer.result.model_dump(), PUT_UNKNOWN)
+
+
+def test_create_when_the_connection_ends_during_the_put(
+    mcp: McpSite, dav: DavServer, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dav.books = {"personal": (MAILBOX, {})}
+    monkeypatch.setattr(contacts.vcard_write, "new_uid", lambda: "fixed")
+    connection = mcp.connection(token)
+
+    def end(handler: BaseHTTPRequestHandler) -> None:
+        mcp.provider.drop_connection(connection)
+        handler.close_connection = True
+
+    dav.answers[f"{dav.base}personal/fixed.vcf"] = end
+    assert create(mcp, token).outcome == "uncertain"
+
+
+@pytest.mark.parametrize("begun", [False, True])
+@pytest.mark.parametrize("cut", ["connection", "time"])
+def test_contacts_call_that_is_cut_off(
+    cut: str, begun: bool, mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    """After call.begin(), nobody may claim that nothing happened."""
+    connection = mcp.connection(token)
+    gate = threading.Event()
+
+    calls: list[access.Call] = []
+
+    def use(_: DavSession) -> None:
+        if begun:
+            calls[0].begin(results.Answer(result=results.Result(), count=0, outcome="uncertain"))
+        if cut == "connection":
+            mcp.provider.drop_connection(connection)
+        else:
+            gate.wait(10)
+
+    async def run() -> None:
+        calls.append(new_call(mcp, token, access.ANSWER_SECONDS + 0.5 if cut == "time" else 30))
+        await calls[0].contacts(use)
+
+    expected: type[Exception] = errors.Uncertain
+    if not begun:
+        expected = access.ConnectionEnded if cut == "connection" else errors.TemporaryFailure
+    try:
+        with pytest.raises(expected) as caught:
+            asyncio.run(run())
+        assert isinstance(caught.value, errors.Uncertain) is begun
+    finally:
+        gate.set()
