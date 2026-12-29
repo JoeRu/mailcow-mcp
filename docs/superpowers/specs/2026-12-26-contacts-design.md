@@ -324,3 +324,22 @@ The test stack leaves out SOGo and memcached at present. Both are added as an op
 | 3 | Search the domain's list automatically? | Yes. SOGo offers it to the user, and it is the main use today. The administrator can switch it off in mailcow |
 | 4 | Two releases, or one together with the gate? | **Two.** The gate changes the network, contacts add tools. If something fails, it is clear which of them it was |
 | 5 | Always search all books, or let the AI choose one? | All. A choice needs another tool and helps little |
+
+## 17. Added in 0.6: listing books and counting
+
+Two read-only tools were added in 0.6, under the existing `contacts:read` scope, changing nothing. They reveal no personal data, so they do **not** weaken success criterion 1.2 ("no tool can … list a whole address book"): neither returns the contacts of a book. A tool that lists the people in a book (`list_contacts`) was considered and **dropped** for exactly that reason — searching with `find_contacts` stays the only way to see people, which keeps the anti-exfiltration stance of section 13.
+
+### 17.1 `list_addressbooks`
+
+No parameters. Lists the user's books (the same `PROPFIND` depth 1 on `/Contacts/` the search uses), returning for each: the `id`-book, `untrusted_book` (its name), `book_kind` (`own`/`shared`/`domain`), and `card_count` (from `count_contacts`'s method, or `null` if counting timed out). The domain's list appears with `book_kind: domain`. No person, address or card is returned. Lets the AI name a book for a future `create_contact` and tells the user what books exist.
+
+### 17.2 `count_contacts`
+
+Optional parameter `book` (an `id`-book); omitted, counts across all books. Returns `{ "count": N, "per_book": [ { "id": "…", "untrusted_book": "…", "book_kind": "…", "count": N }, … ], "incomplete": [ … ] }`. Counting reads each book with `PROPFIND` depth 1 requesting only `getetag` (not `address-data`), so it moves far less data than a search and never parses a card. The section 8 limits (20 books, 30 s, one search per mailbox) apply; a book not counted in time appears in `incomplete`, never as zero.
+
+- **Log:** `tool_call` with `count` = the number returned; never a book name or any person data, as for the other contacts tools.
+- **Permission:** `contacts:read`. Nothing is writable here; writing is [its own design](2026-12-29-contacts-write-design.md).
+
+## 18. Added in 0.6: a note on `NGINX_USE_PROXY_PROTOCOL=y`
+
+Section 3 said this is not supported and that sign-in with contacts then ends with "try again". 0.6 does not add PROXY-protocol support; it makes the failure legible instead. When the setting is on, SOGo/nginx expect a PROXY header on port 443 that the add-on does not send, so the sign-in's contacts probe (section 4) and every contacts call fail. The README and `docs/troubleshooting.md` name this setting as the cause of a persistent "try again" on contacts (while mail keeps working), so an administrator can recognise it. Supporting the PROXY header remains a later step.
