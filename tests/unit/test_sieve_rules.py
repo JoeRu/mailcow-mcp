@@ -1372,3 +1372,113 @@ def test_rules_stay_the_same_with_other_spaces_and_comments():
             word + "".join(shuffle.choices(spaces, k=shuffle.randint(1, 3))) for word in words
         )
         assert rules(script) == expected, script
+
+
+# --- The identical-rule exception (known_rules) ---
+
+
+def test_word_case_and_size_units_make_equal_rules():
+    assert rules("IF SIZE :OVER 1K { KEEP; }\n") == rules("if size :over 1024 { keep; }\n")
+
+
+def test_two_spellings_of_a_decoded_string_make_equal_rules():
+    # A backslash before an ordinary letter is dropped, so "a\\bc" decodes to "abc".
+    assert rules('if header :is "subject" "abc" { keep; }\n') == rules(
+        'if header :is "subject" "a\\bc" { keep; }\n'
+    )
+
+
+def test_a_redirect_to_another_address_makes_a_different_rule():
+    a = 'if true { redirect "a@b.example"; }\n'
+    b = 'if true { redirect "a@b.evil"; }\n'
+    assert rules(a)[0] != rules(b)[0]
+
+
+def test_identical_redirect_is_accepted_from_known_rules():
+    sogo = 'if header :contains "subject" "x" { redirect "a@b.example"; }\n'
+    known = rules(sogo)
+    check_script(sogo, frozenset(), may_send=True, known_rules=known)  # no raise, no forward right
+
+
+def test_a_one_character_change_breaks_the_exception():
+    known = rules('if header :contains "subject" "x" { redirect "a@b.example"; }\n')
+    changed = 'if header :contains "subject" "x" { redirect "a@b.EXAMPLE"; }\n'
+    with pytest.raises(ScriptRefused):
+        check_script(changed, frozenset(), may_send=True, known_rules=known)
+
+
+def test_variables_rule_is_refused_even_if_identical():
+    src = 'require ["variables"];\nif true { redirect "${x}"; }\n'
+    with pytest.raises(ScriptRefused):
+        check_script(src, frozenset(), may_send=True, known_rules=rules(src))
+
+
+def test_fileinto_create_is_accepted_from_known_rules():
+    src = 'require ["fileinto", "mailbox"];\nif true { fileinto :create "Archive"; }\n'
+    with pytest.raises(ScriptRefused, match='":create" is not allowed'):
+        check_script(src, frozenset({"Archive"}), may_send=True)
+    check_script(src, frozenset({"Archive"}), may_send=True, known_rules=rules(src))
+
+
+def test_missing_folder_fileinto_is_accepted_from_known_rules():
+    src = 'require ["fileinto"];\nif true { fileinto "Archive"; }\n'
+    with pytest.raises(ScriptRefused, match="does not exist"):
+        check_script(src, frozenset(), may_send=True)
+    check_script(src, frozenset(), may_send=True, known_rules=rules(src))
+
+
+@pytest.mark.parametrize("command", ["discard", 'reject "no"', 'ereject "no"'])
+def test_a_deleting_command_is_accepted_from_known_rules(command: str):
+    src = f'if header :contains "subject" "x" {{ {command}; }}\n'
+    with pytest.raises(ScriptRefused):
+        check_script(src, frozenset(), may_send=True)
+    check_script(src, frozenset(), may_send=True, known_rules=rules(src))
+
+
+def test_vacation_without_send_is_accepted_from_known_rules():
+    src = 'require ["vacation"];\nif true { vacation :days 7 "away"; }\n'
+    with pytest.raises(ScriptRefused, match="Send"):
+        check_script(src, frozenset(), may_send=False)
+    check_script(src, frozenset(), may_send=False, known_rules=rules(src))
+
+
+def test_a_header_term_limit_is_waived_for_a_known_rule():
+    one = f"header :is {strings(*['To'] * 100)} {strings(*['x'] * 30)}"  # 3000 units
+    big = f"if anyof ({', '.join([one] * 5)}) {{ stop; }}\n"  # 15000 > 12000
+    with pytest.raises(ScriptRefused, match="compares too much"):
+        check_script(big, frozenset(), may_send=False)
+    check_script(big, frozenset(), may_send=False, known_rules=rules(big))
+
+
+def test_an_unlisted_forward_is_accepted_only_when_identical():
+    sogo = 'if header :contains "subject" "x" { redirect "stranger@elsewhere.example"; }\n'
+    known = rules(sogo)
+    boss = ("boss@work.example",)
+    check_script(sogo, frozenset(), may_send=True, forward_to=boss, known_rules=known)
+    hostile = 'if header :contains "subject" "x" { redirect "thief@evil.example"; }\n'
+    with pytest.raises(ScriptRefused, match="not allowed for this connection"):
+        check_script(hostile, frozenset(), may_send=True, forward_to=boss, known_rules=known)
+
+
+def test_the_exemption_does_not_leak_to_other_rules():
+    known = rules('if header :contains "subject" "x" { redirect "a@b.example"; }\n')
+    script = (
+        'if header :contains "subject" "x" { redirect "a@b.example"; }\n'
+        'if header :contains "subject" "y" { redirect "c@d.example"; }\n'
+    )
+    with pytest.raises(ScriptRefused, match='"redirect" is not allowed'):
+        check_script(script, frozenset(), may_send=True, known_rules=known)
+
+
+def test_a_pipe_command_is_refused_even_if_identical():
+    src = 'if true { pipe "x"; }\n'
+    with pytest.raises(ScriptRefused, match='"pipe" is not allowed'):
+        check_script(src, frozenset(), may_send=True, known_rules=rules(src))
+
+
+def test_a_malformed_require_cannot_hide_a_following_command():
+    script = 'require "copy" redirect "x@evil.example";\n'
+    with pytest.raises(ScriptRefused):
+        check_script(script, frozenset(), may_send=True)
+    with pytest.raises(ScriptRefused):
+        rules(script)

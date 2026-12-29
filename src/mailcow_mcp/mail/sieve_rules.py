@@ -226,6 +226,21 @@ _REFUSED_WORDS = frozenset(_REFUSED.split())
 # What an error adds.
 _INSTEAD = {"discard": ' Use fileinto "Trash" to put mail into the trash.'}
 _REFUSED_EXTENSIONS = frozenset(_OTHER_EXTENSIONS.split())
+# Even a byte-identical known rule is refused when its content involves one of these. The meaning
+# of a command can depend on other rules ("variables", "encoded-character" rewrite texts), or the
+# command is never safe to let through on identity alone. See _Parser._rule_is_exempt.
+_NEVER_EXCEPTION = frozenset(
+    {
+        "variables",
+        "encoded-character",
+        "include",
+        "pipe",
+        "execute",
+        "addheader",
+        "deleteheader",
+        "notify",
+    }
+)
 # What a script must require for a word. The server may lack the extension.
 _NEEDS = {
     "fileinto": "fileinto",
@@ -428,19 +443,33 @@ class _Parser:
         stored: bool = False,
         allow_delete: bool = False,
         forward_to: Collection[str] = (),
-        known_rules: Collection[object] = (),
+        known_rules: "Collection[Rule]" = (),
         any_target: bool = False,
     ) -> None:
         self._tokens = _tokenize(script)
         self._position = 0
-        self.targets: list[tuple[int, str]] = []  # line and folder
-        self.reply_line: int | None = None
+        # Line, folder, and whether a rule identical to a known one made this target exempt
+        self.targets: list[tuple[int, str, bool]] = []
+        self.reply_line: int | None = None  # the first "vacation", for read_script
+        self.reply_refuse_line: int | None = None  # the first "vacation" not exempt by a known rule
         # Line, address, and whether a copy of the mail stays in the mailbox
         self.forwards: list[tuple[int, str, bool]] = []
         self._allow_delete = allow_delete
         self._forward_to = frozenset(address.lower() for address in forward_to)
         self._any_target = any_target
-        self._known_rules = known_rules  # not used yet
+        # The identical-rule exception: the key of each rule a user is already running or that
+        # SOGo wrote, so a rule that repeats one of them may keep a command it otherwise could not.
+        self._known_keys = frozenset(rule.key for rule in known_rules)
+        # token position -> the top-level rule it belongs to, only built when there is something to
+        # match against. A malformed script is left to the parser below to refuse as usual.
+        self._rule_at: list[Rule | None] = []
+        if self._known_keys:
+            try:
+                start, rewriting = _require_end(self._tokens)
+                self._rule_at = _rule_at_token(self._tokens, _split(self._tokens, start, rewriting))
+            except ScriptRefused:
+                self._rule_at = []
+        self._exempt: bool = False  # whether the command now being read is in a known rule
         self._searches = 0  # see _MAX_SEARCHES
         self._regex_cost = 0  # see _MAX_REGEX_COST
         self._stored = stored
@@ -490,6 +519,9 @@ class _Parser:
         redirects: list[int] = []  # positions in self.forwards
         kept = cancelled = stopped = False  # cancelled: the implicit keep
         while self._next.kind is _Kind.WORD:
+            # Whether the rule this command belongs to repeats a known one. The position is read
+            # before the command, so it still points inside the rule's tokens.
+            self._exempt = self._rule_is_exempt(self._position)
             command = self._take()
             if command.text in ("if", "elsif", "else"):
                 if command.text != "if" and not after_if:
@@ -507,9 +539,12 @@ class _Parser:
             self._expect(";")
             if command.text == "fileinto":
                 [[folder]] = arguments.values
-                self.targets.append((command.line, folder))
-            elif command.text == "vacation" and self.reply_line is None:
-                self.reply_line = command.line
+                self.targets.append((command.line, folder, self._exempt))
+            elif command.text == "vacation":
+                if self.reply_line is None:
+                    self.reply_line = command.line
+                if self.reply_refuse_line is None and not self._exempt:
+                    self.reply_refuse_line = command.line
             elif command.text == "redirect":
                 [[address]] = arguments.values
                 self._check_target(command.line, address)
@@ -523,29 +558,51 @@ class _Parser:
             line, address, copy = self.forwards[position]
             self.forwards[position] = line, address, kept or (copy and not cancelled)
 
+    def _rule_is_exempt(self, position: int) -> bool:
+        """Whether the top-level rule at this token position repeats a known one.
+
+        Such a rule may keep a command that a right would otherwise be needed for, so the AI can
+        reorganise what the user already runs without losing it. A rule whose content involves a
+        never-exception extension (see _NEVER_EXCEPTION) is never exempt, because matching one rule
+        in isolation would not be safe.
+        """
+        if not self._known_keys or position >= len(self._rule_at):
+            return False
+        rule = self._rule_at[position]
+        if rule is None or rule.forbidden & _NEVER_EXCEPTION:
+            return False
+        return rule.key in self._known_keys
+
     def _critical_rule(self, command: _Token) -> _Rule:
         """Return the rule for a command that needs a right. Refuse all other words."""
         if command.text == "redirect" and (self._forward_to or self._any_target):
             return _REDIRECT
-        if rule := _DELETING.get(command.text):
-            if self._allow_delete:
+        rule = _DELETING.get(command.text)
+        if rule and self._allow_delete:
+            return rule
+        # The identical-rule exception: a redirect or a deleting command kept from a known rule.
+        if self._exempt:
+            if command.text == "redirect":
+                return _REDIRECT
+            if rule:
                 return rule
-            # Without any such right, the error stays the one for a word that is never allowed.
-            if self._forward_to:
-                _refuse(
-                    command.line,
-                    "this filter may delete or reject mail, which this connection is not allowed "
-                    "to do.",
-                )
+        # Without any such right, the error stays the one for a word that is never allowed.
+        if rule and self._forward_to:
+            _refuse(
+                command.line,
+                "this filter may delete or reject mail, which this connection is not allowed "
+                "to do.",
+            )
         self._refuse_word(command, "command")
 
     def _check_target(self, line: int, address: str) -> None:
-        """Refuse a redirect unless its address is written out and listed."""
+        """Refuse a redirect unless its address is written out and listed, or kept from a known
+        rule. A variable is refused even then, because its value lives in another rule."""
         if "${" in address:
             _refuse(line, "a forwarding address must be written out, not built from a variable.")
         # Only ASCII, because other letters can become ASCII ones in small letters.
         listed = address.isascii() and address.lower() in self._forward_to
-        if not listed and not self._any_target:
+        if not listed and not self._any_target and not self._exempt:
             _refuse(
                 line,
                 "this filter forwards to an address that was not allowed for this connection.",
@@ -583,6 +640,11 @@ class _Parser:
             token = self._take()
             tag = rule.tags.get(token.text)
             if not tag:
+                # A rule kept from a known one may hold a tag we do not otherwise allow, such as
+                # "fileinto :create". We read it as having no value, which is true of these tags.
+                if self._exempt:
+                    tags[token.text] = []
+                    continue
                 self._refuse_word(token, "tag")
             if tag.group in used:
                 _refuse(token.line, f'"{token.text}" is used twice or contradicts another tag.')
@@ -594,6 +656,10 @@ class _Parser:
 
     def _check_terms(self, test: _Token, arguments: _Arguments) -> None:
         """Check what a test looks for, which is always its last argument."""
+        # A rule kept from a known one is already running, so its cost is not weighed or limited,
+        # and it does not count against the budget the rest of the script shares.
+        if self._exempt:
+            return
         if (
             ":matches" in arguments.tags
             and not self._stored
@@ -848,34 +914,64 @@ def _rule(tokens: list[_Token], rewriting: list[str]) -> Rule:
     return Rule(tuple(key), _REFUSED_WORDS.intersection(words).union(rewriting))
 
 
-def rules(text: str) -> tuple[Rule, ...]:
-    """Split a script into its rules, in order. "require" at the beginning belongs to none.
+def _require_strings(tokens: list[_Token], position: int) -> tuple[int, list[str]]:
+    """Read the one string or list of strings after "require". Refuse anything else."""
+    if tokens[position].kind is _Kind.MARK and tokens[position].text == "[":
+        position += 1
+        strings: list[str] = []
+        while True:
+            if tokens[position].kind is not _Kind.STRING:
+                _refuse(tokens[position].line, "a text in quotation marks is missing here.")
+            strings.append(tokens[position].text)
+            position += 1
+            if not (tokens[position].kind is _Kind.MARK and tokens[position].text == ","):
+                break
+            position += 1
+        if not (tokens[position].kind is _Kind.MARK and tokens[position].text == "]"):
+            _refuse(tokens[position].line, '"]" is missing here.')
+        return position + 1, strings
+    if tokens[position].kind is not _Kind.STRING:
+        _refuse(tokens[position].line, "a text in quotation marks is missing here.")
+    return position + 1, [tokens[position].text]
 
-    This says nothing about what the script may do, see check_script() for that. Raise
-    ScriptRefused if the text cannot be split.
+
+def _require_end(tokens: list[_Token]) -> tuple[int, list[str]]:
+    """Read the leading "require" lines and return where the rules begin and which extensions
+    rewrite texts. Each "require" must be a string or list of strings followed by ";"; anything
+    else is refused, so a "require" cannot swallow a command that follows it out of every rule.
     """
-    tokens = _tokenize(text)
     position = 0
     required: set[str] = set()
     while tokens[position].kind is _Kind.WORD and tokens[position].text == "require":
-        end = _command_end(tokens, position)
-        required.update(t.text for t in tokens[position:end] if t.kind is _Kind.STRING)
-        position = end
-    rewriting = sorted(required & _REWRITING_EXTENSIONS)
+        position, strings = _require_strings(tokens, position + 1)
+        if not (tokens[position].kind is _Kind.MARK and tokens[position].text == ";"):
+            _refuse(tokens[position].line, '";" is missing here, or something is not allowed here.')
+        position += 1
+        required.update(strings)
+    return position, sorted(required & _REWRITING_EXTENSIONS)
 
-    found: list[Rule] = []
+
+def _split(tokens: list[_Token], start: int, rewriting: list[str]) -> list[tuple[int, int, Rule]]:
+    """Split the tokens after "require" into rules, each with the positions where it begins and
+    ends. A run of top-level commands between two "if"s is one rule, as in rules()."""
+    found: list[tuple[int, int, Rule]] = []
+    position = start
+    run_start = run_end = -1  # where the current run of top-level commands begins and ends
     run: list[_Token] = []  # commands outside any "if"
     while (first := tokens[position]).kind is not _Kind.END:
-        start = position
+        begin = position
         word = first.text
         if word in ("elsif", "else"):
             _refuse(first.line, f'"{word}" must follow "if" or "elsif".')
         if word != "if":
             position = _command_end(tokens, position)
-            run += tokens[start:position]
+            if not run:
+                run_start = begin
+            run += tokens[begin:position]
+            run_end = position
             continue
         if run:
-            found.append(_rule(run, rewriting))
+            found.append((run_start, run_end, _rule(run, rewriting)))
             run = []
         position = _part_end(tokens, position)
         while word != "else" and tokens[position].kind is _Kind.WORD:
@@ -883,10 +979,30 @@ def rules(text: str) -> tuple[Rule, ...]:
             if word not in ("elsif", "else"):
                 break
             position = _part_end(tokens, position)
-        found.append(_rule(tokens[start:position], rewriting))
+        found.append((begin, position, _rule(tokens[begin:position], rewriting)))
     if run:
-        found.append(_rule(run, rewriting))
-    return tuple(found)
+        found.append((run_start, run_end, _rule(run, rewriting)))
+    return found
+
+
+def _rule_at_token(tokens: list[_Token], spans: list[tuple[int, int, Rule]]) -> list[Rule | None]:
+    """Map each token position to the rule it belongs to, or None for "require" and the end."""
+    mapping: list[Rule | None] = [None] * len(tokens)
+    for start, end, rule in spans:
+        for position in range(start, end):
+            mapping[position] = rule
+    return mapping
+
+
+def rules(text: str) -> tuple[Rule, ...]:
+    """Split a script into its rules, in order. "require" at the beginning belongs to none.
+
+    This says nothing about what the script may do, see check_script() for that. Raise
+    ScriptRefused if the text cannot be split.
+    """
+    tokens = _tokenize(text)
+    start, rewriting = _require_end(tokens)
+    return tuple(rule for _, _, rule in _split(tokens, start, rewriting))
 
 
 # --- Interface ---
@@ -935,7 +1051,7 @@ def read_script(
     replaceable. check_script() has them, too.
     """
     parser = _Parser(text, stored=True, allow_delete=allow_delete, forward_to=forward_to)
-    folders = tuple(folder for _, folder in parser.targets)
+    folders = tuple(folder for _, folder, _ in parser.targets)
     return Script(folders, replies=parser.reply_line is not None)
 
 
@@ -957,12 +1073,14 @@ def check_script(
     may_send: bool,
     allow_delete: bool = False,
     forward_to: Collection[str] = (),
-    known_rules: Collection[object] = (),
+    known_rules: Collection[Rule] = (),
 ) -> None:
     """Raise ScriptRefused unless this mailbox may use the script. folders are the user's own.
 
     allow_delete and forward_to are the rights of the connection. Without an address in
-    forward_to, nothing may be forwarded.
+    forward_to, nothing may be forwarded. A rule identical to one in known_rules (what the user
+    already runs, or SOGo's own script) may keep a command or a target it otherwise could not;
+    see _Parser._rule_is_exempt.
     """
     parser = _Parser(
         text, allow_delete=allow_delete, forward_to=forward_to, known_rules=known_rules
@@ -970,16 +1088,16 @@ def check_script(
     if len(parser.forwards) > _MAX_FORWARDS:
         line = sorted(line for line, _, _ in parser.forwards)[_MAX_FORWARDS]
         _refuse(line, f"at most {_MAX_FORWARDS} forwardings are allowed in one filter.")
-    if parser.reply_line is not None and not may_send:
+    if parser.reply_refuse_line is not None and not may_send:
         _refuse(
-            parser.reply_line,
+            parser.reply_refuse_line,
             '"vacation" sends automatic replies. This connection has no permission to do that '
             "(Send).",
         )
-    for line, folder in parser.targets:
+    for line, folder, exempt in parser.targets:
         # Only ASCII, because other letters can become "INBOX" in capitals.
         inbox = folder.isascii() and folder.upper() == "INBOX"
-        if not inbox and folder not in folders:
+        if not inbox and folder not in folders and not exempt:
             _refuse(
                 line,
                 "this folder does not exist, or it is not one of the user's own. "
