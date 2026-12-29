@@ -1622,8 +1622,13 @@ class ImapSession:
             raise SharedFolder(_SHARED_SOURCE_TEXT)
 
     @_guarded
-    def move(self, ids: Sequence[MessageId], target_folder: str) -> list[ItemResult]:
-        """Move messages to an existing folder other than Trash. All folders must be own ones."""
+    def move(
+        self, ids: Sequence[MessageId], target_folder: str, *, allow_shared: bool = False
+    ) -> list[ItemResult]:
+        """Move messages to an existing folder other than Trash.
+
+        Without allow_shared, all folders must be own ones.
+        """
         folder_bytes(target_folder)
         self._check_move()
         target = _canonical(target_folder)
@@ -1632,9 +1637,10 @@ class ImapSession:
             raise NotFound("The target folder does not exist.")
         if found.role == "trash" or _DEFAULT_NAMES.get(found.name) == "trash":
             raise InvalidInput("The target is a Trash folder. Use the tool for trashing instead.")
-        if not self._own([found]):
-            raise SharedFolder
-        self._check_sources(ids)
+        if not allow_shared:
+            if not self._own([found]):
+                raise SharedFolder
+            self._check_sources(ids)
         refuse = {target: "The message is already in the target folder."}
         return self._organise(ids, self._move_to(target), refuse)
 

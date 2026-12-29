@@ -271,7 +271,7 @@ class Mailbox:
             "attachment": attachment(b"\x00\x01", "application/octet-stream"),
             "original": lambda _, mid, attachments: Original(message(summary=summary(id=mid))),
             "set_flags": lambda _, ids, read, flagged: [ItemResult(i, True) for i in ids],
-            "move": lambda _, ids, target: [
+            "move": lambda _, ids, target, allow_shared: [
                 ItemResult(i, True, None, MessageId(target, 9, i.uid)) for i in ids
             ],
             "trash": lambda _, ids: [

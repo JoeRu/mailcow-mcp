@@ -1623,6 +1623,38 @@ def test_nothing_is_taken_out_of_shared_folders(
     assert not any(b"SELECT" in command or b"MOVE" in command for command in server.commands)
 
 
+@pytest.mark.parametrize(
+    ("folder", "target"),
+    [
+        ("INBOX", "Shared/bob/INBOX"),
+        ("Shared/bob/INBOX", "Archive"),
+        ("Shared/bob/INBOX", "Shared/bob/Old"),
+    ],
+)
+def test_move_into_and_out_of_shared_folders_with_the_right(
+    organiser: ImapSession, store: Store, folder: str, target: str
+) -> None:
+    store.folders |= {"Shared/bob/INBOX": {8: set()}, "Shared/bob/Old": {}}
+    uid = 5 if folder == "INBOX" else 8
+    given = ids(folder, uid)
+    with pytest.raises(SharedFolder):
+        organiser.move(given, target)
+    assert uid in store.folders[folder]
+    assert outcome(organiser.move(given, target, allow_shared=True)) == [True]
+    assert uid not in store.folders[folder]
+
+
+def test_the_shared_right_does_not_open_the_trash_tool(
+    organiser: ImapSession, store: Store
+) -> None:
+    store.folders["Shared/bob/INBOX"] = {8: set()}
+    given = ids("Shared/bob/INBOX", 8)
+    assert outcome(organiser.move(given, "Archive", allow_shared=True)) == [True]
+    store.folders["Shared/bob/INBOX"] = {8: set()}
+    with pytest.raises(SharedFolder, match="gone for everybody"):
+        organiser.trash(given)
+
+
 def test_marks_in_shared_folders_can_be_changed(organiser: ImapSession, store: Store) -> None:
     store.folders["Shared/bob/INBOX"] = {8: set()}
     given = ids("Shared/bob/INBOX", 8)

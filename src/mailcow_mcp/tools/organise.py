@@ -94,7 +94,7 @@ async def move_messages(call: Call, arguments: MoveMessages) -> Answer:
     return await _change(
         call,
         arguments.ids,
-        lambda session, mids: session.move(mids, arguments.folder),
+        lambda session, mids: session.move(mids, arguments.folder, allow_shared=call.grant.shared),
         moves=True,
     )
 
