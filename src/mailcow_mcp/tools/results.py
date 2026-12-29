@@ -327,6 +327,20 @@ class DeletedScript(ChangedScript):
     untrusted_previous_script: Annotated[str, Field(description="The text that was deleted.")]
 
 
+class TakenOver(Result):
+    name: Annotated[str, Field(description="The new script, which is not active.")]
+    rule_count: int
+    forwardings: Annotated[
+        tuple[str, ...],
+        Field(description="Addresses to which the copied rules forward mail, once active."),
+    ]
+    auto_reply: Annotated[bool, Field(description="True: the copy sends automatic replies.")]
+    not_taken: Annotated[
+        list[str],
+        Field(description="Parts that cannot be taken over. If any, nothing was created."),
+    ]
+
+
 # --- Contacts
 
 

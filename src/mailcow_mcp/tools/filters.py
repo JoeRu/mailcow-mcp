@@ -2,7 +2,8 @@
 
 A filter works for every future mail and stays when the access has ended. So no script is stored
 or activated before our own rules have checked exactly the text that is used, whoever asks for it.
-The only exception is SOGo's own script, which the user has set up there.
+The only exception is SOGo's own script, which the user has set up there: it can be activated
+and copied to an inactive script as it is.
 """
 
 from collections.abc import Callable
@@ -30,6 +31,7 @@ from mailcow_mcp.mail.sieve_rules import (
     check_script,
     read_forwards,
     read_script,
+    survey,
 )
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.access import Call, ConnectionEnded, Tool
@@ -65,6 +67,14 @@ _SOGO_OFF = (
 _SOGO_UNCHECKED = (
     "The script sogo was not checked. It has what the user set up in SOGo, the webmail, and may "
     "contain a forwarding. get_sieve_script shows it. Tell the user."
+)
+_COPIED = (
+    "The script is a copy of the rules set up in SOGo, the webmail, and is not active. sogo was "
+    "not changed and keeps running as before. To use the copy, call activate_sieve_script."
+)
+_NOT_COPIED = (
+    "Nothing was created: the webmail rules use the parts in not_taken, which this server never "
+    "accepts. The user can change these rules in SOGo."
 )
 _STAYS = "The filter keeps working after the access of this AI application has ended."
 _RULES = (
@@ -188,7 +198,7 @@ def _uncertain(call: Call, result: ChangedScript) -> None:
     call.begin(Answer(result=result, count=0, outcome="uncertain"))
 
 
-async def _change(call: Call, change: Callable[[ScriptSession], ChangedScript]) -> Answer:
+async def _change[R: results.Result](call: Call, change: Callable[[ScriptSession], R]) -> Answer:
     try:
         result = await call.sieve(change)
     except Uncertain:
@@ -480,16 +490,57 @@ async def rename_sieve_script(call: Call, arguments: RenameScript) -> Answer:
     return await _change(call, rename)
 
 
+class TakeOver(Arguments):
+    name: ScriptName
+
+
+async def take_over_sogo_rules(call: Call, arguments: TakeOver) -> Answer:
+    name = arguments.name
+    _refuse_sogo(name)
+
+    def take_over(session: ScriptSession) -> results.TakenOver:
+        text = _find(session, _SOGO)
+        if text is None:
+            raise NotFound(
+                "There are no webmail rules, so there is nothing to take over. " + _NOTHING
+            )
+        if _find(session, name) is not None:
+            raise ScriptExists
+        try:
+            found = survey(text)
+        except ScriptRefused as error:
+            raise ScriptRefused(
+                f"The webmail rules cannot be taken over. {error.user_message} {_NOTHING}"
+            ) from None
+        result = results.TakenOver(
+            name=name,
+            rule_count=found.rules,
+            forwardings=tuple(results.cut(a, results.MAX_ADDRESS) for a in found.forwards),
+            auto_reply=found.replies,
+            not_taken=list(found.not_taken),
+            notes=[_NOT_COPIED] if found.not_taken else [_COPIED],
+        )
+        if found.not_taken:
+            return result
+        unknown = result.model_copy(update={"notes": [_UNKNOWN, _IF_MADE, *result.notes]})
+        call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
+        session.put(name, text)
+        _log_forwarding(call, found.forwards)
+        return result
+
+    return await _change(call, take_over)
+
+
 # --- The list
 
 
 _READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
 
-def _hints(*, idempotent: bool = False) -> ToolAnnotations:
+def _hints(*, destructive: bool = True, idempotent: bool = False) -> ToolAnnotations:
     return ToolAnnotations(
         read_only_hint=False,
-        destructive_hint=True,
+        destructive_hint=destructive,
         idempotent_hint=idempotent,
         open_world_hint=False,
     )
@@ -624,6 +675,24 @@ TOOLS: list[Tool[Any]] = [
         result=ChangedScript,
         run=rename_sieve_script,
         annotations=_hints(),
+        not_done=_NOTHING,
+    ),
+    Tool(
+        name="take_over_sogo_rules",
+        title="Take over the webmail rules",
+        description=(
+            "Copy the script sogo, with the filters, forwarding and vacation message set up in "
+            "SOGo, the webmail, unchanged into a new script, so that it can be managed here. The "
+            "copy is not active and sogo stays as it is. A name that exists already is refused. "
+            "If sogo uses variables, encoded-character or include, nothing is created."
+        ),
+        permission=Permission.READ,
+        filters=True,
+        changes=True,
+        arguments=TakeOver,
+        result=results.TakenOver,
+        run=take_over_sogo_rules,
+        annotations=_hints(destructive=False),
         not_done=_NOTHING,
     ),
 ]

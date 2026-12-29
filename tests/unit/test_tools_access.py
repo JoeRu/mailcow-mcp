@@ -61,6 +61,7 @@ FILTERS = [
     "activate_sieve_script",
     "delete_sieve_script",
     "rename_sieve_script",
+    "take_over_sogo_rules",
 ]
 
 
@@ -142,6 +143,7 @@ def test_annotations(mcp: McpSite) -> None:
         "activate_sieve_script": (False, True, True, False),
         "delete_sieve_script": (False, True, False, False),
         "rename_sieve_script": (False, True, False, False),
+        "take_over_sogo_rules": (False, False, False, False),
     }
 
 

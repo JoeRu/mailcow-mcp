@@ -1005,6 +1005,36 @@ def rules(text: str) -> tuple[Rule, ...]:
     return tuple(rule for _, _, rule in _split(tokens, start, rewriting))
 
 
+# Without these, a known rule could be kept, see _NEVER_EXCEPTION. These change what other rules
+# mean or add them, so a script with one of them is not taken over at all.
+_NOT_TAKEN = frozenset({"variables", "encoded-character", "include"})
+
+
+@dataclass(frozen=True, slots=True)
+class Survey:
+    """What a script holds, if each of its rules is accepted as a known one."""
+
+    rules: int = 0
+    forwards: tuple[str, ...] = field(default=(), repr=False)  # in small letters, each once
+    replies: bool = False  # contains vacation
+    not_taken: tuple[str, ...] = ()  # of _NOT_TAKEN, what it uses; then the rest stays empty
+
+
+def survey(text: str) -> Survey:
+    """Report what a script holds that is to be copied, such as SOGo's.
+
+    It is read as check_script() will read it with its own rules as the known ones. Raise
+    ScriptRefused if it cannot be read, or has something that is not accepted even then.
+    """
+    found = rules(text)
+    words = frozenset[str]().union(*(rule.forbidden for rule in found))
+    if not_taken := tuple(sorted(words & _NOT_TAKEN)):
+        return Survey(not_taken=not_taken)
+    parser = _Parser(text, stored=True, allow_delete=True, any_target=True, known_rules=found)
+    forwards = dict.fromkeys(address.lower() for _, address, _ in parser.forwards)
+    return Survey(len(found), tuple(forwards), parser.reply_line is not None)
+
+
 # --- Interface ---
 
 

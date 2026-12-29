@@ -1,6 +1,7 @@
 """The tools for mail filters, over HTTP with the SDK's client."""
 
 import asyncio
+import json
 import re
 import threading
 import time
@@ -1425,3 +1426,120 @@ def test_uncertain_put_of_an_inactive_script(forward_client: Client, sieve: Scri
     sieve.after["put"] = raising(errors.Uncertain())
     r = forward_client.call("put_sieve_script", name="ai", script=TO_A)
     assert r["status"] == "uncertain" and noted(r, INACTIVE)
+
+
+# --- taking over the webmail's rules
+
+# As SOGo writes them: forwarding, deleting and an automatic reply with ":mime".
+WEBMAIL = (
+    'require ["vacation","fileinto","copy"];\r\n'
+    'if header :contains "subject" "a" { redirect :copy "Own@Private.example"; }\r\n'
+    'if header :contains "subject" "b" { redirect "own@private.example"; discard; stop; }\r\n'
+    "vacation :mime :days 7 text:\r\nContent-Type: text/plain\r\n\r\naway\r\n.\r\n;\r\n"
+)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_take_over(mode: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    sieve.stored["sogo"] = WEBMAIL
+    result = data(mcp.call(token, "take_over_sogo_rules", {"name": "ai"}, mode))
+    assert {key: value for key, value in result.items() if key != "notes"} == {
+        "name": "ai",
+        "rule_count": 3,
+        "forwardings": ["own@private.example"],
+        "auto_reply": True,
+        "not_taken": [],
+    }
+    assert noted(result, "not active", "activate_sieve_script")
+    assert sieve.stored["ai"] == sieve.stored["sogo"] == WEBMAIL and sieve.active == "sogo"
+    assert sieve.changes == [("put", "ai")]
+    assert last(capsys) == ("take_over_sogo_rules", 1, "ok")
+
+
+def test_take_over_of_plain_rules(mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    sieve.stored["sogo"] = FILE
+    result = data(mcp.call(token, "take_over_sogo_rules", {"name": "ai"}))
+    assert (result["rule_count"], result["forwardings"], result["auto_reply"]) == (1, [], False)
+    assert forwardings_logged(capsys) == []
+
+
+def test_take_over_logs_the_number_of_forwardings_only(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    sieve.stored["sogo"] = WEBMAIL
+    data(mcp.call(token, "take_over_sogo_rules", {"name": "ai"}))
+    output = capsys.readouterr()
+    assert "private.example" not in (output.out + output.err).lower()
+    logged = [e for e in map(json.loads, output.out.splitlines()) if e["event"] != "tool_call"]
+    assert [e["count"] for e in logged if e["event"] == "forwarding_added"] == [1]
+
+
+@pytest.mark.parametrize("name", ["ai", "work"])
+def test_take_over_does_not_replace_a_script(
+    name: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    if name == "ai":
+        data(mcp.call(token, "take_over_sogo_rules", {"name": name}))
+    before = dict(sieve.stored), list(sieve.changes)
+    text = error(mcp.call(token, "take_over_sogo_rules", {"name": name}))
+    assert "exists already" in text and "Nothing was changed" in text
+    assert (sieve.stored, sieve.changes) == before
+    assert last(capsys) == ("take_over_sogo_rules", 0, "script_exists")
+
+
+@pytest.mark.parametrize("name", SOGO)
+def test_take_over_cannot_write_sogo(name: str, mcp: McpSite, sieve: Scripts, token: str) -> None:
+    text = error(mcp.call(token, "take_over_sogo_rules", {"name": name}))
+    assert "SOGo" in text and "Nothing was changed" in text
+    assert sieve.changes == []
+
+
+def test_take_over_without_webmail_rules(
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    del sieve.stored["sogo"]
+    text = error(mcp.call(token, "take_over_sogo_rules", {"name": "ai"}))
+    assert "nothing to take over" in text and "Nothing was changed" in text
+    assert sieve.changes == []
+    assert last(capsys) == ("take_over_sogo_rules", 0, "not_found")
+
+
+@pytest.mark.parametrize(
+    ("webmail", "parts"),
+    [
+        ('require "variables"; set "a" "b"; redirect "${a}@x.example";', ["variables"]),
+        ('require "encoded-character"; keep;', ["encoded-character"]),
+        ('include "other";', ["include"]),
+        (
+            'require ["variables","include"]; include "o"; keep;',
+            ["include", "variables"],
+        ),
+    ],
+)
+def test_take_over_creates_nothing_for_what_is_never_accepted(
+    webmail: str, parts: list[str], mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["sogo"] = webmail
+    result = data(mcp.call(token, "take_over_sogo_rules", {"name": "ai"}))
+    assert result["not_taken"] == parts
+    assert (result["rule_count"], result["forwardings"], result["auto_reply"]) == (0, [], False)
+    assert noted(result, "Nothing was created")
+    assert "ai" not in sieve.stored and sieve.changes == []
+
+
+@pytest.mark.parametrize("webmail", ['notify "mailto:a@b.example";', "if true { keep;"])
+def test_take_over_of_rules_that_cannot_be_read(
+    webmail: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
+) -> None:
+    sieve.stored["sogo"] = webmail
+    text = error(mcp.call(token, "take_over_sogo_rules", {"name": "ai"}))
+    assert "cannot be taken over" in text and "Nothing was changed" in text
+    assert "a@b.example" not in text and sieve.changes == []
+    assert last(capsys) == ("take_over_sogo_rules", 0, "filter_refused")
+
+
+def test_uncertain_take_over(mcp: McpSite, sieve: Scripts, token: str, capsys: Any) -> None:
+    sieve.after["put"] = raising(errors.Uncertain("unknown"))
+    result = data(mcp.call(token, "take_over_sogo_rules", {"name": "ai"}))
+    assert result["name"] == "ai" and noted(result, "before the mail server confirmed")
+    assert last(capsys) == ("take_over_sogo_rules", 0, "uncertain")
