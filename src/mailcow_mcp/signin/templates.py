@@ -268,7 +268,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "verschoben wird, und was daraus verschoben wird, fehlt ihnen.",
         "filters_never": "Die Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
         "filters_webmail": "Von der Anwendung angelegte Filter werden vor denen des Webmails "
-        "ausgeführt. Ihre können übernommen werden.",
+        "ausgeführt. Ihre eigenen können übernommen werden.",
         "filters_unless": "Ohne eine Erlaubnis darunter können die Filter keine E-Mails "
         "weiterleiten, abweisen oder löschen.",
         "contacts": "Kontakte lesen",

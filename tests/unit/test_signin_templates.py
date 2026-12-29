@@ -393,7 +393,8 @@ FILTERS = {
         "Ihre E-Mail-Filter lesen, anlegen, ändern und löschen. Benötigt ein App-Passwort mit "
         "Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet ist.</strong> Die "
         "Filter können keine E-Mails weiterleiten, abweisen oder löschen. Von der Anwendung "
-        "angelegte Filter werden vor denen des Webmails ausgeführt. Ihre können übernommen werden.",
+        "angelegte Filter werden vor denen des Webmails ausgeführt. "
+        "Ihre eigenen können übernommen werden.",
     ),
 }
 
@@ -451,7 +452,7 @@ def test_help_for_filters_names_automatic_replies(language: str, expected: str) 
         (
             "de",
             "Von der Anwendung angelegte Filter werden vor denen des Webmails ausgeführt. "
-            "Ihre können übernommen werden.",
+            "Ihre eigenen können übernommen werden.",
         ),
     ],
 )
@@ -726,10 +727,10 @@ def test_page_after_the_signin_names_contacts(language: str, expected: str) -> N
     assert f"{expected}</p>" in bytes(response.body).decode()
 
 
-def test_without_contacts_the_page_is_that_of_0_4_0() -> None:
-    """Byte for byte, headers included. The digest was made with the templates of v0.4.0.
+def test_without_contacts_the_page_is_that_of_0_4_0_plus_the_filters_hint() -> None:
+    """Byte for byte, headers included. The baseline: v0.4.0 plus the filters-box hint.
 
-    Made again for the sign-in hint under the box for filters, which changes the pages with it.
+    The hint changes the pages with the box for filters, so the digest was made again for it.
     """
     digest = hashlib.sha256()
 
@@ -758,7 +759,7 @@ def test_without_contacts_the_page_is_that_of_0_4_0() -> None:
                 url, host = "https://app.example.com/cb", "app.example.com"
                 grant = Grant(permission, filters)
                 add(return_page(request(language), url, host, False, grant))
-    assert digest.hexdigest() == "ea280ec5ff9e6d16c1927e4f6e511f42b0bcb85c96f22f4a7f57694920671347"
+    assert digest.hexdigest() == "726f34ea70ecfbda51154ea7ae4b35465443c7926c09764acff7723a6992dca5"
 
 
 # --- the critical rights
