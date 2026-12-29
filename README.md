@@ -913,8 +913,8 @@ It works only if all three are true: the admin allows it, the user ticked it, an
 - real AI applications for more than a few hours. In a first pilot with version 0.1.0, Claude Code used all tools of that time, ChatGPT read and sent mail, and claude.ai signed in
 - the [Quickstart](#quickstart) with the published files and image of this version. On the separate machine, both steps were run with Docker 29.10.2, with a copy of the files, an image from a local registry and the certificate of a private CA
 - claude.ai and ChatGPT with the tools for folders and filters
-- filters together with a real SOGo
-- the critical rights and the take-over of webmail filters in a mailcow or with a real SOGo: so far only the add-on's own tests with stand-ins
+- filters together with a real SOGo, beyond the take-over: in the test mailcow, the settings were saved through SOGo's API as the webmail saves them, not by clicking in it, and SOGo's button was not clicked
+- the critical rights and the take-over of webmail filters with the add-on as installed, on a live server, or with a real AI application. The take-over was tried in the test mailcow with its SOGo: a filter, a forwarding and an automatic reply, with mail before and after
 - a search for contacts, or reading one, with the finished add-on on a live server. The way to SOGo was measured with a real SOGo before the add-on was built. The add-on's own tests use stand-ins. Also not tried: an international domain, and a real AI application with contacts
 - the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
 - going back by more than one version

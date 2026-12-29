@@ -1232,6 +1232,22 @@ def test_forwards_are_read_in_order_and_only_from_texts_written_out() -> None:
         read_forwards('redirect "${x}";')
 
 
+# As SOGo writes it: every filter that sorts mail uses "fileinto :create".
+SOGO_SORTS_AND_FORWARDS = (
+    'require ["mailbox","fileinto"];\r\n'
+    'if anyof (header :contains "subject" "x") {\r\n'
+    '    fileinto :create "Work";\r\n    stop;\r\n}\r\n'
+    'redirect "a@b.example";\r\nkeep;\r\n'
+)
+
+
+def test_forwards_of_a_script_from_sogo_are_read() -> None:
+    assert read_forwards(SOGO_SORTS_AND_FORWARDS) == [("a@b.example", True)]
+    # Only reading is lenient: without the script among the known rules, it is still refused.
+    with pytest.raises(ScriptRefused, match=":create"):
+        check_script(SOGO_SORTS_AND_FORWARDS, {"Work"}, may_send=False)
+
+
 def test_what_is_available_with_the_rights() -> None:
     offered = ALLOWED_EXTENSIONS | {"reject", "ereject"}
     nothing = available(offered, may_send=True)

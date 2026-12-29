@@ -1134,10 +1134,13 @@ def read_forwards(text: str) -> list[tuple[str, bool]]:
     """Return the address of each redirect, and whether a copy of the mail stays.
 
     A copy stays if the same block keeps or files the mail, or the redirect has :copy and the block
-    does not discard or reject it. Raise ScriptRefused if the script contains anything that is not
-    allowed with any right.
+    does not discard or reject it.
+
+    The script's own rules count as known ones, as in survey(), so that what SOGo writes, such as
+    "fileinto :create", can be read. This only reports: whether a script may be stored or
+    activated is for check_script(). Raise ScriptRefused if it cannot be read even so.
     """
-    parser = _Parser(text, stored=True, allow_delete=True, any_target=True)
+    parser = _Parser(text, stored=True, allow_delete=True, any_target=True, known_rules=rules(text))
     return [(address, copy_stays) for _, address, copy_stays in parser.forwards]
 
 
