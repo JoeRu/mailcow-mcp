@@ -124,7 +124,7 @@ def test_started_says_that_there_is_a_gate(tmp_path: Path) -> None:
 
 def test_started_says_which_critical_rights_are_offered(tmp_path: Path) -> None:
     env = environment(
-        tmp_path, free_port(), MCP_ALLOW_FILTER_FORWARD="false", MCP_ALLOW_SHARED="false"
+        tmp_path, free_port(), MCP_ALLOW_FILTER_FORWARD="false", MCP_ALLOW_SHARED_FOLDERS="false"
     )
     with running(env) as process:
         assert process.stdout

@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - **Off by default at the connection.** No existing connection ever gains a critical right through an update. A right exists on a connection only if its box was ticked at sign-in; tokens carry scopes, capped to the admin maximum (`Grant.limited`).
-- **Admin flags default `true`** (`MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE`, `MCP_ALLOW_SHARED`). A flag only decides whether the **box is shown**. `false` ⇒ box absent and existing connections lose the right (same semantics as `MCP_ALLOW_FILTERS`/`MCP_ALLOW_CONTACTS`).
+- **Admin flags default `true`** (`MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE`, `MCP_ALLOW_SHARED_FOLDERS`). A flag only decides whether the **box is shown**. `false` ⇒ box absent and existing connections lose the right (same semantics as `MCP_ALLOW_FILTERS`/`MCP_ALLOW_CONTACTS`).
 - **A granted `forward` right is pinned to targets set at sign-in.** When the box is ticked the user lists one or more destination addresses; the right carries them (`Grant.forward_to`). A `redirect` is accepted only to a **listed** address, written out literally (never a variable — `variables` stays refused for everyone). A ticked box with **no** valid address grants nothing (the right is dropped). At most **10** `redirect` actions in one script, each to a listed target. The result of `put`/`activate` names each **new** forwarding address and says when **no copy stays** in the mailbox (`redirect` without `:copy` and without a sibling `keep`/`fileinto`). Forwarding tools keep `destructive_hint=True`.
 - **The listed forward targets are PII and are never logged** (the forwarding event logs a count only) and never leave the sign-in page except as part of the connection's own grant. Confirm no code path writes raw scopes/targets to the log.
 - **Taking over an existing SOGo forwarding needs neither the right nor a listed target** — the identical-rule exception (Phase B) accepts it because it is byte-identical to a rule in `sogo`, which only the user can author. The allow-list constrains only *new* forwardings the AI writes.
@@ -66,7 +66,7 @@
   - `Grant.scopes` adds `"mail:filters:forward"`, `"mail:filters:delete"`, `"mail:shared"` when set, and **one `"forward-to:<address>"` token per target** (addresses contain no space, so they are valid scope tokens; this reuses the existing token persistence — no new store).
   - `Grant.from_scopes(scopes)` recognises them; it reads every `forward-to:` token into `forward_to`. `forward`/`delete` require `filters` in the same grant; `shared` requires `permission >= ORGANISE`; **`forward` requires a non-empty `forward_to`** (drop the right otherwise, and drop stray `forward-to:` tokens when `forward` is absent).
   - `Grant.limited(maximum)` ANDs each new bool with the maximum's and keeps `forward_to` only when `maximum.forward` (the admin flag gates whether forwarding is offered at all; the admin does not set the addresses — the user does).
-  - `Settings.allow_forward/allow_delete/allow_shared: bool` (default `True`), from `MCP_ALLOW_FILTER_FORWARD/MCP_ALLOW_FILTER_DELETE/MCP_ALLOW_SHARED`.
+  - `Settings.allow_forward/allow_delete/allow_shared: bool` (default `True`), from `MCP_ALLOW_FILTER_FORWARD/MCP_ALLOW_FILTER_DELETE/MCP_ALLOW_SHARED_FOLDERS`.
   - `Settings.max_grant` returns `Grant(max_permission, allow_filters, contacts_active, forward=allow_forward and allow_filters, delete=allow_delete and allow_filters, shared=allow_shared and max_permission>=ORGANISE)` — `forward_to` stays empty on the maximum (it is not an admin setting; `limited` only checks the `forward` bool).
 
 - [ ] **Step 1: Failing test for the scopes round-trip and dependencies**
@@ -147,7 +147,7 @@ def test_shared_tool_needs_the_shared_grant():
 
 - [ ] **Step 2: Run, verify fail** — `uv run python -m pytest tests/unit/test_tools_access.py -k shared -v`.
 - [ ] **Step 3: Implement** the three optional flags on `Tool`, extend `allowed`, and extend `_denied`’s setting lookup so a refusal names the right flag.
-- [ ] **Step 4: Denied-message test** — assert `require` raises `ToolError("permission_denied", …)` whose message names `MCP_ALLOW_SHARED` when a shared tool is called without the grant.
+- [ ] **Step 4: Denied-message test** — assert `require` raises `ToolError("permission_denied", …)` whose message names `MCP_ALLOW_SHARED_FOLDERS` when a shared tool is called without the grant.
 - [ ] **Step 5: Run full file** — `uv run python -m pytest tests/unit/test_tools_access.py -v`.
 - [ ] **Step 6: Commit** — `git commit -am "feat: gate tools on the forward, delete and shared rights"`
 

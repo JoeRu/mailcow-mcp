@@ -63,7 +63,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         MCP_ALLOW_CONTACTS="true",
         MCP_ALLOW_FILTER_FORWARD="false",
         MCP_ALLOW_FILTER_DELETE="false",
-        MCP_ALLOW_SHARED="false",
+        MCP_ALLOW_SHARED_FOLDERS="false",
         MCP_SEND_LIMIT_PER_HOUR="7",
         MCP_MAX_RECIPIENTS="8",
         MCP_ATTACHMENT_MAX_MB="9",
@@ -113,7 +113,7 @@ def test_empty_strings_count_as_unset() -> None:
         "MCP_ALLOW_CONTACTS",
         "MCP_ALLOW_FILTER_FORWARD",
         "MCP_ALLOW_FILTER_DELETE",
-        "MCP_ALLOW_SHARED",
+        "MCP_ALLOW_SHARED_FOLDERS",
         "MCP_SEND_LIMIT_PER_HOUR",
         "MCP_MAX_RECIPIENTS",
         "MCP_ATTACHMENT_MAX_MB",
@@ -229,7 +229,7 @@ def test_other_numbers_must_be_positive(name: str) -> None:
 
 BOOLEANS = ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR", "MCP_ALLOW_FILTERS"]
 BOOLEANS += ["MCP_ALLOW_CONTACTS"]
-BOOLEANS += ["MCP_ALLOW_FILTER_FORWARD", "MCP_ALLOW_FILTER_DELETE", "MCP_ALLOW_SHARED"]
+BOOLEANS += ["MCP_ALLOW_FILTER_FORWARD", "MCP_ALLOW_FILTER_DELETE", "MCP_ALLOW_SHARED_FOLDERS"]
 
 
 @pytest.mark.parametrize("name", BOOLEANS)
@@ -242,8 +242,10 @@ BOOLEANS += ["MCP_ALLOW_FILTER_FORWARD", "MCP_ALLOW_FILTER_DELETE", "MCP_ALLOW_S
 )
 def test_booleans(name: str, value: str, expected: bool) -> None:
     settings = load(**{name: value})
-    # MCP_ALLOW_FILTER_FORWARD and _DELETE set allow_forward and allow_delete.
-    assert getattr(settings, name.removeprefix("MCP_").replace("FILTER_", "").lower()) is expected
+    # MCP_ALLOW_FILTER_FORWARD and _DELETE set allow_forward and allow_delete,
+    # MCP_ALLOW_SHARED_FOLDERS sets allow_shared.
+    field = name.removeprefix("MCP_").replace("FILTER_", "").removesuffix("_FOLDERS")
+    assert getattr(settings, field.lower()) is expected
 
 
 @pytest.mark.parametrize("name", BOOLEANS)
@@ -552,7 +554,7 @@ def test_the_maximum_limits_the_critical_rights() -> None:
     [
         ("MCP_ALLOW_FILTER_FORWARD", "forward"),
         ("MCP_ALLOW_FILTER_DELETE", "delete"),
-        ("MCP_ALLOW_SHARED", "shared"),
+        ("MCP_ALLOW_SHARED_FOLDERS", "shared"),
     ],
 )
 def test_critical_rights_are_offered_unless_switched_off(name: str, right: str) -> None:

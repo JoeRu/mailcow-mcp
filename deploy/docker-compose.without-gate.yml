@@ -56,7 +56,7 @@ services:
         # Offer the boxes for critical rights at sign-in. None is ticked for the user.
         MCP_ALLOW_FILTER_FORWARD: ${MCP_ALLOW_FILTER_FORWARD:-true}
         MCP_ALLOW_FILTER_DELETE: ${MCP_ALLOW_FILTER_DELETE:-true}
-        MCP_ALLOW_SHARED: ${MCP_ALLOW_SHARED:-true}
+        MCP_ALLOW_SHARED_FOLDERS: ${MCP_ALLOW_SHARED_FOLDERS:-true}
         # Refuse main passwords and app passwords that allow too much
         MCP_REQUIRE_APP_PASSWORD: ${MCP_REQUIRE_APP_PASSWORD:-true}
         # Let clients register themselves (DCR). Some need it, newer ones do not.

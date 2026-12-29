@@ -166,7 +166,7 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 
 | Event | Meaning | What to do |
 |---|---|---|
-| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate, `allow_contacts` whether users can allow reading contacts. It is `false` without a gate. `allow_forward`, `allow_delete` and `allow_shared` show the settings `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` and `MCP_ALLOW_SHARED`: whether the box for that [critical right](../README.md#critical-rights) may be offered | |
+| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate, `allow_contacts` whether users can allow reading contacts. It is `false` without a gate. `allow_forward`, `allow_delete` and `allow_shared` show the settings `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` and `MCP_ALLOW_SHARED_FOLDERS`: whether the box for that [critical right](../README.md#critical-rights) may be offered | |
 | `signin_ok`, `connection_created` | A user connected an application. `filters` and `contacts` say what it may do besides its level | Check that you know it |
 | `contacts_inactive` | Contacts are allowed by the setting but stay off, at the start. `no_gate`: there is no gate | [Switch to the gate](../README.md#switching-to-the-gate), or remove the setting |
 | `connection_refreshed` | An application renewed its access, about once an hour in use | |

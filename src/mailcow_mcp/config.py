@@ -305,7 +305,7 @@ class Settings:
             allow_contacts=_boolean(env, "MCP_ALLOW_CONTACTS", False),
             allow_forward=_boolean(env, "MCP_ALLOW_FILTER_FORWARD", True),
             allow_delete=_boolean(env, "MCP_ALLOW_FILTER_DELETE", True),
-            allow_shared=_boolean(env, "MCP_ALLOW_SHARED", True),
+            allow_shared=_boolean(env, "MCP_ALLOW_SHARED_FOLDERS", True),
             send_limit_per_hour=_number(env, "MCP_SEND_LIMIT_PER_HOUR", 20, minimum=0),
             max_recipients=_number(env, "MCP_MAX_RECIPIENTS", 20),
             attachment_max_bytes=_megabytes(env, "MCP_ATTACHMENT_MAX_MB", 5, MAX_ATTACHMENT_MB),

@@ -435,7 +435,7 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 | `MCP_ALLOW_FILTERS` | `true` | Let users allow the management of filters. `false` also takes it from existing connections. **Installed before 0.3.0?** Then it needs [a new line in the Compose file](#new-settings) first |
 | `MCP_ALLOW_FILTER_FORWARD` | `true` | Offer the box **Filters may forward mail to others**. It needs **Manage filters** and at least one listed address. `false` removes the box and takes the right from existing connections |
 | `MCP_ALLOW_FILTER_DELETE` | `true` | Offer the box **Filters may delete or reject mail**, which lets filters `discard`, `reject` and `ereject`. Needs **Manage filters**. `false` also takes it from existing connections |
-| `MCP_ALLOW_SHARED` | `true` | Offer the box **Move mail into and out of shared folders**. Needs **Organise**. `false` also takes it from existing connections |
+| `MCP_ALLOW_SHARED_FOLDERS` | `true` | Offer the box **Move mail into and out of shared folders**. Needs **Organise**. `false` also takes it from existing connections |
 | `MCP_ALLOW_CONTACTS` | `false` | Let users allow reading [contacts](#contacts). Needs the gate. `false` also takes it from existing connections. See [Switching contacts on](#switching-contacts-on) |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
@@ -588,7 +588,7 @@ A Compose file from before 0.6 also lacks the three lines for the [critical righ
 ```yaml
         MCP_ALLOW_FILTER_FORWARD: ${MCP_ALLOW_FILTER_FORWARD:-true}
         MCP_ALLOW_FILTER_DELETE: ${MCP_ALLOW_FILTER_DELETE:-true}
-        MCP_ALLOW_SHARED: ${MCP_ALLOW_SHARED:-true}
+        MCP_ALLOW_SHARED_FOLDERS: ${MCP_ALLOW_SHARED_FOLDERS:-true}
 ```
 
 ## Switching to the gate
@@ -693,7 +693,7 @@ Contacts are off. **An update alone changes nothing:** there is no new box on th
 - Users need an app password with DAV, **which also opens their calendar.**
 - Read the [security notes](#security-notes).
 
-Points 1 to 4 below were run on a live mailcow with contacts, and the line `started` then showed `"allow_contacts":true`.
+Contacts are installed and switched on on a live mailcow, the pilot. Finding and reading contacts there has not been verified yet.
 
 1. **You need the gate.** If you do not have it, [switch to the gate](#switching-to-the-gate) first. Without it, contacts stay off.
 2. **Update the add-on**, see [Updating](#updating). Both containers need the new image. A new installation from the files of this version has the lines of the next point already.
@@ -759,7 +759,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
 
    ```bash
    rm -f docker-compose.mailcow-mcp.yml my-changes.yml
-   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|ALLOW_CONTACTS|ALLOW_FILTER_FORWARD|ALLOW_FILTER_DELETE|ALLOW_SHARED|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
+   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|ALLOW_CONTACTS|ALLOW_FILTER_FORWARD|ALLOW_FILTER_DELETE|ALLOW_SHARED_FOLDERS|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
    docker compose config -q
    ```
 

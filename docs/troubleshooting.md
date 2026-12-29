@@ -90,7 +90,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | Spam lands in a folder instead of Junk | A filter with `fileinto` has moved it. mailcow sorts spam only after that, and only mail that is still kept. Ask the AI application to add the condition `not header :contains "X-Spam-Flag" "YES"` |
 | A box for a critical right is missing | `allow_forward`, `allow_delete` or `allow_shared` is `false` in `started`, or the level it needs is not offered: **Manage filters** for forwarding and deleting, **Organise** for shared folders. See [critical rights](../README.md#critical-rights) |
 | "A destination address is missing or not valid" at sign-in | **Filters may forward mail to others** is ticked. List at least one valid address, or remove the tick |
-| `MCP_ALLOW_FILTER_FORWARD=false`, `MCP_ALLOW_FILTER_DELETE=false` or `MCP_ALLOW_SHARED=false` has no effect | The Compose file is older than 0.6 and lacks the lines. See [New settings](../README.md#new-settings) |
+| `MCP_ALLOW_FILTER_FORWARD=false`, `MCP_ALLOW_FILTER_DELETE=false` or `MCP_ALLOW_SHARED_FOLDERS=false` has no effect | The Compose file is older than 0.6 and lacks the lines. See [New settings](../README.md#new-settings) |
 | A forwarding was set up, but there is no `forwarding_added` in the log | The result was `uncertain`: the connection broke before the mail server confirmed. Only the `tool_call` records the attempt. Look at the active script |
 | `MCP_ALLOW_FILTERS=false` has no effect | The add-on was installed before 0.3.0, and the line for it is missing in the Compose file. See [New settings](../README.md#new-settings) |
 | Mail is sorted, or answered, though the access has ended | Filters stay. See [below](#a-filter-that-nobody-wants-any-more) |
