@@ -155,6 +155,8 @@ def require(tool: "Tool[Any]", granted: Grant | None, maximum: Grant) -> Grant:
         raise _denied(_PERMISSIONS[level], level <= maximum.permission, "MCP_MAX_PERMISSION")
     if tool.filters and not granted.filters:
         raise _denied("Manage filters", maximum.filters, "MCP_ALLOW_FILTERS")
+    if tool.contacts and not maximum.contacts:  # then allowing to write would not help
+        raise _denied("Read contacts", False, "MCP_ALLOW_CONTACTS")
     if tool.contacts_write and not granted.write:
         raise _denied("Write contacts", maximum.write, "MCP_ALLOW_CONTACT_WRITE")
     if tool.contacts_write_address and not granted.write_address:
@@ -812,10 +814,13 @@ class Tool[A: Arguments]:
     contacts_write_delete: bool = False
     """Whether it needs the permission to delete a contact, too."""
     changes: bool = False
-    """Whether it changes something. Always so above READ."""
+    """Whether it changes something. Always so above READ and for writing contacts."""
 
     def __post_init__(self) -> None:
-        if self.permission is not Permission.READ:
+        nested = self.contacts_write_address or self.contacts_write_delete
+        assert self.contacts_write or not nested
+        assert self.contacts or not self.contacts_write
+        if self.permission is not Permission.READ or self.contacts_write:
             object.__setattr__(self, "changes", True)
 
     def allowed(self, grant: Grant) -> bool:

@@ -874,7 +874,7 @@ WRITE_RIGHTS = [
 
 def write_tool(*flags: str) -> access.Tool[Any]:
     rights = dict.fromkeys(("contacts_write", *flags), True)
-    return dataclasses.replace(contacts_tool(), changes=True, **rights)
+    return dataclasses.replace(contacts_tool(), **rights)
 
 
 @pytest.mark.parametrize(("flag", "right", "name"), WRITE_RIGHTS)
@@ -891,6 +891,36 @@ def test_write_tool_needs_the_write_grant(flag: str, right: str, name: str) -> N
         assert denied.value.outcome == "permission_denied"
         assert f"'{name}'" in denied.value.text and reason in denied.value.text
     assert "MCP_ALLOW_CONTACT_WRITE" in denied.value.text
+
+
+def test_write_tool_changes_something() -> None:
+    assert contacts_tool().changes is False
+    assert write_tool().changes is True
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"contacts_write": True, "contacts": False},
+        {"contacts_write_address": True},
+        {"contacts_write_delete": True},
+    ],
+)
+def test_misdeclared_write_tool_cannot_be_made(flags: dict[str, bool]) -> None:
+    with pytest.raises(AssertionError):
+        dataclasses.replace(contacts_tool(), **flags)
+
+
+@pytest.mark.parametrize(("flag", "right", "name"), WRITE_RIGHTS)
+def test_contacts_switched_off_is_named_before_the_write_rights(
+    flag: str, right: str, name: str
+) -> None:
+    off = Grant(Permission.READ)
+    with pytest.raises(access.ToolError) as denied:
+        access.require(write_tool(flag), off, off)
+    text = denied.value.text
+    assert "'Read contacts'" in text and "(MCP_ALLOW_CONTACTS)" in text
+    assert "MCP_ALLOW_CONTACT_WRITE" not in text
 
 
 def test_missing_write_is_named_before_the_rights_that_need_it() -> None:
