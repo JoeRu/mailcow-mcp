@@ -1526,3 +1526,17 @@ def test_require_exemption_does_not_extend_to_a_truly_unknown_extension():
     unknown = 'require ["editheader"];\naddheader "a" "b";\n'
     with pytest.raises(ScriptRefused, match="is not allowed"):
         check_script(unknown, (), may_send=True, known_rules=rules(unknown))
+
+
+def test_a_stored_script_keeps_what_is_identical_to_a_known_rule() -> None:
+    forward = 'if header :contains "subject" "a" { redirect "a@b.example"; }'
+    reply = 'require "vacation"; vacation :days 7 "x";'
+    with pytest.raises(ScriptRefused):
+        read_script(forward)
+    with pytest.raises(ScriptRefused):
+        read_script(forward, known_rules=rules(reply))
+    assert read_script(forward, known_rules=rules(forward)) == Script((), replies=False)
+    # A reply that repeats a known one does not count as one of this script's own.
+    assert read_script(reply).replies
+    assert read_script(reply, known_rules=rules(forward)).replies
+    assert not read_script(reply, known_rules=rules(reply)).replies

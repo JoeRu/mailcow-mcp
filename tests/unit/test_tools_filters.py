@@ -338,6 +338,7 @@ def test_old_script_may_name_a_folder_that_is_gone(
 def test_script_with_forbidden_content_is_not_changed(
     old: str, tool: str, mcp: McpSite, sieve: Scripts, token: str, capsys: Any
 ) -> None:
+    sieve.stored["sogo"] = OTHER  # non-matching, so the forbidden content is foreign
     sieve.stored["work"] = old
     text = error(mcp.call(token, tool, CHANGES[tool]))
     assert "webmail" in text and "Nothing was changed" in text and "secret" not in text
@@ -446,7 +447,7 @@ def test_existing_script_with_what_is_not_allowed(mcp: McpSite, sieve: Scripts, 
         ("rename_sieve_script", {"name": "old", "new_name": "new"}),
     ):
         text = error(mcp.call(token, tool, arguments))
-        assert "set it up elsewhere" in text and "Only the user can change it" in text
+        assert "do not match" in text and "Only the user can change it" in text
         assert "Line 2: a regular expression is too complex" in text
         assert text.endswith("Nothing was changed.")
     text = error(
@@ -1705,3 +1706,58 @@ def test_put_refuses_a_new_forwarding_next_to_known_rules(
     text = error(mcp.call(token, "put_sieve_script", {"name": "copy", "script": script}))
     assert '"redirect" is not allowed' in text and "thief" not in text
     assert "copy" not in sieve.stored
+
+
+# --- a taken-over copy can be managed without the rights
+
+
+@pytest.mark.parametrize(
+    "tool, arguments",
+    [
+        ("delete_sieve_script", {"name": "copy"}),
+        ("rename_sieve_script", {"name": "copy", "new_name": "kept"}),
+        ("put_sieve_script", {"name": "copy", "script": SOGO_RULES, "replace": True}),
+        ("put_sieve_script", {"name": "copy", "script": FILE, "replace": True}),
+    ],
+)
+def test_a_taken_over_copy_is_managed_without_the_rights(
+    tool: str, arguments: dict[str, Any], mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["sogo"] = SOGO_RULES
+    sieve.stored["copy"] = SOGO_RULES
+    data(mcp.call(token, tool, arguments))
+    assert [change[0] for change in sieve.changes] == [COMMANDS[tool]]
+
+
+@pytest.mark.parametrize("tool", ["put_sieve_script", "delete_sieve_script", "rename_sieve_script"])
+def test_a_script_with_a_forwarding_of_its_own_stays_foreign(
+    tool: str, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["sogo"] = SOGO_RULES
+    sieve.stored["work"] = SOGO_RULES + ADDED_FORWARD
+    text = error(mcp.call(token, tool, CHANGES[tool]))
+    assert "do not match" in text and "webmail or of the active script" in text
+    assert "Only the user can change it" in text and text.endswith("Nothing was changed.")
+    assert "set it up elsewhere" not in text and "thief" not in text
+    assert sieve.changes == []
+
+
+def test_a_copy_of_the_auto_reply_is_managed_without_send(
+    mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["sogo"] = REPLY
+    sieve.stored |= {"copy": REPLY, "second": REPLY}
+    data(mcp.call(token, "put_sieve_script", {"name": "copy", "script": REPLY, "replace": True}))
+    data(mcp.call(token, "rename_sieve_script", {"name": "copy", "new_name": "kept"}))
+    data(mcp.call(token, "delete_sieve_script", {"name": "second"}))
+    assert [change[0] for change in sieve.changes] == ["put", "rename", "delete"]
+
+
+@pytest.mark.parametrize("tool", ["put_sieve_script", "delete_sieve_script", "rename_sieve_script"])
+def test_an_auto_reply_of_its_own_needs_send(
+    tool: str, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["sogo"] = REPLY
+    sieve.stored["work"] = REPLY.replace("secretreply", "ownwords")
+    text = error(mcp.call(token, tool, CHANGES[tool]))
+    assert "Send" in text and "ownwords" not in text and sieve.changes == []

@@ -67,7 +67,7 @@ _DELETE_EXTENSIONS = frozenset({"reject", "ereject"})
 @dataclass(frozen=True, slots=True)
 class Script:
     folders: tuple[str, ...] = field(repr=False)  # targets of fileinto, unescaped, in order
-    replies: bool  # contains vacation
+    replies: bool  # contains a vacation that is in no known rule
 
 
 class ScriptRefused(InvalidInput):
@@ -450,7 +450,7 @@ class _Parser:
         self._position = 0
         # Line, folder, and whether a rule identical to a known one made this target exempt
         self.targets: list[tuple[int, str, bool]] = []
-        self.reply_line: int | None = None  # the first "vacation", for read_script
+        self.reply_line: int | None = None  # the first "vacation"
         self.reply_refuse_line: int | None = None  # the first "vacation" not exempt by a known rule
         # Line, address, and whether a copy of the mail stays in the mailbox
         self.forwards: list[tuple[int, str, bool]] = []
@@ -1099,17 +1099,27 @@ def available(
 
 
 def read_script(
-    text: str, *, allow_delete: bool = False, forward_to: Collection[str] = ()
+    text: str,
+    *,
+    allow_delete: bool = False,
+    forward_to: Collection[str] = (),
+    known_rules: Collection[Rule] = (),
 ) -> Script:
     """Read a stored script. Raise ScriptRefused if it contains anything that is not allowed.
 
-    allow_delete and forward_to are the rights of the connection, as for check_script(). The
-    rules that came with 0.4.0 do not apply here, because a script that is older must remain
-    replaceable. check_script() has them, too.
+    allow_delete, forward_to and known_rules are as for check_script(). An automatic reply in a
+    known rule does not count for Script.replies. The rules that came with 0.4.0 do not apply
+    here, because a script that is older must remain replaceable. check_script() has them, too.
     """
-    parser = _Parser(text, stored=True, allow_delete=allow_delete, forward_to=forward_to)
+    parser = _Parser(
+        text,
+        stored=True,
+        allow_delete=allow_delete,
+        forward_to=forward_to,
+        known_rules=known_rules,
+    )
     folders = tuple(folder for _, folder, _ in parser.targets)
-    return Script(folders, replies=parser.reply_line is not None)
+    return Script(folders, replies=parser.reply_refuse_line is not None)
 
 
 def read_forwards(text: str) -> list[tuple[str, bool]]:
