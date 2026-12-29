@@ -19,7 +19,7 @@ An AI application can keep the user's address book up to date: "Save Anna Weber,
 2. Writing reaches **only the user's own personal address books**. The domain's list (GAL) and shared books owned by others stay read-only.
 3. Changing or removing an **existing** e-mail address, and deleting a contact, each need their own extra tick on top of the base write right. All three are off by default.
 4. No write silently changes an address: every result names what changed, old and new.
-5. A write never overwrites a concurrent change blindly (ETag check).
+5. A write never overwrites blindly: an ETag check catches a change made between the add-on's own read and its write (section 6.2).
 6. No name, address or field value is ever written to the add-on's or the gate's log.
 
 **Not included:** writing to the GAL or to shared books, distribution lists (`VLIST`), photos, bulk create/delete (one contact per call), merging duplicates, and the calendar (its own design). These stay out by YAGNI; a later step may revisit photos.
@@ -101,7 +101,7 @@ The add-on `GET`s the card (with its ETag), parses it, applies the changes, and 
 
 - **Adding** an e-mail (a value not already on the card) needs only `contacts:write`.
 - **Removing or replacing** an e-mail that is already on the card (clearing `emails`, or sending a list that drops or alters an existing address) needs `contacts:write:address`; without it the call is refused with `address_change_forbidden`. The refusal says that an existing address of the contact would be changed or removed, without naming it: no e-mail address appears in any message or log.
-- A `412` means the card changed since the read: reported as `conflict`, nothing written, "read the contact again".
+- A `412` means the card changed since the add-on's own `GET` in this call: reported as `conflict`, nothing written, "read the contact again". A change made between an earlier `get_contact` and this call is not detected; because a list is replaced wholesale, the contact should be read again just before changing one.
 
 Result names the change: `{ "id": "…", "untrusted_name": "…", "untrusted_emails_before": […], "untrusted_emails_after": […], "changed_fields": ["phones", …] }`. The before/after e-mail lists are in the **result** (never a log), so the user/client can see any redirection.
 
@@ -125,9 +125,9 @@ Inherits the read design's error vocabulary (`permission_denied`, `invalid_input
 
 | Outcome | When |
 |---|---|
-| `not_writable` | The `id`'s book is the GAL or not owned by the user |
+| `not_writable` | The `id`'s book is the GAL or not owned by the user, or the card has an unusual file name and cannot be changed here |
 | `address_change_forbidden` | An existing e-mail would change/vanish without `contacts:write:address`; the message does not name it |
-| `conflict` | `412` — the card changed since it was read; nothing written |
+| `conflict` | `412` — the card changed between the add-on's read and write; nothing written |
 | `not_found` | `update`/`delete` of a card that no longer exists |
 | `rejected` | SOGo answered `403` (it forbids the write although the add-on allowed it) |
 
@@ -144,7 +144,7 @@ A failed write never leaves a half-written card: `PUT` is one request that repla
 
 - `tool_call` as elsewhere. For a write, `count` is 1 (or 0 if nothing changed). **Never logged:** names, addresses, field values, book names, IDs — as for reading.
 - New outcomes in `signin_failed`/`tool_call`: `not_writable`, `address_change_forbidden`, `conflict`, `rejected`.
-- New fields in `connection_created`: `contacts_write`, `contacts_write_address`, `contacts_write_delete` (booleans — which write rights the connection got; never the data). New field in `started`: `allow_contact_write`. If the write flag is on but contacts are inactive (no gate), the start logs `contacts_inactive` with reason `write_without_contacts`.
+- New fields in `connection_created`: `contacts_write`, `contacts_write_address`, `contacts_write_delete` (booleans — which write rights the connection got; never the data). New field in `started`: `allow_contact_write`. If the write flag is on but contacts are inactive (`MCP_ALLOW_CONTACTS` off, or no gate), the start logs `contacts_inactive` with reason `write_without_contacts`; with `MCP_ALLOW_CONTACTS` on and no gate, it logs `no_gate` as well.
 - **nginx's own log** sees `PUT`/`DELETE` and the card path (so a card name, and for a card in the GAL — which we never write — it would be an address). `docs/logs.md` already says the path is logged for reads; it gains a line that writes appear there too, and that repeated writes by one connection can mean an AI is editing the book under a hostile instruction.
 
 ## 11. Documentation
@@ -156,7 +156,7 @@ README (the write box and its two nested options, the admin flag, the "never sil
 **Unit**
 
 - vCard writing: every field kind; round-trip against the shipped parser; an edit keeps unknown props (groups, X-, photo); escapes and folded lines; a built 3.0 card SOGo would accept.
-- Permission: all combinations of the three ticks, the admin flag, and the contacts/gate state; write without read refused; address change/removal refused without `:address`; delete refused without `:delete`.
+- Permission: all combinations of the three ticks, the admin flag, and the contacts/gate state; write without read silently dropped, with the nested rights; address change/removal refused without `:address`; delete refused without `:delete`.
 - The address guard: adding an e-mail is allowed at base level; replacing or removing one is refused without `:address`, the refusal explains this without naming the address.
 - Books: a write to the GAL path refused; a write to a shared (other-owner) book refused; only own books accepted.
 - IDs/paths: the read design's path rules for `update`/`delete` targets and for created card names; `'`/`"`/`\`/`..` refused.
@@ -180,7 +180,7 @@ README (the write box and its two nested options, the admin flag, the "never sil
 | A hostile mail makes the AI redirect the user's mail by changing an address in a contact | The change needs the extra `:address` tick (off by default); every change names old→new in the result; nothing is silent. **This is the §15 threat; the tick + the naming are the answer, not prevention if the user ticked it.** |
 | A hostile mail makes the AI delete contacts | The extra `:delete` tick (off by default); one per call; a deleted card can be restored from the user's own backups/SOGo trash if the server keeps them (not guaranteed). |
 | The AI writes to the wrong book (GAL, a colleague's shared book) | Only own books are writable; everything else refused before any request. |
-| A concurrent change is clobbered | ETag `If-Match`; a mismatch is `conflict`, nothing written. |
+| A concurrent change is clobbered | ETag `If-Match` against the add-on's own read; a mismatch is `conflict`, nothing written. A change made after the AI's earlier read is not detected (section 6.2). |
 | The vCard library is a supply-chain risk | Pinned and reviewed; reading stays dependency-free; the same library serves the calendar, limiting new surface to one addition. |
 | A field value or address leaks to a log | Never logged by the add-on or gate; only nginx's path log sees card names, as for reading, and the README says so. |
 

@@ -916,7 +916,7 @@ The admin allows it with `MCP_ALLOW_CONTACT_WRITE=true`, and the user ticks a bo
 
 - **Only the user's own address books are written.** The address list of the domain and books that others share stay read-only.
 - **It never silently changes an address.** Without the second box, such a change is refused and nothing is written. With it, the result of the change lists the addresses before and after.
-- A change is written only if the contact has not changed since it was read. Otherwise nothing happens, and the answer says to read it again.
+- A change or deletion is written only if the contact did not change while the add-on was writing it. Otherwise nothing happens, and the answer says to read it again. **A change made in SOGo between an earlier read by the AI and the write is not detected.** So the AI should read the contact again just before it changes a list, because the whole list is replaced: a phone number added in SOGo meanwhile would be lost without notice.
 - A list given to `update_contact` replaces the whole list of that kind. See the [limits](#limits) for contacts with more than 20 values.
 
 ### Limits
