@@ -1048,3 +1048,144 @@ def test_update_contact_is_registered_as_a_write_tool() -> None:
     # adding an address needs no more than the right to write, so the guard is inside
     assert not tool.contacts_write_address
     assert tool.annotations.read_only_hint is not True
+
+
+# --- deleting
+
+NOT_KNOWN_DELETE = "may or may not have been deleted"
+
+
+def delete(mcp: McpSite, token: str, id: str, *, seconds: float = 30) -> results.Answer:
+    parsed = results.parse_arguments(contacts.OneContact, {"id": id})
+
+    async def run() -> results.Answer:
+        return await contacts.delete_contact(new_call(mcp, token, seconds), parsed)
+
+    return asyncio.run(run())
+
+
+def deleted(answer: results.Answer) -> results.DeletedContact:
+    assert isinstance(answer.result, results.DeletedContact)
+    return answer.result
+
+
+def test_delete_removes_and_reports(mcp: McpSite, dav: DavServer, token: str) -> None:
+    answer = delete(mcp, token, holds(dav))
+    result = deleted(answer)
+    assert result.deleted is True and result.already_gone is False
+    assert result.untrusted_name == "Anna Weber" and result.notes == [results.UNTRUSTED]
+    assert (answer.count, answer.outcome) == (1, "ok")
+    assert dav.books["personal"][1] == {}
+    (sent,) = [headers for method, _, headers in dav.requests if method == "DELETE"]
+    assert sent["If-Match"].startswith('"')
+
+
+def test_delete_of_a_card_that_cannot_be_read_as_a_contact(
+    mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    dav.books = {"personal": (MAILBOX, {"a.vcf": "junk"})}
+    result = deleted(delete(mcp, token, contact_id("personal", "a.vcf")))
+    assert result.deleted is True and result.untrusted_name is None
+
+
+def test_delete_of_a_gone_card_is_not_an_error(mcp: McpSite, dav: DavServer, token: str) -> None:
+    holds(dav)
+    answer = delete(mcp, token, contact_id("personal", "gone.vcf"))
+    result = deleted(answer)
+    assert result.deleted is False and result.already_gone is True
+    assert (answer.count, answer.outcome) == (0, "ok")
+    assert writes(dav) == []
+
+
+def test_delete_of_a_card_that_goes_before_the_delete(
+    mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    def gone(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(404)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    id = during_the_put(dav, gone)
+    answer = delete(mcp, token, id)
+    result = deleted(answer)
+    assert result.deleted is False and result.already_gone is True
+    assert (answer.count, answer.outcome) == (0, "ok")
+
+
+def test_delete_of_a_card_that_changed_is_a_conflict(
+    mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    def changed(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(412)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    id = during_the_put(dav, changed)
+    with pytest.raises(errors.Conflict):
+        delete(mcp, token, id)
+
+
+@pytest.mark.parametrize("book", [DOMAIN, "shared"])
+def test_delete_in_a_book_that_is_not_writable(
+    book: str, mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    id = holds(dav, book=book, owner="bob@example.org")
+    with pytest.raises(errors.NotWritable):
+        delete(mcp, token, id)
+    assert writes(dav) == [] and dav.books[book][1]
+
+
+def unknown_delete(answer: results.Answer) -> bool:
+    """Whether the answer claims neither that the contact is deleted nor that it is there."""
+    result = deleted(answer)
+    return (
+        (answer.count, answer.outcome) == (0, "uncertain")
+        and result.deleted is False
+        and result.already_gone is False
+        and result.untrusted_name is None
+        and noted(result.model_dump(), NOT_KNOWN_DELETE)
+    )
+
+
+def test_delete_with_an_unknown_result(mcp: McpSite, dav: DavServer, token: str) -> None:
+    def fail(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(500)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    id = during_the_put(dav, fail)
+    assert unknown_delete(delete(mcp, token, id))
+
+
+def test_delete_when_the_connection_ends_during_the_delete(
+    mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    connection = mcp.connection(token)
+
+    def end(handler: BaseHTTPRequestHandler) -> None:
+        mcp.provider.drop_connection(connection)
+        handler.close_connection = True
+
+    id = during_the_put(dav, end)
+    assert unknown_delete(delete(mcp, token, id))
+    assert len(writes(dav)) == 1
+
+
+def test_delete_when_the_time_is_up_during_the_delete(
+    mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    gate = threading.Event()
+    id = during_the_put(dav, lambda _: gate.wait(10))
+    try:
+        assert unknown_delete(delete(mcp, token, id, seconds=access.ANSWER_SECONDS + 1))
+        assert len(writes(dav)) == 1
+    finally:
+        gate.set()
+
+
+def test_delete_contact_is_registered_as_a_destructive_write_tool() -> None:
+    tool = next(t for t in contacts.TOOLS if t.name == "delete_contact")
+    assert tool.contacts and tool.contacts_write and tool.contacts_write_delete and tool.changes
+    assert not tool.contacts_write_address
+    assert tool.annotations.destructive_hint is True
+    assert tool.annotations.read_only_hint is False
