@@ -756,3 +756,9 @@ def test_contacts_call_that_is_cut_off(
         assert isinstance(caught.value, errors.Uncertain) is begun
     finally:
         gate.set()
+
+
+def test_create_contact_is_registered_as_a_write_tool() -> None:
+    tool = next(t for t in contacts.TOOLS if t.name == "create_contact")
+    assert tool.contacts and tool.contacts_write and tool.changes
+    assert tool.annotations.read_only_hint is not True
