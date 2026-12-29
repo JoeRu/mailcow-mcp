@@ -1,9 +1,9 @@
 """Reads and writes the address books of SOGo, through the gate and mailcow's nginx.
 
 Reading uses only PROPFIND and GET. Writing is PUT and DELETE of one card under a condition on its
-ETag, meant for the user's own books: ask writable() first. The gate is a blind TLS tunnel, so
-these limits are kept here. Everything stays below the mailbox's Contacts, and no redirect is
-followed.
+ETag, only in a book that writable() has found to be the user's own. The gate is a blind TLS
+tunnel, so these limits are kept here. Everything stays below the mailbox's Contacts, and no
+redirect is followed.
 """
 
 import base64
@@ -33,6 +33,7 @@ from mailcow_mcp.mail.errors import (
     NotWritable,
     TemporaryFailure,
     TooLarge,
+    Uncertain,
     WriteRejected,
 )
 from mailcow_mcp.mail.imap import check_credentials
@@ -46,9 +47,8 @@ _PIECE = 64 * 1024  # bytes of an answer that are read at once, at most
 _KINDS: tuple[BookKind, ...] = ("own", "domain", "shared")
 _NOT_FOUND = "The contact does not exist (any more), or it cannot be read here. Search again."
 _TOO_LARGE = "The contact is larger than this server allows."
-_NOT_WRITABLE = "This address book cannot be written here. Only your own books can."
-_CONFLICT = "The contact changed since it was read. Read it again and retry."
-_REJECTED = "The server did not allow this change."
+_UNCHANGEABLE = "This contact cannot be changed here; change it in SOGo."
+_UNCERTAIN = "It is not known whether the contact was changed. Check in SOGo before trying again."
 _VCARD = {"Content-Type": "text/vcard; charset=utf-8"}
 
 _PROPFIND = (
@@ -210,6 +210,7 @@ class DavSession:
         }
         self._http = _Connection(settings, settings.gate, timeout)
         self._answer: http.client.HTTPResponse | None = None
+        self._writable: set[str] = set()  # the books that writable() has approved
 
     def __enter__(self) -> Self:
         return self
@@ -279,11 +280,12 @@ class DavSession:
         raise TemporaryFailure
 
     def writable(self, book: str) -> Book:
-        """Return the own book of this name. To be asked before every write."""
+        """Return the own book of this name. Only after this can the session write to it."""
         for found in self.books():
             if found.name == book and found.kind == "own":
+                self._writable.add(book)
                 return found
-        raise NotWritable(_NOT_WRITABLE)
+        raise NotWritable
 
     def read_for_edit(self, book: str, name: str) -> tuple[bytes, str]:
         """Return a card as it is stored, and the ETag that a change of it needs."""
@@ -301,7 +303,7 @@ class DavSession:
         else:
             if etag:
                 return data, etag
-            failure = Conflict(_CONFLICT)  # never written blind
+            failure = Conflict()  # never written blind
         raise failure
 
     def create(self, book: str, name: str, data: bytes) -> None:
@@ -327,8 +329,10 @@ class DavSession:
 
     def _path(self, book: str, name: str) -> str:
         """Return the path of a card that may be written."""
-        if not _usable(book) or not _PLAIN_CARD.fullmatch(name):
-            raise NotWritable(_NOT_WRITABLE)
+        if not _usable(book):
+            raise NotWritable
+        if not _PLAIN_CARD.fullmatch(name):
+            raise NotWritable(_UNCHANGEABLE)
         return f"{self._contacts}{_step(book)}/{_step(name)}"
 
     def _write(
@@ -339,13 +343,20 @@ class DavSession:
         headers: dict[str, str],
         data: bytes | None = None,
     ) -> int:
-        """Send a change and return the status, of which 412 and 403 are raised."""
-        status = self._request(method, self._path(book, name), headers, data).status
+        """Send a change and return its status.
+
+        Raises for 412 and 403, and Uncertain if the change may or may not have been made.
+        """
+        if book not in self._writable:
+            raise NotWritable
+        status = self._request(method, self._path(book, name), headers, data, change=True).status
         self._discard()  # the body is not needed
         if status == 412:
-            raise Conflict(_CONFLICT)
+            raise Conflict
         if status == 403:
-            raise WriteRejected(_REJECTED)
+            raise WriteRejected
+        if status >= 500:
+            raise Uncertain(_UNCERTAIN)
         return status
 
     def _get(self, book: str, name: str) -> Card:
@@ -444,20 +455,31 @@ class DavSession:
         path: str,
         headers: dict[str, str] | None = None,
         body: bytes | None = None,
+        *,
+        change: bool = False,
     ) -> http.client.HTTPResponse:
-        """Send a request and return the answer, whose body is not read yet."""
+        """Send a request and return the answer, whose body is not read yet.
+
+        A change that was sent and got no answer raises Uncertain.
+        """
         if self._answer is not None and not self._answer.isclosed():
             self._discard()  # what was left of it would be in the way
         failure: MailError = TemporaryFailure()
+        sent = False
         try:
+            if change:  # connected first, so that it is known whether anything was sent
+                self._http.close()
+                self._http.connect()
             self._http.prepare()
+            sent = change  # from here on, the server may have all of it
             self._http.request(method, path, body, self._headers | (headers or {}))
             answer = self._http.getresponse()
         except ssl.SSLCertVerificationError:
             failure = CertificateInvalid()
         # TemporaryFailure comes from connect()
         except (TemporaryFailure, OSError, ValueError, http.client.HTTPException):
-            pass
+            if sent:
+                failure = Uncertain(_UNCERTAIN)
         else:
             self._answer = answer
             if answer.status != 401:

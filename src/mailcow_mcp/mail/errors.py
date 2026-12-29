@@ -98,17 +98,31 @@ class NotFound(MailError):
 class NotWritable(InvalidInput):
     """The target is not one of the user's own address books."""
 
+    default = "Only your own address books can be written here."
+
 
 class Conflict(MailError):
     """The card changed since it was read, or already exists."""
+
+    default = (
+        "The contact could not be changed safely (it may have changed, or already exist). "
+        "Read it again and retry once; if that fails too, change it in SOGo."
+    )
 
 
 class WriteRejected(MailError):
     """SOGo forbade the write (403)."""
 
+    default = "The server did not allow this change to the contact."
+
 
 class AddressChangeForbidden(MailError):
     """An existing e-mail address would change without the right for it."""
+
+    default = (
+        "An existing e-mail address of the contact would change, which this connection does not "
+        "allow. Nothing was changed."
+    )
 
 
 class TooLarge(MailError):

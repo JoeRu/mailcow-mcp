@@ -28,15 +28,18 @@ from mailcow_mcp.dav import client
 from mailcow_mcp.dav.client import Book, DavSession, Found, Incomplete
 from mailcow_mcp.dav.vcard import parse
 from mailcow_mcp.mail.errors import (
+    AddressChangeForbidden,
     CertificateInvalid,
     Conflict,
     ContactsNotAllowed,
     ContactsUnavailable,
     InvalidInput,
+    MailError,
     NotFound,
     NotWritable,
     TemporaryFailure,
     TooLarge,
+    Uncertain,
     WriteRejected,
 )
 
@@ -733,8 +736,13 @@ def personal(server: DavServer, **cards: str) -> str:
     return f"{server.base}personal/"
 
 
+def writes_sent(server: DavServer) -> list[str]:
+    return [method for method, _, _ in server.requests if method in ("PUT", "DELETE")]
+
+
 def test_create_puts_with_if_none_match(server: DavServer, session: DavSession) -> None:
     path = personal(server)
+    session.writable("personal")
     session.create("personal", "new.vcf", NEW)
     method, asked, headers = server.requests[-1]
     assert (method, asked) == ("PUT", f"{path}new.vcf")
@@ -746,6 +754,7 @@ def test_create_puts_with_if_none_match(server: DavServer, session: DavSession) 
 
 def test_create_never_overwrites(server: DavServer, session: DavSession) -> None:
     personal(server, c=card())
+    session.writable("personal")
     with pytest.raises(Conflict):
         session.create("personal", "c.vcf", NEW)
     assert server.books["personal"][1]["c.vcf"] == card()
@@ -755,6 +764,7 @@ def test_replace_sends_if_match_and_conflicts_on_a_change(
     server: DavServer, session: DavSession
 ) -> None:
     personal(server, c=card())
+    session.writable("personal")
     data, etag = session.read_for_edit("personal", "c.vcf")
     assert data == card().encode()
     session.replace("personal", "c.vcf", NEW, etag)
@@ -768,6 +778,7 @@ def test_replace_sends_if_match_and_conflicts_on_a_change(
 
 def test_remove_sends_if_match(server: DavServer, session: DavSession) -> None:
     personal(server, c=card())
+    session.writable("personal")
     _, etag = session.read_for_edit("personal", "c.vcf")
     with pytest.raises(Conflict):
         session.remove("personal", "c.vcf", '"stale"')
@@ -779,23 +790,102 @@ def test_remove_sends_if_match(server: DavServer, session: DavSession) -> None:
     assert session.remove("personal", "c.vcf", etag) is False  # already gone
 
 
-@pytest.mark.parametrize(
-    ("status", "error"),
-    [(403, WriteRejected), (412, Conflict), (409, TemporaryFailure), (302, TemporaryFailure)],
-)
-def test_a_refused_write(
-    status: int, error: type[Exception], server: DavServer, session: DavSession
-) -> None:
-    server.answers[f"{personal(server)}c.vcf"] = (status, b"")
-    writes: list[Callable[[], object]] = [
+def every_write(session: DavSession) -> list[Callable[[], object]]:
+    return [
         lambda: session.create("personal", "c.vcf", NEW),
         lambda: session.replace("personal", "c.vcf", NEW, '"1"'),
         lambda: session.remove("personal", "c.vcf", '"1"'),
     ]
-    for write in writes:
-        with pytest.raises(error):
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (403, WriteRejected),
+        (412, Conflict),
+        (409, TemporaryFailure),
+        (302, TemporaryFailure),
+        (500, Uncertain),
+        (502, Uncertain),
+        (504, Uncertain),
+    ],
+)
+def test_a_refused_write(
+    status: int, error: type[MailError], server: DavServer, session: DavSession
+) -> None:
+    server.answers[f"{personal(server)}c.vcf"] = (status, b"")
+    session.writable("personal")
+    for write in every_write(session):
+        with pytest.raises(error) as caught:
             write()
-    assert len(server.requests) == 3  # nothing is tried again, no redirect is followed
+        assert type(caught.value) is error
+    assert writes_sent(server) == ["PUT", "PUT", "DELETE"]  # once each, no redirect followed
+
+
+def test_a_write_without_an_answer_is_uncertain(server: DavServer, session: DavSession) -> None:
+    def lost(handler: BaseHTTPRequestHandler) -> None:
+        handler.close_connection = True
+
+    server.answers[f"{personal(server)}c.vcf"] = lost
+    session.writable("personal")
+    for write in every_write(session):
+        with pytest.raises(Uncertain) as caught:
+            write()
+        assert "contact" in caught.value.user_message
+        assert caught.value.__context__ is None
+    assert writes_sent(server) == ["PUT", "PUT", "DELETE"]
+
+
+@pytest.mark.parametrize("failure", [TemporaryFailure(), OSError(), TimeoutError()])
+def test_a_write_that_was_never_sent_is_not_uncertain(
+    failure: Exception,
+    server: DavServer,
+    session: DavSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unreachable(*_: object) -> socket.socket:
+        raise failure
+
+    personal(server, c=card())
+    session.writable("personal")
+    monkeypatch.setattr(client, "connect", unreachable)
+    for write in every_write(session):
+        with pytest.raises(TemporaryFailure) as caught:
+            write()
+        assert type(caught.value) is TemporaryFailure
+    assert writes_sent(server) == []
+
+
+@pytest.mark.parametrize("book", ["team", MAILBOX.partition("@")[2], "personal"])
+def test_a_book_that_was_not_approved_is_not_written(
+    book: str, server: DavServer, session: DavSession
+) -> None:
+    personal(server, c=card())
+    server.books["team"] = ("other@example.org", {"c.vcf": card()})
+    server.books[MAILBOX.partition("@")[2]] = (MAILBOX, {"c.vcf": card()})
+    if book != "personal":  # an own book that nobody asked about is refused, too
+        with pytest.raises(NotWritable):
+            session.writable(book)
+        session.writable("personal")  # approves this one only
+    writes: list[Callable[[], object]] = [
+        lambda: session.create(book, "c.vcf", NEW),
+        lambda: session.replace(book, "c.vcf", NEW, '"1"'),
+        lambda: session.remove(book, "c.vcf", '"1"'),
+    ]
+    for write in writes:
+        with pytest.raises(NotWritable) as caught:
+            write()
+        assert caught.value.user_message == NotWritable.default
+    assert writes_sent(server) == []
+
+
+def test_the_new_errors_speak_of_contacts() -> None:
+    assert NotWritable().user_message == "Only your own address books can be written here."
+    for kind in (Conflict, WriteRejected, NotWritable):
+        assert kind.default not in (MailError.default, InvalidInput.default)
+    assert "contact" in Conflict().user_message
+    assert "contact" in WriteRejected().user_message
+    assert "contact" in AddressChangeForbidden().user_message
 
 
 def test_nothing_is_read_for_editing_without_an_etag(
@@ -847,24 +937,42 @@ def test_only_own_books_are_writable(server: DavServer, session: DavSession) -> 
 
 
 @pytest.mark.parametrize(
-    ("book", "name"),
-    [
-        *[("personal", n) for n in ("", ".", "..", "a b", "a'b", 'a"b', "a\r\nb", "a/b", "%27")],
-        *[(b, "c.vcf") for b in ("", "..", "per'sonal", "a/b", "a\nb", "\udcff")],
-    ],
+    "name", ["", ".", "..", "a b", "a'b", 'a"b', "a\r\nb", "a/b", "%27", "ü.vcf"]
 )
-def test_an_unusual_name_is_never_written(
-    book: str, name: str, server: DavServer, session: DavSession
+def test_an_unusual_card_name_is_never_written(
+    name: str, server: DavServer, session: DavSession
 ) -> None:
+    personal(server)
+    session.writable("personal")
     writes: list[Callable[[], object]] = [
-        lambda: session.read_for_edit(book, name),
-        lambda: session.create(book, name, NEW),
-        lambda: session.replace(book, name, NEW, '"1"'),
-        lambda: session.remove(book, name, '"1"'),
+        lambda: session.read_for_edit("personal", name),
+        lambda: session.create("personal", name, NEW),
+        lambda: session.replace("personal", name, NEW, '"1"'),
+        lambda: session.remove("personal", name, '"1"'),
     ]
     for write in writes:
-        with pytest.raises(NotWritable):
+        with pytest.raises(NotWritable) as caught:
             write()
+        assert caught.value.user_message == (
+            "This contact cannot be changed here; change it in SOGo."
+        )
+    assert [method for method, _, _ in server.requests] == ["PROPFIND"]
+
+
+@pytest.mark.parametrize("book", ["", "..", "per'sonal", "a/b", "a\nb", "\udcff"])
+def test_an_unusual_book_name_is_never_written(
+    book: str, server: DavServer, session: DavSession
+) -> None:
+    writes: list[Callable[[], object]] = [
+        lambda: session.read_for_edit(book, "c.vcf"),
+        lambda: session.create(book, "c.vcf", NEW),
+        lambda: session.replace(book, "c.vcf", NEW, '"1"'),
+        lambda: session.remove(book, "c.vcf", '"1"'),
+    ]
+    for write in writes:
+        with pytest.raises(NotWritable) as caught:
+            write()
+        assert caught.value.user_message == NotWritable.default
     assert server.requests == []
 
 
