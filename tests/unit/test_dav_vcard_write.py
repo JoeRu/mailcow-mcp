@@ -230,3 +230,23 @@ def test_random_and_damaged_bytes_raise_nothing_but_bad_write():
         for candidate in (bytes(data), noise, b"BEGIN:VCARD\r\n" + noise):
             with contextlib.suppress(BadWrite):
                 edit(candidate, WriteChanges(emails=["a@example.org"], note="x"))
+
+
+# JSON arguments of a tool can hold a lone surrogate, which has no UTF-8 form.
+@pytest.mark.parametrize(
+    "changes",
+    [
+        WriteChanges(name="\ud800"),
+        WriteChanges(emails=["\ud800"]),
+        WriteChanges(phones=[Value("work", "\ud800")]),
+        WriteChanges(addresses=[Value("work", "\ud800")]),
+        WriteChanges(nickname="\ud800"),
+        WriteChanges(title="\ud800"),
+        WriteChanges(company="\ud800"),
+        WriteChanges(note="\ud800"),
+        WriteChanges(birthday="\ud800"),
+    ],
+)
+def test_a_new_value_that_cannot_be_written_raises_bad_write(changes: WriteChanges):
+    with pytest.raises(BadWrite):
+        edit(_PHOTO_CARD, changes)

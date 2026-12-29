@@ -102,7 +102,7 @@ class EditResult:
 
 
 class BadWrite(Exception):
-    """The existing card cannot be edited reliably."""
+    """The card cannot be edited reliably, or a new value cannot be written."""
 
 
 def edit(existing: bytes, changes: WriteChanges) -> EditResult:
@@ -177,8 +177,11 @@ def _line(card: "vobject.base.Component", name: str, value: object, kind: Kind =
     item.value = value
     if parameter := _TYPE[kind]:
         item.type_param = parameter
-    text: str = item.serialize()
-    return text.encode()
+    try:
+        text: str = item.serialize()
+        return text.encode()
+    except Exception as error:  # such as a lone surrogate, which has no UTF-8 form
+        raise BadWrite from error
 
 
 def _old_lines(blocks: list[bytes], name: str) -> list[tuple[str | Value, bytes]]:
