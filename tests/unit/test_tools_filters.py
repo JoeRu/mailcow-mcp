@@ -1736,7 +1736,7 @@ def test_a_script_with_a_forwarding_of_its_own_stays_foreign(
     sieve.stored["sogo"] = SOGO_RULES
     sieve.stored["work"] = SOGO_RULES + ADDED_FORWARD
     text = error(mcp.call(token, tool, CHANGES[tool]))
-    assert "do not match" in text and "webmail or of the active script" in text
+    assert "do not match those of the webmail." in text
     assert "Only the user can change it" in text and text.endswith("Nothing was changed.")
     assert "set it up elsewhere" not in text and "thief" not in text
     assert sieve.changes == []
@@ -1761,3 +1761,21 @@ def test_an_auto_reply_of_its_own_needs_send(
     sieve.stored["work"] = REPLY.replace("secretreply", "ownwords")
     text = error(mcp.call(token, tool, CHANGES[tool]))
     assert "Send" in text and "ownwords" not in text and sieve.changes == []
+
+
+@pytest.mark.parametrize(
+    "tool, arguments",
+    [
+        ("put_sieve_script", {"name": "work", "script": FILE, "replace": True}),
+        ("rename_sieve_script", {"name": "work", "new_name": "new"}),
+    ],
+)
+def test_a_foreign_active_script_does_not_vouch_for_itself(
+    tool: str, arguments: dict[str, Any], mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored["sogo"] = SOGO_RULES
+    sieve.stored["work"] = foreign = SOGO_RULES + ADDED_FORWARD
+    sieve.active = "work"
+    text = error(mcp.call(token, tool, arguments))
+    assert "do not match those of the webmail" in text and "thief" not in text
+    assert sieve.changes == [] and sieve.stored["work"] == foreign

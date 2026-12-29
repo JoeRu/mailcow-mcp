@@ -171,6 +171,11 @@ def _readable(session: ScriptSession, name: str) -> str | None:
         raise
 
 
+def _sogo_rules(session: ScriptSession) -> tuple[Rule, ...]:
+    """Return the rules of the sogo script, which the user has set up in webmail."""
+    return _rules_of(_readable(session, _SOGO))
+
+
 def _known_rules(session: ScriptSession) -> tuple[Rule, ...]:
     """Return the rules of the sogo script and the currently-active script, for the identical-rule
     exemption. A forbidden rule byte-identical to one of these may be stored or activated without
@@ -226,8 +231,9 @@ def _active(session: ScriptSession) -> str | None:
 def _refuse_foreign(call: Call, text: str, known_rules: tuple[Rule, ...]) -> None:
     """Refuse to change a script that this connection could not have stored.
 
-    Rules identical to known_rules, see _known_rules(), are no reason to refuse: so a taken-over
-    copy can be managed. Its folders may be gone, which is no reason to keep it.
+    Rules identical to known_rules are no reason to refuse: so a taken-over copy can be managed.
+    Pass _sogo_rules() only. With the active script's rules, that script would vouch for itself.
+    Its folders may be gone, which is no reason to keep it.
     """
     try:
         script = read_script(
@@ -243,8 +249,7 @@ def _refuse_foreign(call: Call, text: str, known_rules: tuple[Rule, ...]) -> Non
         reason = error.user_message
     raise ScriptRefused(
         "The existing script holds rules that are not allowed here and do not match those of the "
-        "webmail or of the active script. Only the user can change it, in webmail or another mail "
-        "program. "
+        "webmail. Only the user can change it, in webmail or another mail program. "
         f"{reason} {_NOTHING}"
     )
 
@@ -415,10 +420,8 @@ async def put_sieve_script(call: Call, arguments: PutScript) -> Answer:
         with_known = True
 
     def put(session: ScriptSession) -> ChangedScript:
-        known = None
         if with_known:
-            known = _known_rules(session)
-            _check_text(call, script, folders, known)
+            _check_text(call, script, folders, _known_rules(session))
         try:
             previous = _find(session, name)
         except TooLarge:
@@ -432,7 +435,7 @@ async def put_sieve_script(call: Call, arguments: PutScript) -> Answer:
                     f"{ScriptExists.default} To overwrite it, set replace to true after the user "
                     "has agreed."
                 )
-            _refuse_foreign(call, previous, _known_rules(session) if known is None else known)
+            _refuse_foreign(call, previous, _sogo_rules(session))
         new_forwardings, no_copy = _new_forwardings(script, previous)
         active = _active(session) == name
         notes = [_AT_ONCE, _STAYS] if active else [_STAYS]
@@ -577,7 +580,7 @@ async def delete_sieve_script(call: Call, arguments: OneScript) -> Answer:
             raise InvalidInput(
                 f"The active script cannot be deleted. Activate another one first. {_NOTHING}"
             )
-        _refuse_foreign(call, text, _known_rules(session))
+        _refuse_foreign(call, text, _sogo_rules(session))
         _uncertain(
             call,
             results.DeletedScript(
@@ -604,7 +607,7 @@ async def rename_sieve_script(call: Call, arguments: RenameScript) -> Answer:
     _refuse_sogo(name, new_name)
 
     def rename(session: ScriptSession) -> ChangedScript:
-        _refuse_foreign(call, session.get(name), _known_rules(session))
+        _refuse_foreign(call, session.get(name), _sogo_rules(session))
         if _find(session, new_name) is not None:
             raise ScriptExists
         _uncertain(call, ChangedScript(status="uncertain", notes=[_UNKNOWN]))
