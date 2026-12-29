@@ -275,11 +275,17 @@ class Connected:
 
 
 def sign_in(
-    account: "Account", *levels: str, mode: str = MODES[0], address: str | None = None
+    account: "Account",
+    *levels: str,
+    mode: str = MODES[0],
+    address: str | None = None,
+    forward_to: str = "",
 ) -> Connected:
     PRIVATE.public.add(account.mailbox)
     site, storage = Site(address), Storage()
-    auth = oauth(site, storage, None, account.mailbox, account.password, *levels)
+    auth = oauth(
+        site, storage, None, account.mailbox, account.password, *levels, forward_to=forward_to
+    )
     site.client(lambda client: client.list_tools(), mode, auth)
     return Connected(site, storage, auth)
 

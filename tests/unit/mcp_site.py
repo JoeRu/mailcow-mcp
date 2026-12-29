@@ -552,6 +552,7 @@ def oauth(
     mailbox: str,
     password: str,
     *levels: str,
+    forward_to: str = "",
 ) -> OAuthClientProvider:
     """Return the SDK's OAuth client, with a user who signs in on our page."""
     answers: list[str] = []
@@ -565,6 +566,8 @@ def oauth(
                 "password": password,
                 "permission": list(levels),
             }
+            if forward_to:  # the addresses below the box for "forward"
+                form["forward_to"] = forward_to
             answers.append(returned(await browser.post(page, data=form)))
 
     async def callback() -> AuthorizationCodeResult:

@@ -77,6 +77,7 @@ alone mailcow-forwarding env MCPTEST_FORWARDING=1 tests/integration/run.sh
 part sogo-on tests/mailcow/stack.sh sogo on || failed=1
 part contacts tests/integration/run.sh tests/integration/test_dav.py tests/integration/test_contacts.py || failed=1
 installed contacts gate 1 -m deploy tests/integration/test_contacts_deploy.py
+alone sogo-compare tests -m "deploy and sogo" tests/integration/test_sieve_compare.py
 part sogo-off tests/mailcow/stack.sh sogo off || failed=1
 for kind in 0.3.0 gate; do
   for forwarding in "" 1; do installed deploy "$kind" "$forwarding" -m deploy tests/integration/test_deploy.py; done
