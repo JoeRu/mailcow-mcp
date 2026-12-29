@@ -289,20 +289,23 @@ def _missing_from_active(
     session: ScriptSession, active: str | None, has_sogo: bool
 ) -> tuple[Rule, ...] | None:
     """Return the rules of sogo that the active script lacks, or None if there is nothing to
-    compare: no sogo, no active script, or one of the two cannot be read or split."""
+    compare: no sogo, no active script, or one of the two cannot be read or split.
+
+    The comparison is an extra of the list, so no MailError gets out of it. After a failed
+    command the session may not be usable any more: nothing else must be asked of it.
+    """
     if active == _SOGO:
         return ()
     # A list that was cut may have left sogo out, so it is asked for by its name then.
     if active is None or not (has_sogo or session.more_scripts):
         return None
-    sogo_text, active_text = _readable(session, _SOGO), _readable(session, active)
-    if sogo_text is None or active_text is None:
-        return None
     try:
-        present = set(rules(active_text))
-        return tuple(rule for rule in rules(sogo_text) if rule not in present)
-    except ScriptRefused:
+        # sogo first: if it cannot be read, the active script is not asked for.
+        theirs = rules(session.get(_SOGO))
+        ours = set(rules(session.get(active)))
+    except MailError:  # also ScriptRefused: a text that cannot be split
         return None
+    return tuple(rule for rule in theirs if rule not in ours)
 
 
 class NoArguments(Arguments):

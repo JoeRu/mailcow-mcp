@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import sieve_server
 from anyio import CapacityLimiter
 from mcp_site import (
     MODES,
@@ -28,6 +29,7 @@ from oauth_server import MAILBOX, PASSWORD, events
 
 from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.mail import errors
+from mailcow_mcp.mail import sieve as mail_sieve
 from mailcow_mcp.mail.sieve_rules import MAX_SCRIPT
 from mailcow_mcp.tools import access, filters
 
@@ -1839,3 +1841,70 @@ def test_list_without_a_comparison(
     result = data(mcp.call(token, "list_sieve_scripts"))
     assert len(result["scripts"]) == len(stored)
     assert not set(COMPARISON) & set(result)
+
+
+@pytest.mark.parametrize(("has_sogo", "expected"), [(True, (1, 0, False)), (False, (None,) * 3)])
+def test_list_compares_with_a_sogo_that_the_cut_list_left_out(
+    has_sogo: bool, expected: tuple[Any, ...], mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored = {f"s{number}": RULE_A for number in range(100)}
+    if has_sogo:
+        sieve.stored["sogo"] = RULE_A + RULE_B
+    else:
+        sieve.stored["s100"] = RULE_A
+    sieve.active = "s0"
+    listed = data(mcp.call(token, "list_sieve_scripts"))["scripts"]
+    assert "sogo" not in [script["untrusted_name"] for script in listed]
+    assert compared(mcp, token) == expected
+
+
+def test_list_with_an_active_name_that_cannot_be_used(
+    mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    name = "n" * 201
+    sieve.stored = {"sogo": RULE_A, name: RULE_A}
+    sieve.active = name
+    result = data(mcp.call(token, "list_sieve_scripts"))
+    assert len(result["scripts"]) == 2 and not set(COMPARISON) & set(result)
+
+
+@pytest.mark.parametrize("failing", ["sogo", "work"])
+def test_list_when_a_text_is_not_delivered(
+    failing: str, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored = {"sogo": FILE, "work": FILE, failing: errors.TemporaryFailure()}
+    sieve.active = "work"
+    result = data(mcp.call(token, "list_sieve_scripts"))
+    assert len(result["scripts"]) == 2 and not set(COMPARISON) & set(result)
+
+
+@pytest.mark.parametrize("size", [MAX_SCRIPT + 1, 70_536])  # the second breaks the session
+def test_list_with_an_oversized_sogo_over_a_real_session(
+    size: int,
+    mcp: McpSite,
+    token: str,
+    certificate: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = sieve_server.Server(certificate)
+    server.answers["AUTHENTICATE"] = b'OK "Logged in"\r\n'
+    server.answers["LISTSCRIPTS"] = b'"sogo"\r\n"work" ACTIVE\r\nOK\r\n'
+    server.answers["GETSCRIPT"] = b"{%d}\r\n%s\r\nOK\r\n" % (size, b"#" * size)
+    settings = sieve_server.make_settings(certificate)
+    monkeypatch.setattr(mail_sieve, "SIEVE_PORT", server.listener.getsockname()[1])
+    monkeypatch.setattr(
+        access,
+        "ScriptSession",
+        lambda _, mailbox, password, left: mail_sieve.ScriptSession(
+            settings, mailbox, password, left
+        ),
+    )
+    try:
+        result = data(mcp.call(token, "list_sieve_scripts"))
+    finally:
+        server.listener.close()
+    assert [script["untrusted_name"] for script in result["scripts"]] == ["sogo", "work"]
+    assert not set(COMPARISON) & set(result)
+    assert [line for line in server.commands if line.startswith("GETSCRIPT")] == [
+        "GETSCRIPT {4+}\r\nsogo"
+    ]
