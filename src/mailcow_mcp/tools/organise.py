@@ -94,7 +94,7 @@ async def move_messages(call: Call, arguments: MoveMessages) -> Answer:
     return await _change(
         call,
         arguments.ids,
-        lambda session, mids: session.move(mids, arguments.folder),
+        lambda session, mids: session.move(mids, arguments.folder, allow_shared=call.grant.shared),
         moves=True,
     )
 
@@ -315,8 +315,9 @@ TOOLS: list[Tool[Any]] = [
         description=(
             "Move up to 50 messages to another folder, for example the archive. Moving to or "
             "out of the junk folder also trains the spam filter. Returns a result for each "
-            "message; use new_id from then on. Works only within the user's own folders: messages "
-            "cannot be moved into or out of folders that other people share."
+            "message; use new_id from then on. Moving into or out of folders that other people "
+            "share needs the right that the user ticks at sign-in; without it, only the user's "
+            "own folders work. A Trash folder of another person is refused as the target."
         ),
         permission=Permission.ORGANISE,
         arguments=MoveMessages,

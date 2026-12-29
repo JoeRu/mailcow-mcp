@@ -1623,6 +1623,59 @@ def test_nothing_is_taken_out_of_shared_folders(
     assert not any(b"SELECT" in command or b"MOVE" in command for command in server.commands)
 
 
+@pytest.mark.parametrize(
+    ("folder", "target"),
+    [
+        ("INBOX", "Shared/bob/INBOX"),
+        ("Shared/bob/INBOX", "Archive"),
+        ("Shared/bob/INBOX", "Shared/bob/Old"),
+    ],
+)
+def test_move_into_and_out_of_shared_folders_with_the_right(
+    organiser: ImapSession, store: Store, folder: str, target: str
+) -> None:
+    store.folders |= {"Shared/bob/INBOX": {8: set()}, "Shared/bob/Old": {}}
+    uid = 5 if folder == "INBOX" else 8
+    given = ids(folder, uid)
+    with pytest.raises(SharedFolder):
+        organiser.move(given, target)
+    assert uid in store.folders[folder]
+    assert outcome(organiser.move(given, target, allow_shared=True)) == [True]
+    assert uid not in store.folders[folder]
+
+
+@pytest.mark.parametrize("target", ["Shared/bob/Trash", "Shared/bob/TRASH", "Shared/Trash"])
+def test_the_shared_right_does_not_open_shared_trash_folders(
+    organiser: ImapSession, store: Store, server: Server, target: str
+) -> None:
+    """The server need not mark another person's Trash as such. mailcow may empty it."""
+    store.folders[target] = {}
+    with pytest.raises(InvalidInput, match="Trash folder"):
+        organiser.move([MID], target, allow_shared=True)
+    assert 5 in store.folders["INBOX"] and not store.folders[target]
+    assert not any(b"MOVE" in command for command in server.commands)
+
+
+@pytest.mark.parametrize("target", ["Shared/bob/Archive", "Shared/bob/Trash/Old", "Old/Trash"])
+def test_the_shared_trash_name_rule_refuses_nothing_else(
+    organiser: ImapSession, store: Store, target: str
+) -> None:
+    """The last one is an own folder, where only the role and the top level name count."""
+    store.folders[target] = {}
+    assert outcome(organiser.move([MID], target, allow_shared=True)) == [True]
+
+
+def test_the_shared_right_does_not_open_the_trash_tool(
+    organiser: ImapSession, store: Store
+) -> None:
+    store.folders["Shared/bob/INBOX"] = {8: set()}
+    given = ids("Shared/bob/INBOX", 8)
+    assert outcome(organiser.move(given, "Archive", allow_shared=True)) == [True]
+    store.folders["Shared/bob/INBOX"] = {8: set()}
+    with pytest.raises(SharedFolder, match="gone for everybody"):
+        organiser.trash(given)
+
+
 def test_marks_in_shared_folders_can_be_changed(organiser: ImapSession, store: Store) -> None:
     store.folders["Shared/bob/INBOX"] = {8: set()}
     given = ids("Shared/bob/INBOX", 8)

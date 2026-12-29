@@ -271,7 +271,7 @@ class Mailbox:
             "attachment": attachment(b"\x00\x01", "application/octet-stream"),
             "original": lambda _, mid, attachments: Original(message(summary=summary(id=mid))),
             "set_flags": lambda _, ids, read, flagged: [ItemResult(i, True) for i in ids],
-            "move": lambda _, ids, target: [
+            "move": lambda _, ids, target, allow_shared: [
                 ItemResult(i, True, None, MessageId(target, 9, i.uid)) for i in ids
             ],
             "trash": lambda _, ids: [
@@ -348,15 +348,23 @@ async def issue_tokens(
     password: str = PASSWORD,
     filters: bool = False,
     contacts: bool = False,
+    grant: Grant | None = None,
 ) -> dict[str, Any]:
-    """Sign in without the page and return the token response."""
+    """Sign in without the page and return the token response.
+
+    grant: for rights that the other arguments cannot express. It replaces them.
+    """
     verifier = secrets.token_urlsafe(32)
     digest = hashlib.sha256(verifier.encode()).digest()
     challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
     client = Documents().clients[CLIENT_URL]
     started = await provider.authorize(client, CALLBACK, None, challenge)
     url = await provider.finish_signin(
-        started.pending_id, started.secret, mailbox, password, Grant(permission, filters, contacts)
+        started.pending_id,
+        started.secret,
+        mailbox,
+        password,
+        grant or Grant(permission, filters, contacts),
     )
     tokens: dict[str, Any] = await provider.exchange_code(
         CLIENT_URL, query(url)["code"], verifier, CALLBACK
@@ -544,6 +552,7 @@ def oauth(
     mailbox: str,
     password: str,
     *levels: str,
+    forward_to: str = "",
 ) -> OAuthClientProvider:
     """Return the SDK's OAuth client, with a user who signs in on our page."""
     answers: list[str] = []
@@ -557,6 +566,8 @@ def oauth(
                 "password": password,
                 "permission": list(levels),
             }
+            if forward_to:  # the addresses below the box for "forward"
+                form["forward_to"] = forward_to
             answers.append(returned(await browser.post(page, data=form)))
 
     async def callback() -> AuthorizationCodeResult:

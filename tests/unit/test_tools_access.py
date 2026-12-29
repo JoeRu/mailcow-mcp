@@ -61,6 +61,7 @@ FILTERS = [
     "activate_sieve_script",
     "delete_sieve_script",
     "rename_sieve_script",
+    "take_over_sogo_rules",
 ]
 
 
@@ -142,6 +143,7 @@ def test_annotations(mcp: McpSite) -> None:
         "activate_sieve_script": (False, True, True, False),
         "delete_sieve_script": (False, True, False, False),
         "rename_sieve_script": (False, True, False, False),
+        "take_over_sogo_rules": (False, False, False, False),
     }
 
 
@@ -848,7 +850,8 @@ def test_metadata_of_the_resource_lists_filters_if_allowed(
         document = site.request("GET", "/.well-known/oauth-protected-resource/mcp").json()
     site.store.close()
     scopes = ["mail:read", "mail:organise", "mail:send"]
-    assert document["scopes_supported"] == scopes + ["mail:filters"] * allowed
+    critical = ["mail:filters:forward", "mail:filters:delete"] * allowed + ["mail:shared"]
+    assert document["scopes_supported"] == scopes + ["mail:filters"] * allowed + critical
 
 
 # --- the permission for contacts

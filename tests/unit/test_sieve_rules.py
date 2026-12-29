@@ -15,7 +15,9 @@ from mailcow_mcp.mail.sieve_rules import (
     ScriptRefused,
     available,
     check_script,
+    read_forwards,
     read_script,
+    rules,
 )
 
 OK = 'require ["fileinto", "imap4flags"];\n'
@@ -1088,3 +1090,469 @@ def test_a_stored_script_above_the_limit_can_be_read() -> None:
     text = headers(101, *["x"] * 100)
     too_much(text)
     assert read_script(text) == Script((), replies=False)
+
+
+# --- forwarding and deleting, with the rights for them
+
+REDIR = 'require ["copy"];\nif header :contains "subject" "x" { redirect :copy "a@b.example"; }\n'
+REDIR_NOCOPY = 'if header :contains "subject" "x" { redirect "a@b.example"; }\n'
+LISTED = ("a@b.example",)
+NOT_LISTED = "this filter forwards to an address that was not allowed for this connection."
+
+
+def test_redirect_refused_with_no_target_list() -> None:
+    with pytest.raises(ScriptRefused, match='"redirect" is not allowed'):
+        check_script(REDIR, frozenset(), may_send=True)
+
+
+def test_redirect_allowed_only_to_a_listed_target() -> None:
+    check_script(REDIR, frozenset(), may_send=True, forward_to=LISTED)
+    with pytest.raises(ScriptRefused) as caught:
+        check_script(
+            'if true { redirect "evil@attacker.example"; }\n',
+            frozenset(),
+            may_send=True,
+            forward_to=LISTED,
+        )
+    assert caught.value.user_message == f"Line 1: {NOT_LISTED}"
+
+
+@pytest.mark.parametrize("address", ["A@B.Example", "a@b.example"])
+def test_the_case_of_a_forwarding_address_does_not_count(address: str) -> None:
+    check_script(f'redirect "{address}";', (), may_send=True, forward_to=LISTED)
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["\u212a@b.example", "a@b.example ", "A <a@b.example>", "a@b.example\nx@evil.example"],
+)
+def test_a_forwarding_address_that_only_looks_listed(address: str) -> None:
+    with pytest.raises(ScriptRefused, match="not allowed for this connection"):
+        check_script(
+            f'redirect "{address}";', (), may_send=True, forward_to=("k@b.example", *LISTED)
+        )
+
+
+def test_redirect_from_a_variable_is_refused_even_when_listed() -> None:
+    bad = 'require ["variables"];\nset "x" "a@b.example";\nif true { redirect "${x}"; }\n'
+    with pytest.raises(ScriptRefused):
+        check_script(bad, frozenset(), may_send=True, forward_to=LISTED)
+    with pytest.raises(ScriptRefused, match="must be written out, not built from a variable"):
+        check_script('redirect "${x}";', (), may_send=True, forward_to=("${x}",))
+
+
+@pytest.mark.parametrize(
+    "extension",
+    ["variables", "encoded-character", "include", "vnd.dovecot.pipe", "vnd.dovecot.execute",
+     "editheader", "enotify"],
+)  # fmt: skip
+def test_the_rights_allow_no_other_extension(extension: str) -> None:
+    with pytest.raises(ScriptRefused, match="is not allowed"):
+        check_script(
+            f'require "{extension}";', (), may_send=True, allow_delete=True, forward_to=LISTED
+        )
+
+
+@pytest.mark.parametrize("word", ["pipe", "execute", "addheader", "deleteheader", "notify"])
+def test_the_rights_allow_no_other_command(word: str) -> None:
+    with pytest.raises(ScriptRefused, match=f'"{word}" is not allowed'):
+        check_script(f'{word} "x";', (), may_send=True, allow_delete=True, forward_to=LISTED)
+
+
+def forwardings(count: int) -> tuple[str, tuple[str, ...]]:
+    addresses = tuple(f"a{i}@b.example" for i in range(count))
+    script = "".join(
+        f'if header :contains "subject" "{i}" {{ redirect "{address}"; }}\n'
+        for i, address in enumerate(addresses)
+    )
+    return script, addresses
+
+
+def test_at_most_ten_forwardings() -> None:
+    script, addresses = forwardings(10)
+    check_script(script, (), may_send=True, forward_to=addresses)
+    script, addresses = forwardings(11)
+    with pytest.raises(ScriptRefused, match=r"^Line 11: at most 10 forwardings"):
+        check_script(script, (), may_send=True, forward_to=addresses)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "if true { discard; }",
+        'require "reject"; reject "no";',
+        'require "ereject"; ereject "no";',
+    ],
+)
+def test_discard_and_reject_need_delete_right(script: str) -> None:
+    with pytest.raises(ScriptRefused):
+        check_script(script, (), may_send=True)
+    with pytest.raises(ScriptRefused):
+        check_script(script, (), may_send=True, forward_to=LISTED)
+    check_script(script, (), may_send=True, allow_delete=True)
+
+
+def test_the_delete_right_is_named_when_another_right_is_there() -> None:
+    with pytest.raises(ScriptRefused, match="may delete or reject mail"):
+        check_script("discard;", (), may_send=True, forward_to=LISTED)
+
+
+def test_the_delete_right_allows_no_forwarding() -> None:
+    with pytest.raises(ScriptRefused, match='"redirect" is not allowed'):
+        check_script(REDIR, (), may_send=True, allow_delete=True)
+
+
+def test_forwards_report_whether_a_copy_stays() -> None:
+    assert read_forwards(REDIR) == [("a@b.example", True)]  # :copy
+    assert read_forwards(REDIR_NOCOPY) == [("a@b.example", False)]
+
+
+@pytest.mark.parametrize(
+    ("script", "stays"),
+    [
+        ('redirect "a@b.example"; keep;', True),
+        ('fileinto "x"; redirect "a@b.example";', True),
+        ('redirect "a@b.example"; stop; keep;', False),
+        ('redirect "a@b.example"; if true { keep; }', False),
+        ('keep; if true { redirect "a@b.example"; }', False),
+        ('if true { redirect "a@b.example"; } else { keep; }', False),
+        ('redirect :copy "a@b.example"; discard;', False),
+        ('redirect :copy "a@b.example"; stop; discard;', True),
+        ('redirect "a@b.example"; discard; keep;', True),
+    ],
+)
+def test_where_a_copy_stays(script: str, stays: bool) -> None:
+    assert read_forwards(script) == [("a@b.example", stays)]
+
+
+def test_forwards_are_read_in_order_and_only_from_texts_written_out() -> None:
+    script = 'if true { redirect "a@b.example"; } redirect :copy "c@d.example";'
+    assert read_forwards(script) == [("a@b.example", False), ("c@d.example", True)]
+    with pytest.raises(ScriptRefused, match="variable"):
+        read_forwards('redirect "${x}";')
+
+
+# As SOGo writes it: every filter that sorts mail uses "fileinto :create".
+SOGO_SORTS_AND_FORWARDS = (
+    'require ["mailbox","fileinto"];\r\n'
+    'if anyof (header :contains "subject" "x") {\r\n'
+    '    fileinto :create "Work";\r\n    stop;\r\n}\r\n'
+    'redirect "a@b.example";\r\nkeep;\r\n'
+)
+
+
+def test_forwards_of_a_script_from_sogo_are_read() -> None:
+    assert read_forwards(SOGO_SORTS_AND_FORWARDS) == [("a@b.example", True)]
+    # Only reading is lenient: without the script among the known rules, it is still refused.
+    with pytest.raises(ScriptRefused, match=":create"):
+        check_script(SOGO_SORTS_AND_FORWARDS, {"Work"}, may_send=False)
+
+
+def test_what_is_available_with_the_rights() -> None:
+    offered = ALLOWED_EXTENSIONS | {"reject", "ereject"}
+    nothing = available(offered, may_send=True)
+    assert {"redirect", "discard", "reject", "ereject"} <= set(nothing.refused)
+    assert not {"redirect", "discard", "reject", "ereject"} & set(nothing.commands)
+
+    forward = available(offered, may_send=True, can_forward=True)
+    assert "redirect" in forward.commands and "redirect" not in forward.refused
+    assert {"discard", "reject", "ereject"} <= set(forward.refused)
+
+    delete = available(offered, may_send=True, allow_delete=True)
+    assert {"discard", "reject", "ereject"} <= set(delete.commands)
+    assert {"reject", "ereject"} <= set(delete.extensions)
+    assert not {"discard", "reject", "ereject"} & set(delete.refused)
+    assert "redirect" in delete.refused
+
+    lacking = available(ALLOWED_EXTENSIONS, may_send=True, allow_delete=True)
+    assert "discard" in lacking.commands and "reject" not in lacking.commands
+
+
+# --- Rules, to compare a script with what the user wrote ---
+
+
+def test_rules_ignore_spaces_and_comments():
+    a = 'if header :contains "s" "x" {\n  fileinto "A";\n}\n'
+    b = '# c\nif header :contains "s"   "x" { fileinto "A"; }  # tail\n'
+    assert rules(a) == rules(b)
+
+
+def test_a_changed_address_is_a_different_rule():
+    a = 'if true { redirect "a@b.example"; }\n'
+    b = 'if true { redirect "c@d.example"; }\n'
+    assert rules(a) != rules(b)
+
+
+def test_reordered_commands_differ():
+    a = 'if true { fileinto "A"; keep; }\n'
+    b = 'if true { keep; fileinto "A"; }\n'
+    assert rules(a) != rules(b)
+
+
+def test_a_run_of_top_level_commands_is_one_rule():
+    assert len(rules("keep;\nstop;\n")) == 1
+    assert len(rules("if true { keep; }\nif false { stop; }\n")) == 2
+
+
+def test_an_if_with_its_elsif_and_else_is_one_rule():
+    script = (
+        'require "fileinto";\nkeep;\n'
+        'if true { if false { stop; } } elsif false { } else { fileinto "A"; }\n'
+        "stop;\nkeep;\n"
+    )
+    assert [len(rule.key) > 0 for rule in rules(script)] == [True, True, True]
+    assert rules(script)[2] == rules("stop; keep;")[0]
+
+
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        ('redirect "a@b.example";', 'redirect "a@B.example";'),
+        ('if true { redirect "a@b.example"; keep; }', 'if true { redirect "a@b.example"; }'),
+        ('if true { redirect "a@b.example"; }', 'if false { redirect "a@b.example"; }'),
+        ('redirect "a@b.example";', 'redirect :copy "a@b.example";'),
+        ("fileinto keep;", 'fileinto "keep";'),
+        ("if size :over 1 { keep; }", 'if size :over "1" { keep; }'),
+        ("if size :over 1 { keep; }", "if size :over 2 { keep; }"),
+        ('fileinto "a b";', 'fileinto "a  b";'),
+        ('fileinto "a # b";', 'fileinto "a";'),
+        ('if header ["a", "b"] "x" { keep; }', 'if header ["a,b"] "x" { keep; }'),
+    ],
+)
+def test_rules_with_another_meaning_differ(a, b):
+    assert rules(a) != rules(b)
+
+
+def test_equal_rules_hash_alike_and_the_right_one_is_found():
+    known = set(rules('if true { redirect "a@b.example"; }\nif false { discard; }'))
+    assert rules('if true{redirect "a@b.example";}')[0] in known
+    assert rules('if true { redirect "c@d.example"; }')[0] not in known
+
+
+def test_a_rule_names_its_refused_words():
+    script = (
+        'if true { redirect "discard"; fileinto :create "A"; }\n'
+        "if false { keep; }\n"
+        'pipe "x"; discard;\n'
+    )
+    assert [rule.forbidden for rule in rules(script)] == [
+        {"redirect", ":create"},
+        set(),
+        {"pipe", "discard"},
+    ]
+
+
+@pytest.mark.parametrize("extension", ["variables", "encoded-character"])
+def test_an_extension_that_changes_what_a_text_means_makes_another_rule(extension):
+    script = 'if true { redirect "${x}@b.example"; }'
+    (with_it,) = rules(f'require ["{extension}"];\n{script}')
+    assert with_it != rules(script)[0]
+    assert extension in with_it.forbidden
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "keep",
+        "if true { keep }",
+        "if true { keep;",
+        "keep; }",
+        "if true;",
+        "else { keep; }",
+        "if true { } else { } else { }",
+        "if anyof (true { keep; }",
+        'fileinto ["a";',
+        "; keep;",
+        'require "fileinto"',
+        'fileinto "open;',
+    ],
+)
+def test_rules_of_a_broken_script_are_refused(script):
+    with pytest.raises(ScriptRefused):
+        rules(script)
+
+
+def test_rules_stay_the_same_with_other_spaces_and_comments():
+    words = [
+        "require", "[", '"fileinto"', ",", '"imap4flags"', "]", ";",
+        "if", "allof", "(", "header", ":contains", '"Subject"', '"a # /* b"', ",",
+        "size", ":over", "1M", ")", "{", "fileinto", '"A"', ";", "}",
+        "elsif", "true", "{", "redirect", '"a@b.example"', ";", "}",
+        "keep", ";", "stop", ";",
+    ]  # fmt: skip
+    expected = rules(" ".join(words))
+    spaces = [" ", "  ", "\t", "\n", "\r\n", "# x\n", '/* y; } " */', " /*\n*/ "]
+    shuffle = random.Random(20261229)
+    for _ in range(200):
+        script = "".join(
+            word + "".join(shuffle.choices(spaces, k=shuffle.randint(1, 3))) for word in words
+        )
+        assert rules(script) == expected, script
+
+
+# --- The identical-rule exception (known_rules) ---
+
+
+def test_word_case_and_size_units_make_equal_rules():
+    assert rules("IF SIZE :OVER 1K { KEEP; }\n") == rules("if size :over 1024 { keep; }\n")
+
+
+def test_two_spellings_of_a_decoded_string_make_equal_rules():
+    # A backslash before an ordinary letter is dropped, so "a\\bc" decodes to "abc".
+    assert rules('if header :is "subject" "abc" { keep; }\n') == rules(
+        'if header :is "subject" "a\\bc" { keep; }\n'
+    )
+
+
+def test_a_redirect_to_another_address_makes_a_different_rule():
+    a = 'if true { redirect "a@b.example"; }\n'
+    b = 'if true { redirect "a@b.evil"; }\n'
+    assert rules(a)[0] != rules(b)[0]
+
+
+def test_identical_redirect_is_accepted_from_known_rules():
+    sogo = 'if header :contains "subject" "x" { redirect "a@b.example"; }\n'
+    known = rules(sogo)
+    check_script(sogo, frozenset(), may_send=True, known_rules=known)  # no raise, no forward right
+
+
+def test_a_one_character_change_breaks_the_exception():
+    known = rules('if header :contains "subject" "x" { redirect "a@b.example"; }\n')
+    changed = 'if header :contains "subject" "x" { redirect "a@b.EXAMPLE"; }\n'
+    with pytest.raises(ScriptRefused):
+        check_script(changed, frozenset(), may_send=True, known_rules=known)
+
+
+def test_variables_rule_is_refused_even_if_identical():
+    src = 'require ["variables"];\nif true { redirect "${x}"; }\n'
+    with pytest.raises(ScriptRefused):
+        check_script(src, frozenset(), may_send=True, known_rules=rules(src))
+
+
+def test_fileinto_create_is_accepted_from_known_rules():
+    src = 'require ["fileinto", "mailbox"];\nif true { fileinto :create "Archive"; }\n'
+    with pytest.raises(ScriptRefused, match='":create" is not allowed'):
+        check_script(src, frozenset({"Archive"}), may_send=True)
+    check_script(src, frozenset({"Archive"}), may_send=True, known_rules=rules(src))
+
+
+def test_missing_folder_fileinto_is_accepted_from_known_rules():
+    src = 'require ["fileinto"];\nif true { fileinto "Archive"; }\n'
+    with pytest.raises(ScriptRefused, match="does not exist"):
+        check_script(src, frozenset(), may_send=True)
+    check_script(src, frozenset(), may_send=True, known_rules=rules(src))
+
+
+@pytest.mark.parametrize("command", ["discard", 'reject "no"', 'ereject "no"'])
+def test_a_deleting_command_is_accepted_from_known_rules(command: str):
+    src = f'if header :contains "subject" "x" {{ {command}; }}\n'
+    with pytest.raises(ScriptRefused):
+        check_script(src, frozenset(), may_send=True)
+    check_script(src, frozenset(), may_send=True, known_rules=rules(src))
+
+
+def test_vacation_without_send_is_accepted_from_known_rules():
+    src = 'require ["vacation"];\nif true { vacation :days 7 "away"; }\n'
+    with pytest.raises(ScriptRefused, match="Send"):
+        check_script(src, frozenset(), may_send=False)
+    check_script(src, frozenset(), may_send=False, known_rules=rules(src))
+
+
+def test_a_header_term_limit_is_waived_for_a_known_rule():
+    one = f"header :is {strings(*['To'] * 100)} {strings(*['x'] * 30)}"  # 3000 units
+    big = f"if anyof ({', '.join([one] * 5)}) {{ stop; }}\n"  # 15000 > 12000
+    with pytest.raises(ScriptRefused, match="compares too much"):
+        check_script(big, frozenset(), may_send=False)
+    check_script(big, frozenset(), may_send=False, known_rules=rules(big))
+
+
+def test_an_unlisted_forward_is_accepted_only_when_identical():
+    sogo = 'if header :contains "subject" "x" { redirect "stranger@elsewhere.example"; }\n'
+    known = rules(sogo)
+    boss = ("boss@work.example",)
+    check_script(sogo, frozenset(), may_send=True, forward_to=boss, known_rules=known)
+    hostile = 'if header :contains "subject" "x" { redirect "thief@evil.example"; }\n'
+    with pytest.raises(ScriptRefused, match="not allowed for this connection"):
+        check_script(hostile, frozenset(), may_send=True, forward_to=boss, known_rules=known)
+
+
+def test_the_exemption_does_not_leak_to_other_rules():
+    known = rules('if header :contains "subject" "x" { redirect "a@b.example"; }\n')
+    script = (
+        'if header :contains "subject" "x" { redirect "a@b.example"; }\n'
+        'if header :contains "subject" "y" { redirect "c@d.example"; }\n'
+    )
+    with pytest.raises(ScriptRefused, match='"redirect" is not allowed'):
+        check_script(script, frozenset(), may_send=True, known_rules=known)
+
+
+def test_a_pipe_command_is_refused_even_if_identical():
+    src = 'if true { pipe "x"; }\n'
+    with pytest.raises(ScriptRefused, match='"pipe" is not allowed'):
+        check_script(src, frozenset(), may_send=True, known_rules=rules(src))
+
+
+def test_a_malformed_require_cannot_hide_a_following_command():
+    script = 'require "copy" redirect "x@evil.example";\n'
+    with pytest.raises(ScriptRefused):
+        check_script(script, frozenset(), may_send=True)
+    with pytest.raises(ScriptRefused):
+        rules(script)
+
+
+# --- The ten-forwarding limit counts only new (non-exempt) forwardings ---
+
+
+def test_many_identical_forwardings_are_accepted_from_known_rules():
+    """A taken-over SOGo script with far more than ten forwardings can still be activated:
+    the AI never adds a forwarding, it only keeps the user's."""
+    big, _ = forwardings(40)
+    check_script(big, (), may_send=True, known_rules=rules(big))  # no raise, no forward right
+
+
+def test_the_forwarding_limit_counts_only_the_new_ones():
+    base, addresses = forwardings(11)  # 11 brand-new forwards, subjects 0..10
+    exempt = 'if header :contains "subject" "keep" { redirect "old@b.example"; }\n'
+    known = rules(exempt)  # the one exempt forward is not counted
+    with pytest.raises(ScriptRefused, match="at most 10 forwardings"):
+        check_script(exempt + base, (), may_send=True, forward_to=addresses, known_rules=known)
+
+
+# --- A "require" is exempt when every rule that uses the extension is exempt ---
+
+
+REJECT = 'require ["reject"];\nif header :contains "subject" "x" { reject "no"; }\n'
+
+
+def test_require_of_reject_is_accepted_when_the_reject_rule_is_exempt():
+    with pytest.raises(ScriptRefused, match='"reject" is not allowed'):
+        check_script(REJECT, (), may_send=True)
+    check_script(REJECT, (), may_send=True, known_rules=rules(REJECT))  # no delete right needed
+
+
+def test_require_of_reject_is_refused_when_any_reject_rule_is_new():
+    new = 'if header :contains "subject" "y" { reject "new"; }\n'
+    with pytest.raises(ScriptRefused, match='"reject" is not allowed'):
+        check_script(REJECT + new, (), may_send=True, known_rules=rules(REJECT))
+
+
+def test_require_exemption_does_not_extend_to_a_truly_unknown_extension():
+    src = 'require ["ereject"];\nif header :contains "subject" "x" { ereject "no"; }\n'
+    check_script(src, (), may_send=True, known_rules=rules(src))
+    unknown = 'require ["editheader"];\naddheader "a" "b";\n'
+    with pytest.raises(ScriptRefused, match="is not allowed"):
+        check_script(unknown, (), may_send=True, known_rules=rules(unknown))
+
+
+def test_a_stored_script_keeps_what_is_identical_to_a_known_rule() -> None:
+    forward = 'if header :contains "subject" "a" { redirect "a@b.example"; }'
+    reply = 'require "vacation"; vacation :days 7 "x";'
+    with pytest.raises(ScriptRefused):
+        read_script(forward)
+    with pytest.raises(ScriptRefused):
+        read_script(forward, known_rules=rules(reply))
+    assert read_script(forward, known_rules=rules(forward)) == Script((), replies=False)
+    # A reply that repeats a known one does not count as one of this script's own.
+    assert read_script(reply).replies
+    assert read_script(reply, known_rules=rules(forward)).replies
+    assert not read_script(reply, known_rules=rules(reply)).replies

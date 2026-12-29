@@ -3,7 +3,7 @@
 import enum
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
@@ -38,6 +38,11 @@ class Permission(enum.IntEnum):
 
 _FILTERS_SCOPE = "mail:filters"
 _CONTACTS_SCOPE = "contacts:read"
+# The critical rights: what is refused unless the user allows it.
+_FORWARD_SCOPE = "mail:filters:forward"
+_DELETE_SCOPE = "mail:filters:delete"
+_SHARED_SCOPE = "mail:shared"
+_FORWARD_TO = "forward-to:"  # before each allowed target
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,26 +54,70 @@ class Grant:
     """Manage filter rules. Apart from the levels, and can be combined with each."""
     contacts: bool = False
     """Read contacts. Apart from the levels, too."""
+    forward: bool = False
+    """Filter rules may forward mail. Needs filters and a target."""
+    delete: bool = False
+    """Filter rules may discard or reject mail. Needs filters."""
+    shared: bool = False
+    """Mail may be moved into shared folders. Needs organise."""
+    forward_to: tuple[str, ...] = field(default=(), repr=False)
+    """The addresses to which mail may be forwarded, lower-case and each once."""
+
+    def __post_init__(self) -> None:
+        targets = tuple(dict.fromkeys(address.lower() for address in self.forward_to))
+        object.__setattr__(self, "forward_to", targets)
 
     @property
     def scopes(self) -> tuple[str, ...]:
         filters = (_FILTERS_SCOPE,) if self.filters else ()
         contacts = (_CONTACTS_SCOPE,) if self.contacts else ()
-        return self.permission.scopes + filters + contacts
+        forward = (_FORWARD_SCOPE,) if self.forward else ()
+        delete = (_DELETE_SCOPE,) if self.delete else ()
+        shared = (_SHARED_SCOPE,) if self.shared else ()
+        targets = tuple(_FORWARD_TO + address for address in self.forward_to)
+        critical = forward + delete + shared + targets
+        return self.permission.scopes + filters + contacts + critical
 
     @classmethod
     def from_scopes(cls, scopes: Iterable[str]) -> Self | None:
-        """Return None without a level: filters or contacts alone are no grant."""
-        found = set(scopes)
+        """Return None without a level: filters or contacts alone are no grant.
+
+        A right without what it needs is dropped.
+        """
+        given = tuple(scopes)  # in order, for the targets
+        found = set(given)
         permission = Permission.from_scopes(found)
         if permission is None:
             return None
-        return cls(permission, _FILTERS_SCOPE in found, _CONTACTS_SCOPE in found)
+        filters = _FILTERS_SCOPE in found
+        targets = tuple(
+            scope.removeprefix(_FORWARD_TO)
+            for scope in given
+            if scope.startswith(_FORWARD_TO) and scope != _FORWARD_TO
+        )
+        forward = filters and _FORWARD_SCOPE in found and bool(targets)
+        return cls(
+            permission,
+            filters,
+            _CONTACTS_SCOPE in found,
+            forward=forward,
+            delete=filters and _DELETE_SCOPE in found,
+            shared=permission >= Permission.ORGANISE and _SHARED_SCOPE in found,
+            forward_to=targets if forward else (),
+        )
 
     def limited(self, maximum: "Grant") -> "Grant":
-        permission = min(self.permission, maximum.permission)
-        filters = self.filters and maximum.filters
-        return Grant(permission, filters, self.contacts and maximum.contacts)
+        """Return what is left of this grant. The targets are the user's choice: the
+        maximum only says whether forwarding is offered at all."""
+        return Grant(
+            min(self.permission, maximum.permission),
+            self.filters and maximum.filters,
+            self.contacts and maximum.contacts,
+            forward=self.forward and maximum.forward,
+            delete=self.delete and maximum.delete,
+            shared=self.shared and maximum.shared,
+            forward_to=self.forward_to if maximum.forward else (),
+        )
 
 
 _BOOLEANS = {
@@ -202,6 +251,9 @@ class Settings:
     allow_dcr: bool
     allow_filters: bool
     allow_contacts: bool
+    allow_forward: bool
+    allow_delete: bool
+    allow_shared: bool
     send_limit_per_hour: int
     max_recipients: int
     attachment_max_bytes: int
@@ -226,7 +278,14 @@ class Settings:
     @property
     def max_grant(self) -> Grant:
         """The most that users can allow."""
-        return Grant(self.max_permission, self.allow_filters, self.contacts_active)
+        return Grant(
+            self.max_permission,
+            self.allow_filters,
+            self.contacts_active,
+            forward=self.allow_forward and self.allow_filters,
+            delete=self.allow_delete and self.allow_filters,
+            shared=self.allow_shared and self.max_permission >= Permission.ORGANISE,
+        )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Self:
@@ -244,6 +303,9 @@ class Settings:
             allow_dcr=_boolean(env, "MCP_ALLOW_DCR", True),
             allow_filters=_boolean(env, "MCP_ALLOW_FILTERS", True),
             allow_contacts=_boolean(env, "MCP_ALLOW_CONTACTS", False),
+            allow_forward=_boolean(env, "MCP_ALLOW_FILTER_FORWARD", True),
+            allow_delete=_boolean(env, "MCP_ALLOW_FILTER_DELETE", True),
+            allow_shared=_boolean(env, "MCP_ALLOW_SHARED_FOLDERS", True),
             send_limit_per_hour=_number(env, "MCP_SEND_LIMIT_PER_HOUR", 20, minimum=0),
             max_recipients=_number(env, "MCP_MAX_RECIPIENTS", 20),
             attachment_max_bytes=_megabytes(env, "MCP_ATTACHMENT_MAX_MB", 5, MAX_ATTACHMENT_MB),

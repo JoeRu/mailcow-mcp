@@ -23,6 +23,9 @@ def test_hostname_alone_gives_every_default() -> None:
         allow_dcr=True,
         allow_filters=True,
         allow_contacts=False,
+        allow_forward=True,
+        allow_delete=True,
+        allow_shared=True,
         send_limit_per_hour=20,
         max_recipients=20,
         attachment_max_bytes=5 * 1024 * 1024,
@@ -58,6 +61,9 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         MCP_ALLOW_DCR="false",
         MCP_ALLOW_FILTERS="false",
         MCP_ALLOW_CONTACTS="true",
+        MCP_ALLOW_FILTER_FORWARD="false",
+        MCP_ALLOW_FILTER_DELETE="false",
+        MCP_ALLOW_SHARED_FOLDERS="false",
         MCP_SEND_LIMIT_PER_HOUR="7",
         MCP_MAX_RECIPIENTS="8",
         MCP_ATTACHMENT_MAX_MB="9",
@@ -77,6 +83,9 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         allow_dcr=False,
         allow_filters=False,
         allow_contacts=True,
+        allow_forward=False,
+        allow_delete=False,
+        allow_shared=False,
         send_limit_per_hour=7,
         max_recipients=8,
         attachment_max_bytes=9 * 1024 * 1024,
@@ -102,6 +111,9 @@ def test_empty_strings_count_as_unset() -> None:
         "MCP_REQUIRE_APP_PASSWORD",
         "MCP_ALLOW_DCR",
         "MCP_ALLOW_CONTACTS",
+        "MCP_ALLOW_FILTER_FORWARD",
+        "MCP_ALLOW_FILTER_DELETE",
+        "MCP_ALLOW_SHARED_FOLDERS",
         "MCP_SEND_LIMIT_PER_HOUR",
         "MCP_MAX_RECIPIENTS",
         "MCP_ATTACHMENT_MAX_MB",
@@ -217,6 +229,7 @@ def test_other_numbers_must_be_positive(name: str) -> None:
 
 BOOLEANS = ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR", "MCP_ALLOW_FILTERS"]
 BOOLEANS += ["MCP_ALLOW_CONTACTS"]
+BOOLEANS += ["MCP_ALLOW_FILTER_FORWARD", "MCP_ALLOW_FILTER_DELETE", "MCP_ALLOW_SHARED_FOLDERS"]
 
 
 @pytest.mark.parametrize("name", BOOLEANS)
@@ -229,7 +242,10 @@ BOOLEANS += ["MCP_ALLOW_CONTACTS"]
 )
 def test_booleans(name: str, value: str, expected: bool) -> None:
     settings = load(**{name: value})
-    assert getattr(settings, name.removeprefix("MCP_").lower()) is expected
+    # MCP_ALLOW_FILTER_FORWARD and _DELETE set allow_forward and allow_delete,
+    # MCP_ALLOW_SHARED_FOLDERS sets allow_shared.
+    field = name.removeprefix("MCP_").replace("FILTER_", "").removesuffix("_FOLDERS")
+    assert getattr(settings, field.lower()) is expected
 
 
 @pytest.mark.parametrize("name", BOOLEANS)
@@ -437,7 +453,9 @@ def test_contacts_come_after_filters() -> None:
 def test_contacts_need_the_setting_and_the_gate(allowed: str, gate: str, active: bool) -> None:
     settings = load(MCP_ALLOW_CONTACTS=allowed, MCP_GATE=gate)
     assert settings.contacts_active is active
-    assert settings.max_grant == Grant(Permission.SEND, True, active)
+    assert settings.max_grant == Grant(
+        Permission.SEND, True, active, forward=True, delete=True, shared=True
+    )
 
 
 def test_filters_alone_are_no_grant() -> None:
@@ -454,7 +472,7 @@ def test_limits_apply_separately() -> None:
 
 
 def test_filters_are_allowed_unless_switched_off() -> None:
-    assert load().max_grant == Grant(Permission.SEND, True)
+    assert load().max_grant == Grant(Permission.SEND, True, forward=True, delete=True, shared=True)
     assert load(MCP_ALLOW_FILTERS="").allow_filters
     limited = load(MCP_ALLOW_FILTERS="false", MCP_MAX_PERMISSION="read")
     assert limited.max_grant == Grant(Permission.READ, False)
@@ -475,3 +493,89 @@ def test_bad_gate_name_is_rejected(value: str) -> None:
     with pytest.raises(ConfigError) as error:
         load(MCP_GATE=value)
     assert str(error.value) == "MCP_GATE must be the name of a container"
+
+
+def test_forward_and_delete_scopes_round_trip() -> None:
+    g = Grant(Permission.SEND, filters=True, forward=True, delete=True, forward_to=("a@b.example",))
+    assert "mail:filters:forward" in g.scopes
+    assert "forward-to:a@b.example" in g.scopes
+    assert "mail:filters:delete" in g.scopes
+    assert Grant.from_scopes(g.scopes) == g
+
+
+def test_forward_requires_filters_and_a_target() -> None:
+    target = "forward-to:a@b.example"
+    without_filters = Grant.from_scopes(("mail:read", "mail:filters:forward", target))
+    assert without_filters == Grant(Permission.READ)
+    without_target = Grant.from_scopes(("mail:read", "mail:filters", "mail:filters:forward"))
+    assert without_target == Grant(Permission.READ, True)
+    stray_target = Grant.from_scopes(("mail:read", "mail:filters", target))
+    assert stray_target == Grant(Permission.READ, True)
+    complete = Grant.from_scopes(("mail:read", "mail:filters", "mail:filters:forward", target))
+    assert complete is not None
+    assert (complete.forward, complete.forward_to) == (True, ("a@b.example",))
+
+
+def test_delete_requires_filters() -> None:
+    assert Grant.from_scopes(("mail:read", "mail:filters:delete")) == Grant(Permission.READ)
+
+
+def test_shared_requires_organise() -> None:
+    assert Grant.from_scopes(("mail:read", "mail:shared")) == Grant(Permission.READ)
+    granted = Grant.from_scopes(("mail:read", "mail:organise", "mail:shared"))
+    assert granted == Grant(Permission.ORGANISE, shared=True)
+    assert "mail:shared" in granted.scopes
+
+
+def test_forward_to_is_normalised_in_order() -> None:
+    addresses = ("B+x@Example.org", "a@b.example", "b+x@example.org")
+    grant = Grant(Permission.READ, True, forward=True, forward_to=addresses)
+    assert grant.forward_to == ("b+x@example.org", "a@b.example")
+    assert grant.scopes[-2:] == ("forward-to:b+x@example.org", "forward-to:a@b.example")
+    assert Grant.from_scopes(grant.scopes) == grant
+
+
+def test_the_maximum_limits_the_critical_rights() -> None:
+    full = Grant(
+        Permission.SEND,
+        True,
+        forward=True,
+        delete=True,
+        shared=True,
+        forward_to=("a@b.example",),
+    )
+    offered = Grant(Permission.SEND, True, forward=True, delete=True, shared=True)
+    assert full.limited(offered) == full
+    assert full.limited(Grant(Permission.SEND, True)) == Grant(Permission.SEND, True)
+
+
+@pytest.mark.parametrize(
+    ("name", "right"),
+    [
+        ("MCP_ALLOW_FILTER_FORWARD", "forward"),
+        ("MCP_ALLOW_FILTER_DELETE", "delete"),
+        ("MCP_ALLOW_SHARED_FOLDERS", "shared"),
+    ],
+)
+def test_critical_rights_are_offered_unless_switched_off(name: str, right: str) -> None:
+    attribute = f"allow_{right}"
+    assert getattr(load(), attribute) is True
+    assert getattr(load().max_grant, right) is True
+    off = load(**{name: "false"})
+    assert getattr(off, attribute) is False
+    assert getattr(off.max_grant, right) is False
+
+
+def test_critical_rights_need_what_they_build_on() -> None:
+    no_filters = load(MCP_ALLOW_FILTERS="false").max_grant
+    assert (no_filters.forward, no_filters.delete, no_filters.shared) == (False, False, True)
+    assert load(MCP_MAX_PERMISSION="read").max_grant.shared is False
+    assert load(MCP_MAX_PERMISSION="organise").max_grant.shared is True
+    assert load().max_grant.forward_to == ()
+
+
+def test_forward_addresses_stay_out_of_the_grant_repr() -> None:
+    grant = Grant(Permission.READ, True, forward=True, forward_to=("secret@example.com",))
+    assert "secret@example.com" not in repr(grant)
+    assert grant.forward is True
+    assert grant.forward_to == ("secret@example.com",)

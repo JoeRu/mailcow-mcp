@@ -146,7 +146,9 @@ def _type() -> dict[str, str]:
     return {"Content-Type": _XML}
 
 
-def _web(mailbox: str, password: str, preferences: dict[str, object]) -> None:
+def save_preferences(
+    mailbox: str, password: str, preferences: dict[str, object], host: str = "sogo"
+) -> None:
     """Save preferences as SOGo's web interface does. SOGo itself is asked, and told the user
     like mailcow's nginx does it: nginx allows no password there."""
     login = base64.b64encode(f"{mailbox}:{password}".encode()).decode()
@@ -160,7 +162,7 @@ def _web(mailbox: str, password: str, preferences: dict[str, object]) -> None:
         "x-webobjects-server-name": "mail.mcptest.example",
         "x-webobjects-server-protocol": "HTTP/1.0",
     }
-    web = http.client.HTTPConnection("sogo", 20000, timeout=60)
+    web = http.client.HTTPConnection(host, 20000, timeout=60)
     try:
         target = f"/SOGo/so/{mailbox}/Preferences/save"
         web.request("POST", target, json.dumps({"defaults": preferences}), headers)
@@ -175,7 +177,7 @@ def collect_addresses(settings: Settings, mailbox: str, password: str) -> None:
     """Switch on that SOGo keeps the addresses written to, which makes the book "collected"."""
 
     def off() -> None:
-        _web(
+        save_preferences(
             mailbox,
             password,
             {"SOGoMailAddOutgoingAddresses": 0, "SOGoSelectedAddressBook": "personal"},
@@ -183,7 +185,7 @@ def collect_addresses(settings: Settings, mailbox: str, password: str) -> None:
         delete(settings, mailbox, password, "collected")
 
     _undo.append(off)
-    _web(
+    save_preferences(
         mailbox,
         password,
         {"SOGoMailAddOutgoingAddresses": 1, "SOGoSelectedAddressBook": "collected"},

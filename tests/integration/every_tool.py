@@ -16,6 +16,7 @@ SENDER = "joerg@example.org"
 FILTER_TOOLS = [
     *("list_sieve_scripts", "get_sieve_script", "check_sieve_script", "get_sieve_capabilities"),
     *("put_sieve_script", "activate_sieve_script", "delete_sieve_script", "rename_sieve_script"),
+    "take_over_sogo_rules",
 ]
 
 type Call = Callable[[str, dict[str, Any], str], Any]

@@ -83,6 +83,9 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         "allow_dcr": True,
         "allow_filters": True,
         "allow_contacts": False,
+        "allow_forward": True,
+        "allow_delete": True,
+        "allow_shared": True,
         "send_limit_per_hour": 20,
         "max_recipients": 20,
         "attachment_max_mb": 5,
@@ -117,6 +120,17 @@ def test_started_says_that_there_is_a_gate(tmp_path: Path) -> None:
         assert process.stdout
         line = json.loads(process.stdout.readline())
     assert (line["event"], line["gate"]) == ("started", True)
+
+
+def test_started_says_which_critical_rights_are_offered(tmp_path: Path) -> None:
+    env = environment(
+        tmp_path, free_port(), MCP_ALLOW_FILTER_FORWARD="false", MCP_ALLOW_SHARED_FOLDERS="false"
+    )
+    with running(env) as process:
+        assert process.stdout
+        line = json.loads(process.stdout.readline())
+    offered = line["allow_forward"], line["allow_delete"], line["allow_shared"]
+    assert offered == (False, True, False)
 
 
 def test_contacts_without_a_gate_stay_off(tmp_path: Path) -> None:

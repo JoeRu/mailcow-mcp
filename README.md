@@ -9,9 +9,9 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 ## What this does
 
 - **Read:** list folders, search and read mail, show conversations, get attachments
-- **Organise:** mark, move, move to the trash, save drafts, manage folders
+- **Organise:** mark, move, move to the trash, save drafts, manage folders. Moving into and out of shared folders is a [critical right](#critical-rights)
 - **Send:** send, reply and forward. Off unless the user ticks it, and admins can forbid it
-- **Manage filters:** read, create, change and delete the user's mail filters (Sieve). Off unless the user ticks it, and admins can forbid it. [Filters that forward, reject or delete mail are refused](#filters)
+- **Manage filters:** read, create, change and delete the user's mail filters (Sieve). Off unless the user ticks it, and admins can forbid it. [Filters that forward, reject or delete mail are refused](#filters), unless the user ticks a [critical right](#critical-rights) for it. The rules of the webmail can be [taken over](#taking-over-your-webmail-filters)
 - **Read contacts:** find people in the user's address books and in the address list of the domain, and read their details. Nothing can be changed. **Off** until the admin allows it, [see below](#switching-contacts-on)
 - **App passwords only:** users sign in on a page of your own server with an [app password](#create-an-app-password). Main passwords are refused
 - **No new open port, no DNS record, no API key:** everything goes through mailcow's nginx, at `https://<your mailcow>/mcp`
@@ -419,6 +419,8 @@ Then enter `/mcp` in Claude Code and sign in.
 | Manage filters | read, create, change and delete mail filters. Can be combined with each of the others. **[Filters stay when the access ends](#filters)** | **off** |
 | Read contacts | [find people and read their details](#contacts). Can be combined with each of the others. Shown only if the admin [has switched contacts on](#switching-contacts-on). Needs an app password with DAV, **which also opens the calendar** | **off** |
 
+Below **Organise** and **Manage filters** there are boxes for [critical rights](#critical-rights). None of them is ticked.
+
 The check takes 3 to 5 seconds, longer during an attack. The page is valid for 10 minutes and only in the browser that opened it. To change the permission later, disconnect and connect again.
 
 **To end access:** disconnect in the AI application, and delete the app password in mailcow. See [ending access](#ending-access).
@@ -431,6 +433,9 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 |---|---|---|
 | `MCP_MAX_PERMISSION` | `send` | The most that users can allow: `read`, `organise` or `send`. Also limits existing connections |
 | `MCP_ALLOW_FILTERS` | `true` | Let users allow the management of filters. `false` also takes it from existing connections. **Installed before 0.3.0?** Then it needs [a new line in the Compose file](#new-settings) first |
+| `MCP_ALLOW_FILTER_FORWARD` | `true` | Offer the box **Filters may forward mail to others**. It needs **Manage filters** and at least one listed address. `false` removes the box and takes the right from existing connections |
+| `MCP_ALLOW_FILTER_DELETE` | `true` | Offer the box **Filters may delete or reject mail**, which lets filters `discard`, `reject` and `ereject`. Needs **Manage filters**. `false` also takes it from existing connections |
+| `MCP_ALLOW_SHARED_FOLDERS` | `true` | Offer the box **Move mail into and out of shared folders**. Needs **Organise**. `false` also takes it from existing connections |
 | `MCP_ALLOW_CONTACTS` | `false` | Let users allow reading [contacts](#contacts). Needs the gate. `false` also takes it from existing connections. See [Switching contacts on](#switching-contacts-on) |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
@@ -578,6 +583,14 @@ If you installed it before 0.3.0, the line for filters is missing. You need it i
         MCP_ALLOW_FILTERS: ${MCP_ALLOW_FILTERS:-true}
 ```
 
+A Compose file from before 0.6 also lacks the three lines for the [critical rights](#critical-rights). The boxes are offered without them. You need the lines only to switch a box off; the line `started` then shows `"allow_forward"`, `"allow_delete"` or `"allow_shared"` as `false`:
+
+```yaml
+        MCP_ALLOW_FILTER_FORWARD: ${MCP_ALLOW_FILTER_FORWARD:-true}
+        MCP_ALLOW_FILTER_DELETE: ${MCP_ALLOW_FILTER_DELETE:-true}
+        MCP_ALLOW_SHARED_FOLDERS: ${MCP_ALLOW_SHARED_FOLDERS:-true}
+```
+
 ## Switching to the gate
 
 For those who have installed the add-on before 0.4.0. **It is voluntary:** the new image also works with your old file, as before. But then a break-in into the add-on is [a break-in into all of mailcow](#security-notes).
@@ -680,7 +693,7 @@ Contacts are off. **An update alone changes nothing:** there is no new box on th
 - Users need an app password with DAV, **which also opens their calendar.**
 - Read the [security notes](#security-notes).
 
-The commands below have not yet been run against a live mailcow with contacts.
+Contacts are installed and switched on on a live mailcow, the pilot. Finding and reading contacts there has not been verified yet.
 
 1. **You need the gate.** If you do not have it, [switch to the gate](#switching-to-the-gate) first. Without it, contacts stay off.
 2. **Update the add-on**, see [Updating](#updating). Both containers need the new image. A new installation from the files of this version has the lines of the next point already.
@@ -746,7 +759,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
 
    ```bash
    rm -f docker-compose.mailcow-mcp.yml my-changes.yml
-   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|ALLOW_CONTACTS|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
+   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|ALLOW_CONTACTS|ALLOW_FILTER_FORWARD|ALLOW_FILTER_DELETE|ALLOW_SHARED_FOLDERS|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
    docker compose config -q
    ```
 
@@ -805,13 +818,16 @@ A filter is stronger than the other tools: it works for every future mail, witho
 |---|---|
 | Possible | Sort mail into the user's own folders, which must exist; mark it; keep it; stop. Conditions on sender, recipient, subject and other headers, text, size and date, with `*` and `?` |
 | Only together with **Send** | Automatic replies. They must have `:days` with at least 1, so that nobody gets an answer to every mail |
-| Refused | Forwarding (`redirect`), rejecting, deleting (`discard`, the flag `\Deleted`), notifying, other scripts (`include`), changing headers, variables, and everything else that is not on [the list](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) |
+| Only with a [critical right](#critical-rights) | Forwarding (`redirect`) to listed addresses; rejecting and deleting (`discard`, `reject`, `ereject`) |
+| Refused | The flag `\Deleted`, notifying, other scripts (`include`), changing headers, variables, and everything else that is not on [the list](docs/superpowers/specs/2026-12-25-sieve-filters-design.md#5-rules-for-scripts) |
 
-- **For a forwarding, or another filter that is refused, use webmail.** A script that contains something like that can be read by the AI, but not changed, copied or activated.
+- **Without the right for it,** a rule that forwards, rejects or deletes is accepted only if **exactly the same rule** is in the script `sogo` or in the active script. Only spaces, line ends and comments may differ. A different address or condition makes it a new rule, and it is refused. The same holds for an automatic reply without **Send**, and for a folder that does not exist. So the AI can keep such a rule, move it or leave it out, but not write a new one.
+- **For a filter that is refused, use webmail,** or give the connection the right. A script with a refused rule that is not in the webmail's script can be read by the AI, but not changed, renamed or deleted under its name. While it is the active script, the AI can copy it under a new name; otherwise it cannot.
 - **Instead of deleting mail,** a filter can move it to the trash.
 - **Only one script is active at a time.** Activating one switches the one before off, also an automatic reply in it.
 - **webmail (SOGo)** keeps its filters, forwarding and automatic reply in one script with the name `sogo`. The AI can read and activate it, but not change it. If another script is active, those of SOGo do not work, also not one that the user saves in the webmail afterwards. SOGo then shows a warning that an external script is active, and a button to take over. Seen with a real SOGo; the button was not tried.
 - **An AI can activate `sogo` again,** including a forwarding that the user has set up there.
+- **While `sogo` is active, activating another script changes nothing at first.** The AI gets the question back and has to say what happens to the webmail's rules, see [below](#taking-over-your-webmail-filters).
 - **A filter that moves mail keeps mailcow from sorting spam.** mailcow's own filters are not visible to the add-on. Those that run before the user's always run. Those that run after it, such as the one that puts spam into Junk, run only if the mail is still kept. So spam that matches a `fileinto` of the user lands in that folder, not in Junk. This was tested. To avoid it, a filter can ask first: `if allof (not header :contains "X-Spam-Flag" "YES", ...)`. The description of the tool tells the AI to do so.
 - What a tool overwrites or deletes is returned to the AI application, so the text is not lost at once. The add-on keeps no copy.
 - A script may have 64 KB, its name 128 characters and 200 bytes. Umlauts take two bytes, emoji four.
@@ -822,6 +838,41 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - If the AI application leaves before a change was sent to Dovecot, the change is given up. After that, it is finished, and nobody sees the result.
 
 **For admins:** do not add `variables` or `encoded-character` to `sieve_implicit_extensions` in Dovecot. mailcow does not. Scripts could then use them without naming them, and a folder name could become another one after the add-on's check.
+
+### Critical rights
+
+Three things are refused unless the user ticks a box of their own on the sign-in page. **No box is ticked by default,** and a connection that exists already gets none by an update: disconnect and connect again. An administrator can [remove each box](#settings).
+
+| Box | Needs | What it allows, and the risk |
+|---|---|---|
+| **Filters may forward mail to others** | **Manage filters** | `redirect`, **only to the addresses that you list below the box**, one per line or separated by commas. Without a valid address the sign-in page does not go on. A script may have at most 10 forwardings that you do not have already. **A new address needs a new sign-in.** Forwarded mail leaves your mailbox, also after the access has ended. A hostile mail may try to make the AI set up a forwarding, and only the list limits where it can go |
+| **Filters may delete or reject mail** | **Manage filters** | `discard`, `reject` and `ereject`. **Such mail may be lost for good,** also after the access has ended. `reject` and `ereject` also make the mail server **send a bounce** to the sender's address, which can be forged (backscatter). So this right can cause outgoing mail even without **Send** |
+| **Move mail into and out of shared folders** | **Organise** | Moving messages into folders that other people can open, and out of them. Others can read what is moved there, and what is moved out is gone for them. A Trash folder of another person is refused as the target, and `trash_messages` still refuses messages in shared folders |
+
+The listed addresses are never written to the log. The log has a line [`forwarding_added`](docs/logs.md#all-events) with the number of new forwardings. Variables, `include`, `notify` and the flag `\Deleted` stay refused with every box.
+
+### Taking over your webmail filters
+
+Only one script is active at a time, and webmail (SOGo) shows only its own. So that your forwarding, automatic reply and sorting do not stop when the AI's script becomes active, the AI can take them over:
+
+1. `take_over_sogo_rules`, with a name for the new script, copies the text of `sogo` unchanged into it. The copy is **not active**, and `sogo` is not changed. No critical right is needed for this: the rules are yours.
+2. `put_sieve_script` with `replace` adds the AI's rules to the copy. Your rules that forward or delete must stay exactly as they are, unless the connection has the right for them.
+3. `activate_sieve_script` first changes nothing and answers `decision_needed`: how many rules of `sogo` the new script does not have, and whether forwardings or an automatic reply are among the webmail's rules. **You choose,** and the AI calls it again with `sogo_rules`: `taken_over`, accepted only if every rule of `sogo` is in the new script, or `switch_off`, then the missing rules stop. Or keep `sogo` active.
+
+The add-on cannot check that the AI really asked you. What to know:
+
+- **Changes that you make in webmail afterwards have no effect** while the AI's script is active. `list_sieve_scripts` says how many of SOGo's rules the active script does not have, so that the AI can offer to take them over.
+- **The way back:** activate `sogo` again. It is unchanged.
+- Rules that are switched off in SOGo are not in its script, so they are not taken over.
+- If `sogo` uses `variables`, `encoded-character` or `include`, **nothing is created.** This includes SOGo's notification to another address. Switch these parts off in webmail, or stay with SOGo.
+
+### Programs for Sieve
+
+To see or change the active script without the AI:
+
+- **See it:** sign in to mailcow with the mailbox and choose **Show active user sieve filter**.
+- **Edit it:** a program that speaks ManageSieve, with the server `MAILCOW_HOSTNAME`, port 4190, STARTTLS, and an app password that allows Sieve. No such program has been tried with this add-on yet.
+- **Check it:** the tool `check_sieve_script` checks a script before it is stored. A test mail shows what it does.
 
 ### Contacts
 
@@ -836,7 +887,7 @@ It works only if all three are true: the admin allows it, the user ticked it, an
 
 ### Limits
 
-- Moving mail works only within a user's own folders, also to the trash. Messages in shared folders can be read and marked, but not moved out of them (since 0.4.0): they would be gone for everybody who uses the folder.
+- Moving mail works only within a user's own folders, unless the connection has the right for [shared folders](#critical-rights). Without it, messages in shared folders can be read and marked, but not moved out of them (since 0.4.0): they would be gone for everybody who uses the folder. Moving to the trash never works from a shared folder.
 - Folders can be created, renamed and deleted only among a user's own ones, and not the special ones, such as Inbox and Sent. **Deleting moves a folder to the trash** with everything in it. Only the user can delete it for good, in webmail or a mail program.
 - After renaming or deleting a folder, filter rules and mail programs still use its old name.
 - A new folder inside one that you share with others is shared with them, too.
@@ -862,8 +913,9 @@ It works only if all three are true: the admin allows it, the user ticked it, an
 - real AI applications for more than a few hours. In a first pilot with version 0.1.0, Claude Code used all tools of that time, ChatGPT read and sent mail, and claude.ai signed in
 - the [Quickstart](#quickstart) with the published files and image of this version. On the separate machine, both steps were run with Docker 29.10.2, with a copy of the files, an image from a local registry and the certificate of a private CA
 - claude.ai and ChatGPT with the tools for folders and filters
-- filters together with a real SOGo
-- contacts with the finished add-on in a mailcow. The way to SOGo was measured with a real SOGo before the add-on was built. The add-on's own tests use stand-ins. Also not tried: an international domain, and a real AI application with contacts
+- filters together with a real SOGo, beyond the take-over: in the test mailcow, the settings were saved through SOGo's API as the webmail saves them, not by clicking in it, and SOGo's button was not clicked
+- the critical rights and the take-over of webmail filters with the add-on as installed, on a live server, or with a real AI application. The take-over was tried in the test mailcow with its SOGo: a filter, a forwarding and an automatic reply, with mail before and after
+- a search for contacts, or reading one, with the finished add-on on a live server. The way to SOGo was measured with a real SOGo before the add-on was built. The add-on's own tests use stand-ins. Also not tried: an international domain, and a real AI application with contacts
 - the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
 - going back by more than one version
 - IPv6, apart from signing in, single calls of tools, and netfilter's count and ban
@@ -875,7 +927,8 @@ It works only if all three are true: the admin allows it, the user ticked it, an
 - **A mail can contain instructions for the AI.** The add-on marks mail content as untrusted and removes much hidden text, but the AI decides. With **Send**, a hostile mail could make it forward mail to strangers. Use `MCP_MAX_PERMISSION=organise` where nobody needs to send, and let the AI application ask before each change.
 - **With Read contacts, a hostile mail can make the AI read out contacts bit by bit,** and send them away, for example with **Send**. The permission makes that slower: it is off, a search returns at most 25 people, and no tool lists a book. **It does not prevent it.** Look [at the log](docs/logs.md#every-day) for many searches, and keep `MCP_ALLOW_CONTACTS=false` where nobody needs it.
 - **Text in a contact can contain instructions, too.** Others write into shared books and into the address list. The add-on marks all of it as untrusted.
-- **With Manage filters, a hostile mail could make the AI create a filter.** It cannot forward, reject or delete mail, but it can hide it, for example in the trash or in a folder that nobody reads, and with **Send** answer automatically. Look [at the log](docs/logs.md#every-day) for changes, and set `MCP_ALLOW_FILTERS=false` where nobody needs it.
+- **With Manage filters, a hostile mail could make the AI create a filter.** Without a [critical right](#critical-rights) it cannot write a new rule that forwards, rejects or deletes mail, but it can hide it, for example in the trash or in a folder that nobody reads, and with **Send** answer automatically. Look [at the log](docs/logs.md#every-day) for changes, and set `MCP_ALLOW_FILTERS=false` where nobody needs it.
+- **With a critical right, a hostile mail can do more:** forward future mail to a listed address, delete or reject mail, or move mail where others read it. Tell users to tick a box only if they need it, or remove the boxes with [the settings](#settings).
 - **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. But the add-on does not reach mailcow's internal services: the gate leads to none of them, and Postfix asks for a password. **With contacts, the gate also leads to mailcow's public website,** through nginx, but never to SOGo itself. So nobody can control mailcow's containers or send mail as anybody from there. What remains:
   - **The add-on's pages are on mailcow's own web address.** A taken-over add-on could show a page that acts with the mailcow session of whoever opens it, or asks for the main password. If that is an admin, all of mailcow is open. **So do not open the add-on's pages in a browser that is signed in to mailcow as admin.** Use a private window.
   - **It can guess passwords and give any client address.** A ban then hits others, not the attacker. With contacts, this works through nginx, too.

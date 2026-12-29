@@ -9,24 +9,31 @@ script, Dovecot must find nothing in it that we have not seen. Nothing is stored
 import json
 import random
 import re
+import secrets
 import subprocess
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+import books
 import pytest
 import test_sieve_regex as expressions
 import test_sieve_rules as rules
-from kinds import lock
+from e2e import Account, Accounts
+from helpers import DOMAIN
+from kinds import STACK, docker, lock
 from test_deploy import DOVECOT
 
 from mailcow_mcp.mail.sieve_rules import (
     ALLOWED_EXTENSIONS,
     ScriptRefused,
     check_script,
+    read_forwards,
     read_script,
+    survey,
 )
+from mailcow_mcp.mail.sieve_rules import rules as split_rules
 
 pytestmark = pytest.mark.deploy
 
@@ -582,3 +589,103 @@ def test_the_limit_for_headers(test: str, names: int, term: str, value: str) -> 
     assert seconds < 20
     # With less, the terms were not compared with the header.
     assert test == "address :is" or seconds > 0.5
+
+
+# --- What SOGo writes
+
+SOGO = "10.249.77.248"  # its address in the network of the test mailcow
+TARGET = f"bob@{DOMAIN}"
+
+
+@pytest.fixture
+def sogo_script() -> Iterator[str]:
+    """The script that SOGo writes for a new mailbox with filters, a forwarding and an
+    automatic reply."""
+    if not (STACK / "sogo").exists():
+        pytest.skip("needs stack.sh sogo on")
+    accounts = Accounts()
+
+    def rule(match: str, field: str, operator: str, method: str, argument: str) -> Any:
+        return {
+            "name": f"{field} {method}",
+            "match": match,
+            "active": 1,
+            "rules": [{"field": field, "operator": operator, "value": 'mcptest "Größe" \\'}],
+            "actions": [{"method": method, "argument": argument}, {"method": "stop"}],
+        }
+
+    filters = [
+        rule("any", "subject", "contains", "fileinto", "Junk"),
+        rule("all", "from", "is", "fileinto", "New folder/Größe"),
+        rule("any", "to", "contains_not", "addflag", "seen"),
+        rule("all", "subject", "matches", "discard", ""),
+    ]
+    vacation: dict[str, object] = {"enabled": 1, "autoReplyText": "Away.\r\n.\r\nBack; {soon}"}
+    preferences: dict[str, object] = {
+        "SOGoSieveFilters": filters,
+        "Forward": {"enabled": 1, "forwardAddress": [TARGET], "keepCopy": 1},
+        "Vacation": vacation,
+    }
+    account: Account | None = None
+    try:
+        account = accounts(f"sogocompare-{secrets.token_hex(3)}")
+        vacation["autoReplyEmailAddresses"] = [account.mailbox]
+        books.save_preferences(account.mailbox, account.main, preferences, host=SOGO)
+        command = ("doveadm", "sieve", "get", "-u", account.mailbox, "sogo")
+        output = docker("exec", DOVECOT, *command)
+        head, separator, script = output.partition("sieve script:\n")
+        assert separator and not head.strip()
+        yield script
+    finally:
+        if account:
+            accounts.remove(account.mailbox)
+
+
+def mutated(script: str, seed: int) -> str:
+    """The script with a few small changes, as a model might make them."""
+    random_ = random.Random(seed)
+    for _ in range(random_.randint(1, 3)):
+        at = random_.randrange(len(script))
+        match random_.randrange(4):
+            case 0:
+                script = script[:at] + random_.choice(Writer.NOISE) + script[at:]
+            case 1:
+                script = script[:at] + script[at + random_.randint(1, 8) :]
+            case 2:
+                script = script[:at] + random_.choice(Writer.SPACE) + script[at:]
+            case _:
+                script = script.replace(TARGET, "evil@attacker.example")
+    return script
+
+
+@pytest.mark.sogo
+def test_the_script_of_sogo(sogo_script: str) -> None:
+    """We can read and take over what SOGo writes, and with its rules as the known ones we never
+    accept what Dovecot refuses, or a forwarding or deleting that SOGo's script does not have."""
+    known = split_rules(sogo_script)
+    found = survey(sogo_script)
+    assert found.rules == len(known) > 1 and not found.not_taken
+    assert found.forwards == (TARGET,) and found.replies
+    read_script(sogo_script, known_rules=known)
+    folders = {"Junk"}
+    check_script(sogo_script, folders, may_send=False, known_rules=known)
+    with pytest.raises(ScriptRefused):  # nothing of this is allowed by itself
+        check_script(sogo_script, folders, may_send=False)
+
+    scripts = [sogo_script, *(mutated(sogo_script, seed) for seed in range(600))]
+    compiled_all = compile_all(scripts)
+    original = compiled_all[0]
+    assert original, "Dovecot refuses what SOGo wrote"
+    accepted = 0
+    for script, compiled in zip(scripts, compiled_all, strict=True):
+        try:
+            check_script(script, folders, may_send=False, known_rules=known)
+        except ScriptRefused:
+            continue
+        accepted += 1
+        assert compiled, script
+        for command in ("REDIRECT", "DISCARD", "REJECT", "EREJECT", "NOTIFY", "PIPE"):
+            assert compiled.instructions[command] <= original.instructions[command], script
+        assert {address for address, _ in read_forwards(script)} <= {TARGET}, script
+    print(f"\n[measured] accepted {accepted} of {len(scripts)}")
+    assert accepted > 10  # or the comparison says little

@@ -135,7 +135,9 @@ def test_401_names_the_scopes(allowed: bool, tmp_path: Path, mailbox: Any) -> No
     with site.serve():
         challenge = site.rpc(None, LIST).headers["www-authenticate"]
     site.store.close()
-    scopes = "mail:read mail:organise mail:send" + " mail:filters" * allowed
+    filters = " mail:filters" * allowed
+    critical = " mail:filters:forward mail:filters:delete" * allowed + " mail:shared"
+    scopes = "mail:read mail:organise mail:send" + filters + critical
     assert f'scope="{scopes}"' in challenge
 
 
@@ -145,7 +147,9 @@ def test_401_names_contacts_with_the_setting_and_the_gate(tmp_path: Path, mailbo
     with site.serve():
         challenge = site.rpc(None, LIST).headers["www-authenticate"]
     site.store.close()
-    assert 'scope="mail:read mail:organise mail:send mail:filters contacts:read"' in challenge
+    scopes = "mail:read mail:organise mail:send mail:filters contacts:read"
+    critical = "mail:filters:forward mail:filters:delete mail:shared"
+    assert f'scope="{scopes} {critical}"' in challenge
 
 
 def test_expired_token(mcp: McpSite, capsys: Capture) -> None:

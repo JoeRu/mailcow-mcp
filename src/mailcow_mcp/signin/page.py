@@ -16,6 +16,8 @@ from starlette.routing import Route
 
 from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.logging import RequestReason, log_event
+from mailcow_mcp.mail.compose import check_address
+from mailcow_mcp.mail.errors import InvalidInput
 from mailcow_mcp.oauth.browser import (
     csrf_token,
     csrf_valid,
@@ -35,6 +37,7 @@ _METHODS = ("GET", "HEAD", "POST")
 # Encoded together with the address, more would not fit into one ManageSieve string.
 _MAX_PASSWORD_BYTES = 500
 _TICKS = {level.name.lower(): level for level in Permission}
+_CRITICAL = ("forward", "delete", "shared")
 
 
 class _Refused(Exception):
@@ -60,7 +63,7 @@ def _check_origin(request: Request, own: str) -> None:
 async def _read(request: Request) -> Parameters:
     try:
         form = await read_form(request)
-        for name in ("csrf", "cancel", "mailbox", "password"):
+        for name in ("csrf", "cancel", "mailbox", "password", "forward_to"):
             form.get(name)  # refuses repeated fields
     except Rejected as error:
         if error.reason == "request_too_large":
@@ -69,21 +72,59 @@ async def _read(request: Request) -> Parameters:
     return form
 
 
+def _targets(entered: str) -> tuple[str, ...]:
+    """Return the addresses, lower-case and each once. Return none if one of them is not valid.
+
+    Each becomes part of a scope, which spaces separate, and is compared in small letters. So
+    whitespace, quotes, backslashes and letters outside ASCII are refused.
+    """
+    found: list[str] = []
+    for part in re.split(r"[,\r\n]+", entered):
+        entry = part.strip(" \t")
+        if not entry:
+            continue
+        if not entry.isascii() or any(c.isspace() or c in "'\"\\" for c in entry):
+            return ()
+        try:
+            found.append(check_address(entry).lower())
+        except InvalidInput:
+            return ()
+    return tuple(dict.fromkeys(found))
+
+
 def _grant(form: Parameters, maximum: Grant) -> Grant:
     """Return what was ticked. The highest level includes the others; filters and contacts are
-    apart from the levels. Raises _Refused."""
+    apart from the levels. Raises _Refused.
+
+    A critical right is dropped if the box it needs is not ticked or the maximum does not have
+    it, and forwarding also without valid addresses.
+    """
     permission, filters, contacts = Permission.READ, False, False
+    critical = set[str]()
     for value in form.get_all("permission"):
         level = _TICKS.get(value)
         if value == "filters" and maximum.filters:
             filters = True
         elif value == "contacts" and maximum.contacts:
             contacts = True
+        elif value in _CRITICAL:
+            critical.add(value)
         elif level is not None and level <= maximum.permission:
             permission = max(permission, level)
         else:
             raise _Refused("permission_refused", Problem.FOREIGN, 400)
-    return Grant(permission, filters, contacts)
+    targets: tuple[str, ...] = ()
+    if "forward" in critical and filters and maximum.forward:
+        targets = _targets(form.get("forward_to") or "")
+    return Grant(
+        permission,
+        filters,
+        contacts,
+        forward=bool(targets),
+        delete="delete" in critical and filters and maximum.delete,
+        shared="shared" in critical and permission >= Permission.ORGANISE and maximum.shared,
+        forward_to=targets,
+    )
 
 
 def _password_possible(password: str) -> bool:
@@ -132,6 +173,9 @@ def signin_routes(
             max_permission=settings.max_permission,
             allow_filters=settings.allow_filters,
             allow_contacts=settings.contacts_active,
+            allow_forward=settings.max_grant.forward,
+            allow_delete=settings.max_grant.delete,
+            allow_shared=settings.max_grant.shared,
         )
 
     async def check(
@@ -184,8 +228,17 @@ def signin_routes(
             permission=grant.permission,
             filters=grant.filters,
             contacts=grant.contacts,
+            forward=grant.forward,
+            delete=grant.delete,
+            shared=grant.shared,
+            forward_to=form.get("forward_to") or "",
             mailbox=entered,
         )
+        ticks = form.get_all("permission")
+        wanted = "forward" in ticks and grant.filters and settings.max_grant.forward
+        if wanted and not grant.forward:
+            # Nothing is checked: the user would get less than what was ticked.
+            return replace(shown, forward=True, reason="forward_target").response(request)
         try:
             outcome = await attempts.run(
                 pending_id,

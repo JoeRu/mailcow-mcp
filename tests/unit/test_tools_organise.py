@@ -12,6 +12,7 @@ from mcp_site import (
     McpSite,
     data,
     error,
+    issue_tokens,
     make_settings,
     message,
     stopped_during_a_call,
@@ -21,7 +22,7 @@ from mcp_site import (
 )
 from oauth_server import MAILBOX, events
 
-from mailcow_mcp.config import Permission
+from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.mail import errors, ids
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import FolderChange, ItemResult, Original
@@ -51,9 +52,16 @@ def test_set_flags(mode: str, mcp: McpSite, token: str, capsys: Any) -> None:
 @pytest.mark.parametrize("mode", MODES)
 def test_move(mode: str, mcp: McpSite, token: str) -> None:
     result = data(mcp.call(token, "move_messages", {"ids": IDS, "folder": "Archive"}, mode))
-    assert mcp.mailbox.called("move") == [(([A, B], "Archive"), {})]
+    assert mcp.mailbox.called("move") == [(([A, B], "Archive"), {"allow_shared": False})]
     moved = ids.encode(MessageId("Archive", 9, 1))
     assert result["results"][0] == {"id": IDS[0], "status": "done", "new_id": moved}
+
+
+def test_move_with_the_shared_right(mcp: McpSite) -> None:
+    grant = Grant(Permission.ORGANISE, shared=True)
+    issued = asyncio.run(issue_tokens(mcp.provider, Permission.ORGANISE, grant=grant))
+    data(mcp.call(issued["access_token"], "move_messages", {"ids": IDS, "folder": "Shared/x"}))
+    assert mcp.mailbox.called("move") == [(([A, B], "Shared/x"), {"allow_shared": True})]
 
 
 def test_trash_with_different_results(mcp: McpSite, token: str, capsys: Any) -> None:

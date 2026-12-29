@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import re
+from html import escape
 from html.parser import HTMLParser
 from typing import Any
 
@@ -17,6 +18,7 @@ from mailcow_mcp.signin.templates import (
     problem_page,
     return_page,
 )
+from mailcow_mcp.tools import filters as filter_tools
 
 EVIL = "\"'><script>alert(1)</script>&amp;{x}"
 
@@ -383,13 +385,16 @@ FILTERS = {
         "Manage filters",
         "Read, create, change and delete your mail filters. Needs an app password with Sieve. "
         "<strong>Filters keep working after the access has ended.</strong> They cannot forward, "
-        "reject or delete mail.",
+        "reject or delete mail. Filters made by the application come before those of the "
+        "webmail. Yours can be taken over.",
     ),
     "de": (
         "Filter verwalten",
         "Ihre E-Mail-Filter lesen, anlegen, ändern und löschen. Benötigt ein App-Passwort mit "
         "Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet ist.</strong> Die "
-        "Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
+        "Filter können keine E-Mails weiterleiten, abweisen oder löschen. Von der Anwendung "
+        "angelegte Filter werden vor denen des Webmails ausgeführt. "
+        "Ihre eigenen können übernommen werden.",
     ),
 }
 
@@ -434,6 +439,32 @@ def test_help_for_filters_names_automatic_replies(language: str, expected: str) 
         html, _ = render(language, allow_filters=True, max_permission=maximum)
         [help_text] = re.findall(r'id="filters-help">(.*?)</p>', html)
         assert (expected in help_text) == (maximum is Permission.SEND)
+
+
+@pytest.mark.parametrize(
+    ("language", "sentence"),
+    [
+        (
+            "en",
+            "Filters made by the application come before those of the webmail. "
+            "Yours can be taken over.",
+        ),
+        (
+            "de",
+            "Von der Anwendung angelegte Filter werden vor denen des Webmails ausgeführt. "
+            "Ihre eigenen können übernommen werden.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("maximum", list(Permission))
+def test_help_for_filters_says_who_comes_first(
+    language: str, sentence: str, maximum: Permission
+) -> None:
+    html, _ = render(language, allow_filters=True, max_permission=maximum)
+    [help_text] = re.findall(r'id="filters-help">(.*?)</p>', html)
+    assert help_text.endswith(sentence)
+    html, _ = render(language, allow_filters=False, max_permission=maximum)
+    assert sentence not in html
 
 
 @pytest.mark.parametrize("allowed", [False, True])
@@ -696,8 +727,11 @@ def test_page_after_the_signin_names_contacts(language: str, expected: str) -> N
     assert f"{expected}</p>" in bytes(response.body).decode()
 
 
-def test_without_contacts_the_page_is_that_of_0_4_0() -> None:
-    """Byte for byte, headers included. The digest was made with the templates of v0.4.0."""
+def test_without_contacts_the_page_is_that_of_0_4_0_plus_the_filters_hint() -> None:
+    """Byte for byte, headers included. The baseline: v0.4.0 plus the filters-box hint.
+
+    The hint changes the pages with the box for filters, so the digest was made again for it.
+    """
     digest = hashlib.sha256()
 
     def add(response: Any) -> None:
@@ -725,4 +759,175 @@ def test_without_contacts_the_page_is_that_of_0_4_0() -> None:
                 url, host = "https://app.example.com/cb", "app.example.com"
                 grant = Grant(permission, filters)
                 add(return_page(request(language), url, host, False, grant))
-    assert digest.hexdigest() == "ec5af84c928fa17ff106c8370f278300e33c4d6280ba99c8aa583fed661a65e1"
+    assert digest.hexdigest() == "726f34ea70ecfbda51154ea7ae4b35465443c7926c09764acff7723a6992dca5"
+
+
+# --- the critical rights
+
+CRITICAL: dict[str, dict[str, str]] = {
+    "en": {
+        "forward": "Filters may forward mail to others",
+        "delete": "Filters may delete or reject mail",
+        "shared": "Move mail into and out of shared folders",
+        "may_forward": ", forward mail by filters",
+        "may_delete": ", delete mail by filters",
+        "may_shared": ", use shared folders",
+    },
+    "de": {
+        "forward": "Filter dürfen E-Mails an andere weiterleiten",
+        "delete": "Filter dürfen E-Mails löschen oder abweisen",
+        "shared": "E-Mails in geteilte Ordner und aus ihnen verschieben",
+        "may_forward": ", E-Mails per Filter weiterleiten",
+        "may_delete": ", E-Mails per Filter löschen",
+        "may_shared": ", geteilte Ordner nutzen",
+    },
+}
+ALL_CRITICAL: dict[str, Any] = {
+    "allow_filters": True,
+    "allow_forward": True,
+    "allow_delete": True,
+    "allow_shared": True,
+}
+
+
+def test_the_titles_are_those_of_the_capability_hint() -> None:
+    for right in ("forward", "delete"):
+        assert f"'{templates.TEXTS['en'][right]}'" in filter_tools._CRITICAL
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_boxes_for_the_critical_rights(language: str) -> None:
+    text = CRITICAL[language]
+    html, _ = render(language, allow_contacts=True, **ALL_CRITICAL)
+    outline = Outline(html)
+    boxes = outline.find("input", type="checkbox")
+    ids = [box["id"] for box in boxes]
+    assert ids == [
+        "read",
+        "organise",
+        "shared",
+        "send",
+        "filters",
+        "forward",
+        "delete",
+        "contacts",
+    ]
+    for name in ("forward", "delete", "shared"):
+        [box] = outline.find("input", id=name)
+        assert (box["name"], box["value"]) == ("permission", name)
+        assert "checked" not in box and box["aria-describedby"] == f"{name}-help"
+        assert f'<label for="{name}">{text[name]}</label>' in html
+        assert templates.TEXTS["en" if language == "en" else "de"][f"{name}_help"] in html
+        [button] = outline.find("button", id="allow")
+        assert button[f"data-{name}"] == text[f"may_{name}"]
+    assert html.count('class="choice sub"') == 3
+    [targets] = outline.find("textarea", name="forward_to")
+    assert targets["id"] == "forward_to"
+    assert outline.find("label", **{"for": "forward_to"})
+    assert ' style="' not in html
+
+
+@pytest.mark.parametrize(
+    ("changes", "absent"),
+    [
+        ({"allow_forward": False}, {"forward"}),
+        ({"allow_delete": False}, {"delete"}),
+        ({"allow_shared": False}, {"shared"}),
+        ({"allow_filters": False}, {"forward", "delete"}),
+        ({"max_permission": Permission.READ}, {"shared"}),
+    ],
+)
+def test_boxes_that_are_not_offered(changes: dict[str, Any], absent: set[str]) -> None:
+    html, _ = render(**(ALL_CRITICAL | changes))
+    ids = {box["id"] for box in Outline(html).find("input", type="checkbox")}
+    assert ids & {"forward", "delete", "shared"} == {"forward", "delete", "shared"} - absent
+    assert ('name="forward_to"' in html) == ("forward" not in absent)
+    for name in absent:
+        assert f"data-{name}=" not in html
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+@pytest.mark.parametrize("maximum", list(Permission))
+def test_help_for_filters_allows_for_the_boxes_below(language: str, maximum: Permission) -> None:
+    never = {
+        "en": "forward, reject or delete mail.",
+        "de": "Die Filter können keine",
+    }[language]
+    unless = {"en": "mail unless you allow it below", "de": "Ohne eine Erlaubnis darunter"}[
+        language
+    ]
+    for offered in ({"allow_forward": True}, {"allow_delete": True}):
+        html, _ = render(language, allow_filters=True, max_permission=maximum, **offered)
+        [help_text] = re.findall(r'id="filters-help">(.*?)</p>', html)
+        assert unless in help_text and never not in help_text
+    html, _ = render(language, allow_filters=True, max_permission=maximum)
+    [help_text] = re.findall(r'id="filters-help">(.*?)</p>', html)
+    assert never in help_text and unless not in help_text
+
+
+def test_ticks_and_targets_are_kept() -> None:
+    html, _ = render(
+        filters=True,
+        forward=True,
+        delete=True,
+        shared=True,
+        forward_to=EVIL,
+        **ALL_CRITICAL,
+    )
+    boxes = Outline(html).find("input", type="checkbox")
+    assert {box["id"] for box in boxes if "checked" in box} >= {"forward", "delete", "shared"}
+    assert "<script>alert" not in html
+    [shown] = re.findall(r"<textarea[^>]*>\n(.*?)</textarea>", html, re.S)
+    assert shown == escape(EVIL)
+    assert html.count(escape(EVIL)) == 1
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_a_missing_target_is_marked_at_the_box(language: str) -> None:
+    html, response = render(
+        language, reason="forward_target", filters=True, forward=True, **ALL_CRITICAL
+    )
+    outline = Outline(html)
+    assert response.status_code == 200
+    assert 'href="#forward"' in summary_of(html)
+    [box] = outline.find("input", id="forward")
+    assert box["aria-invalid"] == "true"
+    assert box["aria-describedby"] == "error forward-help"
+    [targets] = outline.find("textarea", id="forward_to")
+    assert targets["aria-invalid"] == "true"
+    [password] = outline.find("input", id="password")
+    assert "aria-invalid" not in password
+
+
+@pytest.mark.parametrize("contacts", [False, True])
+def test_script_and_style_for_the_critical_rights(contacts: bool) -> None:
+    html, response = render(allow_contacts=contacts, **ALL_CRITICAL)
+    [script] = re.findall("<script>(.*?)</script>", html, re.S)
+    for name in ("forward", "delete", "shared"):
+        assert f'getElementById("{name}")' in script and f"b.dataset.{name}" in script
+    assert "[[w,f],[d,f],[h,o]]" in script
+    assert f"[o,s,f,w,d,h{',c' if contacts else ''}]" in script
+    assert 'form.addEventListener("change"' not in script
+    policy = response.headers["content-security-policy"]
+    [digest], [style] = hashes(html, "script"), hashes(html, "style")
+    assert f"script-src 'sha256-{digest}'" in policy and f"style-src 'sha256-{style}'" in policy
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_page_after_the_signin_names_the_critical_rights(language: str) -> None:
+    text = CRITICAL[language]
+    grant = Grant(
+        Permission.ORGANISE,
+        True,
+        forward=True,
+        delete=True,
+        shared=True,
+        forward_to=("secret@b.example",),
+    )
+    response = return_page(request(language), "https://a.example/cb", "a.example", False, grant)
+    html = bytes(response.body).decode()
+    filters_text = templates.TEXTS["en" if language == "en" else "de"]["may_filters"]
+    assert (
+        f"{text['may_shared']}{filters_text}{text['may_forward']}{text['may_delete']}</p>" in html
+    )
+    assert "secret@b.example" not in html

@@ -320,6 +320,50 @@ def test_automatic_reply_comes_once(
     assert len(find(bob, answer)) == 1
 
 
+# --- Taking over SOGo's rules
+
+
+def test_taken_over_rules_keep_working(
+    server: Server,
+    credentials: dict[str, str],
+    scripts: ScriptSession,
+    session: ImapSession,
+    bob: ImapSession,
+    folder: str,
+    subject: str,
+    deliver: Deliver,
+) -> None:
+    """As SOGo writes it, but stored directly, so this needs no SOGo. See test_sogo_rules.py."""
+    theirs = (
+        'require ["fileinto"];\r\n'
+        f'if anyof (header :contains "subject" "{subject} sort") {{\r\n'
+        f"    fileinto {quoted(folder)};\r\n    stop;\r\n}}\r\n"
+        f'redirect "{BOB}";\r\nkeep;\r\n'
+    )
+    scripts.put("sogo", theirs)
+    scripts.activate("sogo")
+    access = sign_in(server, credentials["ALICE_SIEVE"], "filters")  # no right to forward
+
+    def call(tool: str, **arguments: Any) -> Any:
+        return server.call(access, tool, arguments)
+
+    assert data(call("take_over_sogo_rules", name="ai"))["forwardings"] == [BOB]
+    elsewhere = theirs.replace(BOB, "elsewhere@example.org")
+    assert "redirect" in error(call("put_sieve_script", name="ai", script=elsewhere, replace=True))
+    asked = data(call("activate_sieve_script", name="ai"))
+    assert asked["decision"] == "decision_needed" and asked["forwardings"] == 1
+    done = data(call("activate_sieve_script", name="ai", sogo_rules="taken_over"))
+    assert done["status"] == "done" and not done["new_forwardings"]
+    assert [each.name for each in scripts.scripts() if each.active] == ["ai"]
+    assert scripts.get("sogo") == theirs
+
+    deliver(f"{subject} sort")
+    wait_in(session, f"{subject} sort", folder)
+    deliver(f"{subject} other")
+    wait_for(session, f"{subject} other")
+    wait_for(bob, f"{subject} other", BOB)  # forwarded, with the sender as before
+
+
 # --- What is refused
 
 
