@@ -572,3 +572,10 @@ def test_critical_rights_need_what_they_build_on() -> None:
     assert load(MCP_MAX_PERMISSION="read").max_grant.shared is False
     assert load(MCP_MAX_PERMISSION="organise").max_grant.shared is True
     assert load().max_grant.forward_to == ()
+
+
+def test_forward_addresses_stay_out_of_the_grant_repr() -> None:
+    grant = Grant(Permission.READ, True, forward=True, forward_to=("secret@example.com",))
+    assert "secret@example.com" not in repr(grant)
+    assert grant.forward is True
+    assert grant.forward_to == ("secret@example.com",)

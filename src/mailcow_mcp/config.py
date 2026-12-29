@@ -3,7 +3,7 @@
 import enum
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
@@ -60,7 +60,7 @@ class Grant:
     """Filter rules may discard or reject mail. Needs filters."""
     shared: bool = False
     """Mail may be moved into shared folders. Needs organise."""
-    forward_to: tuple[str, ...] = ()
+    forward_to: tuple[str, ...] = field(default=(), repr=False)
     """The addresses to which mail may be forwarded, lower-case and each once."""
 
     def __post_init__(self) -> None:
