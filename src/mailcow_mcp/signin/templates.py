@@ -6,7 +6,7 @@ All values are escaped here. The pages load nothing and work without JavaScript.
 import base64
 import hashlib
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from html import escape
 from typing import Literal
@@ -87,6 +87,19 @@ TEXTS: dict[Language, dict[str, str]] = {
         "password with Sieve. <strong>Filters keep working after the access has ended.</strong> "
         "Together with “Send”, they can also answer mail automatically, even after the access has "
         "ended. They cannot forward, reject or delete mail.",
+        "forward": "Filters may forward mail to others",
+        "forward_help": "Only to the addresses listed here. <strong>Forwarded mail leaves your "
+        "mailbox, also after the access has ended.</strong>",
+        "forward_to": "Forward only to these addresses (one per line, or separated by commas)",
+        "delete": "Filters may delete or reject mail",
+        "delete_help": "<strong>Mail that a filter discards or rejects may be lost for good, also "
+        "after the access has ended.</strong>",
+        "shared": "Move mail into and out of shared folders",
+        "shared_help": "Others who can open such a folder can read what is moved there, and mail "
+        "that is moved out of it is gone for them.",
+        # Replaces the first with the second in the help for filters if a box below allows more.
+        "filters_never": "They cannot forward, reject or delete mail.",
+        "filters_unless": "They cannot forward, reject or delete mail unless you allow it below.",
         "contacts": "Read contacts",
         "contacts_help": "The application can search your address books and the address list of "
         "your domain. What it finds goes to its provider. This needs an app password that also "
@@ -101,6 +114,9 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_send": "read, organise and send",
         "may_filters": ", manage filters",
         "may_contacts": ", read contacts",
+        "may_shared": ", use shared folders",
+        "may_forward": ", forward mail by filters",
+        "may_delete": ", delete mail by filters",
         "checking": "Checking…",
         "cancel": "Cancel",
         "bad_credentials": "Sign-in failed",
@@ -152,6 +168,13 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Nothing was stored. Remove the tick at “Read contacts” and sign in again. Mail works "
         "without it.",
         "contacts_unavailable_link": "Go to “Read contacts”",
+        "forward_target": "A destination address is missing or not valid",
+        "forward_target_help": "“Filters may forward mail to others” needs at least one address, "
+        "and each one must be a plain address like name@example.org, without a name, spaces, "
+        "quotation marks or letters such as ü (write such a domain in punycode, xn--). Nothing "
+        "was checked or stored. Correct the addresses or remove the tick, and enter your app "
+        "password again.",
+        "forward_target_link": "Go to “Filters may forward mail to others”",
         "temporary": "The mail server did not answer in time",
         "temporary_help": "Your password could not be checked, and nothing was stored. Wait a "
         "moment and try again.",
@@ -230,6 +253,20 @@ TEXTS: dict[Language, dict[str, str]] = {
         "App-Passwort mit Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet "
         "ist.</strong> Zusammen mit „Senden“ können sie auch automatisch antworten, auch nach dem "
         "Ende des Zugriffs. Die Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
+        "forward": "Filter dürfen E-Mails an andere weiterleiten",
+        "forward_help": "Nur an die hier genannten Adressen. <strong>Weitergeleitete E-Mails "
+        "verlassen Ihr Postfach, auch nach dem Ende des Zugriffs.</strong>",
+        "forward_to": "Nur an diese Adressen weiterleiten (eine pro Zeile oder durch Kommas "
+        "getrennt)",
+        "delete": "Filter dürfen E-Mails löschen oder abweisen",
+        "delete_help": "<strong>E-Mails, die ein Filter verwirft oder abweist, können endgültig "
+        "verloren sein, auch nach dem Ende des Zugriffs.</strong>",
+        "shared": "E-Mails in geteilte Ordner und aus ihnen verschieben",
+        "shared_help": "Andere, die einen solchen Ordner öffnen können, können lesen, was dorthin "
+        "verschoben wird, und was daraus verschoben wird, fehlt ihnen.",
+        "filters_never": "Die Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
+        "filters_unless": "Ohne eine Erlaubnis darunter können die Filter keine E-Mails "
+        "weiterleiten, abweisen oder löschen.",
         "contacts": "Kontakte lesen",
         "contacts_help": "Die Anwendung kann Ihre Adressbücher und die Adressliste Ihrer Domain "
         "durchsuchen. Was sie findet, geht an ihren Anbieter. Dafür muss das App-Passwort auch "
@@ -246,6 +283,9 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_send": "lesen, organisieren und senden",
         "may_filters": ", Filter verwalten",
         "may_contacts": ", Kontakte lesen",
+        "may_shared": ", geteilte Ordner nutzen",
+        "may_forward": ", E-Mails per Filter weiterleiten",
+        "may_delete": ", E-Mails per Filter löschen",
         "checking": "Wird geprüft…",
         "cancel": "Abbrechen",
         "bad_credentials": "Anmeldung fehlgeschlagen",
@@ -298,6 +338,14 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Es wurde nichts gespeichert. Entfernen Sie das Häkchen bei „Kontakte lesen“ und melden "
         "Sie sich erneut an. E-Mail funktioniert ohne.",
         "contacts_unavailable_link": "Zu „Kontakte lesen“",
+        "forward_target": "Eine Zieladresse fehlt oder ist ungültig",
+        "forward_target_help": "„Filter dürfen E-Mails an andere weiterleiten“ benötigt "
+        "mindestens eine Adresse, und jede muss eine einfache Adresse wie name@example.org sein, "
+        "ohne Namen, Leerzeichen, Anführungszeichen oder Buchstaben wie ü (schreiben Sie eine "
+        "solche Domain in Punycode, xn--). Es wurde nichts geprüft oder gespeichert. Korrigieren "
+        "Sie die Adressen oder entfernen Sie das Häkchen, und geben Sie Ihr App-Passwort erneut "
+        "ein.",
+        "forward_target_link": "Zu „Filter dürfen E-Mails an andere weiterleiten“",
         "temporary": "Der Mailserver hat nicht rechtzeitig geantwortet",
         "temporary_help": "Ihr Passwort konnte nicht geprüft werden, und es wurde nichts "
         "gespeichert. Warten Sie einen Moment und versuchen Sie es erneut.",
@@ -368,6 +416,19 @@ button.main{color:var(--buttontext);background:var(--button);border-color:var(--
 button:disabled{opacity:.7;cursor:progress}
 """
 
+# Only pages with boxes for critical rights get this. The list of addresses is hidden while the
+# box for forwarding is not ticked. A browser that does not know :has shows it always.
+_CRITICAL_STYLE = (
+    STYLE
+    + """.choice.sub{margin-left:2rem}
+.targets label{display:block;font-weight:400}
+.targets textarea{display:block;width:100%;margin:.25rem 0;padding:.6rem;font:inherit;
+color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:.3rem}
+.targets textarea[aria-invalid]{border:2px solid var(--error)}
+.choice:has(>#forward:not(:checked)) .targets{display:none}
+"""
+)
+
 # Only a convenience: the server treats "send" as including "organise" and shares the check
 # between two clicks anyway. "pageshow" also comes when the user goes back to the page.
 # Nothing tells the page that the user stopped loading, so the button also returns by itself.
@@ -400,6 +461,31 @@ _CONTACTS_SCRIPT = (
 )
 
 
+def _with_critical(script: str) -> str:
+    """Let the script follow the boxes for critical rights, too. A tick there also ticks the box
+    above, and without that one it goes."""
+    declare = (
+        'const w=document.getElementById("forward"),d=document.getElementById("delete"),'
+        'h=document.getElementById("shared");\n'
+    )
+    parents = """for(const [child,parent] of [[w,f],[d,f],[h,o]])if(child&&parent){
+child.addEventListener("change",()=>{if(child.checked)parent.checked=true});
+parent.addEventListener("change",()=>{if(!parent.checked)child.checked=false});
+}
+"""
+    filters = '+(f&&f.checked?b.dataset.filters:"")'
+    ticked = (
+        f'+(h&&h.checked?b.dataset.shared:""){filters}'
+        '\n+(w&&w.checked?b.dataset.forward:"")+(d&&d.checked?b.dataset.delete:"")'
+    )
+    return (
+        script.replace("const name=()", f"{declare}const name=()")
+        .replace(filters, ticked)
+        .replace("for(const each of", f"{parents}for(const each of")
+        .replace("[o,s,f", "[o,s,f,w,d,h")
+    )
+
+
 def _hash(text: str) -> str:
     return f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
 
@@ -428,10 +514,11 @@ def _response(
     form_action: str = "'none'",
     script: str = "",
     refresh: str = "",
+    style: str = STYLE,
 ) -> Response:
     policy = [
         "default-src 'none'",
-        f"style-src {_hash(STYLE)}",
+        f"style-src {_hash(style)}",
         *([f"script-src {_hash(script)}"] if script else []),
         f"form-action {form_action}",
         "frame-ancestors 'none'",
@@ -440,7 +527,7 @@ def _response(
     html = (
         f'<!DOCTYPE html>\n<html lang="{language}">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        f"{refresh}<title>{title}</title>\n<style>{STYLE}</style>\n</head>\n"
+        f"{refresh}<title>{title}</title>\n<style>{style}</style>\n</head>\n"
         f"<body>\n<main>\n{body}</main>\n"
         f"{f'<script>{script}</script>' if script else ''}</body>\n</html>\n"
     )
@@ -493,8 +580,14 @@ def _target(text: dict[str, str], host: str, loopback: bool) -> str:
 
 def _may(text: dict[str, str], grant: Grant) -> str:
     may = text[f"may_{grant.permission.name.lower()}"]
+    if grant.shared:
+        may += text["may_shared"]
     if grant.filters:
         may += text["may_filters"]
+    if grant.forward:
+        may += text["may_forward"]
+    if grant.delete:
+        may += text["may_delete"]
     if grant.contacts:
         may += text["may_contacts"]
     return may
@@ -548,13 +641,30 @@ class SignInPage:
     max_permission: Permission
     permission: Permission = Permission.ORGANISE
     mailbox: str = ""
-    reason: Reason | Literal["busy"] | None = None
+    reason: Reason | Literal["busy", "forward_target"] | None = None
     allow_filters: bool = False
     filters: bool = False
     """Whether the box for filters is ticked."""
     allow_contacts: bool = False
     contacts: bool = False
     """Whether the box for contacts is ticked."""
+    allow_forward: bool = False
+    forward: bool = False
+    forward_to: str = field(default="", repr=False)
+    """The addresses as entered. Only shown again in the field for them."""
+    allow_delete: bool = False
+    delete: bool = False
+    allow_shared: bool = False
+    shared: bool = False
+
+    def _offered(self) -> tuple[str, ...]:
+        """Return the boxes for critical rights that the page has."""
+        offered = (
+            ("shared", self.allow_shared and self.max_permission >= Permission.ORGANISE),
+            ("forward", self.allow_forward and self.allow_filters),
+            ("delete", self.allow_delete and self.allow_filters),
+        )
+        return tuple(name for name, is_offered in offered if is_offered)
 
     def response(self, request: Request) -> Response:
         if self.reason == "certificate":  # the user cannot do anything about it
@@ -571,6 +681,9 @@ class SignInPage:
             labels += f' data-filters="{text["may_filters"]}"'
         if self.allow_contacts:
             labels += f' data-contacts="{text["may_contacts"]}"'
+        critical = self._offered()
+        labels += "".join(f' data-{name}="{text[f"may_{name}"]}"' for name in critical)
+        script = _CONTACTS_SCRIPT if self.allow_contacts else _SCRIPT
         body = "".join(
             [
                 f"<h1>{title}</h1>\n",
@@ -597,7 +710,8 @@ class SignInPage:
             # Log readers such as CrowdSec may count 403, so only for wrong passwords.
             {"bad_credentials": 403, "busy": 409}.get(self.reason or "", 200),
             form_action="'self'",
-            script=_CONTACTS_SCRIPT if self.allow_contacts else _SCRIPT,
+            script=_with_critical(script) if critical else script,
+            style=_CRITICAL_STYLE if critical else STYLE,
         )
 
     def _box_is_wrong(self) -> str | None:
@@ -606,6 +720,8 @@ class SignInPage:
             return "filters"
         if self.reason == "contacts_unavailable" and self.allow_contacts:
             return "contacts"
+        if self.reason == "forward_target" and "forward" in self._offered():
+            return "forward"
         return None
 
     def _hidden(self) -> str:
@@ -704,6 +820,8 @@ class SignInPage:
                 state = f' name="permission" value="{name}"'
                 state += " checked" if level <= self.permission else ""
             choices += self._choice(text, name, state)
+            if level is Permission.ORGANISE:
+                choices += self._critical(text, "shared", self.shared)
         for name, offered, ticked in (
             ("filters", self.allow_filters, self.filters),
             ("contacts", self.allow_contacts, self.contacts),
@@ -715,15 +833,50 @@ class SignInPage:
                 choices += self._choice(text, name, f'{state} aria-invalid="true"', "error ")
             else:
                 choices += self._choice(text, name, state)
+            if name == "filters":
+                choices += self._critical(text, "forward", self.forward)
+                choices += self._critical(text, "delete", self.delete)
         return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"
 
-    def _choice(self, text: dict[str, str], name: str, state: str, error: str = "") -> str:
+    def _critical(self, text: dict[str, str], name: str, ticked: bool) -> str:
+        """Return the box for a critical right below the one it needs, or nothing."""
+        if name not in self._offered():
+            return ""
+        state = f' name="permission" value="{name}"' + (" checked" if ticked else "")
+        wrong = self._box_is_wrong() == name
+        if wrong:
+            state += ' aria-invalid="true"'
+        below = self._targets(text, wrong) if name == "forward" else ""
+        return self._choice(text, name, state, "error " if wrong else "", below, "choice sub")
+
+    def _targets(self, text: dict[str, str], wrong: bool) -> str:
+        state = ' aria-invalid="true" aria-describedby="error"' if wrong else ""
+        # A browser drops the first line break, so one of its own keeps those of the user.
+        return (
+            f'<div class="targets">\n<label for="forward_to">{text["forward_to"]}</label>\n'
+            '<textarea id="forward_to" name="forward_to" rows="3" autocomplete="off" '
+            f'autocapitalize="none" spellcheck="false"{state}>\n'
+            f"{escape(self.forward_to)}</textarea>\n</div>\n"
+        )
+
+    def _choice(
+        self,
+        text: dict[str, str],
+        name: str,
+        state: str,
+        error: str = "",
+        below: str = "",
+        kind: str = "choice",
+    ) -> str:
         help_key = f"{name}_help"
         if name == "filters" and self.max_permission >= Permission.SEND:
             help_key += "_send"  # there is a box "Send"
+        help_text = text[help_key]
+        if name == "filters" and {"forward", "delete"} & set(self._offered()):
+            help_text = help_text.replace(text["filters_never"], text["filters_unless"])
         return (
-            f'<div class="choice">\n<input type="checkbox" id="{name}"{state} '
+            f'<div class="{kind}">\n<input type="checkbox" id="{name}"{state} '
             f'aria-describedby="{error}{name}-help">\n'
             f'<div><label for="{name}">{text[name]}</label>\n'
-            f'<p class="help" id="{name}-help">{text[help_key]}</p></div>\n</div>\n'
+            f'<p class="help" id="{name}-help">{help_text}</p>{below}</div>\n</div>\n'
         )

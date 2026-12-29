@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, get_args
+from urllib.parse import urlencode
 
 import pytest
 from oauth_server import CALLBACK, ORIGIN, PASSWORD, URL, events, query
@@ -15,7 +16,9 @@ from starlette.testclient import TestClient
 
 from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.oauth.browser import cookie_name
+from mailcow_mcp.oauth.forms import Parameters
 from mailcow_mcp.signin.method import FailureReason, Reason
+from mailcow_mcp.signin.page import _grant
 
 type Capture = pytest.CaptureFixture[str]
 
@@ -677,4 +680,175 @@ def test_box_for_contacts_keeps_its_state(tmp_path: Path) -> None:
         site.method.reason = None
         returned(site.submit(path, token))
         assert site.method.contacts == [True, False]
+    site.store.close()
+
+
+# --- the critical rights
+
+FULL = Grant(Permission.SEND, True, forward=True, delete=True, shared=True)
+
+
+def form(permission: list[str], forward_to: str | None = None) -> Parameters:
+    values = [("permission", value) for value in permission]
+    if forward_to is not None:
+        values.append(("forward_to", forward_to))
+    return Parameters(urlencode(values).encode())
+
+
+def test_grant_parses_forward_with_a_target() -> None:
+    maximum = Grant(Permission.SEND, filters=True, forward=True)
+    g = _grant(form(permission=["filters", "forward"], forward_to="a@b.example"), maximum)
+    assert g.forward is True and g.forward_to == ("a@b.example",)
+
+
+def test_forward_without_a_target_is_dropped() -> None:
+    maximum = Grant(Permission.SEND, filters=True, forward=True)
+    g = _grant(form(permission=["filters", "forward"], forward_to="  "), maximum)
+    assert g.forward is False and g.forward_to == ()
+
+
+def test_forward_without_parent_filters_is_dropped() -> None:
+    maximum = Grant(Permission.SEND, filters=True, forward=True)
+    g = _grant(form(permission=["forward"], forward_to="a@b.example"), maximum)
+    assert g.forward is False and g.forward_to == ()
+
+
+def test_targets_are_lower_case_and_each_once() -> None:
+    raw = "A@B.Example, c@d.example\r\na@b.example,\n\n \tx+y@d.example ,"
+    g = _grant(form(["forward", "filters"], raw), FULL)
+    assert g.forward_to == ("a@b.example", "c@d.example", "x+y@d.example")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "a @b.example",
+        "a@b.example mail:shared",
+        "a@b.example\tmail:shared",
+        "o'neil@b.example",
+        'a"@b.example',
+        "a\\@b.example",
+        "\u212a@b.example",  # the Kelvin sign, whose small letter is k
+        "a@b\u00fccher.example",
+        "a@b.example\u00a0",
+        "name",
+        "a@localhost",
+        "A <a@b.example>",
+        "a@b.example; c@d.example",
+    ],
+)
+def test_one_bad_target_drops_the_right(bad: str) -> None:
+    g = _grant(form(["filters", "forward"], f"good@b.example\n{bad}"), FULL)
+    assert g.forward is False and g.forward_to == ()
+    assert g.scopes == Grant(Permission.READ, True).scopes
+
+
+def test_targets_without_the_tick_are_ignored() -> None:
+    g = _grant(form(["filters"], "a@b.example"), FULL)
+    assert g.forward is False and g.forward_to == ()
+
+
+@pytest.mark.parametrize(
+    ("ticks", "kept"),
+    [
+        (["filters", "delete"], True),
+        (["delete"], False),
+        (["organise", "delete"], False),
+    ],
+)
+def test_delete_needs_filters(ticks: list[str], kept: bool) -> None:
+    assert _grant(form(ticks), FULL).delete is kept
+
+
+@pytest.mark.parametrize(
+    ("ticks", "kept"),
+    [(["organise", "shared"], True), (["send", "shared"], True), (["shared"], False)],
+)
+def test_shared_needs_organise(ticks: list[str], kept: bool) -> None:
+    assert _grant(form(ticks), FULL).shared is kept
+
+
+def test_rights_above_the_maximum_are_dropped() -> None:
+    ticks = ["send", "filters", "forward", "delete", "shared"]
+    g = _grant(form(ticks, "a@b.example"), Grant(Permission.SEND, True))
+    assert g == Grant(Permission.SEND, True)
+
+
+def critical_site(tmp_path: Path, **changes: Any) -> Site:
+    allowed = {"allow_forward": True, "allow_delete": True, "allow_shared": True}
+    return Site(tmp_path, **(allowed | changes))
+
+
+def test_critical_rights_reach_the_token(tmp_path: Path, capsys: Capture) -> None:
+    site = critical_site(tmp_path)
+    with site.http:
+        path, token, verifier = site.open()
+        page = site.http.get(path).text
+        assert ticked(page) == {"organise"}
+        assert 'name="forward_to"' in page
+        capsys.readouterr()
+        answer = site.submit(
+            path,
+            token,
+            permission=["organise", "shared", "filters", "forward", "delete"],
+            forward_to="Secret@B.example",
+        )
+        assert "secret@b.example" not in answer.text.lower()
+        assert "secret" not in str(events(capsys)).lower()
+        tokens = site.redeem(query(returned(answer))["code"], verifier).json()
+        expected = Grant(
+            Permission.ORGANISE,
+            True,
+            forward=True,
+            delete=True,
+            shared=True,
+            forward_to=("secret@b.example",),
+        )
+        assert tokens["scope"] == " ".join(expected.scopes)
+    site.store.close()
+
+
+def test_a_missing_target_shows_the_page_again(tmp_path: Path) -> None:
+    site = critical_site(tmp_path)
+    with site.http:
+        path, token, _ = site.open()
+        answer = site.submit(
+            path, token, permission=["filters", "forward"], forward_to="o'neil@b.example"
+        )
+        assert answer.status_code == 200
+        assert 'href="#forward"' in answer.text
+        assert ticked(answer.text) == {"filters", "forward"}
+        assert html.unescape(answer.text).count("o'neil@b.example") == 1
+        assert ">\no&#x27;neil@b.example</textarea>" in answer.text
+        assert site.method.calls == [] and site.rows("connections") == 0
+    site.store.close()
+
+
+def test_targets_are_kept_after_a_failed_check(tmp_path: Path) -> None:
+    site = critical_site(tmp_path)
+    with site.http:
+        path, token, _ = site.open()
+        site.method.reason = "bad_credentials"
+        answer = site.submit(
+            path, token, permission=["filters", "forward"], forward_to="a@b.example"
+        )
+        assert ">\na@b.example</textarea>" in answer.text
+        assert ticked(answer.text) == {"filters", "forward"}
+    site.store.close()
+
+
+def test_boxes_that_the_administrator_switched_off(tmp_path: Path) -> None:
+    site = critical_site(tmp_path, allow_forward=False, allow_delete=False, allow_shared=False)
+    with site.http:
+        path, token, verifier = site.open()
+        page = site.http.get(path).text
+        assert not re.search('id="(forward|delete|shared|forward_to)"', page)
+        answer = site.submit(
+            path,
+            token,
+            permission=["organise", "filters", "forward", "delete", "shared"],
+            forward_to="a@b.example",
+        )
+        tokens = site.redeem(query(returned(answer))["code"], verifier).json()
+        assert tokens["scope"] == " ".join(Grant(Permission.ORGANISE, True).scopes)
     site.store.close()
