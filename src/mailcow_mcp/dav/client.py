@@ -1,6 +1,9 @@
-"""Reads the address books of SOGo, through the gate and mailcow's nginx.
+"""Reads and writes the address books of SOGo, through the gate and mailcow's nginx.
 
-Only PROPFIND and GET, only below the mailbox's Contacts, and no redirect is followed.
+Reading uses only PROPFIND and GET. Writing is PUT and DELETE of one card under a condition on its
+ETag, meant for the user's own books: ask writable() first. The gate is a blind TLS tunnel, so
+these limits are kept here. Everything stays below the mailbox's Contacts, and no redirect is
+followed.
 """
 
 import base64
@@ -22,12 +25,15 @@ from mailcow_mcp.dav import vcard, xml
 from mailcow_mcp.dav.vcard import Card
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
+    Conflict,
     ContactsNotAllowed,
     ContactsUnavailable,
     MailError,
     NotFound,
+    NotWritable,
     TemporaryFailure,
     TooLarge,
+    WriteRejected,
 )
 from mailcow_mcp.mail.imap import check_credentials
 from mailcow_mcp.mail.tls import connect, make_context
@@ -40,6 +46,10 @@ _PIECE = 64 * 1024  # bytes of an answer that are read at once, at most
 _KINDS: tuple[BookKind, ...] = ("own", "domain", "shared")
 _NOT_FOUND = "The contact does not exist (any more), or it cannot be read here. Search again."
 _TOO_LARGE = "The contact is larger than this server allows."
+_NOT_WRITABLE = "This address book cannot be written here. Only your own books can."
+_CONFLICT = "The contact changed since it was read. Read it again and retry."
+_REJECTED = "The server did not allow this change."
+_VCARD = {"Content-Type": "text/vcard; charset=utf-8"}
 
 _PROPFIND = (
     b'<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" '
@@ -267,6 +277,76 @@ class DavSession:
         else:
             raise NotFound(_NOT_FOUND)
         raise TemporaryFailure
+
+    def writable(self, book: str) -> Book:
+        """Return the own book of this name. To be asked before every write."""
+        for found in self.books():
+            if found.name == book and found.kind == "own":
+                return found
+        raise NotWritable(_NOT_WRITABLE)
+
+    def read_for_edit(self, book: str, name: str) -> tuple[bytes, str]:
+        """Return a card as it is stored, and the ETag that a change of it needs."""
+        answer = self._request("GET", self._path(book, name))
+        if answer.status != 200:
+            self._discard()
+            raise NotFound(_NOT_FOUND) if answer.status == 404 else TemporaryFailure()
+        etag = answer.getheader("ETag")
+        failure: MailError = TemporaryFailure()
+        try:
+            data = b"".join(self._body(answer, MAX_CARD))
+        except Incomplete as error:
+            if error.reason == "too_large":
+                failure = TooLarge(_TOO_LARGE)
+        else:
+            if etag:
+                return data, etag
+            failure = Conflict(_CONFLICT)  # never written blind
+        raise failure
+
+    def create(self, book: str, name: str, data: bytes) -> None:
+        """Store a new card. Raises Conflict if there is one of this name."""
+        status = self._write("PUT", book, name, {"If-None-Match": "*"} | _VCARD, data)
+        if status not in (200, 201, 204):
+            raise TemporaryFailure
+
+    def replace(self, book: str, name: str, data: bytes, etag: str) -> None:
+        """Overwrite a card that still has this ETag."""
+        status = self._write("PUT", book, name, {"If-Match": etag} | _VCARD, data)
+        if status not in (200, 201, 204):
+            raise TemporaryFailure
+
+    def remove(self, book: str, name: str, etag: str) -> bool:
+        """Delete a card that still has this ETag. False: it was gone already."""
+        status = self._write("DELETE", book, name, {"If-Match": etag})
+        if status == 404:
+            return False
+        if status not in (200, 204):
+            raise TemporaryFailure
+        return True
+
+    def _path(self, book: str, name: str) -> str:
+        """Return the path of a card that may be written."""
+        if not _usable(book) or not _PLAIN_CARD.fullmatch(name):
+            raise NotWritable(_NOT_WRITABLE)
+        return f"{self._contacts}{_step(book)}/{_step(name)}"
+
+    def _write(
+        self,
+        method: Literal["PUT", "DELETE"],
+        book: str,
+        name: str,
+        headers: dict[str, str],
+        data: bytes | None = None,
+    ) -> int:
+        """Send a change and return the status, of which 412 and 403 are raised."""
+        status = self._request(method, self._path(book, name), headers, data).status
+        self._discard()  # the body is not needed
+        if status == 412:
+            raise Conflict(_CONFLICT)
+        if status == 403:
+            raise WriteRejected(_REJECTED)
+        return status
 
     def _get(self, book: str, name: str) -> Card:
         answer = self._request("GET", f"{self._contacts}{_step(book)}/{_step(name)}")

@@ -92,6 +92,7 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.FolderExists, "folder_exists"),
     (errors.ScriptExists, "script_exists"),
     (ScriptRefused, "filter_refused"),
+    (errors.NotWritable, "not_writable"),  # before InvalidInput, its base
     (errors.InvalidInput, "invalid_input"),
     (errors.SieveNotAllowed, "sieve_not_allowed"),
     (errors.ContactsNotAllowed, "dav_not_allowed"),
@@ -99,6 +100,9 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.CredentialsRejected, "signed_out"),
     (errors.StaleId, "stale_id"),
     (errors.NotFound, "not_found"),
+    (errors.Conflict, "conflict"),
+    (errors.WriteRejected, "rejected"),
+    (errors.AddressChangeForbidden, "address_change_forbidden"),
     (errors.TooLarge, "too_large"),
     (errors.OverQuota, "over_quota"),
     (errors.SenderRefused, "sender_refused"),

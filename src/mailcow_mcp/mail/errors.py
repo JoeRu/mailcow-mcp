@@ -95,6 +95,22 @@ class NotFound(MailError):
     default = "The folder, message or attachment does not exist (any more)."
 
 
+class NotWritable(InvalidInput):
+    """The target is not one of the user's own address books."""
+
+
+class Conflict(MailError):
+    """The card changed since it was read, or already exists."""
+
+
+class WriteRejected(MailError):
+    """SOGo forbade the write (403)."""
+
+
+class AddressChangeForbidden(MailError):
+    """An existing e-mail address would change without the right for it."""
+
+
 class TooLarge(MailError):
     default = "The attachment is larger than this server allows."
 

@@ -1,6 +1,7 @@
 """A CardDAV server on localhost, and answers written as SOGo writes them."""
 
 import base64
+import hashlib
 import socket
 import ssl
 import threading
@@ -49,6 +50,10 @@ def _step(name: str) -> str:
     return quote(name, safe="-._~@")
 
 
+def etag(text: str) -> str:
+    return f'"{hashlib.sha256(text.encode()).hexdigest()}"'
+
+
 def session_settings(server: "DavServer") -> Settings:
     settings = Settings.from_env({"MAILCOW_HOSTNAME": "mail.example.org"})
     return replace(settings, gate="127.0.0.1", tls_ca_file=server.certificate)
@@ -90,6 +95,25 @@ class DavServer(ThreadingHTTPServer):
         self.shutdown()
         self.server_close()
 
+    def write(self, method: str, path: str, headers: Message, body: bytes) -> int:
+        """PUT or DELETE a card, under the conditions of If-Match and If-None-Match."""
+        book, _, name = path.removeprefix(self.base).partition("/")
+        if not path.startswith(self.base) or unquote(book) not in self.books or not name:
+            return 404
+        cards, name = self.books[unquote(book)][1], unquote(name)
+        old = cards.get(name)
+        if method == "DELETE" and old is None:
+            return 404
+        if headers["If-None-Match"] == "*" and old is not None:
+            return 412
+        if (match := headers["If-Match"]) is not None and (old is None or match != etag(old)):
+            return 412
+        if method == "DELETE":
+            del cards[name]
+            return 204
+        cards[name] = body.decode()
+        return 201 if old is None else 204
+
     def answer(self, method: str, path: str, depth: str) -> tuple[int, bytes]:
         collection = response(path, name="Contacts")
         if not path.startswith(self.base):
@@ -125,7 +149,7 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self) -> None:
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        sent = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.server.requests.append((self.command, self.path, self.headers))
         login = f"{self.server.mailbox}:{self.server.password}".encode()
         if self.headers.get("Authorization") != f"Basic {base64.b64encode(login).decode()}":
@@ -133,12 +157,18 @@ class _Handler(BaseHTTPRequestHandler):
         elif callable(answer := self.server.answers.get(self.path)):
             answer(self)
             return
+        elif answer:
+            status, body = answer
+        elif self.command in ("PUT", "DELETE"):
+            status, body = self.server.write(self.command, self.path, self.headers, sent), b""
         else:
             depth = self.headers.get("Depth", "")
-            status, body = answer or self.server.answer(self.command, self.path, depth)
+            status, body = self.server.answer(self.command, self.path, depth)
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
+        if self.command == "GET" and status == 200:
+            self.send_header("ETag", etag(body.decode()))
         self.end_headers()
         self.wfile.write(body)
 
-    do_PROPFIND = do_GET
+    do_PROPFIND = do_PUT = do_DELETE = do_GET

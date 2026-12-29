@@ -29,12 +29,15 @@ from mailcow_mcp.dav.client import Book, DavSession, Found, Incomplete
 from mailcow_mcp.dav.vcard import parse
 from mailcow_mcp.mail.errors import (
     CertificateInvalid,
+    Conflict,
     ContactsNotAllowed,
     ContactsUnavailable,
     InvalidInput,
     NotFound,
+    NotWritable,
     TemporaryFailure,
     TooLarge,
+    WriteRejected,
 )
 
 
@@ -719,3 +722,158 @@ def test_percent_in_a_mailbox_is_encoded(
     assert len(server.requests) == 5
     for _, path, _ in server.requests:
         assert path.startswith("/SOGo/dav/a%2527b@example.org/Contacts/")
+
+
+NEW = b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:x\r\nFN:A\r\nEND:VCARD\r\n"
+
+
+def personal(server: DavServer, **cards: str) -> str:
+    """Give the fake an own book, and return its path."""
+    server.books["personal"] = (MAILBOX, {f"{name}.vcf": text for name, text in cards.items()})
+    return f"{server.base}personal/"
+
+
+def test_create_puts_with_if_none_match(server: DavServer, session: DavSession) -> None:
+    path = personal(server)
+    session.create("personal", "new.vcf", NEW)
+    method, asked, headers = server.requests[-1]
+    assert (method, asked) == ("PUT", f"{path}new.vcf")
+    assert headers["If-None-Match"] == "*"
+    assert headers["If-Match"] is None
+    assert headers["Content-Type"] == "text/vcard; charset=utf-8"
+    assert server.books["personal"][1]["new.vcf"] == NEW.decode()
+
+
+def test_create_never_overwrites(server: DavServer, session: DavSession) -> None:
+    personal(server, c=card())
+    with pytest.raises(Conflict):
+        session.create("personal", "c.vcf", NEW)
+    assert server.books["personal"][1]["c.vcf"] == card()
+
+
+def test_replace_sends_if_match_and_conflicts_on_a_change(
+    server: DavServer, session: DavSession
+) -> None:
+    personal(server, c=card())
+    data, etag = session.read_for_edit("personal", "c.vcf")
+    assert data == card().encode()
+    session.replace("personal", "c.vcf", NEW, etag)
+    method, _, headers = server.requests[-1]
+    assert (method, headers["If-Match"], headers["If-None-Match"]) == ("PUT", etag, None)
+    assert server.books["personal"][1]["c.vcf"] == NEW.decode()
+    with pytest.raises(Conflict):  # the ETag is the old one now
+        session.replace("personal", "c.vcf", card().encode(), etag)
+    assert server.books["personal"][1]["c.vcf"] == NEW.decode()
+
+
+def test_remove_sends_if_match(server: DavServer, session: DavSession) -> None:
+    personal(server, c=card())
+    _, etag = session.read_for_edit("personal", "c.vcf")
+    with pytest.raises(Conflict):
+        session.remove("personal", "c.vcf", '"stale"')
+    assert "c.vcf" in server.books["personal"][1]
+    assert session.remove("personal", "c.vcf", etag) is True
+    method, _, headers = server.requests[-1]
+    assert (method, headers["If-Match"]) == ("DELETE", etag)
+    assert server.books["personal"][1] == {}
+    assert session.remove("personal", "c.vcf", etag) is False  # already gone
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(403, WriteRejected), (412, Conflict), (409, TemporaryFailure), (302, TemporaryFailure)],
+)
+def test_a_refused_write(
+    status: int, error: type[Exception], server: DavServer, session: DavSession
+) -> None:
+    server.answers[f"{personal(server)}c.vcf"] = (status, b"")
+    writes: list[Callable[[], object]] = [
+        lambda: session.create("personal", "c.vcf", NEW),
+        lambda: session.replace("personal", "c.vcf", NEW, '"1"'),
+        lambda: session.remove("personal", "c.vcf", '"1"'),
+    ]
+    for write in writes:
+        with pytest.raises(error):
+            write()
+    assert len(server.requests) == 3  # nothing is tried again, no redirect is followed
+
+
+def test_nothing_is_read_for_editing_without_an_etag(
+    server: DavServer, session: DavSession
+) -> None:
+    server.answers[f"{personal(server)}c.vcf"] = raw(200, NEW)
+    with pytest.raises(Conflict):
+        session.read_for_edit("personal", "c.vcf")
+
+
+def test_reading_for_editing_can_fail(
+    server: DavServer, session: DavSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = personal(server, c=card())
+    with pytest.raises(NotFound):
+        session.read_for_edit("personal", "gone.vcf")
+    server.answers[f"{path}broken.vcf"] = (500, b"")
+    with pytest.raises(TemporaryFailure):
+        session.read_for_edit("personal", "broken.vcf")
+
+    monkeypatch.setattr(client, "MAX_CARD", 10)
+    with pytest.raises(TooLarge) as caught:
+        session.read_for_edit("personal", "c.vcf")
+    assert caught.value.__context__ is None
+    monkeypatch.setattr(client, "MAX_CARD", client.xml.MAX_VALUE)
+
+    def cut(handler: BaseHTTPRequestHandler) -> None:
+        raw(200, b"BEGIN", ("Content-Length", "99"), ("ETag", '"1"'))(handler)
+        handler.close_connection = True
+
+    server.answers[f"{path}cut.vcf"] = cut
+    with pytest.raises(TemporaryFailure):
+        session.read_for_edit("personal", "cut.vcf")
+
+
+def test_only_own_books_are_writable(server: DavServer, session: DavSession) -> None:
+    domain = MAILBOX.partition("@")[2]
+    server.books = {
+        "personal": (MAILBOX, {}),
+        domain: (MAILBOX, {}),  # named like the domain's list: the read side takes it for that
+        "team": ("other@example.org", {}),
+        "other.example": ("other@other.example", {}),
+    }
+    assert session.writable("personal").kind == "own"
+    for book in (domain, "team", "other.example", "gone", "", "Personal", "personal/"):
+        with pytest.raises(NotWritable):
+            session.writable(book)
+    assert {method for method, _, _ in server.requests} == {"PROPFIND"}
+
+
+@pytest.mark.parametrize(
+    ("book", "name"),
+    [
+        *[("personal", n) for n in ("", ".", "..", "a b", "a'b", 'a"b', "a\r\nb", "a/b", "%27")],
+        *[(b, "c.vcf") for b in ("", "..", "per'sonal", "a/b", "a\nb", "\udcff")],
+    ],
+)
+def test_an_unusual_name_is_never_written(
+    book: str, name: str, server: DavServer, session: DavSession
+) -> None:
+    writes: list[Callable[[], object]] = [
+        lambda: session.read_for_edit(book, name),
+        lambda: session.create(book, name, NEW),
+        lambda: session.replace(book, name, NEW, '"1"'),
+        lambda: session.remove(book, name, '"1"'),
+    ]
+    for write in writes:
+        with pytest.raises(NotWritable):
+            write()
+    assert server.requests == []
+
+
+def test_reading_never_writes(server: DavServer, session: DavSession) -> None:
+    personal(server, c=card())
+    server.books["personal"][1]["d'.vcf"] = card()
+    session.check()
+    [book] = session.books()
+    list(session.cards(book))
+    session.card("personal", "c.vcf")
+    session.card("personal", "d'.vcf")
+    assert {method for method, _, _ in server.requests} == {"PROPFIND", "GET"}

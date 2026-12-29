@@ -49,6 +49,10 @@ Outcome = Literal[
     "sieve_not_allowed",  # by the app password
     "dav_not_allowed",  # by the app password
     "contacts_unavailable",  # this mailbox has none
+    "not_writable",  # not an own address book
+    "address_change_forbidden",
+    "conflict",  # changed since it was read, or exists already
+    "rejected",  # SOGo forbade the write
     "signed_out",
     "not_found",
     "stale_id",
