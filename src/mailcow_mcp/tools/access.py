@@ -155,6 +155,14 @@ def require(tool: "Tool[Any]", granted: Grant | None, maximum: Grant) -> Grant:
         raise _denied(_PERMISSIONS[level], level <= maximum.permission, "MCP_MAX_PERMISSION")
     if tool.filters and not granted.filters:
         raise _denied("Manage filters", maximum.filters, "MCP_ALLOW_FILTERS")
+    if tool.contacts_write and not granted.write:
+        raise _denied("Write contacts", maximum.write, "MCP_ALLOW_CONTACT_WRITE")
+    if tool.contacts_write_address and not granted.write_address:
+        raise _denied(
+            "Change an existing e-mail address", maximum.write_address, "MCP_ALLOW_CONTACT_WRITE"
+        )
+    if tool.contacts_write_delete and not granted.write_delete:
+        raise _denied("Delete a contact", maximum.write_delete, "MCP_ALLOW_CONTACT_WRITE")
     raise _denied("Read contacts", maximum.contacts, "MCP_ALLOW_CONTACTS")
 
 
@@ -797,6 +805,12 @@ class Tool[A: Arguments]:
     """Whether it needs the permission for filters, too."""
     contacts: bool = False
     """Whether it needs the permission for contacts, too."""
+    contacts_write: bool = False
+    """Whether it needs the permission to write contacts, too."""
+    contacts_write_address: bool = False
+    """Whether it needs the permission to change an existing e-mail address, too."""
+    contacts_write_delete: bool = False
+    """Whether it needs the permission to delete a contact, too."""
     changes: bool = False
     """Whether it changes something. Always so above READ."""
 
@@ -807,7 +821,17 @@ class Tool[A: Arguments]:
     def allowed(self, grant: Grant) -> bool:
         filters = grant.filters or not self.filters
         contacts = grant.contacts or not self.contacts
-        return self.permission <= grant.permission and filters and contacts
+        write = grant.write or not self.contacts_write
+        write_address = grant.write_address or not self.contacts_write_address
+        write_delete = grant.write_delete or not self.contacts_write_delete
+        return (
+            self.permission <= grant.permission
+            and filters
+            and contacts
+            and write
+            and write_address
+            and write_delete
+        )
 
 
 def _describe(error: Exception, tool: Tool[Any] | None, begun: bool = True) -> tuple[Outcome, str]:

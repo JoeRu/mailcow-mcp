@@ -863,6 +863,44 @@ def contacts_tool() -> access.Tool[Any]:
     return filter_tool(name="test_contacts", filters=False, contacts=True)
 
 
+# --- the permissions to write contacts
+
+WRITE_RIGHTS = [
+    ("contacts_write", "write", "Write contacts"),
+    ("contacts_write_address", "write_address", "Change an existing e-mail address"),
+    ("contacts_write_delete", "write_delete", "Delete a contact"),
+]
+
+
+def write_tool(*flags: str) -> access.Tool[Any]:
+    rights = dict.fromkeys(("contacts_write", *flags), True)
+    return dataclasses.replace(contacts_tool(), changes=True, **rights)
+
+
+@pytest.mark.parametrize(("flag", "right", "name"), WRITE_RIGHTS)
+def test_write_tool_needs_the_write_grant(flag: str, right: str, name: str) -> None:
+    tool = write_tool(flag)
+    base = Grant(Permission.READ, contacts=True, write=right != "write")
+    full = dataclasses.replace(base, **{right: True})
+    assert tool.allowed(base) is False
+    assert tool.allowed(full) is True
+    assert access.require(tool, full, full) == full
+    for maximum, reason in [(full, "connect it again"), (base, "administrator")]:
+        with pytest.raises(access.ToolError) as denied:
+            access.require(tool, base, maximum)
+        assert denied.value.outcome == "permission_denied"
+        assert f"'{name}'" in denied.value.text and reason in denied.value.text
+    assert "MCP_ALLOW_CONTACT_WRITE" in denied.value.text
+
+
+def test_missing_write_is_named_before_the_rights_that_need_it() -> None:
+    tool = write_tool("contacts_write_address", "contacts_write_delete")
+    read_only = Grant(Permission.READ, contacts=True)
+    with pytest.raises(access.ToolError) as denied:
+        access.require(tool, read_only, read_only)
+    assert "'Write contacts'" in denied.value.text
+
+
 @pytest.mark.parametrize("granted", [False, True])
 def test_contact_tool_needs_its_permission(
     granted: bool, tmp_path: Path, mailbox: Any, monkeypatch: pytest.MonkeyPatch, capsys: Capture
