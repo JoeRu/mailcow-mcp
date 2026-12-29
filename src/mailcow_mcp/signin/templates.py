@@ -100,6 +100,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         # Replaces the first with the second in the help for filters if a box below allows more.
         "filters_never": "They cannot forward, reject or delete mail.",
         "filters_unless": "They cannot forward, reject or delete mail unless you allow it below.",
+        "filters_webmail": "Filters made by the application come before those of the webmail. "
+        "Yours can be taken over.",
         "contacts": "Read contacts",
         "contacts_help": "The application can search your address books and the address list of "
         "your domain. What it finds goes to its provider. This needs an app password that also "
@@ -265,6 +267,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "shared_help": "Andere, die einen solchen Ordner öffnen können, können lesen, was dorthin "
         "verschoben wird, und was daraus verschoben wird, fehlt ihnen.",
         "filters_never": "Die Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
+        "filters_webmail": "Von der Anwendung angelegte Filter werden vor denen des Webmails "
+        "ausgeführt. Ihre können übernommen werden.",
         "filters_unless": "Ohne eine Erlaubnis darunter können die Filter keine E-Mails "
         "weiterleiten, abweisen oder löschen.",
         "contacts": "Kontakte lesen",
@@ -874,6 +878,8 @@ class SignInPage:
         help_text = text[help_key]
         if name == "filters" and {"forward", "delete"} & set(self._offered()):
             help_text = help_text.replace(text["filters_never"], text["filters_unless"])
+        if name == "filters":
+            help_text += " " + text["filters_webmail"]
         return (
             f'<div class="{kind}">\n<input type="checkbox" id="{name}"{state} '
             f'aria-describedby="{error}{name}-help">\n'

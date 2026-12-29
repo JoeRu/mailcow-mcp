@@ -385,13 +385,15 @@ FILTERS = {
         "Manage filters",
         "Read, create, change and delete your mail filters. Needs an app password with Sieve. "
         "<strong>Filters keep working after the access has ended.</strong> They cannot forward, "
-        "reject or delete mail.",
+        "reject or delete mail. Filters made by the application come before those of the "
+        "webmail. Yours can be taken over.",
     ),
     "de": (
         "Filter verwalten",
         "Ihre E-Mail-Filter lesen, anlegen, ändern und löschen. Benötigt ein App-Passwort mit "
         "Sieve. <strong>Filter wirken weiter, auch wenn der Zugriff beendet ist.</strong> Die "
-        "Filter können keine E-Mails weiterleiten, abweisen oder löschen.",
+        "Filter können keine E-Mails weiterleiten, abweisen oder löschen. Von der Anwendung "
+        "angelegte Filter werden vor denen des Webmails ausgeführt. Ihre können übernommen werden.",
     ),
 }
 
@@ -436,6 +438,32 @@ def test_help_for_filters_names_automatic_replies(language: str, expected: str) 
         html, _ = render(language, allow_filters=True, max_permission=maximum)
         [help_text] = re.findall(r'id="filters-help">(.*?)</p>', html)
         assert (expected in help_text) == (maximum is Permission.SEND)
+
+
+@pytest.mark.parametrize(
+    ("language", "sentence"),
+    [
+        (
+            "en",
+            "Filters made by the application come before those of the webmail. "
+            "Yours can be taken over.",
+        ),
+        (
+            "de",
+            "Von der Anwendung angelegte Filter werden vor denen des Webmails ausgeführt. "
+            "Ihre können übernommen werden.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("maximum", list(Permission))
+def test_help_for_filters_says_who_comes_first(
+    language: str, sentence: str, maximum: Permission
+) -> None:
+    html, _ = render(language, allow_filters=True, max_permission=maximum)
+    [help_text] = re.findall(r'id="filters-help">(.*?)</p>', html)
+    assert help_text.endswith(sentence)
+    html, _ = render(language, allow_filters=False, max_permission=maximum)
+    assert sentence not in html
 
 
 @pytest.mark.parametrize("allowed", [False, True])
@@ -699,7 +727,10 @@ def test_page_after_the_signin_names_contacts(language: str, expected: str) -> N
 
 
 def test_without_contacts_the_page_is_that_of_0_4_0() -> None:
-    """Byte for byte, headers included. The digest was made with the templates of v0.4.0."""
+    """Byte for byte, headers included. The digest was made with the templates of v0.4.0.
+
+    Made again for the sign-in hint under the box for filters, which changes the pages with it.
+    """
     digest = hashlib.sha256()
 
     def add(response: Any) -> None:
@@ -727,7 +758,7 @@ def test_without_contacts_the_page_is_that_of_0_4_0() -> None:
                 url, host = "https://app.example.com/cb", "app.example.com"
                 grant = Grant(permission, filters)
                 add(return_page(request(language), url, host, False, grant))
-    assert digest.hexdigest() == "ec5af84c928fa17ff106c8370f278300e33c4d6280ba99c8aa583fed661a65e1"
+    assert digest.hexdigest() == "ea280ec5ff9e6d16c1927e4f6e511f42b0bcb85c96f22f4a7f57694920671347"
 
 
 # --- the critical rights
