@@ -279,6 +279,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `tool_call` | A tool ran | not logged |
 | `connection_ended` | A connection was deleted, with the reason | not logged |
 | `forwarding_inactive` | See above | none |
+| `forwarding_added` | The AI added one or more forwardings to a script (on put or activate). Fields: `connection`, `mailbox`, `count` | none |
 | `contacts_inactive` | Contacts are allowed by the setting but stay off, at startup. Field: `reason` | none |
 | `purge_incomplete` | Expired data could not be removed completely; tried again after a minute. Field `reason` | none |
 | `internal_error` | Something unexpected happened. Field `detail`: kind and place of the error, or the library that reported one, never its text | none |
