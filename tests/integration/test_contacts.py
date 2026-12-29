@@ -549,6 +549,8 @@ def addon(write_allowed: bool) -> Iterator[Addon]:
     """Start the process with contacts on. At the end its log is kept in .log."""
     with tempfile.TemporaryDirectory() as directory:
         server = Server(Path(directory))
+        # Without the two hosts, mail would go to the gate as well, which nginx here does not serve.
+        server.env |= {"MCP_IMAP_HOST": "dovecot", "MCP_SMTP_HOST": "postfix"}
         server.env |= {"MCP_GATE": "nginx", "MCP_ALLOW_CONTACTS": "true"}
         server.env["MCP_ALLOW_CONTACT_WRITE"] = "true" if write_allowed else "false"
         found = Addon(server)
