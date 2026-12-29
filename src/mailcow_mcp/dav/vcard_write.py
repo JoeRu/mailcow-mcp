@@ -47,8 +47,11 @@ def build(fields: WriteFields, uid: str) -> bytes:
     card = vobject.vCard()  # version 3.0 by default
     card.add("uid").value = uid
     _apply(card, fields)
-    text: str = card.serialize()
-    return text.encode()
+    try:
+        text: str = card.serialize()
+        return text.encode()
+    except Exception as error:  # such as a lone surrogate, which has no UTF-8 form
+        raise BadWrite from error
 
 
 def _apply(card: "vobject.base.Component", fields: WriteFields) -> None:

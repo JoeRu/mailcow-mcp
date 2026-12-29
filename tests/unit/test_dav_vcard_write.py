@@ -250,3 +250,12 @@ def test_random_and_damaged_bytes_raise_nothing_but_bad_write():
 def test_a_new_value_that_cannot_be_written_raises_bad_write(changes: WriteChanges):
     with pytest.raises(BadWrite):
         edit(_PHOTO_CARD, changes)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [WriteFields(name="\ud800"), WriteFields(name="Anna", emails=["\ud800"])],
+)
+def test_building_with_a_value_that_cannot_be_written_raises_bad_write(fields: WriteFields):
+    with pytest.raises(BadWrite):
+        build(fields, new_uid())
