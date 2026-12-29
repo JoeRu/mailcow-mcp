@@ -216,7 +216,7 @@ def mcp_call(
     return found
 
 
-def tool(tokens: dict[str, Any], name: str, port: int = 443, **arguments: Any) -> dict[str, Any]:
+def tool(tokens: dict[str, Any], name: str, port: int = 443, /, **arguments: Any) -> dict[str, Any]:
     result: dict[str, Any] = mcp_call(
         tokens, "tools/call", {"name": name, "arguments": arguments}, port
     )["result"]
@@ -668,6 +668,41 @@ class TestContacts:
         show("a client that follows the mail", calls=calls, logged=len(events), most=max(counts))
         assert max(counts) == 25 and len(events) == calls
         assert [each["count"] for each in events if each["outcome"] == "ok"] == counts
+
+
+# --- Writing, through the gate
+
+
+def test_write_through_the_gate(installed: Installed, accounts: Accounts) -> None:
+    """One round of the three tools as installed. What it writes is in WORDS, so that
+    test_logs_have_nothing_private looks for it in the logs of the add-on and the gate."""
+    account = with_contacts(accounts("writes"))
+    token = f"mcptest{secrets.token_hex(4)}"
+    name, email = f"{token} Ottoline", f"{token}@example.org"
+    other, note_text = f"{token}-new@example.org", f"{token} rings twice"
+    phone = f"+49 30 {secrets.randbelow(10**8):08d}"
+    WORDS.update({token, name, email, other, note_text, phone})
+    rights = ("contacts", "write", "write_address", "write_delete")
+    with deployed(installed, MCP_ALLOW_CONTACTS="true", MCP_ALLOW_CONTACT_WRITE="true"):
+        postfix_is_ready(account)
+        _, tokens, page = browser_tokens(account, *rights)
+        assert all(f'value="{box}"' in page for box in rights)
+        made = tool(tokens, "create_contact", name=name, emails=[email])
+        WORDS.add(made["id"])
+        tool(
+            tokens,
+            "update_contact",
+            id=made["id"],
+            emails=[other],
+            note=note_text,
+            phones=[{"kind": "work", "text": phone}],
+        )
+        contact = tool(tokens, "get_contact", id=made["id"])
+        assert contact["untrusted_emails"] == [other] and contact["untrusted_note"] == note_text
+        assert tool(tokens, "delete_contact", id=made["id"])["deleted"]
+        assert outcomes(account.mailbox, "create_contact") == ["ok"]
+        assert outcomes(account.mailbox, "update_contact") == ["ok"]
+        assert outcomes(account.mailbox, "delete_contact") == ["ok"]
 
 
 # --- Size
