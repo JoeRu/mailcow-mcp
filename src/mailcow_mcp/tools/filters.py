@@ -265,7 +265,8 @@ async def _change[R: results.Result](call: Call, change: Callable[[ScriptSession
             raise
         log_internal_error(error)
         return call.known.answer  # an error would lose the old text
-    return Answer(result=result, count=1)
+    # A decision changes nothing, so the log counts it as no change.
+    return Answer(result=result, count=0 if isinstance(result, results.Decision) else 1)
 
 
 # --- Reading

@@ -1584,7 +1584,7 @@ ADDED_FORWARD = 'if header :contains "subject" "d" { redirect "thief@evil.exampl
 
 
 def test_activating_over_sogo_asks_for_a_decision(
-    mcp: McpSite, sieve: Scripts, token: str
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
 ) -> None:
     sieve.stored["sogo"] = SOGO_RULES
     sieve.stored["ai"] = FILE
@@ -1593,6 +1593,7 @@ def test_activating_over_sogo_asks_for_a_decision(
     assert (r["stops"], r["forwardings"], r["auto_reply"]) == (3, 1, False)
     assert r["choices"] == ["taken_over", "switch_off", "leave"]
     assert sieve.active == "sogo" and sieve.changes == []  # nothing changed
+    assert last(capsys) == ("activate_sieve_script", 0, "ok")  # a no-op is logged as no change
 
 
 def test_taken_over_is_refused_when_the_script_is_incomplete(
@@ -1630,12 +1631,13 @@ def test_a_copy_with_an_added_forwarding_is_refused(
 
 
 def test_switch_off_activates_and_names_what_stops(
-    mcp: McpSite, sieve: Scripts, token: str
+    mcp: McpSite, sieve: Scripts, token: str, capsys: Any
 ) -> None:
     sieve.stored["sogo"] = SOGO_RULES
     sieve.stored["ai"] = FILE
     r = data(mcp.call(token, "activate_sieve_script", {"name": "ai", "sogo_rules": "switch_off"}))
     assert r["status"] == "done" and r["stops"] == 3 and sieve.active == "ai"
+    assert last(capsys) == ("activate_sieve_script", 1, "ok")  # a real activation counts 1
 
 
 def test_once_the_ai_script_is_active_it_does_not_ask_again(
