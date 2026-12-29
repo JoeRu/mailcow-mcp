@@ -8,7 +8,7 @@ and copied to an inactive script as it is.
 
 from collections.abc import Callable
 from contextlib import suppress
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp_types import ToolAnnotations
 from pydantic import Field
@@ -26,11 +26,13 @@ from mailcow_mcp.mail.errors import (
 from mailcow_mcp.mail.sieve import ScriptSession
 from mailcow_mcp.mail.sieve_rules import (
     MAX_SCRIPT,
+    Rule,
     ScriptRefused,
     available,
     check_script,
     read_forwards,
     read_script,
+    rules,
     survey,
 )
 from mailcow_mcp.tools import results
@@ -63,6 +65,14 @@ _SWITCHED = (
 _SOGO_OFF = (
     "The script that was active before belongs to SOGo, the webmail. Filters, forwarding and the "
     "vacation message that are set up there do not work until it is active again. Tell the user."
+)
+_SOGO_DECISION = (
+    "sogo is the active script and contains the filters, forwarding and vacation message the user "
+    "set up in SOGo, the webmail. Nothing was changed. Activating another script would switch "
+    "these off. Show the user stops, forwardings and auto_reply, and call activate_sieve_script "
+    "again with sogo_rules: 'taken_over' if this script already contains all of SOGo's rules "
+    "(take_over_sogo_rules copies them), 'switch_off' to activate it and let SOGo's rules stop, or "
+    "leave it and keep sogo active."
 )
 _SOGO_UNCHECKED = (
     "The script sogo was not checked. It has what the user set up in SOGo, the webmail, and may "
@@ -117,19 +127,62 @@ def _may_send(call: Call) -> bool:
     return call.grant.permission >= Permission.SEND
 
 
-def _check_text(call: Call, script: str, folders: frozenset[str]) -> None:
+def _check_text(
+    call: Call, script: str, folders: frozenset[str], known_rules: tuple[Rule, ...] = ()
+) -> None:
     check_script(
         script,
         folders,
         may_send=_may_send(call),
         allow_delete=call.grant.delete,
         forward_to=call.grant.forward_to,
+        known_rules=known_rules,
     )
 
 
+async def _own_folders(call: Call) -> frozenset[str]:
+    return await call.mailbox(lambda session: session.own_folders())
+
+
 async def _check(call: Call, script: str) -> None:
-    """Raise ScriptRefused unless this connection may store the script. Sends nothing of it."""
+    """Raise ScriptRefused unless this connection may store the script, by this server's rules
+    alone (no identical-rule exemption). Sends nothing of it to the mail server."""
     await call.mailbox(lambda session: _check_text(call, script, session.own_folders()))
+
+
+def _rules_of(text: str | None) -> tuple[Rule, ...]:
+    """Split a script into its rules, or return nothing if it is missing or cannot be split."""
+    if text is None:
+        return ()
+    try:
+        return rules(text)
+    except ScriptRefused:
+        return ()
+
+
+def _readable(session: ScriptSession, name: str) -> str | None:
+    """Return the text of a script, or None if it is missing, too large or not decodable. Other
+    errors (a lost connection, a busy server) propagate, as for _find()."""
+    try:
+        return _find(session, name)
+    except MailError as error:
+        if type(error) in (MailError, TooLarge):
+            return None
+        raise
+
+
+def _known_rules(session: ScriptSession) -> tuple[Rule, ...]:
+    """Return the rules of the sogo script and the currently-active script, for the identical-rule
+    exemption. A forbidden rule byte-identical to one of these may be stored or activated without
+    the forward or delete right. Scripts that cannot be read or split contribute nothing."""
+    names = [_SOGO]
+    active = _active(session)
+    if active is not None and active != _SOGO:
+        names.append(active)
+    found: list[Rule] = []
+    for name in names:
+        found += _rules_of(_readable(session, name))
+    return tuple(found)
 
 
 def _new_forwardings(script: str, old: str | None) -> tuple[tuple[str, ...], bool]:
@@ -263,6 +316,23 @@ class OneScript(Arguments):
     name: ScriptName
 
 
+_SogoChoice = Literal["taken_over", "switch_off"]
+
+
+class Activate(Arguments):
+    name: ScriptName
+    sogo_rules: Annotated[
+        _SogoChoice | None,
+        Field(
+            description="What happens to SOGo's rules when a different script is activated while "
+            "sogo is the active one. Leave it out first: this server then returns a decision with "
+            "what SOGo would stop, for the user to choose. 'taken_over': the new script already "
+            "contains all of SOGo's rules (accepted only then). 'switch_off': activate and let "
+            "SOGo's rules stop. It is ignored when sogo is activated or is not active."
+        ),
+    ] = None
+
+
 async def get_sieve_script(call: Call, arguments: OneScript) -> Answer:
     name = arguments.name
     text, active = await call.sieve(lambda session: (session.get(name), _active(session) == name))
@@ -325,9 +395,20 @@ class PutScript(Arguments):
 async def put_sieve_script(call: Call, arguments: PutScript) -> Answer:
     name, script = arguments.name, arguments.script
     _refuse_sogo(name)
-    await _check(call, script)
+    folders = await _own_folders(call)
+    # The common case is checked at once, without the mail server. A script that is refused may
+    # still repeat what the user already runs (SOGo's rules or the active script): that is settled
+    # in the session below, with those rules as the known ones, so a taken-over forwarding or
+    # deleting script can be stored without the right while new content stays refused.
+    try:
+        _check_text(call, script, folders)
+        with_known = False
+    except ScriptRefused:
+        with_known = True
 
     def put(session: ScriptSession) -> ChangedScript:
+        if with_known:
+            _check_text(call, script, folders, _known_rules(session))
         try:
             previous = _find(session, name)
         except TooLarge:
@@ -385,32 +466,63 @@ async def put_sieve_script(call: Call, arguments: PutScript) -> Answer:
     return await _change(call, put)
 
 
-async def activate_sieve_script(call: Call, arguments: OneScript) -> Answer:
-    name = arguments.name
+async def activate_sieve_script(call: Call, arguments: Activate) -> Answer:
+    name, choice = arguments.name, arguments.sogo_rules
     # Only this spelling is SOGo's. It has what the user set up there, also a forwarding.
     is_sogos = name == _SOGO
-    folders = (
-        frozenset[str]() if is_sogos else await call.mailbox(lambda session: session.own_folders())
-    )
+    folders = frozenset[str]() if is_sogos else await _own_folders(call)
 
-    def activate(session: ScriptSession) -> ChangedScript:
+    def activate(session: ScriptSession) -> results.Result:
         active = _active(session)
         previous = None if active is None else results.cut(active, _MAX_NAME)
+        texts: dict[str, str | None] = {}
+
+        def text_of(script_name: str) -> str | None:
+            if script_name not in texts:
+                texts[script_name] = _readable(session, script_name)
+            return texts[script_name]
+
         new_forwardings: tuple[str, ...] = ()
         no_copy = False
+        stops: int | None = None
         if not is_sogos:
             script = session.get(name)
-            _check_text(call, script, folders)
-            # What begins: compared with the script that was active until now. It is only read
-            # if there is something to compare.
-            if active != name and read_forwards(script):
-                old = None
-                if active is not None:
+            # Switching SOGo off needs a stated choice: the user must decide what happens to the
+            # webmail rules the new script does not contain.
+            if active == _SOGO:
+                sogo_text = text_of(_SOGO)
+                new_keys = set(_rules_of(script))
+                stops = sum(1 for rule in _rules_of(sogo_text) if rule not in new_keys)
+                if choice is None:
                     try:
-                        old = session.get(active)
-                    except MailError as error:  # a text that cannot be read
-                        if type(error) not in (MailError, TooLarge):
-                            raise
+                        seen = survey(sogo_text if sogo_text is not None else "")
+                        forwardings, auto_reply = len(seen.forwards), seen.replies
+                    except ScriptRefused:  # a sogo that cannot be read: report nothing of it
+                        forwardings, auto_reply = 0, False
+                    return results.Decision(
+                        decision="decision_needed",
+                        stops=stops,
+                        forwardings=forwardings,
+                        auto_reply=auto_reply,
+                        choices=("taken_over", "switch_off", "leave"),
+                        notes=[_SOGO_DECISION],
+                    )
+                if choice == "taken_over" and stops != 0:
+                    raise ScriptRefused(
+                        f"This script does not contain {stops} of SOGo's rules, so it is not a "
+                        "complete take-over. Take over the webmail rules into it first, or use "
+                        f"switch_off to activate it and let those rules stop. {_NOTHING}"
+                    )
+            # A rule identical to one SOGo or the active script already runs may keep a forwarding
+            # or deletion the connection has no right for: so a taken-over copy can be activated.
+            known = _rules_of(text_of(_SOGO))
+            if active is not None and active != _SOGO:
+                known += _rules_of(text_of(active))
+            _check_text(call, script, folders, known)
+            # What begins: compared with the script that was active until now, unlisted addresses
+            # restored from SOGo included. It is only read if there is something to compare.
+            if active != name and read_forwards(script):
+                old = text_of(active) if active is not None else None
                 new_forwardings, no_copy = _new_forwardings(script, old)
         notes = [_SOGO_UNCHECKED, _STAYS] if is_sogos else [_STAYS]
         if active is not None and active != name:
@@ -424,6 +536,7 @@ async def activate_sieve_script(call: Call, arguments: OneScript) -> Answer:
                 untrusted_previous_name=previous,
                 new_forwardings=new_forwardings,
                 no_copy=no_copy,
+                stops=stops,
                 notes=[_UNKNOWN, _IF_MADE, *notes],
             ),
         )
@@ -437,6 +550,7 @@ async def activate_sieve_script(call: Call, arguments: OneScript) -> Answer:
             untrusted_previous_name=previous,
             new_forwardings=new_forwardings,
             no_copy=no_copy,
+            stops=stops,
             notes=notes,
         )
 
@@ -634,13 +748,15 @@ TOOLS: list[Tool[Any]] = [
             "access of this AI application has ended: say so when you show it to the user before. "
             "Only one script is active at a time: the one that was active before is switched off, "
             "including an automatic reply in it, and its name is returned. If that was sogo, the "
-            "filters, forwarding and vacation message set up in SOGo stop working."
+            "filters, forwarding and vacation message set up in SOGo stop working: so activating "
+            "another script while sogo is active first returns a decision (decision_needed) with "
+            "what SOGo would stop, and must be repeated with sogo_rules once the user has chosen."
         ),
         permission=Permission.READ,
         filters=True,
         changes=True,
-        arguments=OneScript,
-        result=results.ActivatedScript,
+        arguments=Activate,
+        result=results.ActivateOrDecide,
         run=activate_sieve_script,
         annotations=_hints(idempotent=True),
         not_done=_NOTHING,

@@ -321,6 +321,55 @@ class ActivatedScript(_ScriptInUse):
     untrusted_previous_name: Annotated[
         str | None, Field(description="The script that was active before. Absent if none was.")
     ] = None
+    stops: Annotated[
+        int | None,
+        Field(
+            description="How many of SOGo's rules stopped because its script was switched off. "
+            "Absent unless the script that was active before was sogo."
+        ),
+    ] = None
+
+
+class Decision(Result):
+    """Returned instead of activating when the AI would switch off SOGo's active rules and has
+    not yet said what should happen to them. Nothing is changed."""
+
+    decision: Annotated[
+        Literal["decision_needed"],
+        Field(description="The user must choose what happens to SOGo's rules. Nothing changed."),
+    ]
+    stops: Annotated[
+        int, Field(description="How many of SOGo's rules the new script does not contain.")
+    ]
+    forwardings: Annotated[
+        int, Field(description="How many forwardings SOGo's rules set up, which would stop.")
+    ]
+    auto_reply: Annotated[
+        bool, Field(description="True: SOGo sends an automatic reply, which would stop.")
+    ]
+    choices: Annotated[
+        tuple[str, ...],
+        Field(
+            description="What to call activate_sieve_script with next as sogo_rules: 'taken_over' "
+            "(only if the new script already contains all of SOGo's rules), 'switch_off' (activate "
+            "and let SOGo's rules stop), or 'leave' (do not activate, keep SOGo running)."
+        ),
+    ]
+
+
+class ActivateOrDecide(Result):
+    """Only to describe the output of activate_sieve_script, which returns an ActivatedScript or a
+    Decision. Every field is optional so that either validates against this schema."""
+
+    status: Literal["done", "uncertain"] | None = None
+    untrusted_previous_name: str | None = None
+    new_forwardings: tuple[str, ...] = ()
+    no_copy: bool = False
+    stops: int | None = None
+    decision: Literal["decision_needed"] | None = None
+    forwardings: int | None = None
+    auto_reply: bool | None = None
+    choices: tuple[str, ...] = ()
 
 
 class DeletedScript(ChangedScript):

@@ -1482,3 +1482,47 @@ def test_a_malformed_require_cannot_hide_a_following_command():
         check_script(script, frozenset(), may_send=True)
     with pytest.raises(ScriptRefused):
         rules(script)
+
+
+# --- The ten-forwarding limit counts only new (non-exempt) forwardings ---
+
+
+def test_many_identical_forwardings_are_accepted_from_known_rules():
+    """A taken-over SOGo script with far more than ten forwardings can still be activated:
+    the AI never adds a forwarding, it only keeps the user's."""
+    big, _ = forwardings(40)
+    check_script(big, (), may_send=True, known_rules=rules(big))  # no raise, no forward right
+
+
+def test_the_forwarding_limit_counts_only_the_new_ones():
+    base, addresses = forwardings(11)  # 11 brand-new forwards, subjects 0..10
+    exempt = 'if header :contains "subject" "keep" { redirect "old@b.example"; }\n'
+    known = rules(exempt)  # the one exempt forward is not counted
+    with pytest.raises(ScriptRefused, match="at most 10 forwardings"):
+        check_script(exempt + base, (), may_send=True, forward_to=addresses, known_rules=known)
+
+
+# --- A "require" is exempt when every rule that uses the extension is exempt ---
+
+
+REJECT = 'require ["reject"];\nif header :contains "subject" "x" { reject "no"; }\n'
+
+
+def test_require_of_reject_is_accepted_when_the_reject_rule_is_exempt():
+    with pytest.raises(ScriptRefused, match='"reject" is not allowed'):
+        check_script(REJECT, (), may_send=True)
+    check_script(REJECT, (), may_send=True, known_rules=rules(REJECT))  # no delete right needed
+
+
+def test_require_of_reject_is_refused_when_any_reject_rule_is_new():
+    new = 'if header :contains "subject" "y" { reject "new"; }\n'
+    with pytest.raises(ScriptRefused, match='"reject" is not allowed'):
+        check_script(REJECT + new, (), may_send=True, known_rules=rules(REJECT))
+
+
+def test_require_exemption_does_not_extend_to_a_truly_unknown_extension():
+    src = 'require ["ereject"];\nif header :contains "subject" "x" { ereject "no"; }\n'
+    check_script(src, (), may_send=True, known_rules=rules(src))
+    unknown = 'require ["editheader"];\naddheader "a" "b";\n'
+    with pytest.raises(ScriptRefused, match="is not allowed"):
+        check_script(unknown, (), may_send=True, known_rules=rules(unknown))

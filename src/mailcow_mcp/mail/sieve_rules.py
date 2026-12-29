@@ -454,6 +454,8 @@ class _Parser:
         self.reply_refuse_line: int | None = None  # the first "vacation" not exempt by a known rule
         # Line, address, and whether a copy of the mail stays in the mailbox
         self.forwards: list[tuple[int, str, bool]] = []
+        # For each forward, whether its rule repeats a known one, so it is not a new forwarding
+        self.forward_exempt: list[bool] = []
         self._allow_delete = allow_delete
         self._forward_to = frozenset(address.lower() for address in forward_to)
         self._any_target = any_target
@@ -507,11 +509,35 @@ class _Parser:
                     continue
                 if self._allow_delete and name in _DELETE_EXTENSIONS:
                     continue
+                # A taken-over script may "require" reject/ereject without the delete right, but
+                # only when every rule that uses the extension repeats a known one. A require whose
+                # extension is used by any new rule stays refused.
+                if name in _DELETE_EXTENSIONS and self._extension_only_in_exempt_rules(name):
+                    continue
                 # Dovecot distinguishes capital letters here.
                 if (known := name.lower()) in _REFUSED_EXTENSIONS:
                     _refuse(line, f'the extension "{known}" is not allowed.')
                 _refuse(line, "unknown extension.")
             self._expect(";")
+
+    def _extension_only_in_exempt_rules(self, word: str) -> bool:
+        """Whether every top-level rule that uses this word repeats a known one, so none is new.
+
+        False if there are no known rules or the script could not be split into rules; then the
+        require is left to the usual refusal. See _rule_is_exempt for what makes a rule exempt.
+        """
+        if not self._known_keys or not self._rule_at:
+            return False
+        seen: set[int] = set()
+        for rule in self._rule_at:
+            if rule is None or id(rule) in seen:
+                continue
+            seen.add(id(rule))
+            if word in rule.forbidden and (
+                rule.forbidden & _NEVER_EXCEPTION or rule.key not in self._known_keys
+            ):
+                return False
+        return True
 
     def _read_commands(self, depth: int) -> None:
         after_if = False
@@ -550,6 +576,7 @@ class _Parser:
                 self._check_target(command.line, address)
                 redirects.append(len(self.forwards))
                 self.forwards.append((command.line, address, ":copy" in arguments.tags))
+                self.forward_exempt.append(self._exempt)
             if not stopped:
                 kept = kept or command.text in ("keep", "fileinto")
                 cancelled = cancelled or command.text in _DELETING
@@ -1115,9 +1142,18 @@ def check_script(
     parser = _Parser(
         text, allow_delete=allow_delete, forward_to=forward_to, known_rules=known_rules
     )
-    if len(parser.forwards) > _MAX_FORWARDS:
-        line = sorted(line for line, _, _ in parser.forwards)[_MAX_FORWARDS]
-        _refuse(line, f"at most {_MAX_FORWARDS} forwardings are allowed in one filter.")
+    # A forwarding kept from a known rule does not count: the AI never adds one, it only keeps
+    # the user's, so a taken-over script with many forwardings can still be used.
+    new_lines = [
+        line
+        for (line, _, _), exempt in zip(parser.forwards, parser.forward_exempt, strict=True)
+        if not exempt
+    ]
+    if len(new_lines) > _MAX_FORWARDS:
+        _refuse(
+            sorted(new_lines)[_MAX_FORWARDS],
+            f"at most {_MAX_FORWARDS} forwardings are allowed in one filter.",
+        )
     if parser.reply_refuse_line is not None and not may_send:
         _refuse(
             parser.reply_refuse_line,
