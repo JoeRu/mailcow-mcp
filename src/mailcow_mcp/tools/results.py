@@ -451,6 +451,26 @@ class Contact(Result):
     has_photo: bool
 
 
+class CreatedContact(Result):
+    id: str
+    untrusted_name: str | None = None
+    created: bool = True
+
+
+class UpdatedContact(Result):
+    id: str
+    untrusted_name: str | None = None
+    untrusted_emails_before: list[str]
+    untrusted_emails_after: list[str]
+    changed_fields: list[str]
+
+
+class DeletedContact(Result):
+    deleted: bool
+    untrusted_name: str | None = None
+    already_gone: bool = False
+
+
 # --- What a tool returns
 
 
