@@ -17,6 +17,7 @@ from mailcow_mcp.mail.sieve_rules import (
     check_script,
     read_forwards,
     read_script,
+    rules,
 )
 
 OK = 'require ["fileinto", "imap4flags"];\n'
@@ -1249,3 +1250,125 @@ def test_what_is_available_with_the_rights() -> None:
 
     lacking = available(ALLOWED_EXTENSIONS, may_send=True, allow_delete=True)
     assert "discard" in lacking.commands and "reject" not in lacking.commands
+
+
+# --- Rules, to compare a script with what the user wrote ---
+
+
+def test_rules_ignore_spaces_and_comments():
+    a = 'if header :contains "s" "x" {\n  fileinto "A";\n}\n'
+    b = '# c\nif header :contains "s"   "x" { fileinto "A"; }  # tail\n'
+    assert rules(a) == rules(b)
+
+
+def test_a_changed_address_is_a_different_rule():
+    a = 'if true { redirect "a@b.example"; }\n'
+    b = 'if true { redirect "c@d.example"; }\n'
+    assert rules(a) != rules(b)
+
+
+def test_reordered_commands_differ():
+    a = 'if true { fileinto "A"; keep; }\n'
+    b = 'if true { keep; fileinto "A"; }\n'
+    assert rules(a) != rules(b)
+
+
+def test_a_run_of_top_level_commands_is_one_rule():
+    assert len(rules("keep;\nstop;\n")) == 1
+    assert len(rules("if true { keep; }\nif false { stop; }\n")) == 2
+
+
+def test_an_if_with_its_elsif_and_else_is_one_rule():
+    script = (
+        'require "fileinto";\nkeep;\n'
+        'if true { if false { stop; } } elsif false { } else { fileinto "A"; }\n'
+        "stop;\nkeep;\n"
+    )
+    assert [len(rule.key) > 0 for rule in rules(script)] == [True, True, True]
+    assert rules(script)[2] == rules("stop; keep;")[0]
+
+
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        ('redirect "a@b.example";', 'redirect "a@B.example";'),
+        ('if true { redirect "a@b.example"; keep; }', 'if true { redirect "a@b.example"; }'),
+        ('if true { redirect "a@b.example"; }', 'if false { redirect "a@b.example"; }'),
+        ('redirect "a@b.example";', 'redirect :copy "a@b.example";'),
+        ("fileinto keep;", 'fileinto "keep";'),
+        ("if size :over 1 { keep; }", 'if size :over "1" { keep; }'),
+        ("if size :over 1 { keep; }", "if size :over 2 { keep; }"),
+        ('fileinto "a b";', 'fileinto "a  b";'),
+        ('fileinto "a # b";', 'fileinto "a";'),
+        ('if header ["a", "b"] "x" { keep; }', 'if header ["a,b"] "x" { keep; }'),
+    ],
+)
+def test_rules_with_another_meaning_differ(a, b):
+    assert rules(a) != rules(b)
+
+
+def test_equal_rules_hash_alike_and_the_right_one_is_found():
+    known = set(rules('if true { redirect "a@b.example"; }\nif false { discard; }'))
+    assert rules('if true{redirect "a@b.example";}')[0] in known
+    assert rules('if true { redirect "c@d.example"; }')[0] not in known
+
+
+def test_a_rule_names_its_refused_words():
+    script = (
+        'if true { redirect "discard"; fileinto :create "A"; }\n'
+        "if false { keep; }\n"
+        'pipe "x"; discard;\n'
+    )
+    assert [rule.forbidden for rule in rules(script)] == [
+        {"redirect", ":create"},
+        set(),
+        {"pipe", "discard"},
+    ]
+
+
+@pytest.mark.parametrize("extension", ["variables", "encoded-character"])
+def test_an_extension_that_changes_what_a_text_means_makes_another_rule(extension):
+    script = 'if true { redirect "${x}@b.example"; }'
+    (with_it,) = rules(f'require ["{extension}"];\n{script}')
+    assert with_it != rules(script)[0]
+    assert extension in with_it.forbidden
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "keep",
+        "if true { keep }",
+        "if true { keep;",
+        "keep; }",
+        "if true;",
+        "else { keep; }",
+        "if true { } else { } else { }",
+        "if anyof (true { keep; }",
+        'fileinto ["a";',
+        "; keep;",
+        'require "fileinto"',
+        'fileinto "open;',
+    ],
+)
+def test_rules_of_a_broken_script_are_refused(script):
+    with pytest.raises(ScriptRefused):
+        rules(script)
+
+
+def test_rules_stay_the_same_with_other_spaces_and_comments():
+    words = [
+        "require", "[", '"fileinto"', ",", '"imap4flags"', "]", ";",
+        "if", "allof", "(", "header", ":contains", '"Subject"', '"a # /* b"', ",",
+        "size", ":over", "1M", ")", "{", "fileinto", '"A"', ";", "}",
+        "elsif", "true", "{", "redirect", '"a@b.example"', ";", "}",
+        "keep", ";", "stop", ";",
+    ]  # fmt: skip
+    expected = rules(" ".join(words))
+    spaces = [" ", "  ", "\t", "\n", "\r\n", "# x\n", '/* y; } " */', " /*\n*/ "]
+    shuffle = random.Random(20261229)
+    for _ in range(200):
+        script = "".join(
+            word + "".join(shuffle.choices(spaces, k=shuffle.randint(1, 3))) for word in words
+        )
+        assert rules(script) == expected, script

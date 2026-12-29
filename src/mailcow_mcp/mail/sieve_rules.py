@@ -772,6 +772,123 @@ def _check_flags(line: int, text: str) -> None:
             _refuse(line, "a flag is not valid.")
 
 
+# --- Rules, to compare one script with another ---
+
+# With one of these, the same text in quotation marks can mean something else.
+_REWRITING_EXTENSIONS = frozenset({"encoded-character", "variables"})
+
+
+@dataclass(frozen=True, slots=True)
+class Rule:
+    """One top-level "if" with its "elsif" and "else", or the commands between two of them.
+
+    Two rules are equal if they have the same words and texts in the same order. Spaces, line ends
+    and comments do not count, nor do capital letters in words, which Sieve does not distinguish.
+    """
+
+    key: tuple[str, ...] = field(repr=False)  # the kind and value of each token
+    # The words and extensions in it that are not allowed without a further look
+    forbidden: frozenset[str] = field(compare=False)
+
+
+def _command_end(tokens: list[_Token], position: int) -> int:
+    """Return the position behind the command that begins here, with its block if it has one.
+
+    Only the grammar that all commands share is checked, so that a command that is not allowed
+    can be read, too.
+    """
+    opened: list[str] = []  # brackets and blocks
+    begins = True  # a command must begin here
+    while True:
+        token = tokens[position]
+        position += 1
+        mark = token.text if token.kind is _Kind.MARK else ""
+        inside = opened[-1] if opened else ""
+        if begins and not (mark == "}" and inside == "{"):
+            if token.kind is not _Kind.WORD:
+                _refuse(token.line, "a command must begin here.")
+            begins = False
+            continue
+        if token.kind is _Kind.END:
+            _refuse(token.line, "the filter ends in the middle of a command.")
+        if mark in ("(", "[") or (mark == "{" and inside in ("", "{")):
+            opened.append(mark)
+            begins = mark == "{"
+        elif mark and mark in ")]}":
+            if inside + mark not in ("()", "[]", "{}") or (mark == "}" and not begins):
+                _refuse(token.line, f'"{mark}" is not allowed here.')
+            opened.pop()
+            if mark == "}":
+                if not opened:
+                    return position
+                begins = True
+        elif mark == "{" or (mark == ";" and inside in ("(", "[")):
+            _refuse(token.line, f'"{mark}" is not allowed here.')
+        elif mark == ";":
+            if not opened:
+                return position
+            begins = True
+
+
+def _part_end(tokens: list[_Token], position: int) -> int:
+    """Like _command_end, for "if", "elsif" and "else", which need a block."""
+    end = _command_end(tokens, position)
+    if tokens[end - 1].text != "}" or tokens[end - 1].kind is not _Kind.MARK:
+        _refuse(tokens[end - 1].line, '"{" is missing here.')
+    return end
+
+
+def _rule(tokens: list[_Token], rewriting: list[str]) -> Rule:
+    key = [f"EXTENSION:{name}" for name in rewriting]
+    key += [
+        f"{token.kind.name}:{token.number if token.kind is _Kind.NUMBER else token.text}"
+        for token in tokens
+    ]
+    words = (token.text for token in tokens if token.kind in (_Kind.WORD, _Kind.TAG))
+    return Rule(tuple(key), _REFUSED_WORDS.intersection(words).union(rewriting))
+
+
+def rules(text: str) -> tuple[Rule, ...]:
+    """Split a script into its rules, in order. "require" at the beginning belongs to none.
+
+    This says nothing about what the script may do, see check_script() for that. Raise
+    ScriptRefused if the text cannot be split.
+    """
+    tokens = _tokenize(text)
+    position = 0
+    required: set[str] = set()
+    while tokens[position].kind is _Kind.WORD and tokens[position].text == "require":
+        end = _command_end(tokens, position)
+        required.update(t.text for t in tokens[position:end] if t.kind is _Kind.STRING)
+        position = end
+    rewriting = sorted(required & _REWRITING_EXTENSIONS)
+
+    found: list[Rule] = []
+    run: list[_Token] = []  # commands outside any "if"
+    while (first := tokens[position]).kind is not _Kind.END:
+        start = position
+        word = first.text
+        if word in ("elsif", "else"):
+            _refuse(first.line, f'"{word}" must follow "if" or "elsif".')
+        if word != "if":
+            position = _command_end(tokens, position)
+            run += tokens[start:position]
+            continue
+        if run:
+            found.append(_rule(run, rewriting))
+            run = []
+        position = _part_end(tokens, position)
+        while word != "else" and tokens[position].kind is _Kind.WORD:
+            word = tokens[position].text
+            if word not in ("elsif", "else"):
+                break
+            position = _part_end(tokens, position)
+        found.append(_rule(tokens[start:position], rewriting))
+    if run:
+        found.append(_rule(run, rewriting))
+    return tuple(found)
+
+
 # --- Interface ---
 
 
