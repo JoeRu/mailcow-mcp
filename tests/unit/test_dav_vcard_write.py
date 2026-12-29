@@ -11,8 +11,10 @@ def test_built_card_round_trips_through_the_reader():
         addresses=[Value("work", "Main Street 1, Berlin")],
         company="Example GmbH",
         note="Line one\nline two; with, punctuation",
+        birthday="1980-05-17",
     )
     data = build(fields, new_uid())
+    assert b"VERSION:3.0" in data
     card = vcard.parse(data)
     assert card is not None
     assert card.name == "Anna Müller"
@@ -21,6 +23,8 @@ def test_built_card_round_trips_through_the_reader():
     assert card.phones[0].text == "+49 160 1234567"
     assert card.phones[0].kind == "mobile"
     assert card.note == "Line one\nline two; with, punctuation"
+    assert card.addresses == [Value("work", "Main Street 1, Berlin")]
+    assert card.birthday == "1980-05-17"
 
 
 def test_no_emails_and_no_phones_give_a_card_with_none():
@@ -72,3 +76,13 @@ def test_a_line_break_in_a_value_does_not_start_a_new_property():
     assert card is not None
     assert card.emails == []
     assert card.phones == [Value("work", "1\nEMAIL:other@example.org")]
+
+
+def test_several_phones_and_addresses_keep_their_kinds():
+    phones = [Value("fax", "+49 30 111"), Value("pager", "+49 30 222")]
+    addresses = [Value("home", "Home Street 2"), Value("work", "Work Street 3")]
+    fields = WriteFields(name="Anna", phones=phones, addresses=addresses)
+    card = vcard.parse(build(fields, new_uid()))
+    assert card is not None
+    assert card.phones == phones
+    assert card.addresses == addresses
