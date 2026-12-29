@@ -7,6 +7,7 @@ a script with Dovecot, and test_filters.py has the take-over without SOGo.
 
 import asyncio
 import secrets
+import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any
@@ -15,7 +16,7 @@ import books
 import pytest
 from helpers import ALICE, BOB, DOMAIN, MakeFolder, Password, api, find, wait_for
 from mcp_site import data, error
-from test_filters import quoted, scripts, server, sign_in, wait_in  # noqa: F401
+from test_filters import quoted, scripts, server, sign_in  # noqa: F401
 from test_server import Server
 
 from mailcow_mcp.config import Settings
@@ -94,6 +95,19 @@ def rule(word: str, folder: str) -> dict[str, object]:
     }
 
 
+def subjects(session: ImapSession, subject: str, folder: str) -> list[str | None]:
+    return [message.subject for message in find(session, subject, folder)]
+
+
+def arrived(session: ImapSession, subject: str, folder: str = "INBOX") -> None:
+    """Wait for the mail with exactly this subject. find() alone looks only for its first word,
+    which all mails of a test share, so it would be content with an older one."""
+    deadline = time.monotonic() + 30
+    while subject not in subjects(session, subject, folder):
+        assert time.monotonic() < deadline, f"the mail did not arrive in {folder}"
+        time.sleep(0.5)
+
+
 def active(session: ScriptSession) -> list[str]:
     return [script.name for script in session.scripts() if script.active]
 
@@ -149,7 +163,7 @@ def test_take_over(
     # What SOGo does by itself
     sender, password = correspondent(settings)
     write(settings, sender, password, f"{subject} sort")
-    wait_in(session, f"{subject} sort", sorted_to)
+    arrived(session, f"{subject} sort", sorted_to)
     forwarded_and_answered(settings, session, bob, f"{subject} before")
 
     # Without Send and without the right to forward: all that follows rests on SOGo's own rules.
@@ -177,9 +191,9 @@ def test_take_over(
 
     # The same as before, and the new rule of the AI
     write(settings, sender, password, f"{subject} sort again")
-    wait_in(session, f"{subject} sort again", sorted_to)
+    arrived(session, f"{subject} sort again", sorted_to)
     write(settings, sender, password, f"{subject} mine")
-    wait_in(session, f"{subject} mine", mine)
+    arrived(session, f"{subject} mine", mine)
     forwarded_and_answered(settings, session, bob, f"{subject} after")
 
     # A later change in the webmail has no effect, and the list says so
@@ -196,10 +210,11 @@ def test_take_over(
     assert back["status"] == "done" and back["untrusted_previous_name"] == "ai"
     assert active(scripts) == ["sogo"]
     write(settings, sender, password, f"{subject} later")
-    wait_in(session, f"{subject} later", sorted_to)
-    write(settings, sender, password, f"{subject} mine once more")
-    wait_for(session, f"{subject} mine once more")
-    assert len(find(session, subject, mine)) == 1  # only the one from before
+    arrived(session, f"{subject} later", sorted_to)
+    unsorted = f"{subject} mine once more"  # the AI's rule would take it
+    write(settings, sender, password, unsorted)
+    arrived(session, unsorted)
+    assert unsorted not in subjects(session, unsorted, mine)
 
     # The AI's script lacks the new rule now
     refused = error(call("activate_sieve_script", name="ai", sogo_rules="taken_over"))

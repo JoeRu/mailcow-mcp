@@ -673,7 +673,8 @@ def test_the_script_of_sogo(sogo_script: str) -> None:
         check_script(sogo_script, folders, may_send=False)
 
     scripts = [sogo_script, *(mutated(sogo_script, seed) for seed in range(600))]
-    [original, *_] = compiled_all = compile_all(scripts)
+    compiled_all = compile_all(scripts)
+    original = compiled_all[0]
     assert original, "Dovecot refuses what SOGo wrote"
     accepted = 0
     for script, compiled in zip(scripts, compiled_all, strict=True):
