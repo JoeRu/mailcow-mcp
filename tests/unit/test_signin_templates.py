@@ -950,6 +950,8 @@ WRITE = {
         "write_delete": "Delete a contact",
         "write_delete_help": "<strong>A deleted contact may be lost for good.</strong>",
         "may_write": ", write contacts",
+        "may_write_address": ", change or remove an existing e-mail address",
+        "may_write_delete": ", delete contacts",
     },
     "de": {
         "write": "Kontakte anlegen und ändern",
@@ -967,6 +969,8 @@ WRITE = {
         "write_delete_help": "<strong>Ein gelöschter Kontakt kann endgültig verloren "
         "sein.</strong>",
         "may_write": ", Kontakte anlegen und ändern",
+        "may_write_address": ", eine vorhandene E-Mail-Adresse ändern oder entfernen",
+        "may_write_delete": ", Kontakte löschen",
     },
 }
 ALL_WRITE: dict[str, Any] = {
@@ -992,7 +996,8 @@ def test_boxes_for_writing_contacts(language: str) -> None:
         assert f'<label for="{name}">{text[name]}</label>' in html
         assert f'id="{name}-help">{text[f"{name}_help"]}</p>' in html
     [button] = outline.find("button", id="allow")
-    assert button["data-write"] == text["may_write"]
+    for name in WRITE_BOXES:
+        assert button[f"data-{name}"] == text[f"may_{name}"]
     # Only the two below "write" are indented, and the style for that is there.
     assert html.count('class="choice sub"') == 2
     assert ".choice.sub{" in html
@@ -1023,6 +1028,10 @@ def test_script_for_writing_contacts(critical: bool) -> None:
         assert f'getElementById("{name}")' in script
     assert "[[v,c],[a,v],[a,c],[r,v],[r,c]]" in script
     assert 'v&&v.checked?b.dataset.write:""' in script
+    assert (
+        '+(a&&a.checked?b.dataset.write_address:"")+(r&&r.checked?b.dataset.write_delete:"")'
+        in script
+    )
     assert f"[o,s,f,{'w,d,h,' if critical else ''}c,v,a,r]" in script
     policy = response.headers["content-security-policy"]
     [digest], [style] = hashes(html, "script"), hashes(html, "style")
@@ -1035,3 +1044,22 @@ def test_page_after_the_signin_names_writing_contacts(language: str) -> None:
     response = return_page(request(language), "https://a.example/cb", "a.example", False, grant)
     expected = templates.TEXTS["en" if language == "en" else "de"]["may_contacts"]
     assert f"{expected}{WRITE[language]['may_write']}</p>" in bytes(response.body).decode()
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+@pytest.mark.parametrize(
+    "nested",
+    [(), ("write_address",), ("write_delete",), ("write_address", "write_delete")],
+    ids=["base", "address", "delete", "both"],
+)
+def test_page_after_the_signin_names_each_right_to_write(
+    language: str, nested: tuple[str, ...]
+) -> None:
+    grant = Grant(Permission.READ, contacts=True, write=True, **dict.fromkeys(nested, True))
+    response = return_page(request(language), "https://a.example/cb", "a.example", False, grant)
+    text = WRITE[language]
+    html = bytes(response.body).decode()
+    named = "".join(text[f"may_{name}"] for name in ("write", *nested))
+    assert f"{named}</p>" in html
+    for name in ("write_address", "write_delete"):
+        assert (text[f"may_{name}"] in html) == (name in nested)

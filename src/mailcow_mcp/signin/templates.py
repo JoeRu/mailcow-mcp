@@ -129,6 +129,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_filters": ", manage filters",
         "may_contacts": ", read contacts",
         "may_write": ", write contacts",
+        "may_write_address": ", change or remove an existing e-mail address",
+        "may_write_delete": ", delete contacts",
         "may_shared": ", use shared folders",
         "may_forward": ", forward mail by filters",
         "may_delete": ", delete mail by filters",
@@ -315,6 +317,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_filters": ", Filter verwalten",
         "may_contacts": ", Kontakte lesen",
         "may_write": ", Kontakte anlegen und ändern",
+        "may_write_address": ", eine vorhandene E-Mail-Adresse ändern oder entfernen",
+        "may_write_delete": ", Kontakte löschen",
         "may_shared": ", geteilte Ordner nutzen",
         "may_forward": ", E-Mails per Filter weiterleiten",
         "may_delete": ", E-Mails per Filter löschen",
@@ -532,9 +536,13 @@ parent.addEventListener("change",()=>{if(!parent.checked)child.checked=false});
 }
 """
     contacts = '+(c&&c.checked?b.dataset.contacts:"")'
+    written = (
+        '\n+(v&&v.checked?b.dataset.write:"")'
+        '\n+(a&&a.checked?b.dataset.write_address:"")+(r&&r.checked?b.dataset.write_delete:"")'
+    )
     return (
         script.replace("const name=()", f"{declare}const name=()")
-        .replace(contacts, f'{contacts}\n+(v&&v.checked?b.dataset.write:"")')
+        .replace(contacts, f"{contacts}{written}")
         .replace(",c]", ",c,v,a,r]")  # before the pairs come, which end like this, too
         .replace("for(const each of", f"{parents}for(const each of")
     )
@@ -646,6 +654,10 @@ def _may(text: dict[str, str], grant: Grant) -> str:
         may += text["may_contacts"]
     if grant.write:
         may += text["may_write"]
+    if grant.write_address:
+        may += text["may_write_address"]
+    if grant.write_delete:
+        may += text["may_write_delete"]
     return may
 
 
@@ -755,8 +767,7 @@ class SignInPage:
         if self.allow_contacts:
             labels += f' data-contacts="{text["may_contacts"]}"'
         writes = self._offered_writes()
-        if writes:
-            labels += f' data-write="{text["may_write"]}"'
+        labels += "".join(f' data-{name}="{text[f"may_{name}"]}"' for name in writes)
         critical = self._offered()
         labels += "".join(f' data-{name}="{text[f"may_{name}"]}"' for name in critical)
         script = _CONTACTS_SCRIPT if self.allow_contacts else _SCRIPT
