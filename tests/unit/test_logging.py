@@ -85,3 +85,10 @@ def test_the_critical_right_settings_may_be_logged(capsys: pytest.CaptureFixture
     record = json.loads(capsys.readouterr().out)
     assert (record["allow_forward"], record["allow_delete"]) == (True, False)
     assert record["allow_shared"] is True
+
+
+def test_forwarding_added_has_no_field_for_an_address(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ValueError, match="address") as error:
+        log_event("forwarding_added", address="a@b")
+    assert "a@b" not in str(error.value)
+    assert capsys.readouterr().out == ""

@@ -295,7 +295,12 @@ class ChangedScript(Result):
 class _ScriptInUse(ChangedScript):
     new_forwardings: Annotated[
         tuple[str, ...],
-        Field(description="Addresses to which the filter now forwards mail, and did not before."),
+        Field(
+            description=(
+                "Addresses to which the script forwards mail, and did not before. It forwards "
+                "only while it is active."
+            )
+        ),
     ] = ()
     no_copy: Annotated[
         bool,

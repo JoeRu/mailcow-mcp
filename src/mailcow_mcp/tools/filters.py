@@ -13,7 +13,7 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 
 from mailcow_mcp.config import Permission
-from mailcow_mcp.logging import log_internal_error
+from mailcow_mcp.logging import log_event, log_internal_error
 from mailcow_mcp.mail.errors import (
     InvalidInput,
     MailError,
@@ -47,6 +47,10 @@ _UNKNOWN = (
 _IF_MADE = "The following applies if the change was made."
 _MORE = "Only 100 scripts are listed, the active one among them. There are more."
 _NOT_ACTIVE = "The script is stored but not active. To use it, call activate_sieve_script."
+_NOT_FORWARDING = (
+    "The script is not active, so it forwards nothing yet. The forwarding takes effect when it is "
+    "activated with activate_sieve_script."
+)
 _AT_ONCE = "This is the active script, so the change takes effect at once, for all new mail."
 _KEEP_TEXT = "untrusted_previous_script is the only copy of the old text. Show it to the user."
 _SWITCHED = (
@@ -130,6 +134,17 @@ def _new_forwardings(script: str, old: str | None) -> tuple[tuple[str, ...], boo
             known = {address.lower() for address, _ in read_forwards(old)}
     new = [(a.lower(), stays) for a, stays in read_forwards(script) if a.lower() not in known]
     return tuple(dict.fromkeys(a for a, _ in new)), not all(stays for _, stays in new)
+
+
+def _log_forwarding(call: Call, new_forwardings: tuple[str, ...]) -> None:
+    """Record that a change added forwardings: how many, never to which addresses."""
+    if new_forwardings:
+        log_event(
+            "forwarding_added",
+            connection=call.credentials.connection_id,
+            mailbox=call.credentials.mailbox,
+            count=len(new_forwardings),
+        )
 
 
 def _find(session: ScriptSession, name: str) -> str | None:
@@ -322,6 +337,8 @@ async def put_sieve_script(call: Call, arguments: PutScript) -> Answer:
         notes = [_AT_ONCE, _STAYS] if active else [_STAYS]
         if previous is not None:
             notes += [_KEEP_TEXT, results.UNTRUSTED]
+        if new_forwardings and not active:
+            notes.insert(0, _NOT_FORWARDING)
         _uncertain(
             call,
             results.StoredScript(
@@ -341,6 +358,7 @@ async def put_sieve_script(call: Call, arguments: PutScript) -> Answer:
             if type(error) is not MailError:
                 raise
         else:
+            _log_forwarding(call, new_forwardings)
             return results.StoredScript(
                 status="done",
                 active=active,
@@ -403,6 +421,7 @@ async def activate_sieve_script(call: Call, arguments: OneScript) -> Answer:
         # between our check and this command, because ManageSieve activates by name. Our own
         # calls cannot, because those for one mailbox take turns.
         session.activate(name)
+        _log_forwarding(call, new_forwardings)
         return results.ActivatedScript(
             status="done",
             untrusted_previous_name=previous,

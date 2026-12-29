@@ -1345,3 +1345,83 @@ def test_right_that_the_administrator_took_away(
         assert '"redirect" is not allowed' in text
     before.store.close()
     assert sieve.changes == []
+
+
+# --- a forwarding that was added is logged, as a number only
+
+
+TO_BOTH = 'redirect "a@b.example"; redirect "c@d.example";'
+INACTIVE = "forwards nothing yet"
+
+
+def forwardings_logged(capsys: Any) -> list[dict[str, Any]]:
+    """The forwarding_added lines. Also checks that no line has an address or script text."""
+    logged = events(capsys)
+    assert not re.search("a@b|c@d|redirect", repr(logged))
+    connections = {event["connection"] for event in logged if event["event"] == "tool_call"}
+    found = [event for event in logged if event["event"] == "forwarding_added"]
+    for event in found:
+        assert list(event) == ["event", "connection", "mailbox", "count"]
+        assert {event.pop("connection")} == connections
+    return found
+
+
+ADDED_TWO = [{"event": "forwarding_added", "mailbox": MAILBOX, "count": 2}]
+
+
+def test_put_logs_the_number_of_new_forwardings(forward_client: Client, capsys: Any) -> None:
+    capsys.readouterr()
+    forward_client.call("put_sieve_script", name="ai", script=TO_BOTH)
+    assert forwardings_logged(capsys) == ADDED_TWO
+
+
+def test_activate_logs_the_number_of_new_forwardings(
+    forward_client: Client, sieve: Scripts, capsys: Any
+) -> None:
+    sieve.stored["ai"] = TO_BOTH
+    capsys.readouterr()
+    forward_client.call("activate_sieve_script", name="ai")
+    assert forwardings_logged(capsys) == ADDED_TWO
+    forward_client.call("activate_sieve_script", name="ai")
+    assert forwardings_logged(capsys) == []
+
+
+def test_change_without_a_new_forwarding_logs_none(
+    forward_client: Client, sieve: Scripts, capsys: Any
+) -> None:
+    sieve.stored["ai"] = TO_A
+    capsys.readouterr()
+    forward_client.call("put_sieve_script", name="ai", script=TO_A, replace=True)
+    forward_client.call("put_sieve_script", name="new", script=FILE)
+    assert forwardings_logged(capsys) == []
+
+
+@pytest.mark.parametrize("failure", [errors.MailError(), errors.Uncertain()])
+@pytest.mark.parametrize("tool", ["put_sieve_script", "activate_sieve_script"])
+def test_change_that_is_not_done_logs_no_forwarding(
+    tool: str, failure: Exception, forward_client: Client, sieve: Scripts, capsys: Any
+) -> None:
+    sieve.stored["ai"] = TO_A
+    sieve.before[COMMANDS[tool]] = raising(failure)
+    arguments = {"name": "ai"} if tool.startswith("activate") else {"name": "new", "script": TO_A}
+    capsys.readouterr()
+    forward_client.site.call(forward_client.token, tool, arguments)
+    assert forwardings_logged(capsys) == []
+
+
+def test_inactive_script_does_not_forward_yet(forward_client: Client, sieve: Scripts) -> None:
+    r = forward_client.call("put_sieve_script", name="ai", script=TO_A)
+    assert r["active"] is False and noted(r, INACTIVE, "activate_sieve_script")
+    sieve.active = "ai"
+    r = forward_client.call("put_sieve_script", name="ai", script=COPY_TO_C, replace=True)
+    assert r["new_forwardings"] == ["c@d.example"] and not noted(r, INACTIVE)
+
+
+def test_inactive_script_without_a_forwarding(forward_client: Client) -> None:
+    assert not noted(forward_client.call("put_sieve_script", name="ai", script=FILE), INACTIVE)
+
+
+def test_uncertain_put_of_an_inactive_script(forward_client: Client, sieve: Scripts) -> None:
+    sieve.after["put"] = raising(errors.Uncertain())
+    r = forward_client.call("put_sieve_script", name="ai", script=TO_A)
+    assert r["status"] == "uncertain" and noted(r, INACTIVE)
