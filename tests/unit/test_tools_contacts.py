@@ -596,7 +596,7 @@ def test_create_contact_puts_and_returns_an_id(mcp: McpSite, dav: DavServer, tok
         token,
         emails=["eve@example.org"],
         phones=[{"kind": "mobile", "text": "+49 1"}],
-        addresses=[{"text": "Street 1"}],
+        postal_addresses=[{"text": "Street 1"}],
         nickname="Evie",
         title="Boss",
         company="ACME",
@@ -662,7 +662,7 @@ def test_create_without_an_own_book(mcp: McpSite, dav: DavServer, token: str) ->
     [
         {"emails": ["a@example.org"] * 21},
         {"phones": [{"text": "1"}] * 21},
-        {"addresses": [{"text": "1"}] * 21},
+        {"postal_addresses": [{"text": "1"}] * 21},
         {"name": ""},
         {"name": "x" * 501},
         {"company": "x" * 501},

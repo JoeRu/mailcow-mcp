@@ -211,7 +211,7 @@ class CreateContact(Arguments):
     ] = ""
     emails: list[Annotated[str, Field(max_length=_MAX_TEXT)]] = []
     phones: list[_FieldValue] = []
-    addresses: list[_FieldValue] = []
+    postal_addresses: list[_FieldValue] = []
     nickname: Annotated[str, Field(max_length=_MAX_TEXT)] = ""
     title: Annotated[str, Field(max_length=_MAX_TEXT)] = ""
     company: Annotated[str, Field(max_length=_MAX_TEXT)] = ""
@@ -220,14 +220,14 @@ class CreateContact(Arguments):
 
 
 def _as_fields(a: CreateContact) -> WriteFields:
-    for group in (a.emails, a.phones, a.addresses):
+    for group in (a.emails, a.phones, a.postal_addresses):
         if len(group) > MAX_VALUES:
             raise InvalidInput(f"At most {MAX_VALUES} of each kind.")
     return WriteFields(
         name=a.name,
         emails=a.emails,
         phones=[Value(v.kind, v.text) for v in a.phones],
-        addresses=[Value(v.kind, v.text) for v in a.addresses],
+        addresses=[Value(v.kind, v.text) for v in a.postal_addresses],
         nickname=a.nickname,
         title=a.title,
         company=a.company,
