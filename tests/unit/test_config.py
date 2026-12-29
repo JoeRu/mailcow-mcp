@@ -26,6 +26,7 @@ def test_hostname_alone_gives_every_default() -> None:
         allow_forward=True,
         allow_delete=True,
         allow_shared=True,
+        allow_contact_write=False,
         send_limit_per_hour=20,
         max_recipients=20,
         attachment_max_bytes=5 * 1024 * 1024,
@@ -64,6 +65,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         MCP_ALLOW_FILTER_FORWARD="false",
         MCP_ALLOW_FILTER_DELETE="false",
         MCP_ALLOW_SHARED_FOLDERS="false",
+        MCP_ALLOW_CONTACT_WRITE="true",
         MCP_SEND_LIMIT_PER_HOUR="7",
         MCP_MAX_RECIPIENTS="8",
         MCP_ATTACHMENT_MAX_MB="9",
@@ -86,6 +88,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         allow_forward=False,
         allow_delete=False,
         allow_shared=False,
+        allow_contact_write=True,
         send_limit_per_hour=7,
         max_recipients=8,
         attachment_max_bytes=9 * 1024 * 1024,
@@ -114,6 +117,7 @@ def test_empty_strings_count_as_unset() -> None:
         "MCP_ALLOW_FILTER_FORWARD",
         "MCP_ALLOW_FILTER_DELETE",
         "MCP_ALLOW_SHARED_FOLDERS",
+        "MCP_ALLOW_CONTACT_WRITE",
         "MCP_SEND_LIMIT_PER_HOUR",
         "MCP_MAX_RECIPIENTS",
         "MCP_ATTACHMENT_MAX_MB",
@@ -230,6 +234,7 @@ def test_other_numbers_must_be_positive(name: str) -> None:
 BOOLEANS = ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR", "MCP_ALLOW_FILTERS"]
 BOOLEANS += ["MCP_ALLOW_CONTACTS"]
 BOOLEANS += ["MCP_ALLOW_FILTER_FORWARD", "MCP_ALLOW_FILTER_DELETE", "MCP_ALLOW_SHARED_FOLDERS"]
+BOOLEANS += ["MCP_ALLOW_CONTACT_WRITE"]
 
 
 @pytest.mark.parametrize("name", BOOLEANS)
@@ -579,3 +584,66 @@ def test_forward_addresses_stay_out_of_the_grant_repr() -> None:
     assert "secret@example.com" not in repr(grant)
     assert grant.forward is True
     assert grant.forward_to == ("secret@example.com",)
+
+
+WRITE_RIGHTS = ("write", "write_address", "write_delete")
+
+
+@pytest.mark.parametrize(
+    ("address", "delete"), [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_write_scopes_round_trip(address: bool, delete: bool) -> None:
+    grant = Grant(
+        Permission.SEND,
+        True,
+        True,
+        forward=True,
+        delete=True,
+        shared=True,
+        forward_to=("a@b.example",),
+        write=True,
+        write_address=address,
+        write_delete=delete,
+    )
+    assert "contacts:write" in grant.scopes
+    assert ("contacts:write:address" in grant.scopes) == address
+    assert ("contacts:write:delete" in grant.scopes) == delete
+    assert Grant.from_scopes(reversed(grant.scopes)) == grant
+
+
+def test_write_needs_contacts_and_nested_need_write() -> None:
+    nested = ["contacts:write:address", "contacts:write:delete"]
+    without_contacts = Grant.from_scopes(["mail:read", "contacts:write", *nested])
+    assert without_contacts == Grant(Permission.READ)
+    without_base = Grant.from_scopes(["mail:read", "contacts:read", *nested])
+    assert without_base == Grant(Permission.READ, contacts=True)
+
+
+def test_the_maximum_limits_the_write_rights() -> None:
+    full = Grant(Permission.READ, contacts=True, write=True, write_address=True, write_delete=True)
+    assert full.limited(full) == full
+    assert full.limited(Grant(Permission.READ, contacts=True)) == Grant(
+        Permission.READ, contacts=True
+    )
+    for right in WRITE_RIGHTS:
+        less = full.limited(dataclasses.replace(full, **{right: False}))
+        assert less == dataclasses.replace(full, **{right: False})
+
+
+@pytest.mark.parametrize(
+    ("write", "contacts", "gate", "offered"),
+    [
+        ("true", "true", "gate", True),
+        ("", "true", "gate", False),
+        ("false", "true", "gate", False),
+        ("true", "false", "gate", False),
+        ("true", "true", "", False),
+    ],
+)
+def test_write_rights_need_the_flag_and_contacts(
+    write: str, contacts: str, gate: str, offered: bool
+) -> None:
+    maximum = load(
+        MCP_ALLOW_CONTACT_WRITE=write, MCP_ALLOW_CONTACTS=contacts, MCP_GATE=gate
+    ).max_grant
+    assert [getattr(maximum, right) for right in WRITE_RIGHTS] == [offered] * 3

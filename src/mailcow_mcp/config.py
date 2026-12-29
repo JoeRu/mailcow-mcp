@@ -38,10 +38,13 @@ class Permission(enum.IntEnum):
 
 _FILTERS_SCOPE = "mail:filters"
 _CONTACTS_SCOPE = "contacts:read"
+_WRITE_SCOPE = "contacts:write"
 # The critical rights: what is refused unless the user allows it.
 _FORWARD_SCOPE = "mail:filters:forward"
 _DELETE_SCOPE = "mail:filters:delete"
 _SHARED_SCOPE = "mail:shared"
+_WRITE_ADDRESS_SCOPE = "contacts:write:address"
+_WRITE_DELETE_SCOPE = "contacts:write:delete"
 _FORWARD_TO = "forward-to:"  # before each allowed target
 
 
@@ -60,6 +63,12 @@ class Grant:
     """Filter rules may discard or reject mail. Needs filters."""
     shared: bool = False
     """Mail may be moved into shared folders. Needs organise."""
+    write: bool = False
+    """Create and change contacts. Needs contacts."""
+    write_address: bool = False
+    """Addresses in an existing contact may be changed or removed. Needs write."""
+    write_delete: bool = False
+    """Contacts may be deleted. Needs write."""
     forward_to: tuple[str, ...] = field(default=(), repr=False)
     """The addresses to which mail may be forwarded, lower-case and each once."""
 
@@ -76,7 +85,11 @@ class Grant:
         shared = (_SHARED_SCOPE,) if self.shared else ()
         targets = tuple(_FORWARD_TO + address for address in self.forward_to)
         critical = forward + delete + shared + targets
-        return self.permission.scopes + filters + contacts + critical
+        write = (_WRITE_SCOPE,) if self.write else ()
+        address = (_WRITE_ADDRESS_SCOPE,) if self.write_address else ()
+        removal = (_WRITE_DELETE_SCOPE,) if self.write_delete else ()
+        writing = write + address + removal
+        return self.permission.scopes + filters + contacts + writing + critical
 
     @classmethod
     def from_scopes(cls, scopes: Iterable[str]) -> Self | None:
@@ -90,6 +103,8 @@ class Grant:
         if permission is None:
             return None
         filters = _FILTERS_SCOPE in found
+        contacts = _CONTACTS_SCOPE in found
+        write = contacts and _WRITE_SCOPE in found
         targets = tuple(
             scope.removeprefix(_FORWARD_TO)
             for scope in given
@@ -99,11 +114,14 @@ class Grant:
         return cls(
             permission,
             filters,
-            _CONTACTS_SCOPE in found,
+            contacts,
             forward=forward,
             delete=filters and _DELETE_SCOPE in found,
             shared=permission >= Permission.ORGANISE and _SHARED_SCOPE in found,
             forward_to=targets if forward else (),
+            write=write,
+            write_address=write and _WRITE_ADDRESS_SCOPE in found,
+            write_delete=write and _WRITE_DELETE_SCOPE in found,
         )
 
     def limited(self, maximum: "Grant") -> "Grant":
@@ -117,6 +135,9 @@ class Grant:
             delete=self.delete and maximum.delete,
             shared=self.shared and maximum.shared,
             forward_to=self.forward_to if maximum.forward else (),
+            write=self.write and maximum.write,
+            write_address=self.write_address and maximum.write_address,
+            write_delete=self.write_delete and maximum.write_delete,
         )
 
 
@@ -254,6 +275,7 @@ class Settings:
     allow_forward: bool
     allow_delete: bool
     allow_shared: bool
+    allow_contact_write: bool
     send_limit_per_hour: int
     max_recipients: int
     attachment_max_bytes: int
@@ -278,6 +300,7 @@ class Settings:
     @property
     def max_grant(self) -> Grant:
         """The most that users can allow."""
+        write = self.allow_contact_write and self.contacts_active
         return Grant(
             self.max_permission,
             self.allow_filters,
@@ -285,6 +308,9 @@ class Settings:
             forward=self.allow_forward and self.allow_filters,
             delete=self.allow_delete and self.allow_filters,
             shared=self.allow_shared and self.max_permission >= Permission.ORGANISE,
+            write=write,
+            write_address=write,
+            write_delete=write,
         )
 
     @classmethod
@@ -306,6 +332,7 @@ class Settings:
             allow_forward=_boolean(env, "MCP_ALLOW_FILTER_FORWARD", True),
             allow_delete=_boolean(env, "MCP_ALLOW_FILTER_DELETE", True),
             allow_shared=_boolean(env, "MCP_ALLOW_SHARED_FOLDERS", True),
+            allow_contact_write=_boolean(env, "MCP_ALLOW_CONTACT_WRITE", False),
             send_limit_per_hour=_number(env, "MCP_SEND_LIMIT_PER_HOUR", 20, minimum=0),
             max_recipients=_number(env, "MCP_MAX_RECIPIENTS", 20),
             attachment_max_bytes=_megabytes(env, "MCP_ATTACHMENT_MAX_MB", 5, MAX_ATTACHMENT_MB),
