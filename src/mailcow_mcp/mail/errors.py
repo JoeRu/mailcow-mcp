@@ -105,8 +105,8 @@ class Conflict(MailError):
     """The card changed since it was read, or already exists."""
 
     default = (
-        "The contact could not be changed safely (it may have changed, or already exist). "
-        "Read it again and retry once; if that fails too, change it in SOGo."
+        "The contact changed while the add-on was working on it, or a contact of this name "
+        "already exists. Read it again and retry once; if it fails again, use SOGo."
     )
 
 

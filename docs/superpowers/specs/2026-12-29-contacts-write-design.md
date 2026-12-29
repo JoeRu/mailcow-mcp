@@ -142,7 +142,7 @@ A failed write never leaves a half-written card: `PUT` is one request that repla
 
 ## 10. Log
 
-- `tool_call` as elsewhere. For a write, `count` is 1 (or 0 if nothing changed). **Never logged:** names, addresses, field values, book names, IDs — as for reading.
+- `tool_call` as elsewhere. For a write, `count` is 1 for a write that was carried out, and 0 when nothing was written (e.g. deleting a contact that was already gone). **Never logged:** names, addresses, field values, book names, IDs — as for reading.
 - New outcomes in `signin_failed`/`tool_call`: `not_writable`, `address_change_forbidden`, `conflict`, `rejected`.
 - New fields in `connection_created`: `contacts_write`, `contacts_write_address`, `contacts_write_delete` (booleans — which write rights the connection got; never the data). New field in `started`: `allow_contact_write`. If the write flag is on but contacts are inactive (`MCP_ALLOW_CONTACTS` off, or no gate), the start logs `contacts_inactive` with reason `write_without_contacts`; with `MCP_ALLOW_CONTACTS` on and no gate, it logs `no_gate` as well.
 - **nginx's own log** sees `PUT`/`DELETE` and the card path (so a card name, and for a card in the GAL — which we never write — it would be an address). `docs/logs.md` already says the path is logged for reads; it gains a line that writes appear there too, and that repeated writes by one connection can mean an AI is editing the book under a hostile instruction.

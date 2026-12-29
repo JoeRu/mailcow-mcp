@@ -514,7 +514,10 @@ TOOLS: list[Tool[Any]] = [
         result=results.CreatedContact,
         run=create_contact,
         annotations=ToolAnnotations(
-            read_only_hint=False, idempotent_hint=False, open_world_hint=False
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
         ),
     ),
     Tool(
