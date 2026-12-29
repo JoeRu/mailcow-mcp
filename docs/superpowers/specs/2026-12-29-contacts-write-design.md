@@ -47,13 +47,15 @@ Three nested rights, all off by default, shown only when reading contacts is alr
 
 ## 3. The way to SOGo and the gate
 
-Reading already opened port 443 of the gate to nginx when `MCP_ALLOW_CONTACTS=true`. Writing adds only two HTTP methods on that same path, and only when `MCP_ALLOW_CONTACT_WRITE=true`:
+Reading already opened the gate's port 443 to nginx when `MCP_ALLOW_CONTACTS=true`. **The gate adds nothing for writing.** It is a fixed-target TLS tunnel (`gate.py`: `Route(443, "inner", "nginx", …)`, present only when `MCP_ALLOW_CONTACTS`) and does not read what flows through it, so it cannot tell `PUT` from `GET` inside the TLS stream and cannot allow-list methods. Writing adds no gate route, port, flag effect or capability; it uses the same nginx:443 tunnel that reading already uses.
+
+The method restriction therefore lives **entirely in the add-on**: `DavSession` sends `PUT`/`DELETE` only when the write grant is present, and only below the user's own books.
 
 - `PUT` — create a card (`If-None-Match: *`) or replace one (`If-Match: <etag>`), below `/Contacts/<own-book>/`.
 - `DELETE` — remove a card (`If-Match: <etag>`), below `/Contacts/<own-book>/`.
 - Still `PROPFIND` and `GET` for reading. Still no redirect followed. Still the program name in `User-Agent`.
-- The gate's allow-list of methods is extended to `PUT`/`DELETE` **only** when the write flag is on; otherwise the gate rejects them, so a bug or a compromised add-on without the flag cannot write.
 - `PUT`/`DELETE` are refused by the add-on for any path that is not one of the **user's own** personal books (section 5). The GAL path (`/Contacts/<domain>/`) and any book whose `owner` is not the user are never written.
+- **This is not a containment boundary against a compromised add-on.** As the read design (its section 3) already states, an attacker who controls the add-on can reach mailcow's public website anyway; with contacts enabled, such an attacker could issue any DAV method, writes included, and the gate could not stop it. `MCP_ALLOW_CONTACT_WRITE` and the write grant are product and consent controls over what the add-on's own code does — exactly like the mail `send` permission — not a sandbox against hostile code. The security posture is unchanged from the already-accepted read threat model.
 - `NGINX_USE_PROXY_PROTOCOL=y`: as for reading, writing then also needs a PROXY header on port 443, which is not supported at first; sign-in with contacts ends with "try again". Documented, not handled in code at first (see the read design and section 11 here).
 
 ## 4. Sign-in
@@ -166,7 +168,7 @@ README (the write box and its two nested options, the admin flag, the "never sil
 - Create a contact, read it back with `find_contacts`/`get_contact`; update non-address fields; add an e-mail (base right); change/remove an e-mail (needs `:address`); delete (needs `:delete`).
 - Concurrency: change the card in SOGo between the add-on's read and write, assert `conflict` and no clobber.
 - A write to the domain's list and to a shared book: refused by the add-on before any request.
-- Gate: with `MCP_ALLOW_CONTACT_WRITE` off, `PUT`/`DELETE` to the gate are rejected; with it on, exactly those two methods on port 443 become reachable, SOGo's own port still out of reach.
+- Add-on method control: with the write grant absent, `DavSession` never issues `PUT`/`DELETE` (asserted at the client layer); with it present, it does. Without `MCP_ALLOW_CONTACTS` the nginx:443 tunnel is absent entirely (the existing read-side gate test); the gate itself is unchanged by writing.
 - DAV taken away / app password deleted during a write: `dav_not_allowed` / sign-out, as reading.
 
 **End to end (runs at release):** sign-in with the write ticks; a benign "save this person"; a hostile mail that asks the AI to change the boss's address — refused without `:address`, and with `:address` the change is named in the result, never silent.
@@ -186,7 +188,7 @@ README (the write box and its two nested options, the admin flag, the "never sil
 
 Writing ships inside the single 0.6 tag, after all 0.6 sub-projects merge; it is never released alone. To switch it on: contacts must already be on (gate + `MCP_ALLOW_CONTACTS`), then add `MCP_ALLOW_CONTACT_WRITE=true` and `docker compose up -d mailcow-mcp`; each user re-connects with the write tick (and the nested ticks they want). Way back: `MCP_ALLOW_CONTACT_WRITE=false` takes all three write scopes from every connection at once; reading and mail stay. Older versions ignore scopes they do not know.
 
-Order within the sub-project: 1) `dav/vcard_write.py` with `vobject`, unit-tested; 2) the gate's `PUT`/`DELETE` allow when the flag is on; 3) the write scopes, the admin flag, the sign-in box; 4) the three tools; 5) tests and documentation.
+Order within the sub-project: 1) `dav/vcard_write.py` with `vobject`, unit-tested; 2) the write verbs in `DavSession` (`PUT`/`DELETE`, ETag, own-book guard); 3) the write scopes, the admin flag, the sign-in boxes; 4) the three tools; 5) tests and documentation. (The gate is untouched — see section 3.)
 
 ## 15. Open decisions
 
