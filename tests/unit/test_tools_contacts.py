@@ -807,9 +807,7 @@ def updated(answer: results.Answer) -> results.UpdatedContact:
     return answer.result
 
 
-@pytest.mark.parametrize(
-    "emails", [[BOSS, "pa@x.org"], ["pa@x.org", BOSS], ["BOSS@X.org", "pa@x.org"]]
-)
+@pytest.mark.parametrize("emails", [[BOSS, "pa@x.org"], ["BOSS@X.org", "pa@x.org", "cfo@x.org"]])
 def test_update_adds_an_email_at_the_base_right(
     emails: list[str], mcp: McpSite, dav: DavServer, token: str
 ) -> None:
@@ -833,6 +831,10 @@ def test_update_adds_an_email_at_the_base_right(
         ((), []),
         ((), [""]),
         ((), [f"Anna <{BOSS}>"]),
+        # nothing is removed, but another address would be the first
+        ((), ["attacker@evil.org", BOSS]),
+        ((f"EMAIL:{BOSS}", "EMAIL:cfo@x.org"), ["cfo@x.org", BOSS]),
+        ((f"EMAIL:{BOSS}", "EMAIL:cfo@x.org"), [BOSS, "attacker@evil.org", "cfo@x.org"]),
         ((), [f"{BOSS},attacker@evil.org"]),
         ((f"EMAIL:{BOSS}", "EMAIL:pa@x.org"), [BOSS, "attacker@evil.org"]),
         ((f"item1.EMAIL;TYPE=work:{BOSS}",), ["attacker@evil.org"]),
@@ -852,7 +854,7 @@ def test_update_refuses_to_change_an_email_without_the_address_right(
     assert writes(dav) == []
 
 
-@pytest.mark.parametrize("emails", [["attacker@evil.org"], []])
+@pytest.mark.parametrize("emails", [["attacker@evil.org"], [], ["attacker@evil.org", BOSS]])
 def test_update_changes_an_email_with_the_address_right(
     emails: list[str], mcp: McpSite, dav: DavServer, token: str
 ) -> None:
