@@ -173,7 +173,7 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 | `connection_ended` | A connection was deleted. `credentials_rejected`: the app password was deleted. `revoked`: disconnected in the application. `expired`: not used for long. `refresh_reused`, `code_reused`: a token was used twice | For the last two, ask the user |
 | `signin_failed` | A sign-in was refused | See above |
 | `tool_call` | The AI used a tool, see `outcome` | |
-| `forwarding_added` | A change added forwardings to a script (put, activate or take over). `count` is their number, **never an address**. It counts additions to a script, not forwardings that run: an inactive script is logged when stored, and again when activated. **If the result of storing or activating is `uncertain`, there is no such line,** only the `tool_call` | Ask the user whether they wanted it |
+| `forwarding_added` | A change added forwardings to a script (put, activate or take over). `count` is their number, **never an address**. It counts additions to a script, not forwardings that run: an inactive script is logged when stored, and again when activated, unless the script that was active until then already forwards to the same address. Activating `sogo` is never logged. **If the result of storing or activating is `uncertain`, there is no such line,** only the `tool_call` | Ask the user whether they wanted it |
 | `client_registered`, `client_document_fetched` | An application introduced itself | |
 | `client_document_refused`, `oauth_rejected` | An application made a mistake, or somebody tries things out | Watch if there are many |
 | `token_rejected` | An expired or unknown token. Normal now and then | **Do not ban the address** |
