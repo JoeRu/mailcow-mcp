@@ -406,6 +406,7 @@ _SHARED_SOURCE_TEXT = (
     "uses that folder. Nothing was changed, also not for the other messages of this call. The "
     "user can do it in a mail program."
 )
+_TRASH_TARGET_TEXT = "The target is a Trash folder. Use the tool for trashing instead."
 _FOLDER_NAME_TEXT = (
     "The folder name is not valid. No level of it may be empty, '.' or '..', and it may not "
     "begin with ~, begin or end with a space, or contain *, % or invisible characters. Nothing "
@@ -1307,6 +1308,13 @@ class ImapSession:
         """Return what separates the levels of the user's own folders. Call _own() before."""
         return next((sep for _, sep, own in self._namespaces or () if own and sep), "/")
 
+    def _last_level(self, name: str) -> str:
+        """Return the name without the folders above it. Call _own() before."""
+        for _, separator, _ in self._namespaces or ():
+            if separator:
+                name = name.rsplit(separator, 1)[-1]
+        return name
+
     def _check_own(self, name: str) -> None:
         if not self._own([Folder(name, None, None, None)]):
             raise SharedFolder(_OWN_FOLDERS_TEXT)
@@ -1636,10 +1644,14 @@ class ImapSession:
         if found is None or not found.selectable:
             raise NotFound("The target folder does not exist.")
         if found.role == "trash" or _DEFAULT_NAMES.get(found.name) == "trash":
-            raise InvalidInput("The target is a Trash folder. Use the tool for trashing instead.")
-        if not allow_shared:
-            if not self._own([found]):
+            raise InvalidInput(_TRASH_TARGET_TEXT)
+        if not self._own([found]):
+            if not allow_shared:
                 raise SharedFolder
+            # The server need not mark another person's Trash for this user, so the name counts.
+            if self._last_level(target).casefold() == "trash":
+                raise InvalidInput(_TRASH_TARGET_TEXT)
+        if not allow_shared:
             self._check_sources(ids)
         refuse = {target: "The message is already in the target folder."}
         return self._organise(ids, self._move_to(target), refuse)
