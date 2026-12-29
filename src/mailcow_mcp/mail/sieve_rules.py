@@ -883,6 +883,14 @@ class Rule:
     # The words and extensions in it that are not allowed without a further look
     forbidden: frozenset[str] = field(compare=False)
 
+    @property
+    def forwards(self) -> bool:
+        return "WORD:redirect" in self.key
+
+    @property
+    def replies(self) -> bool:
+        return "WORD:vacation" in self.key
+
 
 def _command_end(tokens: list[_Token], position: int) -> int:
     """Return the position behind the command that begins here, with its block if it has one.

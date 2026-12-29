@@ -258,6 +258,19 @@ class ScriptItem(BaseModel):
 
 class Scripts(Result):
     scripts: list[ScriptItem]
+    sogo_rules_missing: Annotated[
+        int | None,
+        Field(
+            description="How many of SOGo's rules the active script does not contain. 0 if sogo "
+            "is active. Absent if there is nothing to compare or a script cannot be read."
+        ),
+    ] = None
+    sogo_forwardings: Annotated[
+        int | None, Field(description="How many of the missing rules forward mail.")
+    ] = None
+    sogo_auto_reply: Annotated[
+        bool | None, Field(description="True: an automatic reply is among the missing rules.")
+    ] = None
 
 
 class Script(Result):

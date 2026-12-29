@@ -23,6 +23,7 @@ from mailcow_mcp.mail.errors import (
     TooLarge,
     Uncertain,
 )
+from mailcow_mcp.mail.sieve import ScriptName as ListedScript
 from mailcow_mcp.mail.sieve import ScriptSession
 from mailcow_mcp.mail.sieve_rules import (
     MAX_SCRIPT,
@@ -284,12 +285,38 @@ async def _change[R: results.Result](call: Call, change: Callable[[ScriptSession
 # --- Reading
 
 
+def _missing_from_active(
+    session: ScriptSession, active: str | None, has_sogo: bool
+) -> tuple[Rule, ...] | None:
+    """Return the rules of sogo that the active script lacks, or None if there is nothing to
+    compare: no sogo, no active script, or one of the two cannot be read or split."""
+    if active == _SOGO:
+        return ()
+    # A list that was cut may have left sogo out, so it is asked for by its name then.
+    if active is None or not (has_sogo or session.more_scripts):
+        return None
+    sogo_text, active_text = _readable(session, _SOGO), _readable(session, active)
+    if sogo_text is None or active_text is None:
+        return None
+    try:
+        present = set(rules(active_text))
+        return tuple(rule for rule in rules(sogo_text) if rule not in present)
+    except ScriptRefused:
+        return None
+
+
 class NoArguments(Arguments):
     pass
 
 
 async def list_sieve_scripts(call: Call, _: NoArguments) -> Answer:
-    found, more = await call.sieve(lambda session: (session.scripts(), session.more_scripts))
+    def read(session: ScriptSession) -> tuple[list[ListedScript], bool, tuple[Rule, ...] | None]:
+        found = session.scripts()
+        active = next((script.name for script in found if script.active), None)
+        has_sogo = any(script.name == _SOGO for script in found)
+        return found, session.more_scripts, _missing_from_active(session, active, has_sogo)
+
+    found, more, missing = await call.sieve(read)
     items = [
         results.ScriptItem(
             untrusted_name=results.cut(script.name, _MAX_NAME),
@@ -299,7 +326,12 @@ async def list_sieve_scripts(call: Call, _: NoArguments) -> Answer:
         for script in found
     ]
     notes = [results.UNTRUSTED, _MORE] if more else [results.UNTRUSTED]
-    return Answer(result=results.Scripts(scripts=items, notes=notes), count=len(items))
+    result = results.Scripts(scripts=items, notes=notes)
+    if missing is not None:
+        result.sogo_rules_missing = len(missing)
+        result.sogo_forwardings = sum(rule.forwards for rule in missing)
+        result.sogo_auto_reply = any(rule.replies for rule in missing)
+    return Answer(result=result, count=len(items))
 
 
 ScriptName = Annotated[

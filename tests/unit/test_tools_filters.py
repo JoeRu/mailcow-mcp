@@ -1779,3 +1779,63 @@ def test_a_foreign_active_script_does_not_vouch_for_itself(
     text = error(mcp.call(token, tool, arguments))
     assert "do not match those of the webmail" in text and "thief" not in text
     assert sieve.changes == [] and sieve.stored["work"] == foreign
+
+
+# --- what the active script lacks of SOGo's rules, in the list
+
+RULE_A = 'if header :contains "subject" "a" { fileinto "Invoices"; }\n'
+RULE_B = 'if header :contains "subject" "b" { fileinto "Trash"; }\n'
+FORWARD_RULE = 'if header :contains "subject" "f" { redirect "boss@work.example"; }\n'
+REPLY_RULE = 'if header :contains "subject" "r" { vacation :days 7 "secretreply"; }\n'
+COMPARISON = ("sogo_rules_missing", "sogo_forwardings", "sogo_auto_reply")
+
+
+def compared(mcp: McpSite, token: str) -> tuple[Any, ...]:
+    result = data(mcp.call(token, "list_sieve_scripts"))
+    return tuple(result.get(field) for field in COMPARISON)
+
+
+@pytest.mark.parametrize(
+    ("sogo", "active", "expected"),
+    [
+        (RULE_A + RULE_B, RULE_A, (1, 0, False)),
+        (RULE_A + FORWARD_RULE + REPLY_RULE, RULE_A, (2, 1, True)),
+        # What the active script has, too, is not missing, forwarding and reply included.
+        (RULE_A + FORWARD_RULE + REPLY_RULE, FORWARD_RULE + REPLY_RULE, (1, 0, False)),
+        (RULE_A + FORWARD_RULE, FORWARD_RULE + RULE_A, (0, 0, False)),
+        (FORWARD_RULE, "", (1, 1, False)),
+    ],
+)
+def test_list_compares_with_sogo(
+    sogo: str, active: str, expected: tuple[Any, ...], mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored = {"sogo": sogo, "ai": active}
+    sieve.active = "ai"
+    assert compared(mcp, token) == expected
+    assert sieve.changes == [] and sieve.stored == {"sogo": sogo, "ai": active}
+
+
+def test_list_with_sogo_active_lacks_nothing(mcp: McpSite, sieve: Scripts, token: str) -> None:
+    assert sieve.active == "sogo"
+    assert compared(mcp, token) == (0, 0, False)
+
+
+@pytest.mark.parametrize(
+    ("stored", "active"),
+    [
+        ({"work": FILE}, "work"),  # no sogo
+        ({}, None),
+        ({"sogo": FORWARD, "work": FILE}, None),  # no active script
+        ({"sogo": "if true { keep; ", "work": FILE}, "work"),  # sogo cannot be split
+        ({"sogo": "#" * (MAX_SCRIPT + 1), "work": FILE}, "work"),  # sogo cannot be read
+        ({"sogo": FORWARD, "work": "if true { keep; "}, "work"),  # active cannot be split
+    ],
+)
+def test_list_without_a_comparison(
+    stored: dict[str, str], active: str | None, mcp: McpSite, sieve: Scripts, token: str
+) -> None:
+    sieve.stored = stored
+    sieve.active = active
+    result = data(mcp.call(token, "list_sieve_scripts"))
+    assert len(result["scripts"]) == len(stored)
+    assert not set(COMPARISON) & set(result)
