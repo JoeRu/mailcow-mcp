@@ -762,3 +762,287 @@ def test_create_contact_is_registered_as_a_write_tool() -> None:
     tool = next(t for t in contacts.TOOLS if t.name == "create_contact")
     assert tool.contacts and tool.contacts_write and tool.changes
     assert tool.annotations.read_only_hint is not True
+
+
+# --- updating
+
+NOT_KNOWN_UPDATE = "may or may not have been changed"
+BOSS = "boss@x.org"
+
+
+def holds(dav: DavServer, *lines: str, book: str = "personal", owner: str = MAILBOX) -> str:
+    """Put one card into one book, and return its ID."""
+    dav.books = {book: (owner, {"a.vcf": card("Anna Weber", *(lines or (f"EMAIL:{BOSS}",)))})}
+    return contact_id(book, "a.vcf")
+
+
+def stored(dav: DavServer) -> vcard.Card:
+    found = vcard.parse(dav.books["personal"][1]["a.vcf"].encode())
+    assert found is not None
+    return found
+
+
+def update(
+    mcp: McpSite,
+    token: str,
+    id: str,
+    *,
+    address: bool = False,
+    seconds: float = 30,
+    **arguments: Any,
+) -> results.Answer:
+    parsed = results.parse_arguments(contacts.UpdateContact, {"id": id} | arguments)
+
+    async def run() -> results.Answer:
+        call = new_call(mcp, token, seconds)
+        if address:
+            call = replace(call, grant=replace(call.grant, write_address=True))
+        return await contacts.update_contact(call, parsed)
+
+    return asyncio.run(run())
+
+
+def updated(answer: results.Answer) -> results.UpdatedContact:
+    assert isinstance(answer.result, results.UpdatedContact)
+    return answer.result
+
+
+@pytest.mark.parametrize(
+    "emails", [[BOSS, "pa@x.org"], ["pa@x.org", BOSS], ["BOSS@X.org", "pa@x.org"]]
+)
+def test_update_adds_an_email_at_the_base_right(
+    emails: list[str], mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    id = holds(dav)
+    answer = update(mcp, token, id, emails=emails)
+    result = updated(answer)
+    assert (answer.count, answer.outcome) == (1, "ok")
+    assert result.id == id and result.untrusted_name == "Anna Weber"
+    assert result.untrusted_emails_before == [BOSS]
+    assert result.untrusted_emails_after == emails
+    assert result.changed_fields == ["emails"]
+    assert stored(dav).emails == emails
+    (put,) = [headers for method, _, headers in dav.requests if method == "PUT"]
+    assert put["If-Match"]
+
+
+@pytest.mark.parametrize(
+    ("lines", "emails"),
+    [
+        ((), ["attacker@evil.org"]),
+        ((), []),
+        ((), [""]),
+        ((), [f"Anna <{BOSS}>"]),
+        ((), [f"{BOSS},attacker@evil.org"]),
+        ((f"EMAIL:{BOSS}", "EMAIL:pa@x.org"), [BOSS, "attacker@evil.org"]),
+        ((f"item1.EMAIL;TYPE=work:{BOSS}",), ["attacker@evil.org"]),
+        # casefold() alone would take these for the same address
+        (("EMAIL:boss@stra\u00dfe.de",), ["boss@strasse.de"]),
+        (("EMAIL:support@x.org",), ["\u017fupport@x.org"]),
+        (("EMAIL:kim@x.org",), ["\u212aim@x.org"]),
+    ],
+)
+def test_update_refuses_to_change_an_email_without_the_address_right(
+    lines: tuple[str, ...], emails: list[str], mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    id = holds(dav, *lines)
+    with pytest.raises(errors.AddressChangeForbidden) as caught:
+        update(mcp, token, id, emails=emails, note="hi")
+    assert "@" not in caught.value.user_message
+    assert writes(dav) == []
+
+
+@pytest.mark.parametrize("emails", [["attacker@evil.org"], []])
+def test_update_changes_an_email_with_the_address_right(
+    emails: list[str], mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    id = holds(dav)
+    result = updated(update(mcp, token, id, address=True, emails=emails))
+    assert result.untrusted_emails_before == [BOSS]
+    assert result.untrusted_emails_after == emails
+    assert stored(dav).emails == emails
+
+
+def test_update_of_other_fields_keeps_the_emails(mcp: McpSite, dav: DavServer, token: str) -> None:
+    id = holds(dav, f"EMAIL:{BOSS}", "EMAIL:", "NOTE:old")
+    result = updated(
+        update(
+            mcp,
+            token,
+            id,
+            name="Anna Meyer",
+            note="",
+            phones=[{"kind": "mobile", "text": "+49 1"}],
+            postal_addresses=[{"text": "Street 1"}],
+        )
+    )
+    assert result.untrusted_name == "Anna Meyer"
+    assert result.untrusted_emails_before == result.untrusted_emails_after
+    assert sorted(result.changed_fields) == ["name", "note", "phones", "postal_addresses"]
+    found = stored(dav)
+    assert (found.name, found.note, found.emails) == ("Anna Meyer", "", [BOSS])
+    assert found.phones == [vcard.Value("mobile", "+49 1")]
+    assert found.addresses == [vcard.Value("other", "Street 1")]
+
+
+def test_update_is_not_refused_for_an_empty_email_line(
+    mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    """Such a line is no address, so it may go when an address is added."""
+    id = holds(dav, f"EMAIL:{BOSS}", "EMAIL:")
+    update(mcp, token, id, emails=[BOSS, "pa@x.org"])
+    assert stored(dav).emails == [BOSS, "pa@x.org"]
+
+
+def test_update_cuts_what_it_reports(mcp: McpSite, dav: DavServer, token: str) -> None:
+    lines = [f"EMAIL:{number}{'x' * 600}@x.org" for number in range(25)]
+    result = updated(update(mcp, token, holds(dav, *lines), note="hi"))
+    assert len(result.untrusted_emails_before) == len(result.untrusted_emails_after) == 20
+    assert result.untrusted_emails_before[0].endswith(results.CUT)
+    assert noted(result.model_dump(), "Only the first 20")
+
+
+@pytest.mark.parametrize("book", [DOMAIN, "shared"])
+def test_update_in_a_book_that_is_not_writable(
+    book: str, mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    id = holds(dav, book=book, owner="bob@example.org")
+    with pytest.raises(errors.NotWritable):
+        update(mcp, token, id, note="hi")
+    assert writes(dav) == []
+
+
+def test_update_of_a_card_that_is_gone(mcp: McpSite, dav: DavServer, token: str) -> None:
+    holds(dav)
+    with pytest.raises(errors.NotFound):
+        update(mcp, token, contact_id("personal", "gone.vcf"), note="hi")
+    assert writes(dav) == []
+
+
+@pytest.mark.parametrize("etag", [False, True])
+def test_update_of_a_card_that_cannot_be_changed_safely(
+    etag: bool, mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    """Without an ETag nothing is sent; with an old one SOGo says 412."""
+    id = holds(dav)
+    body = dav.books["personal"][1]["a.vcf"].encode()
+
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(200 if handler.command == "GET" else 412)
+        sent = body if handler.command == "GET" else b""
+        if etag:
+            handler.send_header("ETag", '"old"')
+        handler.send_header("Content-Length", str(len(sent)))
+        handler.end_headers()
+        handler.wfile.write(sent)
+
+    dav.answers[f"{dav.base}personal/a.vcf"] = answer
+    with pytest.raises(errors.Conflict):
+        update(mcp, token, id, note="hi")
+    assert len(writes(dav)) == etag
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"emails": ["a@example.org"] * 21},
+        {"phones": [{"text": "1"}] * 21},
+        {"postal_addresses": [{"text": "1"}] * 21},
+        {"name": "x" * 501},
+        {"note": "x" * 5001},
+        {"note": "a\ud800"},
+        {"emails": [BOSS, "a\ud800"]},
+    ],
+)
+def test_update_refuses_arguments(
+    arguments: dict[str, Any], mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    with pytest.raises(errors.InvalidInput):
+        update(mcp, token, holds(dav), **arguments)
+    assert writes(dav) == []
+
+
+def test_update_of_a_stored_card_that_cannot_be_edited(
+    mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    id = holds(dav, "NOTE:a\rEMAIL:hidden@x.org")
+    with pytest.raises(errors.InvalidInput, match="change it in SOGo"):
+        update(mcp, token, id, note="hi")
+    assert writes(dav) == []
+
+
+def during_the_put(dav: DavServer, act: Callable[[BaseHTTPRequestHandler], object]) -> str:
+    """Let GET work as usual, and act on the PUT."""
+    id = holds(dav)
+    body = dav.books["personal"][1]["a.vcf"].encode()
+
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        if handler.command != "GET":
+            act(handler)
+            return
+        handler.send_response(200)
+        handler.send_header("ETag", '"1"')
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    dav.answers[f"{dav.base}personal/a.vcf"] = answer
+    return id
+
+
+def unknown(answer: results.Answer, id: str) -> bool:
+    """Whether the answer claims neither that the change was made nor that it was not."""
+    result = updated(answer)
+    return (
+        (answer.count, answer.outcome) == (0, "uncertain")
+        and result.id == id
+        and result.untrusted_name is None
+        and result.untrusted_emails_before == []
+        and result.untrusted_emails_after == []
+        and result.changed_fields == []
+        and noted(result.model_dump(), NOT_KNOWN_UPDATE)
+    )
+
+
+def test_update_with_an_unknown_result(mcp: McpSite, dav: DavServer, token: str) -> None:
+    def fail(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(500)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    id = during_the_put(dav, fail)
+    assert unknown(update(mcp, token, id, note="hi"), id)
+
+
+def test_update_when_the_connection_ends_during_the_put(
+    mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    connection = mcp.connection(token)
+
+    def end(handler: BaseHTTPRequestHandler) -> None:
+        mcp.provider.drop_connection(connection)
+        handler.close_connection = True
+
+    id = during_the_put(dav, end)
+    assert unknown(update(mcp, token, id, note="hi"), id)
+
+
+def test_update_when_the_time_is_up_during_the_put(
+    mcp: McpSite, dav: DavServer, token: str
+) -> None:
+    gate = threading.Event()
+    id = during_the_put(dav, lambda _: gate.wait(10))
+    try:
+        answer = update(mcp, token, id, seconds=access.ANSWER_SECONDS + 1, note="hi")
+        assert unknown(answer, id)
+        assert len(writes(dav)) == 1
+    finally:
+        gate.set()
+
+
+def test_update_contact_is_registered_as_a_write_tool() -> None:
+    tool = next(t for t in contacts.TOOLS if t.name == "update_contact")
+    assert tool.contacts and tool.contacts_write and tool.changes
+    # adding an address needs no more than the right to write, so the guard is inside
+    assert not tool.contacts_write_address
+    assert tool.annotations.read_only_hint is not True
