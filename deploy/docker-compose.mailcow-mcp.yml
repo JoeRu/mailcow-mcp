@@ -113,6 +113,10 @@ services:
         MCP_MAX_PERMISSION: ${MCP_MAX_PERMISSION:-send}
         # Let users allow the management of their mail filters: true or false
         MCP_ALLOW_FILTERS: ${MCP_ALLOW_FILTERS:-true}
+        # Offer the boxes for critical rights at sign-in. None is ticked for the user.
+        MCP_ALLOW_FILTER_FORWARD: ${MCP_ALLOW_FILTER_FORWARD:-true}
+        MCP_ALLOW_FILTER_DELETE: ${MCP_ALLOW_FILTER_DELETE:-true}
+        MCP_ALLOW_SHARED: ${MCP_ALLOW_SHARED:-true}
         # Let users allow reading contacts. The address list of the domain is part of it.
         MCP_ALLOW_CONTACTS: ${MCP_ALLOW_CONTACTS:-false}
         # Refuse main passwords and app passwords that allow too much

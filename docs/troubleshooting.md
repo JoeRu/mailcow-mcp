@@ -85,13 +85,17 @@ All connections are gone, and everybody has to sign in again in their AI applica
 | "The server is processing other large messages" | The memory for large mail is in use. Try again in a minute |
 | Attachment too large | `MCP_ATTACHMENT_MAX_MB` or, for a forward, `MCP_FORWARD_MAX_MB` |
 | "The app password of this connection does not allow managing filters (any more)" | Sieve was taken from the app password or the mailbox. Allow it again, and wait 10 minutes, or connect again with another app password |
-| A filter is refused | It contains something that is [not allowed](../README.md#filters), such as a forwarding or `\d` in a regular expression, is too complex, looks for too much in the text or the headers of mails, or names a folder that does not exist. The answer says what, and often what to use instead, for example `:contains` instead of a complex `:regex`. Or make the filter in webmail |
+| A filter is refused | It contains something that is [not allowed](../README.md#filters), such as a forwarding without the [right](../README.md#critical-rights) or to an address that is not listed, or `\d` in a regular expression, is too complex, looks for too much in the text or the headers of mails, or names a folder that does not exist. The answer says what, and often what to use instead, for example `:contains` instead of a complex `:regex`. Or make the filter in webmail |
 | A filter that worked before cannot be activated or changed: "compares too much in the headers and flags" or "may name at most ..." or "may have at most ..." | It was stored before 0.4.0, which has limits for this. If it is active, it keeps running. Let the AI application replace it with one within the limits, for example with `:is` and whole addresses instead of `:contains`, or with fewer headers |
 | Spam lands in a folder instead of Junk | A filter with `fileinto` has moved it. mailcow sorts spam only after that, and only mail that is still kept. Ask the AI application to add the condition `not header :contains "X-Spam-Flag" "YES"` |
+| A box for a critical right is missing | `allow_forward`, `allow_delete` or `allow_shared` is `false` in `started`, or the level it needs is not offered: **Manage filters** for forwarding and deleting, **Organise** for shared folders. See [critical rights](../README.md#critical-rights) |
+| "A destination address is missing or not valid" at sign-in | **Filters may forward mail to others** is ticked. List at least one valid address, or remove the tick |
+| `MCP_ALLOW_FILTER_FORWARD=false`, `MCP_ALLOW_FILTER_DELETE=false` or `MCP_ALLOW_SHARED=false` has no effect | The Compose file is older than 0.6 and lacks the lines. See [New settings](../README.md#new-settings) |
+| A forwarding was set up, but there is no `forwarding_added` in the log | The result was `uncertain`: the connection broke before the mail server confirmed. Only the `tool_call` records the attempt. Look at the active script |
 | `MCP_ALLOW_FILTERS=false` has no effect | The add-on was installed before 0.3.0, and the line for it is missing in the Compose file. See [New settings](../README.md#new-settings) |
 | Mail is sorted, or answered, though the access has ended | Filters stay. See [below](#a-filter-that-nobody-wants-any-more) |
-| Filters, forwarding or automatic reply of the webmail stopped working | Another script is active. Ask the AI application to activate `sogo` again, or activate it in webmail |
-| Mail cannot be moved to a shared folder, or out of one | On purpose, see the [roadmap](roadmap.md) |
+| Filters, forwarding or automatic reply of the webmail stopped working | Another script is active. Ask the AI application to activate `sogo` again, or activate it in webmail. To keep both, see [taking over your webmail filters](../README.md#taking-over-your-webmail-filters) |
+| Mail cannot be moved to a shared folder, or out of one | It needs the box **Move mail into and out of shared folders**, then connect again. See [critical rights](../README.md#critical-rights). A move into a Trash folder of another person is always refused, and so is moving to the trash from a shared folder |
 | Many clients of one provider fail at once | Look whether the provider's address is banned: in the Fail2ban parameters of mailcow, and with `cscli decisions list` in CrowdSec. See [logs.md](logs.md#which-lines-are-for-crowdsec-and-netfilter) |
 
 ## Contacts
@@ -101,8 +105,6 @@ All connections are gone, and everybody has to sign in again in their AI applica
 ```bash
 docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tail -n 1
 ```
-
-This was not run against a live mailcow with contacts yet.
 
 | Problem | Likely cause and solution |
 |---|---|

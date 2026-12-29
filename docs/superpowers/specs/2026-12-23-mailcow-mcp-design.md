@@ -263,7 +263,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 
 | Event | When | Address is |
 |---|---|---|
-| `started` | The service starts. Fields: version and settings | none |
+| `started` | The service starts. Fields: version and settings, among them `allow_filters`, `allow_contacts`, `allow_forward`, `allow_delete`, `allow_shared` | none |
 | `stopped` | The service ended in good order. Otherwise `internal_error` with `shutdown_timeout`, or nothing if it was killed | none |
 | `signin_failed` | A sign-in was refused | the user's |
 | `signin_ok` | A connection was created | the user's |
@@ -279,7 +279,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `tool_call` | A tool ran | not logged |
 | `connection_ended` | A connection was deleted, with the reason | not logged |
 | `forwarding_inactive` | See above | none |
-| `forwarding_added` | The AI added one or more forwardings to a script (on put or activate). Fields: `connection`, `mailbox`, `count` | none |
+| `forwarding_added` | The AI added one or more forwardings to a script (on put, activate or take-over). Fields: `connection`, `mailbox`, `count` | none |
 | `contacts_inactive` | Contacts are allowed by the setting but stay off, at startup. Field: `reason` | none |
 | `purge_incomplete` | Expired data could not be removed completely; tried again after a minute. Field `reason` | none |
 | `internal_error` | Something unexpected happened. Field `detail`: kind and place of the error, or the library that reported one, never its text | none |

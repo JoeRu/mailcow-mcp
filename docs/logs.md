@@ -78,7 +78,7 @@ mcplog | jq -r 'select(.event == "tool_call" and .tool == "send_message" and .re
 **6. Changes to filters.** Filters stay when the access ends, so look at each of them:
 
 ```bash
-mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(put|activate|delete|rename)_sieve_script$"))) | {time, mailbox, tool, outcome, connection}'
+mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^((put|activate|delete|rename)_sieve_script|take_over_sogo_rules)$"))) | {time, mailbox, tool, outcome, connection}'
 ```
 
 `ok` and `uncertain` are changes, `filter_refused` is an attempt. **If `filter_refused` repeats, ask the user:** a mail may have told the AI to set up a forwarding. The log does not say what a filter contains. The user sees that [in mailcow](troubleshooting.md#a-filter-that-nobody-wants-any-more).
@@ -166,13 +166,14 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 
 | Event | Meaning | What to do |
 |---|---|---|
-| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate, `allow_contacts` whether users can allow reading contacts. It is `false` without a gate | |
+| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate, `allow_contacts` whether users can allow reading contacts. It is `false` without a gate. `allow_forward`, `allow_delete` and `allow_shared` show the settings `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` and `MCP_ALLOW_SHARED`: whether the box for that [critical right](../README.md#critical-rights) may be offered | |
 | `signin_ok`, `connection_created` | A user connected an application. `filters` and `contacts` say what it may do besides its level | Check that you know it |
 | `contacts_inactive` | Contacts are allowed by the setting but stay off, at the start. `no_gate`: there is no gate | [Switch to the gate](../README.md#switching-to-the-gate), or remove the setting |
 | `connection_refreshed` | An application renewed its access, about once an hour in use | |
 | `connection_ended` | A connection was deleted. `credentials_rejected`: the app password was deleted. `revoked`: disconnected in the application. `expired`: not used for long. `refresh_reused`, `code_reused`: a token was used twice | For the last two, ask the user |
 | `signin_failed` | A sign-in was refused | See above |
 | `tool_call` | The AI used a tool, see `outcome` | |
+| `forwarding_added` | A change added forwardings to a script (put, activate or take over). `count` is their number, **never an address**. It counts additions to a script, not forwardings that run: an inactive script is logged when stored, and again when activated. **If the result of storing or activating is `uncertain`, there is no such line,** only the `tool_call` | Ask the user whether they wanted it |
 | `client_registered`, `client_document_fetched` | An application introduced itself | |
 | `client_document_refused`, `oauth_rejected` | An application made a mistake, or somebody tries things out | Watch if there are many |
 | `token_rejected` | An expired or unknown token. Normal now and then | **Do not ban the address** |

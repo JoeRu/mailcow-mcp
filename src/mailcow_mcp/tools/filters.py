@@ -715,7 +715,8 @@ TOOLS: list[Tool[Any]] = [
         description=(
             "List the mailbox's filter scripts (Sieve) and which one is active. Only one is active "
             "at a time. The script sogo contains the filters, forwarding and vacation message that "
-            "the user set up in SOGo, the webmail."
+            "the user set up in SOGo, the webmail. sogo_rules_missing, sogo_forwardings and "
+            "sogo_auto_reply say which of those rules the active script lacks."
         ),
         permission=Permission.READ,
         filters=True,
