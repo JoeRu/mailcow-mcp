@@ -37,7 +37,7 @@ Three nested rights, all off by default, shown only when reading contacts is alr
 - `contacts:write` alone allows: **creating** a new contact, **changing non-address fields** of an existing one (name, nickname, title, company, phones, postal addresses, note, birthday), and **adding a new** e-mail address to a contact (additive — a new address next to the existing ones).
 - `contacts:write:address` is needed to **replace or remove an e-mail address that is already on the contact**. This is the §15 line: the dangerous act (redirecting where the user's mail goes) is behind its own tick.
 - `contacts:write:delete` is needed for `delete_contact`.
-- Writing requires reading: every update/delete names a contact by the `id` that a read tool returned, and the add-on reads the card before it writes it. So `contacts:write` without `contacts:read` is refused at sign-in.
+- Writing requires reading: every update/delete names a contact by the `id` that a read tool returned, and the add-on reads the card before it writes it. So `contacts:write` is never granted without `contacts:read` (section 4).
 
 **Admin flag.** `MCP_ALLOW_CONTACT_WRITE`, default `false`: the write box (and its two nested boxes) are not shown, and existing connections lose all three write scopes. One flag gates the whole write feature; the two nested rights are user boxes beneath it — an administrator who turns writing on accepts that users may tick the address/delete options. This mirrors the critical-rights model (one admin flag per feature, nested user boxes off by default). On the sign-in page these three rights appear together in a **Contacts** group of a by-resource layout (Mail, Filters, Contacts, Calendar) — a bounded 0.6 presentation change whose goal is to make permission control easier to follow; the underlying scopes and posted values are unchanged, and it is sequenced last in 0.6 once the write and calendar boxes exist. The flag has no effect unless contacts are active (gate + `MCP_ALLOW_CONTACTS`); if write is on but contacts are off, the box is not shown and the start logs it (section 10).
 
@@ -60,7 +60,7 @@ The method restriction therefore lives **entirely in the add-on**: `DavSession` 
 
 ## 4. Sign-in
 
-The present checks stay. When the write box is ticked, the sign-in check is the same single `PROPFIND` depth 0 on `/Contacts/` that reading already does — no write is attempted at sign-in (a probe write would create or change data). A 207 that proves read access is taken to prove write access too; a real write that is later refused by SOGo (403) is reported per-call (section 8). Ticking write without read is refused on the page ("Writing contacts needs reading contacts").
+The present checks stay. When the write box is ticked, the sign-in check is the same single `PROPFIND` depth 0 on `/Contacts/` that reading already does — no write is attempted at sign-in (a probe write would create or change data). A 207 that proves read access is taken to prove write access too; a real write that is later refused by SOGo (403) is reported per-call (section 8). If write is posted without read, the page drops the write right (and the two nested rights) without a message: the user gets fewer rights than ticked, never more. This mirrors how the forward and delete rights behave without filters, and JavaScript on the page prevents the state.
 
 ## 5. Which books are writable
 
@@ -100,7 +100,7 @@ Result: `{ "id": "…", "untrusted_name": "…", "created": true }` — the new 
 The add-on `GET`s the card (with its ETag), parses it, applies the changes, and `PUT`s it back with `If-Match: <etag>`.
 
 - **Adding** an e-mail (a value not already on the card) needs only `contacts:write`.
-- **Removing or replacing** an e-mail that is already on the card (clearing `emails`, or sending a list that drops or alters an existing address) needs `contacts:write:address`; without it the call is refused with `address_change_forbidden`, and the result names which address would have changed.
+- **Removing or replacing** an e-mail that is already on the card (clearing `emails`, or sending a list that drops or alters an existing address) needs `contacts:write:address`; without it the call is refused with `address_change_forbidden`. The refusal says that an existing address of the contact would be changed or removed, without naming it: no e-mail address appears in any message or log.
 - A `412` means the card changed since the read: reported as `conflict`, nothing written, "read the contact again".
 
 Result names the change: `{ "id": "…", "untrusted_name": "…", "untrusted_emails_before": […], "untrusted_emails_after": […], "changed_fields": ["phones", …] }`. The before/after e-mail lists are in the **result** (never a log), so the user/client can see any redirection.
@@ -126,7 +126,7 @@ Inherits the read design's error vocabulary (`permission_denied`, `invalid_input
 | Outcome | When |
 |---|---|
 | `not_writable` | The `id`'s book is the GAL or not owned by the user |
-| `address_change_forbidden` | An existing e-mail would change/vanish without `contacts:write:address`; the result names it |
+| `address_change_forbidden` | An existing e-mail would change/vanish without `contacts:write:address`; the message does not name it |
 | `conflict` | `412` — the card changed since it was read; nothing written |
 | `not_found` | `update`/`delete` of a card that no longer exists |
 | `rejected` | SOGo answered `403` (it forbids the write although the add-on allowed it) |
@@ -157,7 +157,7 @@ README (the write box and its two nested options, the admin flag, the "never sil
 
 - vCard writing: every field kind; round-trip against the shipped parser; an edit keeps unknown props (groups, X-, photo); escapes and folded lines; a built 3.0 card SOGo would accept.
 - Permission: all combinations of the three ticks, the admin flag, and the contacts/gate state; write without read refused; address change/removal refused without `:address`; delete refused without `:delete`.
-- The address guard: adding an e-mail is allowed at base level; replacing or removing one is refused without `:address`, and the refusal/result names the address.
+- The address guard: adding an e-mail is allowed at base level; replacing or removing one is refused without `:address`, the refusal explains this without naming the address.
 - Books: a write to the GAL path refused; a write to a shared (other-owner) book refused; only own books accepted.
 - IDs/paths: the read design's path rules for `update`/`delete` targets and for created card names; `'`/`"`/`\`/`..` refused.
 - ETag: `update`/`delete` send `If-Match`; a `412` gives `conflict` and writes nothing; `create` sends `If-None-Match: *`, a `412` gives `conflict`.

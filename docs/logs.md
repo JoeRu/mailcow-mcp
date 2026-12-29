@@ -49,10 +49,10 @@ A normal day:
 **2. New connections.** Do you know all of them?
 
 ```bash
-mcplog | jq -c 'select(.event == "connection_created") | {time, mailbox, permission, filters, contacts, client, connection}'
+mcplog | jq -c 'select(.event == "connection_created") | {time, mailbox, permission, filters, contacts, contacts_write, contacts_write_address, contacts_write_delete, client, connection}'
 ```
 
-`client` is the host that published the application's description, or `unverified` if the application registered itself. Neither proves who it is. `filters` says whether the application may manage filters, `contacts` whether it may read contacts.
+`client` is the host that published the application's description, or `unverified` if the application registered itself. Neither proves who it is. `filters` says whether the application may manage filters, `contacts` whether it may read contacts. `contacts_write`, `contacts_write_address` and `contacts_write_delete` are `true` or `false`: whether it may write contacts, change or remove an existing e-mail address, and delete a contact. They never say which contacts.
 
 **3. Failed sign-ins,** by address and reason:
 
@@ -94,7 +94,15 @@ docker compose logs --no-log-prefix --since 24h mailcow-mcp |
 
 This command was tried with a made-up log only, not yet against a live mailcow.
 
-**8. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
+**8. Changes to contacts.** Many writes by one connection can mean that an AI is editing the address book under a hostile instruction. Ask the user.
+
+```bash
+mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(create|update|delete)_contact$"))) | {time, mailbox, tool, outcome, connection}'
+```
+
+`ok` and `uncertain` are changes. `address_change_forbidden` is an attempt to change an address without the right: **if it repeats, ask the user,** a mail may have told the AI to redirect mail. No names, addresses or IDs of contacts are logged.
+
+**9. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
 
 ```bash
 gatelog | jq -r 'select(.event == "gate_connected") | .client' | sort | uniq -c | sort -rn
@@ -127,7 +135,7 @@ done)
 
 A stopped add-on comes back with `docker compose up -d`, also through an update of mailcow. If the suspicion stays, take it out of the Compose files, as in [Uninstalling](../README.md#uninstalling), but keep its volumes until you have looked into it.
 
-**9. Memory and restarts:**
+**10. Memory and restarts:**
 
 ```bash
 for ID in $(docker compose ps -aq mailcow-mcp "$WAY"); do
@@ -166,9 +174,9 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 
 | Event | Meaning | What to do |
 |---|---|---|
-| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate, `allow_contacts` whether users can allow reading contacts. It is `false` without a gate. `allow_forward`, `allow_delete` and `allow_shared` show the settings `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` and `MCP_ALLOW_SHARED_FOLDERS`: whether the box for that [critical right](../README.md#critical-rights) may be offered | |
-| `signin_ok`, `connection_created` | A user connected an application. `filters` and `contacts` say what it may do besides its level | Check that you know it |
-| `contacts_inactive` | Contacts are allowed by the setting but stay off, at the start. `no_gate`: there is no gate | [Switch to the gate](../README.md#switching-to-the-gate), or remove the setting |
+| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate, `allow_contacts` whether users can allow reading contacts, `allow_contact_write` whether they can allow changing them. Both are `false` without a gate. `allow_forward`, `allow_delete` and `allow_shared` show the settings `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` and `MCP_ALLOW_SHARED_FOLDERS`: whether the box for that [critical right](../README.md#critical-rights) may be offered | |
+| `signin_ok`, `connection_created` | A user connected an application. `filters`, `contacts` and the three `contacts_write...` fields say what it may do besides its level | Check that you know it |
+| `contacts_inactive` | Contacts, or writing them, are allowed by a setting but stay off, at the start. `no_gate`: there is no gate. `write_without_contacts`: `MCP_ALLOW_CONTACT_WRITE` is set, but contacts are not active | [Switch to the gate](../README.md#switching-to-the-gate) or [contacts on](../README.md#switching-contacts-on), or remove the setting |
 | `connection_refreshed` | An application renewed its access, about once an hour in use | |
 | `connection_ended` | A connection was deleted. `credentials_rejected`: the app password was deleted. `revoked`: disconnected in the application. `expired`: not used for long. `refresh_reused`, `code_reused`: a token was used twice | For the last two, ask the user |
 | `signin_failed` | A sign-in was refused | See above |
@@ -193,7 +201,7 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 | `gate_unreachable` | A target did not answer, see `target`: `addon`, `dovecot`, `postfix`, `nginx` (only for contacts) or `internet` | Normal during a restart. `internet` can also be a wrong host in somebody's sign-in. **Many of these are an alarm,** see [every day](#every-day) |
 | `internal_error` | A fault of the gate | Please report it with this line |
 
-The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox. `dav_not_allowed` means the same for DAV and contacts, and `contacts_unavailable` that the server offers no contacts for this mailbox.
+The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox. `dav_not_allowed` means the same for DAV and contacts, and `contacts_unavailable` that the server offers no contacts for this mailbox. Writing contacts has four outcomes of its own: `not_writable`, the contact is in no address book of the user's own; `address_change_forbidden`, an existing e-mail address would have changed without the right, so nothing was written; `conflict`, the contact changed since it was read or exists already, so nothing was written; `rejected`, SOGo forbade the write.
 
 ## Compare with mailcow's own logs
 
@@ -247,7 +255,7 @@ docker compose logs --no-log-prefix --since 24h nginx-mailcow | grep -E '"(GET|P
 
 This shows how often each address got which status. 401 is normal at the start of each connection.
 
-**With contacts, nginx's own log names people.** The add-on reads SOGo through nginx, so nginx logs the path of each request. **The path has the mailbox, and for one contact also the name of the card. In the address list of the domain, that name is the address of a person.** mailcow logs the same for every phone that syncs contacts. So remove these lines, too, before you post a log in public.
+**With contacts, nginx's own log names people.** The add-on reads and writes SOGo through nginx, so nginx logs the path of each request, also of each write (`PUT` and `DELETE`). **The path has the mailbox, and for one contact also the name of the card. In the address list of the domain, that name is the address of a person.** mailcow logs the same for every phone that syncs contacts. So remove these lines, too, before you post a log in public.
 
 The add-on names itself in each request. This shows its requests. It has not yet been run against a live mailcow:
 

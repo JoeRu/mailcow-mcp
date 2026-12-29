@@ -78,7 +78,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 
 | Problem | Likely cause and solution |
 |---|---|
-| A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION`, `MCP_ALLOW_FILTERS` or `MCP_ALLOW_CONTACTS` forbids it. Disconnect and connect again. For contacts, see [Contacts](#contacts) |
+| A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION`, `MCP_ALLOW_FILTERS`, `MCP_ALLOW_CONTACTS` or `MCP_ALLOW_CONTACT_WRITE` forbids it. Disconnect and connect again. For contacts, see [Contacts](#contacts) |
 | The AI does not find a new tool after an update | The application can keep the list of tools that it loaded before. First try to refresh the list in the application, or disconnect and connect again. If that does not help, delete the connector in the application and create it again. ChatGPT needed this after the update to 0.2.0, claude.ai did not. The tools for filters always need a new sign-in with **Manage filters** ticked |
 | The client has to sign in again | The app password was deleted, the connection was unused for 90 days, or a refresh token was used twice (`refresh_reused`) |
 | "Too many requests for this mailbox are running" | About ten slow requests at once. Try again |
@@ -119,6 +119,13 @@ docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tai
 | "This connection does not have the permission 'Read contacts'" (`permission_denied`) | Connect again and tick it. If the text names `MCP_ALLOW_CONTACTS`, the administrator does not allow it |
 | Nobody is found, although the person exists | Words must be in the name, an e-mail address or the company. "Mueller" does not find "Müller". Only the first 20 e-mail addresses of a contact are searched. A shared address book is only searched after the user has subscribed to it in SOGo |
 | The answer has `incomplete` | Some books were not searched completely, so a person can be missing. The reason: `time`, more than 30 seconds; `too_large`, more than 50 MB or 20,000 cards; `failed`, SOGo did not give the book; `unreadable_cards`, some cards could not be read; `too_many_books`, only 20 books are searched |
+| No box **Write contacts** on the sign-in page | `allow_contact_write` is `false` in `started`: `MCP_ALLOW_CONTACT_WRITE=true` is missing, the Compose file does not pass it on, see [Switching writing on](../README.md#switching-writing-on), or contacts themselves are off. The log then has `contacts_inactive` with `write_without_contacts` |
+| "Only your own address books can be written here" (`not_writable`) | The contact is in the address list of the domain or in a book that somebody else shares, or the user has no own address book. Change it in SOGo, with the rights needed there |
+| "An existing e-mail address of the contact would change ..." (`address_change_forbidden`) | The connection lacks **Change or remove an existing e-mail address**. Removing, replacing, reordering, or putting a new address first all count; only adding at the end is allowed without it. Connect again and tick the box, or make the change in SOGo. Nothing was written |
+| "The contact could not be changed safely ..." (`conflict`) | The contact was changed since it was read, or a card of this name exists already. The AI should read it again and retry once. If it fails again, change the contact in SOGo |
+| "The server did not allow this change to the contact" (`rejected`) | SOGo answered "forbidden" although the add-on allowed the write. Look at the access rights of the address book in SOGo |
+| Writing a contact answers "try again" or is `uncertain` | As for reading, see above. With `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf` it is persistent: contacts are not supported there. After `uncertain`, look in SOGo before trying again |
+| Phone numbers or postal addresses disappeared after a change | The contact had more than 20 of a kind. An update replaces the whole list, and the read tools show only the first 20. Edit such contacts in SOGo |
 | The address list of the domain is missing (`domain_list` is `not_available`) | It is switched off for the domain: **Global Address List** in the domain's settings in mailcow. A change takes effect when SOGo is started again. Or the mailbox has no list. `failed` means that it is there but could not be read completely |
 
 ### A filter that nobody wants any more

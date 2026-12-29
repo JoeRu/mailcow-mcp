@@ -300,7 +300,7 @@ Reasons of `connection_ended`: `credentials_rejected`, `revoked`, `code_reused`,
 
 Reasons of `forwarding_inactive`: `not_trusted`, `certificate`, `check_failed`.
 
-Reasons of `contacts_inactive`: `no_gate`.
+Reasons of `contacts_inactive`: `no_gate`, `write_without_contacts`.
 
 Reasons of `storage_limit_reached`: `registrations`, `signins`.
 

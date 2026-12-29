@@ -32,7 +32,7 @@ PurgeReason = Literal["blocked", "failed"]
 ForwardingReason = Literal["not_trusted", "certificate", "check_failed"]
 GateReason = Literal["address_refused", "request_malformed", "wrong_side", "busy"]
 GateTarget = Literal["addon", "dovecot", "postfix", "nginx", "internet"]
-ContactsReason = Literal["no_gate"]
+ContactsReason = Literal["no_gate", "write_without_contacts"]
 Outcome = Literal[
     "ok",
     "partial",  # some messages could not be changed
@@ -87,6 +87,9 @@ _FIELDS = frozenset(
         "permission",
         "filters",
         "contacts",
+        "contacts_write",
+        "contacts_write_address",
+        "contacts_write_delete",
         "client",
         "size",
         "recipient_count",
@@ -99,6 +102,7 @@ _FIELDS = frozenset(
         "allow_dcr",
         "allow_filters",
         "allow_contacts",
+        "allow_contact_write",
         "allow_forward",
         "allow_delete",
         "allow_shared",

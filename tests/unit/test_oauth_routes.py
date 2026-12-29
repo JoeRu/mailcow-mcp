@@ -1050,6 +1050,9 @@ def test_log_follows_a_connection(server: OAuthServer, capsys: Capture) -> None:
         "permission": "organise",
         "filters": False,
         "contacts": False,
+        "contacts_write": False,
+        "contacts_write_address": False,
+        "contacts_write_delete": False,
         "client": "app.example.com",
     }
     assert refreshed == {"event": "connection_refreshed", "connection": connection}

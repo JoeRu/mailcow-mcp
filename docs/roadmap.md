@@ -6,11 +6,10 @@ Plans, not promises. There are no dates.
 
 1. **0.4.0:** the gate, a second container between the add-on and mailcow ([design](superpowers/specs/2026-12-26-gate-design.md)). Done.
 2. **0.5.0:** contacts, read only ([design](superpowers/specs/2026-12-26-contacts-design.md)). Done.
-3. **0.6.0:** critical rights that the user can switch on, among them moving into and out of shared folders, and taking over the filters of the webmail (SOGo) ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)). Built, not released yet. Also planned: what is listed under "Version 2" below ([draft](superpowers/specs/2026-12-26-mail-organisation-design.md)), and the calendar, reading and writing ([draft](superpowers/specs/2026-12-26-calendar-design.md)).
+3. **0.6.0:** critical rights that the user can switch on, among them moving into and out of shared folders, and taking over the filters of the webmail (SOGo) ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)). Built, not released yet. Writing contacts in the user's own address books, with boxes of its own for existing e-mail addresses and deleting ([design](superpowers/specs/2026-12-29-contacts-write-design.md)). Done, built, not released yet. Also planned: what is listed under "Version 2" below ([draft](superpowers/specs/2026-12-26-mail-organisation-design.md)), and the calendar, reading and writing ([draft](superpowers/specs/2026-12-26-calendar-design.md)).
 
 ## Later
 
-- Adding contacts, with a permission and a design of its own. An address in an existing contact should never be replaced: a hostile mail could redirect all later mail to somebody else.
 - Contacts with `NGINX_USE_PROXY_PROTOCOL=y`
 
 ## Version 2: organising mail (high priority)

@@ -353,6 +353,9 @@ class Provider:
                 permission=grant.permission.name.lower(),
                 filters=grant.filters,
                 contacts=grant.contacts,
+                contacts_write=grant.write,
+                contacts_write_address=grant.write_address,
+                contacts_write_delete=grant.write_delete,
                 client=client_url_host(client_id) if verified else "unverified",
                 **({} if verified else {"client_id": client_id}),  # as in client_registered
             )

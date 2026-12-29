@@ -80,6 +80,7 @@ def main() -> int:
         allow_dcr=settings.allow_dcr,
         allow_filters=settings.allow_filters,
         allow_contacts=settings.contacts_active,
+        allow_contact_write=settings.allow_contact_write and settings.contacts_active,
         allow_forward=settings.allow_forward,
         allow_delete=settings.allow_delete,
         allow_shared=settings.allow_shared,
@@ -93,6 +94,9 @@ def main() -> int:
     if settings.allow_contacts and not settings.contacts_active:
         reason: ContactsReason = "no_gate"
         log_event("contacts_inactive", reason=reason)
+    if settings.allow_contact_write and not settings.contacts_active:
+        why: ContactsReason = "write_without_contacts"
+        log_event("contacts_inactive", reason=why)
     try:
         server.run([sock])
     finally:  # uvicorn repeats the signal, which ends the process

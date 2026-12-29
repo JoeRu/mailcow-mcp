@@ -83,6 +83,7 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         "allow_dcr": True,
         "allow_filters": True,
         "allow_contacts": False,
+        "allow_contact_write": False,
         "allow_forward": True,
         "allow_delete": True,
         "allow_shared": True,
@@ -151,7 +152,48 @@ def test_contacts_with_a_gate(tmp_path: Path) -> None:
         process.send_signal(signal.SIGTERM)
         out, _ = process.communicate(timeout=30)
     assert (started["event"], started["allow_contacts"]) == ("started", True)
+    assert started["allow_contact_write"] is False
     assert "contacts_inactive" not in out
+
+
+def test_contact_write_with_contacts(tmp_path: Path) -> None:
+    env = environment(
+        tmp_path,
+        free_port(),
+        MCP_ALLOW_CONTACTS="true",
+        MCP_ALLOW_CONTACT_WRITE="true",
+        MCP_GATE="gate",
+    )
+    with running(env) as process:
+        assert process.stdout
+        started = json.loads(process.stdout.readline())
+        process.send_signal(signal.SIGTERM)
+        out, _ = process.communicate(timeout=30)
+    assert started["allow_contact_write"] is True
+    assert "contacts_inactive" not in out
+
+
+@pytest.mark.parametrize(
+    ("changes", "reasons"),
+    [
+        ({}, ["write_without_contacts"]),
+        ({"MCP_GATE": "gate"}, ["write_without_contacts"]),
+        ({"MCP_ALLOW_CONTACTS": "true"}, ["no_gate", "write_without_contacts"]),
+    ],
+    ids=["neither", "no contacts", "no gate"],
+)
+def test_contact_write_without_contacts_stays_off(
+    changes: dict[str, str], reasons: list[str], tmp_path: Path
+) -> None:
+    env = environment(tmp_path, free_port(), MCP_ALLOW_CONTACT_WRITE="true", **changes)
+    with running(env) as process:
+        assert process.stdout
+        started = json.loads(process.stdout.readline())
+        inactive = [json.loads(process.stdout.readline()) for _ in reasons]
+    assert started["allow_contact_write"] is False
+    assert [(e["event"], e["reason"]) for e in inactive] == [
+        ("contacts_inactive", reason) for reason in reasons
+    ]
 
 
 def test_port_in_use(tmp_path: Path) -> None:

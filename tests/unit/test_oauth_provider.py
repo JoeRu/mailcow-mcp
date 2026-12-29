@@ -357,6 +357,45 @@ def test_connection_of_an_earlier_version_has_no_contacts(tmp_path: Path) -> Non
     server.store.close()
 
 
+@pytest.mark.parametrize(
+    ("address", "delete"), [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_log_says_which_write_rights_a_connection_got(
+    address: bool, delete: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = OAuthServer(tmp_path, **CONTACTS, allow_contact_write=True)
+    with server.http:
+        pending, _ = server.start()
+        grant = Grant(
+            Permission.READ,
+            contacts=True,
+            write=True,
+            write_address=address,
+            write_delete=delete,
+        )
+        signin = (pending, server.secret(pending), MAILBOX, PASSWORD)
+        server.call(server.provider.finish_signin, *signin, grant)
+        (created,) = [e for e in events(capsys, routine=True) if e["event"] == "connection_created"]
+    server.store.close()
+    # Booleans only: nothing of an address book, and no address besides the mailbox.
+    assert created["contacts_write"] is True
+    assert created["contacts_write_address"] is address
+    assert created["contacts_write_delete"] is delete
+    assert set(created) == {
+        "event",
+        "connection",
+        "mailbox",
+        "permission",
+        "filters",
+        "contacts",
+        "contacts_write",
+        "contacts_write_address",
+        "contacts_write_delete",
+        "client",
+    }
+    assert [name for name, value in created.items() if "@" in str(value)] == ["mailbox"]
+
+
 @pytest.mark.parametrize("gone", [{"allow_contacts": False}, {"gate": None}])
 def test_contacts_that_are_switched_off_apply_to_existing_connections(
     gone: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]
