@@ -852,3 +852,64 @@ def test_boxes_that_the_administrator_switched_off(tmp_path: Path) -> None:
         tokens = site.redeem(query(returned(answer))["code"], verifier).json()
         assert tokens["scope"] == " ".join(Grant(Permission.ORGANISE, True).scopes)
     site.store.close()
+
+
+# --- writing contacts
+
+WRITES = ["write", "write_address", "write_delete"]
+CAN_WRITE = Grant(Permission.READ, contacts=True, write=True, write_address=True, write_delete=True)
+
+
+def writes(grant: Grant) -> tuple[bool, bool, bool]:
+    return grant.write, grant.write_address, grant.write_delete
+
+
+def test_grant_reads_write_boxes_only_under_contacts() -> None:
+    assert writes(_grant(form(["contacts", *WRITES]), CAN_WRITE)) == (True, True, True)
+    # Write without contacts is dropped.
+    assert writes(_grant(form(WRITES), CAN_WRITE)) == (False, False, False)
+
+
+def test_boxes_below_write_need_it() -> None:
+    ticks = ["contacts", "write_address", "write_delete"]
+    assert writes(_grant(form(ticks), CAN_WRITE)) == (False, False, False)
+    assert writes(_grant(form(["contacts", "write"]), CAN_WRITE)) == (True, False, False)
+
+
+@pytest.mark.parametrize(
+    ("maximum", "expected"),
+    [
+        (Grant(Permission.READ, contacts=True), (False, False, False)),
+        (Grant(Permission.READ, contacts=True, write=True), (True, False, False)),
+        (Grant(Permission.READ, write=True, write_address=True), (False, False, False)),
+    ],
+)
+def test_write_boxes_need_the_maximum(maximum: Grant, expected: tuple[bool, bool, bool]) -> None:
+    ticks = (["contacts"] if maximum.contacts else []) + WRITES
+    assert writes(_grant(form(ticks), maximum)) == expected
+
+
+def test_writing_contacts_can_be_allowed_and_keeps_its_state(tmp_path: Path) -> None:
+    site = contacts_site(tmp_path, allow_contact_write=True)
+    with site.http:
+        path, token, verifier = site.open()
+        assert 'id="write_delete"' in site.http.get(path).text
+        site.method.reason = "dav_not_allowed"
+        answer = site.submit(path, token, permission=["contacts", *WRITES])
+        assert ticked(answer.text) == {"contacts", *WRITES}
+        site.method.reason = None
+        answer = site.submit(path, token, permission=["contacts", *WRITES])
+        tokens = site.redeem(query(returned(answer))["code"], verifier).json()
+        assert tokens["scope"] == " ".join(CAN_WRITE.scopes)
+    site.store.close()
+
+
+def test_write_boxes_that_are_not_offered_are_dropped(tmp_path: Path) -> None:
+    site = contacts_site(tmp_path)
+    with site.http:
+        path, token, verifier = site.open()
+        assert 'id="write' not in site.http.get(path).text
+        answer = site.submit(path, token, permission=["contacts", *WRITES])
+        tokens = site.redeem(query(returned(answer))["code"], verifier).json()
+        assert tokens["scope"] == " ".join(Grant(Permission.READ, contacts=True).scopes)
+    site.store.close()

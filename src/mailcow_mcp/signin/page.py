@@ -38,6 +38,7 @@ _METHODS = ("GET", "HEAD", "POST")
 _MAX_PASSWORD_BYTES = 500
 _TICKS = {level.name.lower(): level for level in Permission}
 _CRITICAL = ("forward", "delete", "shared")
+_WRITES = ("write", "write_address", "write_delete")
 
 
 class _Refused(Exception):
@@ -96,34 +97,38 @@ def _grant(form: Parameters, maximum: Grant) -> Grant:
     """Return what was ticked. The highest level includes the others; filters and contacts are
     apart from the levels. Raises _Refused.
 
-    A critical right is dropped if the box it needs is not ticked or the maximum does not have
-    it, and forwarding also without valid addresses.
+    A critical right or a right to write contacts is dropped if the box it needs is not ticked
+    or the maximum does not have it, and forwarding also without valid addresses.
     """
     permission, filters, contacts = Permission.READ, False, False
-    critical = set[str]()
+    below = set[str]()
     for value in form.get_all("permission"):
         level = _TICKS.get(value)
         if value == "filters" and maximum.filters:
             filters = True
         elif value == "contacts" and maximum.contacts:
             contacts = True
-        elif value in _CRITICAL:
-            critical.add(value)
+        elif value in _CRITICAL or value in _WRITES:
+            below.add(value)
         elif level is not None and level <= maximum.permission:
             permission = max(permission, level)
         else:
             raise _Refused("permission_refused", Problem.FOREIGN, 400)
     targets: tuple[str, ...] = ()
-    if "forward" in critical and filters and maximum.forward:
+    if "forward" in below and filters and maximum.forward:
         targets = _targets(form.get("forward_to") or "")
+    write = "write" in below and contacts and maximum.write
     return Grant(
         permission,
         filters,
         contacts,
         forward=bool(targets),
-        delete="delete" in critical and filters and maximum.delete,
-        shared="shared" in critical and permission >= Permission.ORGANISE and maximum.shared,
+        delete="delete" in below and filters and maximum.delete,
+        shared="shared" in below and permission >= Permission.ORGANISE and maximum.shared,
         forward_to=targets,
+        write=write,
+        write_address="write_address" in below and write and maximum.write_address,
+        write_delete="write_delete" in below and write and maximum.write_delete,
     )
 
 
@@ -173,6 +178,9 @@ def signin_routes(
             max_permission=settings.max_permission,
             allow_filters=settings.allow_filters,
             allow_contacts=settings.contacts_active,
+            allow_write=settings.max_grant.write,
+            allow_write_address=settings.max_grant.write_address,
+            allow_write_delete=settings.max_grant.write_delete,
             allow_forward=settings.max_grant.forward,
             allow_delete=settings.max_grant.delete,
             allow_shared=settings.max_grant.shared,
@@ -228,6 +236,9 @@ def signin_routes(
             permission=grant.permission,
             filters=grant.filters,
             contacts=grant.contacts,
+            write=grant.write,
+            write_address=grant.write_address,
+            write_delete=grant.write_delete,
             forward=grant.forward,
             delete=grant.delete,
             shared=grant.shared,

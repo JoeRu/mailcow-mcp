@@ -106,6 +106,18 @@ TEXTS: dict[Language, dict[str, str]] = {
         "contacts_help": "The application can search your address books and the address list of "
         "your domain. What it finds goes to its provider. This needs an app password that also "
         "allows DAV. <strong>DAV also opens your calendar.</strong> This add-on does not use it.",
+        "write": "Write contacts",
+        "write_help": "The application can create contacts and change their details in your own "
+        "address books, and add e-mail addresses. It cannot touch your domain's address list or "
+        "books shared by others. What you tick below also lets it change or remove an existing "
+        "e-mail address, or delete a contact — a changed address can send your later mail "
+        "elsewhere, so the application should show you every change before it makes it.",
+        "write_address": "Change or remove an existing e-mail address",
+        "write_address_help": "<strong>A changed address can send your later mail "
+        "elsewhere.</strong> Without this tick, existing addresses stay as they are, and new ones "
+        "can still be added.",
+        "write_delete": "Delete a contact",
+        "write_delete_help": "<strong>A deleted contact may be lost for good.</strong>",
         "lasting": "The access lasts until it is ended. This server keeps the app password "
         "stored encrypted. To end the access, delete the app password in mailcow.",
         "allow": "Allow access",
@@ -116,6 +128,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_send": "read, organise and send",
         "may_filters": ", manage filters",
         "may_contacts": ", read contacts",
+        "may_write": ", write contacts",
         "may_shared": ", use shared folders",
         "may_forward": ", forward mail by filters",
         "may_delete": ", delete mail by filters",
@@ -276,6 +289,20 @@ TEXTS: dict[Language, dict[str, str]] = {
         "durchsuchen. Was sie findet, geht an ihren Anbieter. Dafür muss das App-Passwort auch "
         "DAV erlauben. <strong>DAV öffnet auch Ihren Kalender.</strong> Dieses Add-on nutzt ihn "
         "nicht.",
+        "write": "Kontakte anlegen und ändern",
+        "write_help": "Die Anwendung kann in Ihren eigenen Adressbüchern Kontakte anlegen, ihre "
+        "Angaben ändern und E-Mail-Adressen hinzufügen. Die Adressliste Ihrer Domain und "
+        "Adressbücher, die andere geteilt haben, kann sie nicht ändern. Mit den Häkchen darunter "
+        "darf sie auch eine vorhandene E-Mail-Adresse ändern oder entfernen oder einen Kontakt "
+        "löschen. Eine geänderte Adresse kann Ihre späteren E-Mails an andere leiten, deshalb "
+        "sollte die Anwendung Ihnen jede Änderung zeigen, bevor sie sie vornimmt.",
+        "write_address": "Eine vorhandene E-Mail-Adresse ändern oder entfernen",
+        "write_address_help": "<strong>Eine geänderte Adresse kann Ihre späteren E-Mails an "
+        "andere leiten.</strong> Ohne dieses Häkchen bleiben vorhandene Adressen, wie sie sind; "
+        "neue können trotzdem hinzugefügt werden.",
+        "write_delete": "Einen Kontakt löschen",
+        "write_delete_help": "<strong>Ein gelöschter Kontakt kann endgültig verloren "
+        "sein.</strong>",
         "lasting": "Der Zugriff gilt, bis er beendet wird. Das App-Passwort wird auf diesem "
         "Server verschlüsselt gespeichert. Um den Zugriff zu beenden, müssen Sie das "
         "App-Passwort in mailcow löschen.",
@@ -287,6 +314,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_send": "lesen, organisieren und senden",
         "may_filters": ", Filter verwalten",
         "may_contacts": ", Kontakte lesen",
+        "may_write": ", Kontakte anlegen und ändern",
         "may_shared": ", geteilte Ordner nutzen",
         "may_forward": ", E-Mails per Filter weiterleiten",
         "may_delete": ", E-Mails per Filter löschen",
@@ -420,8 +448,9 @@ button.main{color:var(--buttontext);background:var(--button);border-color:var(--
 button:disabled{opacity:.7;cursor:progress}
 """
 
-# Only pages with boxes for critical rights get this. The list of addresses is hidden while the
-# box for forwarding is not ticked. A browser that does not know :has shows it always.
+# Only pages with indented boxes get this: those for critical rights, and those below writing
+# contacts. The list of addresses is hidden while the box for forwarding is not ticked.
+# A browser that does not know :has shows it always.
 _CRITICAL_STYLE = (
     STYLE
     + """.choice.sub{margin-left:2rem}
@@ -487,6 +516,27 @@ parent.addEventListener("change",()=>{if(!parent.checked)child.checked=false});
         .replace(filters, ticked)
         .replace("for(const each of", f"{parents}for(const each of")
         .replace("[o,s,f", "[o,s,f,w,d,h")
+    )
+
+
+def _with_write(script: str) -> str:
+    """Let the script follow the boxes for writing contacts, as it does those for critical
+    rights: writing needs reading, and the two boxes below it need both."""
+    declare = (
+        'const v=document.getElementById("write"),a=document.getElementById("write_address"),'
+        'r=document.getElementById("write_delete");\n'
+    )
+    parents = """for(const [child,parent] of [[v,c],[a,v],[a,c],[r,v],[r,c]])if(child&&parent){
+child.addEventListener("change",()=>{if(child.checked)parent.checked=true});
+parent.addEventListener("change",()=>{if(!parent.checked)child.checked=false});
+}
+"""
+    contacts = '+(c&&c.checked?b.dataset.contacts:"")'
+    return (
+        script.replace("const name=()", f"{declare}const name=()")
+        .replace(contacts, f'{contacts}\n+(v&&v.checked?b.dataset.write:"")')
+        .replace(",c]", ",c,v,a,r]")  # before the pairs come, which end like this, too
+        .replace("for(const each of", f"{parents}for(const each of")
     )
 
 
@@ -594,6 +644,8 @@ def _may(text: dict[str, str], grant: Grant) -> str:
         may += text["may_delete"]
     if grant.contacts:
         may += text["may_contacts"]
+    if grant.write:
+        may += text["may_write"]
     return may
 
 
@@ -652,6 +704,13 @@ class SignInPage:
     allow_contacts: bool = False
     contacts: bool = False
     """Whether the box for contacts is ticked."""
+    allow_write: bool = False
+    write: bool = False
+    """Whether the box for writing contacts is ticked."""
+    allow_write_address: bool = False
+    write_address: bool = False
+    allow_write_delete: bool = False
+    write_delete: bool = False
     allow_forward: bool = False
     forward: bool = False
     forward_to: str = field(default="", repr=False)
@@ -670,6 +729,16 @@ class SignInPage:
         )
         return tuple(name for name, is_offered in offered if is_offered)
 
+    def _offered_writes(self) -> tuple[str, ...]:
+        """Return the boxes for writing contacts that the page has."""
+        if not (self.allow_contacts and self.allow_write):
+            return ()
+        below = (
+            ("write_address", self.allow_write_address),
+            ("write_delete", self.allow_write_delete),
+        )
+        return ("write", *(name for name, is_offered in below if is_offered))
+
     def response(self, request: Request) -> Response:
         if self.reason == "certificate":  # the user cannot do anything about it
             return replace(self, reason="temporary").response(request)
@@ -685,9 +754,17 @@ class SignInPage:
             labels += f' data-filters="{text["may_filters"]}"'
         if self.allow_contacts:
             labels += f' data-contacts="{text["may_contacts"]}"'
+        writes = self._offered_writes()
+        if writes:
+            labels += f' data-write="{text["may_write"]}"'
         critical = self._offered()
         labels += "".join(f' data-{name}="{text[f"may_{name}"]}"' for name in critical)
         script = _CONTACTS_SCRIPT if self.allow_contacts else _SCRIPT
+        if critical:
+            script = _with_critical(script)
+        if writes:
+            script = _with_write(script)
+        indented = bool(critical) or len(writes) > 1
         body = "".join(
             [
                 f"<h1>{title}</h1>\n",
@@ -714,8 +791,8 @@ class SignInPage:
             # Log readers such as CrowdSec may count 403, so only for wrong passwords.
             {"bad_credentials": 403, "busy": 409}.get(self.reason or "", 200),
             form_action="'self'",
-            script=_with_critical(script) if critical else script,
-            style=_CRITICAL_STYLE if critical else STYLE,
+            script=script,
+            style=_CRITICAL_STYLE if indented else STYLE,
         )
 
     def _box_is_wrong(self) -> str | None:
@@ -840,6 +917,8 @@ class SignInPage:
             if name == "filters":
                 choices += self._critical(text, "forward", self.forward)
                 choices += self._critical(text, "delete", self.delete)
+            if name == "contacts":
+                choices += self._writes(text)
         return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"
 
     def _critical(self, text: dict[str, str], name: str, ticked: bool) -> str:
@@ -852,6 +931,20 @@ class SignInPage:
             state += ' aria-invalid="true"'
         below = self._targets(text, wrong) if name == "forward" else ""
         return self._choice(text, name, state, "error " if wrong else "", below, "choice sub")
+
+    def _writes(self, text: dict[str, str]) -> str:
+        """Return the boxes for writing contacts, below the box for reading them."""
+        ticked = {
+            "write": self.write,
+            "write_address": self.write_address,
+            "write_delete": self.write_delete,
+        }
+        choices = ""
+        for name in self._offered_writes():
+            state = f' name="permission" value="{name}"' + (" checked" if ticked[name] else "")
+            kind = "choice" if name == "write" else "choice sub"
+            choices += self._choice(text, name, state, kind=kind)
+        return choices
 
     def _targets(self, text: dict[str, str], wrong: bool) -> str:
         state = ' aria-invalid="true" aria-describedby="error"' if wrong else ""

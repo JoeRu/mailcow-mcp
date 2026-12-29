@@ -624,6 +624,30 @@ def test_sign_in_against_sogo(
         server.close()
 
 
+@pytest.mark.parametrize("write", [False, True])
+def test_writing_contacts_asks_sogo_no_more(
+    write: bool, mailcow: Mailcow, certificate: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = DavServer(certificate)
+    try:
+        server.password = PASSWORD
+        monkeypatch.setattr(method, "DavSession", REAL_DAV)
+        monkeypatch.setattr(dav, "PORT", server.server_address[1])
+        settings = replace(make_settings(certificate), gate="127.0.0.1")
+        grant = Grant(
+            Permission.READ,
+            contacts=True,
+            write=write,
+            write_address=write,
+            write_delete=write,
+        )
+        form = SignInForm(MAILBOX, PASSWORD, grant)
+        asyncio.run(AppPasswordMethod(settings).verify(form, IP))
+        assert [(used, path) for used, path, _ in server.requests] == [("PROPFIND", server.base)]
+    finally:
+        server.close()
+
+
 def test_passwords_do_not_show_in_repr() -> None:
     assert PASSWORD not in repr(SignInForm(MAILBOX, PASSWORD, Grant(Permission.READ)))
     assert PASSWORD not in repr(method.VerifiedMailbox(MAILBOX, PASSWORD))

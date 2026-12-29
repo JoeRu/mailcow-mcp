@@ -931,3 +931,107 @@ def test_page_after_the_signin_names_the_critical_rights(language: str) -> None:
         f"{text['may_shared']}{filters_text}{text['may_forward']}{text['may_delete']}</p>" in html
     )
     assert "secret@b.example" not in html
+
+
+# --- writing contacts
+
+WRITE = {
+    "en": {
+        "write": "Write contacts",
+        "write_help": "The application can create contacts and change their details in your own "
+        "address books, and add e-mail addresses. It cannot touch your domain's address list or "
+        "books shared by others. What you tick below also lets it change or remove an existing "
+        "e-mail address, or delete a contact — a changed address can send your later mail "
+        "elsewhere, so the application should show you every change before it makes it.",
+        "write_address": "Change or remove an existing e-mail address",
+        "write_address_help": "<strong>A changed address can send your later mail "
+        "elsewhere.</strong> Without this tick, existing addresses stay as they are, and new ones "
+        "can still be added.",
+        "write_delete": "Delete a contact",
+        "write_delete_help": "<strong>A deleted contact may be lost for good.</strong>",
+        "may_write": ", write contacts",
+    },
+    "de": {
+        "write": "Kontakte anlegen und ändern",
+        "write_help": "Die Anwendung kann in Ihren eigenen Adressbüchern Kontakte anlegen, ihre "
+        "Angaben ändern und E-Mail-Adressen hinzufügen. Die Adressliste Ihrer Domain und "
+        "Adressbücher, die andere geteilt haben, kann sie nicht ändern. Mit den Häkchen darunter "
+        "darf sie auch eine vorhandene E-Mail-Adresse ändern oder entfernen oder einen Kontakt "
+        "löschen. Eine geänderte Adresse kann Ihre späteren E-Mails an andere leiten, deshalb "
+        "sollte die Anwendung Ihnen jede Änderung zeigen, bevor sie sie vornimmt.",
+        "write_address": "Eine vorhandene E-Mail-Adresse ändern oder entfernen",
+        "write_address_help": "<strong>Eine geänderte Adresse kann Ihre späteren E-Mails an "
+        "andere leiten.</strong> Ohne dieses Häkchen bleiben vorhandene Adressen, wie sie sind; "
+        "neue können trotzdem hinzugefügt werden.",
+        "write_delete": "Einen Kontakt löschen",
+        "write_delete_help": "<strong>Ein gelöschter Kontakt kann endgültig verloren "
+        "sein.</strong>",
+        "may_write": ", Kontakte anlegen und ändern",
+    },
+}
+ALL_WRITE: dict[str, Any] = {
+    "allow_contacts": True,
+    "allow_write": True,
+    "allow_write_address": True,
+    "allow_write_delete": True,
+}
+WRITE_BOXES = ("write", "write_address", "write_delete")
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_boxes_for_writing_contacts(language: str) -> None:
+    text = WRITE[language]
+    html, _ = render(language, allow_filters=True, **ALL_WRITE)
+    outline = Outline(html)
+    ids = [box["id"] for box in outline.find("input", type="checkbox")]
+    assert ids[-4:] == ["contacts", *WRITE_BOXES]
+    for name in WRITE_BOXES:
+        [box] = outline.find("input", id=name)
+        assert (box["name"], box["value"]) == ("permission", name)
+        assert "checked" not in box and box["aria-describedby"] == f"{name}-help"
+        assert f'<label for="{name}">{text[name]}</label>' in html
+        assert f'id="{name}-help">{text[f"{name}_help"]}</p>' in html
+    [button] = outline.find("button", id="allow")
+    assert button["data-write"] == text["may_write"]
+    # Only the two below "write" are indented, and the style for that is there.
+    assert html.count('class="choice sub"') == 2
+    assert ".choice.sub{" in html
+
+
+@pytest.mark.parametrize(
+    "changes", [{"allow_write": False}, {"allow_contacts": False}], ids=["write", "contacts"]
+)
+def test_no_boxes_for_writing_contacts(changes: dict[str, Any]) -> None:
+    html, _ = render(**(ALL_WRITE | changes))
+    ids = {box["id"] for box in Outline(html).find("input", type="checkbox")}
+    assert not ids & set(WRITE_BOXES)
+    assert "data-write=" not in html and 'getElementById("write' not in html
+    assert ".choice.sub{" not in html
+
+
+def test_ticks_for_writing_contacts_are_kept() -> None:
+    html, _ = render(contacts=True, write=True, write_address=True, write_delete=True, **ALL_WRITE)
+    boxes = Outline(html).find("input", type="checkbox")
+    assert {box["id"] for box in boxes if "checked" in box} >= {"contacts", *WRITE_BOXES}
+
+
+@pytest.mark.parametrize("critical", [False, True])
+def test_script_for_writing_contacts(critical: bool) -> None:
+    html, response = render(**(ALL_WRITE | (ALL_CRITICAL if critical else {})))
+    [script] = re.findall("<script>(.*?)</script>", html, re.S)
+    for name in WRITE_BOXES:
+        assert f'getElementById("{name}")' in script
+    assert "[[v,c],[a,v],[a,c],[r,v],[r,c]]" in script
+    assert 'v&&v.checked?b.dataset.write:""' in script
+    assert f"[o,s,f,{'w,d,h,' if critical else ''}c,v,a,r]" in script
+    policy = response.headers["content-security-policy"]
+    [digest], [style] = hashes(html, "script"), hashes(html, "style")
+    assert f"script-src 'sha256-{digest}'" in policy and f"style-src 'sha256-{style}'" in policy
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_page_after_the_signin_names_writing_contacts(language: str) -> None:
+    grant = Grant(Permission.READ, contacts=True, write=True)
+    response = return_page(request(language), "https://a.example/cb", "a.example", False, grant)
+    expected = templates.TEXTS["en" if language == "en" else "de"]["may_contacts"]
+    assert f"{expected}{WRITE[language]['may_write']}</p>" in bytes(response.body).decode()
