@@ -92,6 +92,7 @@ _THREAD_BATCH = 50
 _SELECT_BATCH = 100
 _SELECT_SENDERS = 10
 _SELECT_SAMPLE = 5
+_SELECT_CANDIDATES = 4  # times the limit: how many are checked at most
 
 # IMAPClient logs whole commands and responses at DEBUG, and undecodable text at WARNING.
 logging.getLogger("imapclient").setLevel(logging.CRITICAL + 1)
@@ -419,6 +420,9 @@ _TOO_MANY_TEXT = (
 _SELECTION_TEXT = (
     "More than {} messages match. Use more filters, for example a date range, to select fewer."
 )
+_CANDIDATES_TEXT = (
+    "There are too many possible matches to check. Use more filters, for example a date range."
+)
 _SLOW_THREAD_TEXT = (
     "The mail server took too long to read the messages around this one. A second attempt "
     "often works, because the server remembers what it has read."
@@ -715,8 +719,8 @@ def _criteria(query: SearchQuery) -> list[Any]:
 
 
 def _fold(text: str) -> str:
-    """Return text as Dovecot compares it: without regard to case or way of composition."""
-    return unicodedata.normalize("NFKD", text.casefold())
+    """Return text for comparing: without regard to case, way of composition or spacing."""
+    return unicodedata.normalize("NFKD", " ".join(text.split()).casefold())
 
 
 def _header_matches(query: SearchQuery, raw: bytes) -> bool:
@@ -1113,7 +1117,9 @@ class ImapSession:
     def select(self, query: SearchQuery, *, limit: int, room: int | None = None) -> SelectionResult:
         """Return all messages that match, to be acted on later, and figures about them.
 
-        Raises TooLarge if the server finds more than limit, so that none is left out unsaid.
+        Raises TooLarge if more than limit match, so that none is left out unsaid. With a
+        sender, recipient or subject, only those count that really contain it, and TooLarge
+        is also raised if the server finds too many to check.
         """
         if limit < 1:
             raise InvalidInput("The limit must be at least 1.")
@@ -1125,8 +1131,10 @@ class ImapSession:
         uids = self._sort(
             [b"(REVERSE ARRIVAL)", b"UTF-8", *_normalise_search_criteria(criteria, "UTF-8")], room
         )
-        if len(uids) > limit:
+        checked = any(term is not None for term in (query.sender, query.recipient, query.subject))
+        if not checked and len(uids) > limit:
             raise TooLarge(_SELECTION_TEXT.format(limit))
+        candidates = uids[: _SELECT_CANDIDATES * limit]
 
         mids: list[MessageId] = []
         unread = 0
@@ -1135,17 +1143,32 @@ class ImapSession:
         newest: list[MessageSummary] = []
         oldest: list[MessageSummary] = []  # the last ones so far, newest first
         items = _summary_items(f"{_SUMMARY_FIELDS} BCC", _SUMMARY_HEADER_BYTES)
-        for start in range(0, len(uids), _SELECT_BATCH):
-            batch = uids[start : start + _SELECT_BATCH]
+        for start in range(0, len(candidates), _SELECT_BATCH):
+            batch = candidates[start : start + _SELECT_BATCH]
             rows = self._fetch(
                 batch, items, len(batch) * _SUMMARY_HEADER_BYTES + MAX_RESPONSE_BYTES
             )
             for uid in batch:
                 row = rows.get(uid)
-                if row is None or not _header_matches(query, row[_SECTION] or b""):
+                if row is None:
                     continue
+                size = _SUMMARY_HEADER_BYTES
+                raw = row[_SECTION] or b""
+                matches = _header_matches(query, raw)
+                if not matches and len(raw) >= size:  # the header asked for may be cut off
+                    size = parse.MAX_HEADER_BYTES
+                    row = self._fetch(
+                        [uid],
+                        _summary_items(f"{_SUMMARY_FIELDS} BCC", size),
+                        size + MAX_RESPONSE_BYTES,
+                    ).get(uid)
+                    matches = row is not None and _header_matches(query, row[_SECTION] or b"")
+                if row is None or not matches:
+                    continue
+                if len(mids) == limit:
+                    raise TooLarge(_SELECTION_TEXT.format(limit))
                 mid = MessageId(query.folder, uidvalidity, uid)
-                summary = self._summary(mid, row, _SUMMARY_HEADER_BYTES)
+                summary = self._summary(mid, row, size)
                 mids.append(mid)
                 unread += summary.unread
                 days.append(summary.received.date())
@@ -1154,6 +1177,8 @@ class ImapSession:
                 if len(newest) < _SELECT_SAMPLE:
                     newest.append(summary)
                 oldest = [*oldest, summary][-_SELECT_SAMPLE:]
+        if len(candidates) < len(uids):
+            raise TooLarge(_CANDIDATES_TEXT)
         return SelectionResult(
             mids=tuple(mids),
             unread=unread,

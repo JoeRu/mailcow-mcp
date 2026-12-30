@@ -882,13 +882,14 @@ class Selectable:
         return b"* SORT" + b"".join(b" %d" % uid for uid in order) + b"\r\n"
 
     def fetch(self, command: bytes) -> bytes:
+        limit = int(re.findall(rb"<0\.(\d+)>", command)[0])  # the server cuts headers there
         return b"".join(
             row(
                 uid,
                 b"FLAGS (%s)" % (b"" if self.messages[uid][1] else b"\\SEEN"),
                 b'INTERNALDATE "%02d-Dec-2026 10:00:00 +0100"' % uid,
                 b"RFC822.SIZE 100",
-                b"BODY[HEADER.FIELDS (FROM)]<0> " + literal(self.messages[uid][0]),
+                b"BODY[HEADER.FIELDS (FROM)]<0> " + literal(self.messages[uid][0][:limit]),
             )
             for uid in numbers(command.split(b" ")[2])
         )
@@ -997,6 +998,52 @@ def test_select_takes_up_to_the_limit_and_refuses_more(
     assert "5" in str(caught.value)
     assert not any(command.startswith(b"UID FETCH") for command in server.commands)
     assert not session.broken
+
+
+def test_select_reads_cut_headers_again(server: Server, session: ImapSession) -> None:
+    to = ",\r\n ".join(f"person{n}@example.org" for n in range(900))  # more than 16 KiB
+    long = f"To: {to}\r\nFrom: ann@x.org\r\nSubject: invoice\r\n\r\n".encode()
+    Selectable(server, {1: (long, True), 2: (mail("ann@x.org", "invoice"), False)})
+    result = session.select(SearchQuery(subject="invoice", sender="ann"), limit=10)
+    assert [mid.uid for mid in result.mids] == [2, 1]
+    assert result.senders == (("ann@x.org", 2),)
+    assert result.sample_old[0].subject == "invoice"
+    again = [command for command in server.commands if b"<0.65536>" in command]
+    assert [command.split(b" ")[2] for command in again] == [b"1"]
+
+
+def test_select_counts_only_exact_matches(server: Server, session: ImapSession) -> None:
+    messages = {uid: (mail("bob@x.org"), False) for uid in range(1, 9)}
+    messages |= {uid: (mail("ann@x.org"), False) for uid in (2, 5, 7)}
+    fake = Selectable(server, messages)
+    result = session.select(SearchQuery(sender="ann"), limit=3)
+    assert [mid.uid for mid in result.mids] == [7, 5, 2]
+    fake.messages[1] = (mail("ann@x.org"), False)
+    with pytest.raises(TooLarge) as caught:
+        session.select(SearchQuery(sender="ann"), limit=3)
+    assert "More than 3 messages match" in str(caught.value)
+    assert not session.broken
+
+
+def test_select_checks_a_bounded_number_of_candidates(server: Server, session: ImapSession) -> None:
+    fake = Selectable(server, {uid: (mail("bob@x.org"), False) for uid in range(1, 9)})
+    assert session.select(SearchQuery(sender="ann"), limit=2).mids == ()
+    fake.messages[9] = (mail("bob@x.org"), False)
+    server.commands.clear()
+    with pytest.raises(TooLarge) as caught:
+        session.select(SearchQuery(sender="ann"), limit=2)
+    assert "possible matches" in str(caught.value)
+    fetched = [c for c in server.commands if c.startswith(b"UID FETCH")]
+    assert sum(len(numbers(command.split(b" ")[2])) for command in fetched) == 8
+    assert not session.broken
+
+
+@pytest.mark.parametrize("term", ["your  invoice", "your\tinvoice"])
+def test_select_ignores_how_words_are_spaced(
+    server: Server, session: ImapSession, term: str
+) -> None:
+    Selectable(server, {1: (mail("a@x.org", "Your   invoice"), False)})
+    assert len(session.select(SearchQuery(subject=term), limit=10).mids) == 1
 
 
 def test_summary(server: Server, session: ImapSession) -> None:
