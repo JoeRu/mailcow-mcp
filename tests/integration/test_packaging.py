@@ -219,8 +219,11 @@ def test_service(file: Path, tmp_path: Path) -> None:
 
 
 def test_without_gate_is_as_in_0_3_0(tmp_path: Path) -> None:
-    """The no-gate deployment stays the 0.3.0 one, grown only by the filter-right switches of 0.6.
-    Those rights extend the filters, which already worked without the gate; only contacts need it."""
+    """The no-gate deployment stays the 0.3.0 one, grown only by 0.6's filter-right switches.
+
+    Those rights extend the filters, which already worked without the gate; only
+    contacts need it.
+    """
     now = merged(tmp_path, WITHOUT_GATE.read_text())
     then = merged(tmp_path, RELEASED.read_text())
     added = ["MCP_ALLOW_FILTER_FORWARD", "MCP_ALLOW_FILTER_DELETE", "MCP_ALLOW_SHARED_FOLDERS"]
