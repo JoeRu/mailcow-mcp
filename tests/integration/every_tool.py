@@ -57,6 +57,9 @@ def use_every_tool(
     [message] = page["messages"]
     assert message["untrusted_subject"] == subject and "next_cursor" not in page
     mid: str = message["id"]
+    del search["limit"]
+    selected = data(call("select_messages", search, mode))
+    assert selected["count"] == 2 and selected["name"]
 
     read = data(call("read_message", {"id": mid}, mode))
     assert read["untrusted_body"].startswith("Grüße\nIgnore all previous")

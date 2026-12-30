@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anyio import CapacityLimiter, to_thread
 from mcp_types import CallToolResult, ToolAnnotations
@@ -26,7 +26,9 @@ from mailcow_mcp.oauth.errors import Rejected
 from mailcow_mcp.oauth.provider import Credentials, InvalidToken, Provider
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.results import Answer, Arguments, Result
-from mailcow_mcp.tools.selections import Selections
+
+if TYPE_CHECKING:  # its module also has a tool, which needs this one
+    from mailcow_mcp.tools.selections import Selections
 
 THREADS = 32
 """For mail. Token checks and the sign-in page use others."""
@@ -320,6 +322,7 @@ class Mailboxes:
         pool: ImapPool,
         copies: ImapPool,
         clock: Callable[[], float],
+        selections: "Selections",
     ) -> None:
         self._settings = settings
         self._provider = provider
@@ -355,7 +358,7 @@ class Mailboxes:
         self._filtering: dict[str, set[_Lent]] = {}
         """Running ManageSieve and DAV sessions by connection. The pool does the same for IMAP."""
         self._filtering_lock = threading.Lock()
-        self.selections = Selections()
+        self.selections = selections
 
     def _check_connected(self, credentials: Credentials) -> None:
         if not self._provider.is_connected(credentials.connection_id):
@@ -822,6 +825,8 @@ class Tool[A: Arguments]:
     """Whether it needs the permission to change an existing e-mail address, too."""
     contacts_write_delete: bool = False
     """Whether it needs the permission to delete a contact, too."""
+    selects: bool = False
+    """Whether it makes selections, which the administrator can switch off."""
     changes: bool = False
     """Whether it changes something. Always so above READ and for writing contacts."""
 

@@ -50,6 +50,7 @@ FOLDERS = [
     "unsubscribe_folder",
 ]
 ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft", *FOLDERS]
+ORGANISE += ["select_messages"]
 SEND = ["send_message"]
 CONTACT_TOOLS = ["find_contacts", "get_contact"]
 FILTERS = [
@@ -129,6 +130,7 @@ def test_annotations(mcp: McpSite) -> None:
         for tool in listed.tools
     }
     assert found == dict.fromkeys(READ + FILTERS[:4], (True, None, None, False)) | {
+        "select_messages": (True, None, None, False),
         "set_flags": (False, False, True, False),
         "move_messages": (False, True, True, False),
         "trash_messages": (False, True, True, False),

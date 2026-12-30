@@ -166,6 +166,23 @@ class Messages(Result):
     next_cursor: Annotated[str | None, Field(description="Absent on the last page.")] = None
 
 
+class SelectionSummary(Result):
+    name: Annotated[str, Field(description="Names the selection. Use it as given.")]
+    count: Annotated[int, Field(description="Number of selected messages.")]
+    unread: int
+    period_start: Annotated[
+        str | None,
+        Field(description="First day of arrival, YYYY-MM-DD. Absent if nothing is selected."),
+    ] = None
+    period_end: Annotated[str | None, Field(description="Last day of arrival.")] = None
+    untrusted_top_senders: Annotated[
+        list[tuple[str, int]],
+        Field(description="The most frequent senders and their number of messages."),
+    ]
+    newest: Annotated[list[Summary], Field(description="The newest ones, newest first.")]
+    oldest: Annotated[list[Summary], Field(description="The oldest ones, oldest first.")]
+
+
 class Conversation(Result):
     messages: Annotated[list[Summary], Field(description="Oldest first.")]
     truncated: Annotated[bool, Field(description="True: there are more messages.")]

@@ -20,13 +20,20 @@ from mcp_types import Tool as ToolDescription
 from mailcow_mcp import __version__
 from mailcow_mcp.config import Grant
 from mailcow_mcp.memory import ROOM, Room
-from mailcow_mcp.tools import contacts, filters, organise, read, send
+from mailcow_mcp.tools import contacts, filters, organise, read, selections, send
 from mailcow_mcp.tools.access import Services, Tool, call_tool
 from mailcow_mcp.tools.results import schema
 
 TOOLS: dict[str, Tool[Any]] = {
     tool.name: tool
-    for tool in [*read.TOOLS, *organise.TOOLS, *send.TOOLS, *filters.TOOLS, *contacts.TOOLS]
+    for tool in [
+        *read.TOOLS,
+        *organise.TOOLS,
+        *selections.TOOLS,
+        *send.TOOLS,
+        *filters.TOOLS,
+        *contacts.TOOLS,
+    ]
 }
 
 INSTRUCTIONS = (
@@ -56,6 +63,11 @@ def _describe(tool: Tool[Any]) -> ToolDescription:
 def make_server(services: Services) -> Server[Any]:
     descriptions = {name: _describe(tool) for name, tool in TOOLS.items()}
 
+    def offered() -> dict[str, Tool[Any]]:
+        """The tools that the administrator has not switched off."""
+        bulk = services.settings.bulk_max > 0
+        return {name: tool for name, tool in TOOLS.items() if bulk or not tool.selects}
+
     def user(ctx: ServerRequestContext[Any]) -> tuple[AuthenticatedUser, Grant | None, Room]:
         # RequireAuthMiddleware lets nobody else through, and McpEndpoint adds the room.
         scope = ctx.request.scope if ctx.request else {}
@@ -72,7 +84,7 @@ def make_server(services: Services) -> Server[Any]:
         return ListToolsResult(
             tools=[
                 descriptions[name]
-                for name, tool in TOOLS.items()
+                for name, tool in offered().items()
                 if granted is not None and tool.allowed(granted)
             ]
         )
@@ -84,7 +96,7 @@ def make_server(services: Services) -> Server[Any]:
         token = found.access_token
         return await call_tool(
             services,
-            TOOLS,
+            offered(),
             params.name,
             params.arguments or {},
             token.token,

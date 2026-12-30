@@ -63,7 +63,9 @@ async def list_folders(call: Call, _: NoArguments) -> Answer:
 Term = Annotated[str, Field(min_length=1, max_length=500)]
 
 
-class Search(Arguments):
+class Criteria(Arguments):
+    """Which messages of one folder. All that are given must match."""
+
     folder: Annotated[
         str | None,
         Field(min_length=1, max_length=4096, description="Folder name. Default: INBOX."),
@@ -85,6 +87,15 @@ class Search(Arguments):
     ] = None
     unread: Annotated[bool | None, Field(description="Only unread or only read messages.")] = None
     flagged: Annotated[bool | None, Field(description="Only with or only without flag.")] = None
+
+    def query(self) -> SearchQuery:
+        filters = self.model_dump(include=set(Criteria.model_fields), exclude_none=True)
+        if not filters:
+            raise InvalidInput("Give at least one filter or a folder.")
+        return SearchQuery(**filters)
+
+
+class Search(Criteria):
     limit: Annotated[int, Field(ge=1, le=50, description="Messages per page.")] = 20
     cursor: Annotated[
         str | None,
@@ -97,10 +108,7 @@ class Search(Arguments):
 
 
 async def search_messages(call: Call, arguments: Search) -> Answer:
-    filters = arguments.model_dump(exclude={"limit", "cursor"}, exclude_none=True)
-    if not filters:
-        raise InvalidInput("Give at least one filter or a folder.")
-    query = SearchQuery(**filters)
+    query = arguments.query()
     page = await call.roomy(
         lambda session, room: session.search(query, arguments.cursor, arguments.limit, room=room)
     )

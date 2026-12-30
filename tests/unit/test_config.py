@@ -29,6 +29,7 @@ def test_hostname_alone_gives_every_default() -> None:
         allow_contact_write=False,
         send_limit_per_hour=20,
         max_recipients=20,
+        bulk_max=50,
         attachment_max_bytes=5 * 1024 * 1024,
         forward_max_bytes=25 * 1024 * 1024,
         refresh_token_days=90,
@@ -68,6 +69,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         MCP_ALLOW_CONTACT_WRITE="true",
         MCP_SEND_LIMIT_PER_HOUR="7",
         MCP_MAX_RECIPIENTS="8",
+        MCP_BULK_MAX="12",
         MCP_ATTACHMENT_MAX_MB="9",
         MCP_FORWARD_MAX_MB="11",
         MCP_REFRESH_TOKEN_DAYS="10",
@@ -91,6 +93,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         allow_contact_write=True,
         send_limit_per_hour=7,
         max_recipients=8,
+        bulk_max=12,
         attachment_max_bytes=9 * 1024 * 1024,
         forward_max_bytes=11 * 1024 * 1024,
         refresh_token_days=10,
@@ -120,6 +123,7 @@ def test_empty_strings_count_as_unset() -> None:
         "MCP_ALLOW_CONTACT_WRITE",
         "MCP_SEND_LIMIT_PER_HOUR",
         "MCP_MAX_RECIPIENTS",
+        "MCP_BULK_MAX",
         "MCP_ATTACHMENT_MAX_MB",
         "MCP_FORWARD_MAX_MB",
         "MCP_REFRESH_TOKEN_DAYS",
@@ -223,6 +227,15 @@ def test_sizes_must_fit_into_the_memory(name: str, most: int) -> None:
 
 def test_send_limit_may_be_zero() -> None:
     assert load(MCP_SEND_LIMIT_PER_HOUR="0").send_limit_per_hour == 0
+
+
+def test_bulk_max() -> None:
+    assert load().bulk_max == 50
+    assert load(MCP_BULK_MAX="0").bulk_max == 0
+    assert load(MCP_BULK_MAX="1000").bulk_max == 1000
+    for value in ("1001", "-1", "many"):
+        with pytest.raises(ConfigError, match="MCP_BULK_MAX"):
+            load(MCP_BULK_MAX=value)
 
 
 @pytest.mark.parametrize("name", NUMBERS[1:])

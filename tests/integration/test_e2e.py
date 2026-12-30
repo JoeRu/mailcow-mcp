@@ -104,6 +104,7 @@ FOLDERS = [
     "unsubscribe_folder",
 ]
 ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft", *FOLDERS]
+ORGANISE += ["select_messages"]
 TOOLS = {"read": READ, "organise": READ + ORGANISE, "send": [*READ, *ORGANISE, "send_message"]}
 
 
@@ -409,6 +410,7 @@ ARGUMENTS: dict[str, Callable[[str], dict[str, Any]]] = {
     "delete_folder": lambda _: {"folder": "Archive"},
     "subscribe_folder": lambda _: {"folder": "Archive"},
     "unsubscribe_folder": lambda _: {"folder": "Archive"},
+    "select_messages": lambda _: {"folder": "INBOX"},
 }
 
 

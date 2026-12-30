@@ -36,6 +36,7 @@ from mailcow_mcp.signin.method import AppPasswordMethod, SignInMethod
 from mailcow_mcp.signin.page import signin_routes
 from mailcow_mcp.store import Store, StoreError
 from mailcow_mcp.tools import access
+from mailcow_mcp.tools.selections import Selections
 from mailcow_mcp.tools.server import make_server
 from mailcow_mcp.vault import VaultError, load_server_secret
 
@@ -168,7 +169,7 @@ def create_app(
         copies.close(connection_id)
 
     provider = Provider(settings, store, secret, fetcher, clock, on_end=on_end)
-    mailboxes = access.Mailboxes(settings, provider, pool, copies, clock)
+    mailboxes = access.Mailboxes(settings, provider, pool, copies, clock, Selections())
     services = Services(
         settings=settings,
         provider=provider,

@@ -1,16 +1,19 @@
 """The store of selections: how long they live, the hourly quota and one call at a time."""
 
 from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pytest
-from mcp_site import make_settings
+from mcp_site import MODES, NOW, McpSite, data, error, make_settings, summary
 from test_app import run_job
 
 from mailcow_mcp.app import Jobs, create_app
-from mailcow_mcp.mail import errors
+from mailcow_mcp.config import Permission
+from mailcow_mcp.mail import errors, ids
 from mailcow_mcp.mail.ids import MessageId
+from mailcow_mcp.mail.imap import SearchQuery, SelectionResult
 from mailcow_mcp.tools.selections import (
     MAX_SELECTIONS_PER_CONNECTION,
     Selection,
@@ -178,3 +181,99 @@ def test_the_periodic_job_sweeps(services: Any, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(services.mailboxes.selections, "sweep", swept.append)
     run_job(Jobs.close_sessions, services, 3)
     assert len(swept) == 3
+
+
+# --- The tool select_messages
+
+FOUND = SelectionResult(
+    mids=(MessageId("INBOX", 7, 3), MessageId("INBOX", 7, 2), MessageId("INBOX", 7, 1)),
+    unread=2,
+    oldest=date(2026, 1, 2),
+    newest=NOW.date(),
+    senders=(("joerg@sender.example", 2), ("x" * 300, 1)),
+    uidvalidity=7,
+    sample_new=(summary(3), summary(2)),
+    sample_old=(summary(1), summary(2)),
+)
+EMPTY = SelectionResult(
+    mids=(),
+    unread=0,
+    oldest=date.min,
+    newest=date.min,
+    senders=(),
+    uidvalidity=7,
+    sample_new=(),
+    sample_old=(),
+)
+
+
+@pytest.fixture
+def token(mcp: McpSite) -> str:
+    mcp.mailbox.answers["select"] = FOUND
+    return mcp.token(Permission.ORGANISE)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_select_messages(mode: str, mcp: McpSite, token: str) -> None:
+    arguments = {"folder": "INBOX", "sender": "joerg", "body": "offer", "since": "2026-01-01"}
+    result = data(mcp.call(token, "select_messages", arguments, mode))
+    query = SearchQuery(sender="joerg", body="offer", since=date(2026, 1, 1))
+    assert mcp.mailbox.called("select") == [((query,), {"limit": 50})]
+    assert (result["count"], result["unread"]) == (3, 2)
+    assert (result["period_start"], result["period_end"]) == ("2026-01-02", "2026-12-24")
+    assert result["untrusted_top_senders"] == [
+        ["joerg@sender.example", 2],
+        ["x" * 200 + " [cut]", 1],
+    ]
+    assert [each["id"] for each in result["newest"]] == [ids.encode(m.id) for m in FOUND.sample_new]
+    assert [each["id"] for each in result["oldest"]] == [ids.encode(m.id) for m in FOUND.sample_old]
+    assert any("untrusted_" in note for note in result["notes"])
+
+    kept = mcp.services.mailboxes.selections.get(mcp.connection(token), result["name"])
+    assert (kept.folder, kept.uidvalidity, kept.mids, kept.unread) == ("INBOX", 7, FOUND.mids, 2)
+    again = data(mcp.call(token, "select_messages", arguments, mode))
+    assert again["name"] != result["name"]
+
+
+def test_a_selection_of_nothing_has_no_period(mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["select"] = EMPTY
+    result = data(mcp.call(token, "select_messages", {"folder": "INBOX"}))
+    assert result["count"] == 0 and result["name"]
+    assert "period_start" not in result and "period_end" not in result
+
+
+def test_select_messages_needs_a_criterion(mcp: McpSite, token: str) -> None:
+    assert "filter" in error(mcp.call(token, "select_messages", {}))
+    refused = error(mcp.call(token, "select_messages", {"folder": "INBOX", "limit": 5}))
+    assert refused.startswith("Unknown argument.")
+    assert mcp.mailbox.called("select") == []
+
+
+def test_a_selection_that_is_too_large(mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["select"] = errors.TooLarge("too many")
+    assert error(mcp.call(token, "select_messages", {"folder": "INBOX"})) == "too many"
+
+
+def test_select_messages_needs_organise(mcp: McpSite) -> None:
+    reader = mcp.token(Permission.READ)
+    assert "Organise" in error(mcp.call(reader, "select_messages", {"folder": "INBOX"}))
+
+
+@pytest.mark.parametrize("most", ["0", "1000"])
+def test_bulk_max_and_the_off_switch(most: str, tmp_path: Path, mailbox: Any) -> None:
+    mailbox.answers["select"] = EMPTY
+    site = McpSite(make_settings(tmp_path, MCP_BULK_MAX=most), mailbox)
+    token = site.token(Permission.ORGANISE)
+    with site.serve():
+        listed = site.client(lambda client: client.list_tools(), MODES[0], token)
+        answer = site.call(token, "select_messages", {"folder": "INBOX"})
+    site.store.close()
+    names = [tool.name for tool in listed.tools]
+    assert "trash_messages" in names
+    if most == "0":
+        assert "select_messages" not in names
+        assert error(answer) == "There is no tool with this name."
+        assert mailbox.called("select") == []
+    else:
+        assert "select_messages" in names
+        assert mailbox.called("select")[0][1] == {"limit": 1000}

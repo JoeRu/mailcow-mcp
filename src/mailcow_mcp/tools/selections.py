@@ -1,4 +1,5 @@
-"""Fixed sets of messages that a later call can act on, and the limits for doing so.
+"""Fixed sets of messages that a later call can act on, the limits for doing so, and the tool
+that makes them.
 
 Everything is kept in memory only. A selection belongs to one connection. The hourly quota and
 the rule of one call at a time belong to the mailbox, so a new connection does not reset them.
@@ -9,9 +10,19 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
+from typing import Any
 
+from mcp_types import ToolAnnotations
+
+from mailcow_mcp.config import Permission
 from mailcow_mcp.mail import errors
 from mailcow_mcp.mail.ids import MessageId
+from mailcow_mcp.mail.imap import MessageSummary
+from mailcow_mcp.tools import results
+from mailcow_mcp.tools.access import Call, Tool
+from mailcow_mcp.tools.read import Criteria
+from mailcow_mcp.tools.results import Answer
 
 TTL = 900
 """Seconds for which a selection is kept."""
@@ -126,3 +137,69 @@ class Selections:
             self._changed[mailbox] = kept
         else:
             self._changed.pop(mailbox, None)
+
+
+# --- The tool
+
+
+class Select(Criteria):
+    pass
+
+
+def _summaries(messages: tuple[MessageSummary, ...]) -> list[results.Summary]:
+    return [
+        results.Summary(**results.summary_fields(message, results.LISTED_PEOPLE))
+        for message in messages
+    ]
+
+
+async def select_messages(call: Call, arguments: Select) -> Answer:
+    query = arguments.query()
+    limit = call.settings.bulk_max
+    found = await call.roomy(lambda session, room: session.select(query, limit=limit, room=room))
+    name = new_name()
+    selection = Selection(
+        name, query.folder, found.uidvalidity, found.mids, time.monotonic(), found.unread
+    )
+    call.services.mailboxes.selections.put(call.credentials.connection_id, selection)
+
+    def day(value: date) -> str | None:
+        return value.isoformat() if found.mids else None
+
+    newest, oldest = _summaries(found.sample_new), _summaries(found.sample_old)
+    result = results.SelectionSummary(
+        name=name,
+        count=len(found.mids),
+        unread=found.unread,
+        period_start=day(found.oldest),
+        period_end=day(found.newest),
+        untrusted_top_senders=[
+            (results.cut(sender, results.MAX_ADDRESS), count) for sender, count in found.senders
+        ],
+        newest=newest,
+        oldest=oldest,
+        notes=results.notes_for(newest + oldest),
+    )
+    return Answer(result=result, count=len(found.mids))
+
+
+TOOLS: list[Tool[Any]] = [
+    Tool(
+        name="select_messages",
+        title="Select messages",
+        description=(
+            "Fix a set of messages of one folder, by the filters of search_messages, so that "
+            "it can be judged before anything is done with it. Changes nothing. Returns a name "
+            "for the set, its number of messages and of unread ones, the period, the most "
+            "frequent senders and the newest and oldest messages. The set is kept for "
+            f"{TTL // 60} minutes; new mail is not added. It is refused if more match than "
+            "this server allows in one selection."
+        ),
+        permission=Permission.ORGANISE,
+        arguments=Select,
+        result=results.SelectionSummary,
+        run=select_messages,
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+        selects=True,
+    ),
+]
