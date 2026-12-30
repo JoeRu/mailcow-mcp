@@ -270,6 +270,9 @@ class Changes(Result):
     untrusted_undo_folder: Annotated[
         str | None, Field(description="The folder of the messages in undo.")
     ] = None
+    untrusted_shared_folder: Annotated[
+        str | None, Field(description="The folder of other people that messages were moved to.")
+    ] = None
 
 
 class ChangedFolder(Result):

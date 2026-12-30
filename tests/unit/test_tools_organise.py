@@ -65,6 +65,41 @@ def test_move_with_the_shared_right(mcp: McpSite) -> None:
     assert mcp.mailbox.called("move") == [(([A, B], "Shared/x"), {"allow_shared": True})]
 
 
+def shared_move(*successes: bool | None) -> Any:
+    def move(_: Any, given: list[MessageId], target: str, **__: Any) -> list[ItemResult]:
+        return [
+            ItemResult(mid, success, None if success else "why", shared=True)
+            for mid, success in zip(given, successes, strict=True)
+        ]
+
+    return move
+
+
+@pytest.mark.parametrize("successes", [(True, False), (None, False)])
+def test_the_answer_names_the_shared_folder_and_warns(
+    mcp: McpSite, successes: tuple[bool | None, ...]
+) -> None:
+    grant = Grant(Permission.ORGANISE, shared=True)
+    issued = asyncio.run(issue_tokens(mcp.provider, Permission.ORGANISE, grant=grant))
+    mcp.mailbox.answers["move"] = shared_move(*successes)
+    arguments = {"ids": IDS, "folder": "Shared/bob@example.org/Box"}
+    result = data(mcp.call(issued["access_token"], "move_messages", arguments))
+    assert result["untrusted_shared_folder"] == "Shared/bob@example.org/Box"
+    assert any("Others may now be able to read" in note for note in result["notes"])
+
+
+def test_no_warning_if_nothing_reached_the_shared_folder(mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["move"] = shared_move(False, False)
+    result = data(mcp.call(token, "move_messages", {"ids": IDS, "folder": "Shared/x"}))
+    assert "untrusted_shared_folder" not in result
+    assert not any("read" in note for note in result["notes"])
+
+
+def test_no_warning_for_an_own_folder(mcp: McpSite, token: str) -> None:
+    result = data(mcp.call(token, "move_messages", {"ids": IDS, "folder": "Archive"}))
+    assert "untrusted_shared_folder" not in result and result["notes"] == []
+
+
 def test_trash_with_different_results(mcp: McpSite, token: str, capsys: Any) -> None:
     mcp.mailbox.answers["trash"] = [ItemResult(A, False, "why"), ItemResult(B, None, "unclear")]
     result = data(mcp.call(token, "trash_messages", {"ids": IDS}))

@@ -1505,7 +1505,9 @@ class Store:
         self.keywords: dict[str, list[bytes]] = {}  # defined in a folder, besides those in use
         self.subscribed = {"Trash"}
         self.open = ""
-        self.announce(b"MOVE UIDPLUS")
+        self.rights: dict[str, bytes] = {}  # of the user, where not all
+        self.announce(b"MOVE UIDPLUS ACL")
+        server.on(b"MYRIGHTS", self.myrights)
         server.on(b"LIST", self.listing)
         server.on(b"SELECT", self.select)
         server.on(b"EXAMINE", self.select)
@@ -1523,6 +1525,13 @@ class Store:
             flags += [b"\\Subscribed"] * (name in self.subscribed)
             lines.append(b'* LIST (%s) "/" "%s"\r\n' % (b" ".join(flags), name.encode()))
         return b"".join(lines)
+
+    def myrights(self, command: bytes) -> bytes:
+        name = command.split(b" ", 1)[1].strip(b'"').decode()
+        rights = self.rights.get(name, b"lrwstipekxa")
+        if rights.startswith(b"NO"):
+            return rights
+        return b'* MYRIGHTS "%s" %s\r\n' % (name.encode(), rights or b'""')
 
     def select(self, command: bytes) -> bytes:
         name = command.split(b" ", 1)[1].strip(b'"').decode()
@@ -1852,6 +1861,67 @@ def test_the_shared_trash_name_rule_refuses_nothing_else(
     """The last one is an own folder, where only the role and the top level name count."""
     store.folders[target] = {}
     assert outcome(organiser.move([MID], target, allow_shared=True)) == [True]
+
+
+def test_a_move_into_a_shared_folder_is_marked_after_the_rights_were_checked(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    store.folders["Shared/bob/Gr&APY-"] = {}
+    store.rights["Shared/bob/Gr&APY-"] = b"ri"
+    results = organiser.move(ids("INBOX", *range(1, 51)), "Shared/bob/Grö", allow_shared=True)
+    assert outcome(results) == [True] * 50
+    assert all(result.shared for result in results)
+    asked = [command for command in server.commands if command.startswith(b"MYRIGHTS")]
+    assert asked == [b'MYRIGHTS "Shared/bob/Gr&APY-"']
+
+
+@pytest.mark.parametrize("rights", [b"", b"l", b"lr", b"li", b"lrwstekxa", b"NO [NOPERM] x"])
+def test_a_shared_target_needs_the_rights_to_insert_and_read(
+    organiser: ImapSession, store: Store, server: Server, rights: bytes
+) -> None:
+    store.folders["Shared/bob/Box"] = {}
+    store.rights["Shared/bob/Box"] = rights
+    with pytest.raises(SharedFolder, match="folder_right_missing") as caught:
+        organiser.move([MID], "Shared/bob/Box", allow_shared=True)
+    assert "Nothing was changed" in caught.value.user_message
+    assert "Shared/bob" not in caught.value.user_message
+    assert 5 in store.folders["INBOX"] and not organiser.broken
+    assert not any(b"MOVE" in command for command in server.commands)
+
+
+def test_a_server_without_acl_cannot_tell_the_rights(
+    server: Server, settings: Settings, store: Store
+) -> None:
+    store.folders["Shared/bob/Box"] = {}
+    store.announce(b"MOVE UIDPLUS")
+    session = ImapSession.login(settings, MAILBOX, PASSWORD)
+    with pytest.raises(SharedFolder, match="folder_right_missing"):
+        session.move([MID], "Shared/bob/Box", allow_shared=True)
+    session.close()
+    assert not any(command.startswith((b"MYRIGHTS", b"UID MOVE")) for command in server.commands)
+
+
+def test_a_selection_never_goes_into_a_shared_folder(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    store.folders["Shared/bob/Box"] = {}
+    with pytest.raises(SharedFolder):
+        organiser.move([MID], "Shared/bob/Box", allow_shared=True, progress=lambda _: None)
+    assert not any(b"MOVE" in command for command in server.commands)
+
+
+def test_the_shared_right_changes_nothing_for_own_folders(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    with pytest.raises(InvalidInput, match="At most 50"):
+        organiser.move(ids("INBOX", *range(1, 52)), "Archive", allow_shared=True)
+    (result,) = organiser.move([MID], "Archive", allow_shared=True)
+    assert result.success and not result.shared
+    many = ids("INBOX", *range(6, 61))
+    results = organiser.move(many, "Archive", progress=lambda _: None)
+    assert outcome(results) == [True] * 55
+    assert not any(result.shared for result in results)
+    assert not any(command.startswith(b"MYRIGHTS") for command in server.commands)
 
 
 def test_the_shared_right_does_not_open_the_trash_tool(

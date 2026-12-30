@@ -3,6 +3,7 @@
 ## 0.6.0 - unreleased
 
 - **Three new rights, each with a box of its own on the sign-in page, none ticked:** filters may forward mail (only to addresses that the user lists there), filters may delete or reject mail (`discard`, `reject`, `ereject`), and mail may be moved into and out of shared folders. Existing connections get none of them; they need a new sign-in. `reject` and `ereject` make the mail server send a bounce, also without **Send**
+- Into a shared folder, messages are moved only by their IDs, at most 50 per call, and only if the user may add and read messages there (`folder_right_missing`). The answer names the folder and says that others may read the messages now
 - **The boxes are offered after the update without any change.** To remove one, set `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` or `MCP_ALLOW_SHARED_FOLDERS` to `false`. An older Compose file needs a line for each first, see "New settings" in the README
 - **Webmail (SOGo) filters can be taken over.** A new tool, `take_over_sogo_rules`, copies the script `sogo` into a new, inactive script. `sogo` is not changed
 - **This also changes existing connections with Manage filters:** while `sogo` is active, `activate_sieve_script` for another script changes nothing and answers `decision_needed`, until it is called again with `sogo_rules`. `list_sieve_scripts` says how many of SOGo's rules the active script lacks

@@ -42,6 +42,7 @@ async def _change(
     change: Callable[[ImapSession, list[MessageId]], list[ItemResult]],
     *,
     moves: bool,
+    target: str | None = None,
 ) -> Answer:
     try:
         mids = [ids.decode(text) for text in texts]
@@ -50,11 +51,23 @@ async def _change(
     call.known.answer = _changes([ItemResult(mid, None, _CUT) for mid in mids], moves, "uncertain")
     items = await call.mailbox(lambda session: change(session, mids))
     done = all(item.success for item in items)
-    return _changes(items, moves, "ok" if done else "partial")
+    return _changes(items, moves, "ok" if done else "partial", target)
 
 
-def _changes(items: list[ItemResult], moves: bool, outcome: Outcome) -> Answer:
+_NOW_SHARED = (
+    "Others may now be able to read the messages in untrusted_shared_folder. Nobody can call "
+    "back what they have read."
+)
+
+
+def _changes(
+    items: list[ItemResult], moves: bool, outcome: Outcome, target: str | None = None
+) -> Answer:
     notes = []
+    # Also if it is not known whether a message arrived there.
+    shared = any(item.shared and item.success is not False for item in items)
+    if shared:
+        notes.append(_NOW_SHARED)
     if any(item.success is None for item in items):
         notes.append(
             "unknown: the connection ended before the result was known. Look at the messages "
@@ -73,6 +86,7 @@ def _changes(items: list[ItemResult], moves: bool, outcome: Outcome) -> Answer:
             for item in items
         ],
         notes=notes,
+        untrusted_shared_folder=target if shared else None,
     )
     done = sum(item.success is True for item in items)
     return Answer(result=result, count=done, outcome=outcome)
@@ -400,6 +414,7 @@ async def move_messages(call: Call, arguments: MoveMessages) -> Answer:
         arguments.ids or [],
         lambda session, mids: session.move(mids, target, allow_shared=call.grant.shared),
         moves=True,
+        target=target,
     )
 
 

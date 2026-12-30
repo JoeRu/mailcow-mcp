@@ -294,7 +294,8 @@ class ItemResult:
 
     If the connection ended, `broke` marks those of the block that was being changed, and
     `untouched` those that certainly were not. `differed` is the number of requested flags
-    that the message did not have as requested before.
+    that the message did not have as requested before. `shared` marks a move to a folder that
+    is not the user's own.
     """
 
     id: MessageId
@@ -304,6 +305,7 @@ class ItemResult:
     broke: bool = False
     untouched: bool = False
     differed: int = 0
+    shared: bool = False
 
 
 class NeedsRoom(MailError):
@@ -462,6 +464,10 @@ _SHARED_SOURCE_TEXT = (
     "cannot be moved out of it or to the trash here, because they would be gone for everybody who "
     "uses that folder. Nothing was changed, also not for the other messages of this call. The "
     "user can do it in a mail program."
+)
+_RIGHT_MISSING_TEXT = (
+    "folder_right_missing: you may not both add and read messages in the target folder, so "
+    "neither the result nor the way back would be known. Nothing was changed."
 )
 _TRASH_TARGET_TEXT = "The target is a Trash folder. Use the tool for trashing instead."
 _FOLDER_NAME_TEXT = (
@@ -1943,6 +1949,23 @@ class ImapSession:
         if len(self._own(sources)) < len(sources):
             raise SharedFolder(_SHARED_SOURCE_TEXT)
 
+    def _check_rights(self, name: str) -> None:
+        """Refuse a folder where the user may not both insert and read (RFC 4314).
+
+        If the server cannot tell, the right counts as missing.
+        """
+        data: list[Any] = []
+
+        def ask() -> None:
+            folder = self._client._normalise_folder(name)
+            data.extend(self._client._command_and_check("myrights", folder))
+
+        rights = b""
+        if self._client.has_capability("ACL") and not self._attempt(ask) and data != [None]:
+            rights = parse.parse_response(data)[-1]
+        if not (b"i" in rights and b"r" in rights):
+            raise SharedFolder(_RIGHT_MISSING_TEXT)
+
     @_guarded
     def move(
         self,
@@ -1954,7 +1977,8 @@ class ImapSession:
     ) -> list[ItemResult]:
         """Move messages to an existing folder other than Trash.
 
-        Without allow_shared, all folders must be own ones.
+        Without allow_shared, all folders must be own ones. A selection, which has progress,
+        never goes into a folder of others.
         """
         folder_bytes(target_folder)
         self._check_move()
@@ -1965,17 +1989,20 @@ class ImapSession:
             raise NotFound("The target folder does not exist.")
         if found.role == "trash" or _DEFAULT_NAMES.get(found.name) == "trash":
             raise InvalidInput(_TRASH_TARGET_TEXT)
-        if not self._own([found]):
-            if not allow_shared:
+        shared = not self._own([found])
+        if shared:
+            if not allow_shared or progress is not None:
                 raise SharedFolder
             # The server need not mark another person's Trash for this user, so the name counts.
             if self._last_level(target).casefold() == "trash":
                 raise InvalidInput(_TRASH_TARGET_TEXT)
+            self._check_rights(found.name)
         if not allow_shared:
             self._check_sources(ids)
         self._check_junk(ids, folders, progress, target)
         refuse = {target: "The message is already in the target folder."}
-        return self._organise(ids, self._move_to(target), refuse, progress)
+        results = self._organise(ids, self._move_to(target), refuse, progress)
+        return [replace(item, shared=True) for item in results] if shared else results
 
     @_guarded
     def trash(
