@@ -65,6 +65,7 @@ Outcome = Literal[
     "refused",
     "temporary",
     "busy",  # no room in this server at the moment
+    "too_many_this_hour",  # the quota of changes through selections
     "certificate",
     "storage_unavailable",
     "internal_error",

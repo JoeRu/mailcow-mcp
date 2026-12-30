@@ -26,6 +26,7 @@ from mailcow_mcp.oauth.errors import Rejected
 from mailcow_mcp.oauth.provider import Credentials, InvalidToken, Provider
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.results import Answer, Arguments, Result
+from mailcow_mcp.tools.selections import Selections
 
 THREADS = 32
 """For mail. Token checks and the sign-in page use others."""
@@ -87,6 +88,7 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.RateLimited, "rate_limited"),
     (errors.Busy, "busy"),
     (errors.Uncertain, "uncertain"),
+    (errors.TooMany, "too_many_this_hour"),
     (errors.TemporaryFailure, "temporary"),
     (errors.SharedFolder, "shared_folder_refused"),
     (errors.FolderExists, "folder_exists"),
@@ -353,6 +355,7 @@ class Mailboxes:
         self._filtering: dict[str, set[_Lent]] = {}
         """Running ManageSieve and DAV sessions by connection. The pool does the same for IMAP."""
         self._filtering_lock = threading.Lock()
+        self.selections = Selections()
 
     def _check_connected(self, credentials: Credentials) -> None:
         if not self._provider.is_connected(credentials.connection_id):
@@ -630,6 +633,7 @@ class Mailboxes:
         self.rejected.discard(connection_id)
         self.sieve_refused.pop(connection_id, None)
         self.dav_refused.pop(connection_id, None)
+        self.selections.drop(connection_id)
 
     def end(self, connection_id: str) -> None:
         """Forget a connection that has ended, and cut its filter and contact calls. From any

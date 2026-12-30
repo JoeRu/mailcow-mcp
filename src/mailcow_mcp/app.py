@@ -82,6 +82,7 @@ class Jobs:
     async def close_sessions(self) -> None:
         async def close() -> None:
             await run_in_threadpool(self._services.pool.close_expired)
+            self._services.mailboxes.selections.sweep(time.monotonic())
 
         while True:
             await self._survive(close)

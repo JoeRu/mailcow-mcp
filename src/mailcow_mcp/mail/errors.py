@@ -79,6 +79,15 @@ class Busy(TemporaryFailure):
     default = "Too many requests for this mailbox are running. Try again shortly."
 
 
+class TooMany(TemporaryFailure):
+    """The hourly quota of changes through selections is used up. Nothing was done."""
+
+    default = (
+        "Too many messages of this mailbox were changed through selections within an hour. "
+        "Nothing was done. Try again later."
+    )
+
+
 class CertificateInvalid(TemporaryFailure):
     """The server could not prove that it is our mail server. Nothing was sent to it."""
 
