@@ -219,9 +219,10 @@ def test_service(file: Path, tmp_path: Path) -> None:
 
 
 def test_without_gate_is_as_in_0_3_0(tmp_path: Path) -> None:
-    """The no-gate deployment stays the 0.3.0 one, grown only by 0.6's filter-right switches.
+    """The no-gate deployment stays the 0.3.0 one, grown only by 0.6's settings for filter
+    rights and selections.
 
-    Those rights extend the filters, which already worked without the gate; only
+    Those extend filters and mail, which already worked without the gate; only
     contacts need it.
     """
     now = merged(tmp_path, WITHOUT_GATE.read_text())
@@ -231,6 +232,7 @@ def test_without_gate_is_as_in_0_3_0(tmp_path: Path) -> None:
     assert all(environment.get(name) == "true" for name in added)
     for name in added:
         del environment[name]
+    assert environment.pop("MCP_BULK_MAX") == "1000"
     assert now == then
 
 
@@ -279,6 +281,7 @@ DEFAULTS = {
     "MCP_ALLOW_FILTER_FORWARD": "true",
     "MCP_ALLOW_FILTER_DELETE": "true",
     "MCP_ALLOW_SHARED_FOLDERS": "true",
+    "MCP_BULK_MAX": "1000",
     "MCP_SEND_LIMIT_PER_HOUR": "20",
     "MCP_MAX_RECIPIENTS": "20",
     "MCP_ATTACHMENT_MAX_MB": "5",

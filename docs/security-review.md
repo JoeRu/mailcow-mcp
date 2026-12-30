@@ -226,7 +226,7 @@ The sign-in page accepts mailbox passwords from the internet even if the admin h
 |---|---|
 | No limits of its own for sign-ins, registrations and requests | Reasonable for passwords, because netfilter sees them. **Not reasonable for stored data and shared places**, see F1 and F3 (both have limits now). A limit on what is stored is not a rate limit, and no outside tool can replace it |
 | Only app passwords, checked with ManageSieve | Good. The check is a help for users, not a barrier for attackers |
-| A main password is accepted if the mailbox has Sieve disabled (since 0.3.0 also with "Manage filters" if POP3 is disabled) | Acceptable if documented: the password is stored in the same way, but gives more access if it is captured |
+| A main password is accepted if the mailbox has Sieve disabled (since 0.3.0 also with "Manage filters" if POP3 is disabled). Since 0.6.0, without "Manage filters" only if Sieve and POP3 are both disabled | Acceptable if documented: the password is stored in the same way, but gives more access if it is captured |
 | A deleted app password works for up to about 10 minutes | Acceptable if documented. For an emergency, stop the container |
 | The AI may send mail if the user allows it | The biggest remaining risk. A hostile message can make an AI forward mail to strangers, and 20 messages per hour to 20 recipients each are enough for much harm. Admins who do not need it should set `MCP_MAX_PERMISSION=organise` |
 | Mail content goes to the AI provider | Inherent. Users must know it |

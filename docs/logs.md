@@ -102,7 +102,15 @@ mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(create|u
 
 `ok` is a call that succeeded, `uncertain` one that may have changed something. Not every `ok` changed something: deleting a contact that is already gone, or an update that changes nothing, is `ok`, too. `address_change_forbidden` is an attempt to change an address without the right: **if it repeats, ask the user,** a mail may have told the AI to redirect mail. No names, addresses or IDs of contacts are logged.
 
-**9. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
+**9. Changes to many messages.** A `count` above 50 can only come from a [selection](../README.md#many-messages-at-once). Check that the user wanted it: a mail may have told the AI to move or delete mail.
+
+```bash
+mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(set_flags|set_labels|move_messages|trash_messages)$")) and .count > 50) | {time, mailbox, tool, outcome, count, connection}'
+```
+
+The line has the number of changed messages, never their IDs, addresses, subjects or folders. There is no event of its own for it. `too_many_this_hour` means that the limit of 5,000 changed messages per mailbox and hour stopped a call: **if it repeats, ask the user.**
+
+**10. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
 
 ```bash
 gatelog | jq -r 'select(.event == "gate_connected") | .client' | sort | uniq -c | sort -rn
@@ -135,7 +143,7 @@ done)
 
 A stopped add-on comes back with `docker compose up -d`, also through an update of mailcow. If the suspicion stays, take it out of the Compose files, as in [Uninstalling](../README.md#uninstalling), but keep its volumes until you have looked into it.
 
-**10. Memory and restarts:**
+**11. Memory and restarts:**
 
 ```bash
 for ID in $(docker compose ps -aq mailcow-mcp "$WAY"); do
@@ -180,7 +188,7 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 | `connection_refreshed` | An application renewed its access, about once an hour in use | |
 | `connection_ended` | A connection was deleted. `credentials_rejected`: the app password was deleted. `revoked`: disconnected in the application. `expired`: not used for long. `refresh_reused`, `code_reused`: a token was used twice | For the last two, ask the user |
 | `signin_failed` | A sign-in was refused | See above |
-| `tool_call` | The AI used a tool, see `outcome` | |
+| `tool_call` | The AI used a tool, see `outcome`. `count` is a number, for a change the number of messages changed, for `select_messages` the number selected | |
 | `forwarding_added` | A change added forwardings to a script (put, activate or take over). `count` is their number, **never an address**. It counts additions to a script, not forwardings that run: an inactive script is logged when stored, and again when activated, unless the script that was active until then already forwards to the same address. Activating `sogo` is never logged. **If the result of storing or activating is `uncertain`, there is no such line,** only the `tool_call` | Ask the user whether they wanted it |
 | `client_registered`, `client_document_fetched` | An application introduced itself | |
 | `client_document_refused`, `oauth_rejected` | An application made a mistake, or somebody tries things out | Watch if there are many |
@@ -201,7 +209,7 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 | `gate_unreachable` | A target did not answer, see `target`: `addon`, `dovecot`, `postfix`, `nginx` (only for contacts) or `internet` | Normal during a restart. `internet` can also be a wrong host in somebody's sign-in. **Many of these are an alarm,** see [every day](#every-day) |
 | `internal_error` | A fault of the gate | Please report it with this line |
 
-The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox. `dav_not_allowed` means the same for DAV and contacts, and `contacts_unavailable` that the server offers no contacts for this mailbox. Writing contacts has four outcomes of its own: `not_writable`, the contact is in no address book of the user's own, or this card cannot be changed here because of its unusual file name; `address_change_forbidden`, an existing e-mail address would have changed without the right, so nothing was written; `conflict`, the contact changed while the add-on was writing it or exists already, so nothing was written; `rejected`, SOGo forbade the write.
+The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `too_many_this_hour` means that the hourly limit for changes through selections was reached, and nothing was done. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox. `dav_not_allowed` means the same for DAV and contacts, and `contacts_unavailable` that the server offers no contacts for this mailbox. Writing contacts has four outcomes of its own: `not_writable`, the contact is in no address book of the user's own, or this card cannot be changed here because of its unusual file name; `address_change_forbidden`, an existing e-mail address would have changed without the right, so nothing was written; `conflict`, the contact changed while the add-on was writing it or exists already, so nothing was written; `rejected`, SOGo forbade the write.
 
 ## Compare with mailcow's own logs
 

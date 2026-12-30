@@ -6,21 +6,20 @@ Plans, not promises. There are no dates.
 
 1. **0.4.0:** the gate, a second container between the add-on and mailcow ([design](superpowers/specs/2026-12-26-gate-design.md)). Done.
 2. **0.5.0:** contacts, read only ([design](superpowers/specs/2026-12-26-contacts-design.md)). Done.
-3. **0.6.0:** critical rights that the user can switch on, among them moving into and out of shared folders, and taking over the filters of the webmail (SOGo) ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)). Built, not released yet. Writing contacts in the user's own address books, with boxes of its own for existing e-mail addresses and deleting ([design](superpowers/specs/2026-12-29-contacts-write-design.md)). Also built. Also planned: what is listed under "Version 2" below ([draft](superpowers/specs/2026-12-26-mail-organisation-design.md)), and the calendar, reading and writing ([draft](superpowers/specs/2026-12-26-calendar-design.md)).
+3. **0.6.0:** critical rights that the user can switch on, among them moving into and out of shared folders, and taking over the filters of the webmail (SOGo) ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)). Built, not released yet. Writing contacts in the user's own address books, with boxes of its own for existing e-mail addresses and deleting ([design](superpowers/specs/2026-12-29-contacts-write-design.md)). Also built. Organising many mails, listed under "Version 2" below ([design](superpowers/specs/2026-12-26-mail-organisation-design.md)). Also built. Also planned: the calendar, reading and writing ([draft](superpowers/specs/2026-12-26-calendar-design.md)).
 
 ## Later
 
 - Contacts with `NGINX_USE_PROXY_PROTOCOL=y`
 
-## Version 2: organising mail (high priority)
+## Version 2: organising mail
 
-- Moving and marking many messages at once, not only 50 per call
-- Labels
-- Recognising main passwords also if Sieve or POP3 is disabled for a mailbox
-- Faster search and conversations in large folders
+Done for 0.6.0 (not released yet):
 
-Done for 0.6.0:
-
+- Moving and marking many messages at once, up to 1,000 through a [selection](../README.md#many-messages-at-once), with a way back
+- [Labels](../README.md#labels): the standard ones and those that a folder has already
+- Recognising more main passwords, by trying POP3 as well as Sieve. A main password still gets in if both are disabled for the mailbox, and with **Manage filters** if POP3 is disabled
+- Large folders: a slow search returns what it has found, and conversations are searched among more messages
 - Moving mail into and out of shared folders, as a right that is off by default
 - Filters together with those of the webmail (SOGo): the AI's script takes over SOGo's rules, after the user has decided ([README](../README.md#taking-over-your-webmail-filters)). The webmail does not show the rules of the AI
 

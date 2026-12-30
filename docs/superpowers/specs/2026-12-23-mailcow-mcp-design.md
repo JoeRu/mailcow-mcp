@@ -155,11 +155,11 @@ Run in this order; the first failure ends the attempt.
 
 1. **IMAP login** must succeed.
 2. **SMTP AUTH** must succeed, only if Send is ticked.
-3. **ManageSieve login** must be refused, if `MCP_REQUIRE_APP_PASSWORD` is on. If it succeeds, the password is a main password or an overly broad app password. The page explains how to create a suitable one. If "Manage filters" is ticked, ManageSieve must accept the password instead, and **POP3** must refuse it (0.3).
+3. **ManageSieve and POP3 logins** must be refused, if `MCP_REQUIRE_APP_PASSWORD` is on (POP3 also without "Manage filters" since 0.6). If one succeeds, the password is a main password or an overly broad app password. The page explains how to create a suitable one. If "Manage filters" is ticked, ManageSieve must accept the password instead, and POP3 must refuse it (0.3).
 
 If a service is unreachable or answers with a temporary error (IMAP `[UNAVAILABLE]`, SMTP `454`, ManageSieve `TRYLATER`), sign-in reports "try again" and stores nothing. In particular, `TRYLATER` never counts as a refused ManageSieve login.
 
-**Known gap:** a main password goes undetected if the mailbox has ManageSieve access disabled, or, with "Manage filters", POP3. The same happens, rarely, if mailcow's PHP answers this check with an unusual HTTP status, which Dovecot reports as a wrong password.
+**Known gap:** a main password goes undetected if the mailbox has both ManageSieve and POP3 access disabled, or, with "Manage filters", POP3 disabled. The same happens, rarely, if mailcow's PHP answers this check with an unusual HTTP status, which Dovecot reports as a wrong password.
 
 This step sits behind a `SignInMethod` interface that returns a verified mailbox address and password. A later mailcow login implements the same interface.
 

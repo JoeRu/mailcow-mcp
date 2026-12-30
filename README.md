@@ -9,7 +9,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 ## What this does
 
 - **Read:** list folders, search and read mail, show conversations, get attachments
-- **Organise:** mark, move, move to the trash, save drafts, manage folders. Moving into and out of shared folders is a [critical right](#critical-rights)
+- **Organise:** mark, label, move, move to the trash, save drafts, manage folders, also [many messages at once](#many-messages-at-once). Moving into and out of shared folders is a [critical right](#critical-rights)
 - **Send:** send, reply and forward. Off unless the user ticks it, and admins can forbid it
 - **Manage filters:** read, create, change and delete the user's mail filters (Sieve). Off unless the user ticks it, and admins can forbid it. [Filters that forward, reject or delete mail are refused](#filters), unless the user ticks a [critical right](#critical-rights) for it. The rules of the webmail can be [taken over](#taking-over-your-webmail-filters)
 - **Read contacts:** find people in the user's address books and in the address list of the domain, and read their details. **Off** until the admin allows it, [see below](#switching-contacts-on)
@@ -439,6 +439,7 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 | `MCP_ALLOW_SHARED_FOLDERS` | `true` | Offer the box **Move mail into and out of shared folders**. Needs **Organise**. `false` also takes it from existing connections |
 | `MCP_ALLOW_CONTACTS` | `false` | Let users allow reading [contacts](#contacts). Needs the gate. `false` also takes it from existing connections. See [Switching contacts on](#switching-contacts-on) |
 | `MCP_ALLOW_CONTACT_WRITE` | `false` | Let users allow [changing contacts](#changing-contacts). Needs `MCP_ALLOW_CONTACTS`. `false` also takes it from existing connections. See [Switching writing on](#switching-writing-on) |
+| `MCP_BULK_MAX` | `1000` | The most messages in one [selection](#many-messages-at-once), at most 1000. `0` switches selections off |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
 | `MCP_ATTACHMENT_MAX_MB` | `5` | Largest attachment that an AI client gets, at most 20 |
@@ -594,6 +595,12 @@ A Compose file from before 0.6 also lacks the three lines for the [critical righ
 ```
 
 A Compose file from before 0.6 lacks the line for [writing contacts](#switching-writing-on), too. Without it, writing stays off.
+
+It also lacks the line for [selections](#many-messages-at-once). Without it, the default of 1000 applies. You need the line only to change that:
+
+```yaml
+        MCP_BULK_MAX: ${MCP_BULK_MAX:-1000}
+```
 
 ## Switching to the gate
 
@@ -778,7 +785,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
 
    ```bash
    rm -f docker-compose.mailcow-mcp.yml my-changes.yml
-   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|ALLOW_CONTACTS|ALLOW_CONTACT_WRITE|ALLOW_FILTER_FORWARD|ALLOW_FILTER_DELETE|ALLOW_SHARED_FOLDERS|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
+   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|ALLOW_CONTACTS|ALLOW_CONTACT_WRITE|ALLOW_FILTER_FORWARD|ALLOW_FILTER_DELETE|ALLOW_SHARED_FOLDERS|BULK_MAX|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
    docker compose config -q
    ```
 
@@ -857,6 +864,29 @@ A filter is stronger than the other tools: it works for every future mail, witho
 - If the AI application leaves before a change was sent to Dovecot, the change is given up. After that, it is finished, and nobody sees the result.
 
 **For admins:** do not add `variables` or `encoded-character` to `sieve_implicit_extensions` in Dovecot. mailcow does not. Scripts could then use them without naming them, and a folder name could become another one after the add-on's check.
+
+### Many messages at once
+
+`move_messages`, `trash_messages`, `set_flags` and `set_labels` take up to 50 messages by ID. For more, the AI first fixes a **selection**, with **Organise**:
+
+1. `select_messages` picks messages of one folder by the filters of `search_messages`. It changes nothing, and says how many messages there are, how many are unread, their period, the most frequent senders, and the newest and oldest ones. The selection is fixed: new mail is not added. It is kept for 15 minutes.
+2. The AI passes the selection to one of the four tools, with the source folder and the expected number of messages. If they do not match, nothing happens. Many applications show this input before the call, so you can judge it: "812 messages from INBOX to Archive".
+3. The answer says how many were changed, not changed and unknown. It can give two new selections, both kept for 24 hours: `undo`, the changed messages, for the way back, and `rest`, what was not begun because the connection ended, to go on with.
+
+`undo` does not always have every changed message. A moved message whose new ID is not known is missing, and so is a message that had one of the marks or labels already: take one mark or label per call to have all in `undo`.
+
+| Limit | Value |
+|---|---|
+| Messages in one selection | 1,000. [`MCP_BULK_MAX`](#settings) lowers it, `0` switches selections off. If more match, no selection is made |
+| Into or out of the junk folder | 100 per call, because it also trains the spam filter |
+| Changed through selections | 5,000 per mailbox and hour |
+| Calls with a selection | one at a time for each mailbox |
+
+Selections are kept in memory only: a restart of the add-on or the end of the connection forgets them, the way back included. They never go into or out of folders that other people share.
+
+### Labels
+
+The AI can add and remove labels with `set_labels`, show them, and search and select by them. There are five standard ones, which webmail (SOGo) and Thunderbird know: **important, work, personal, to do, later**. Besides these, only labels and keywords that the folder has already can be used (`list_labels`); **no new ones are created**, and a folder has room for 26 only. If you have renamed a label in your mail program, the add-on does not see the new name.
 
 ### Critical rights
 

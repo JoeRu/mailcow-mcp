@@ -61,6 +61,8 @@ services:
         MCP_REQUIRE_APP_PASSWORD: ${MCP_REQUIRE_APP_PASSWORD:-true}
         # Let clients register themselves (DCR). Some need it, newer ones do not.
         MCP_ALLOW_DCR: ${MCP_ALLOW_DCR:-true}
+        # The most messages in one selection, at most 1000. 0 switches selections off.
+        MCP_BULK_MAX: ${MCP_BULK_MAX:-1000}
         # Messages per mailbox. 0 leaves only mailcow's own limits.
         MCP_SEND_LIMIT_PER_HOUR: ${MCP_SEND_LIMIT_PER_HOUR:-20}
         MCP_MAX_RECIPIENTS: ${MCP_MAX_RECIPIENTS:-20}
