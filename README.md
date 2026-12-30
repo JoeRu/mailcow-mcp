@@ -882,7 +882,7 @@ A filter is stronger than the other tools: it works for every future mail, witho
 | Changed through selections | 5,000 per mailbox and hour |
 | Calls with a selection | one at a time for each mailbox |
 
-Selections are kept in memory only: a restart of the add-on or the end of the connection forgets them, the way back included. They never go into or out of folders that other people share.
+Selections are kept in memory only: a restart of the add-on or the end of the connection forgets them, the way back included. They never go into or out of folders of other people.
 
 ### Labels
 
@@ -896,7 +896,7 @@ Three things are refused unless the user ticks a box of their own on the sign-in
 |---|---|---|
 | **Filters may forward mail to others** | **Manage filters** | `redirect`, **only to the addresses that you list below the box**, one per line or separated by commas. Without a valid address the sign-in page does not go on. A script may have at most 10 forwardings that you do not have already. **A new address needs a new sign-in.** Forwarded mail leaves your mailbox, also after the access has ended. A hostile mail may try to make the AI set up a forwarding, and only the list limits where it can go |
 | **Filters may delete or reject mail** | **Manage filters** | `discard`, `reject` and `ereject`. **Such mail may be lost for good,** also after the access has ended. `reject` and `ereject` also make the mail server **send a bounce** to the sender's address, which can be forged (backscatter). So this right can cause outgoing mail even without **Send** |
-| **Move mail into and out of shared folders** | **Organise** | Moving messages into folders that other people can open, and out of them. Others can read what is moved there, and what is moved out is gone for them. Into such a folder, only messages given by ID go (at most 50, never a selection), and only if you may add and read messages there. A Trash folder of another person is refused as the target, and `trash_messages` still refuses messages in shared folders |
+| **Move mail into and out of shared folders** | **Organise** | Moving messages into folders of **another person** that are shared with you, and out of them. Others can read what is moved there, and what is moved out is gone for them. Into such a folder, only messages given by ID go (at most 50, never a selection), and only if you may add and read messages there. A Trash folder of another person is refused as the target, and `trash_messages` still refuses messages in shared folders. **Known limitation:** folders of your own that you share with others are not covered. The AI can move messages there as into any folder of yours, also with a selection, and filters can file mail there, without this right and without a warning |
 
 The listed addresses are never written to the log. The log has a line [`forwarding_added`](docs/logs.md#all-events) with the number of new forwardings. Variables, `include`, `notify` and the flag `\Deleted` stay refused with every box.
 

@@ -366,7 +366,8 @@ def test_own_folder_that_others_read(
     session: ImapSession, make_folder: MakeFolder, credentials: dict[str, str]
 ) -> None:
     """Spec 4.1, gap 2: private mail moved into a folder of the user's own that others can read
-    needs the shared right, too. The add-on does not ask who can read a folder yet."""
+    needs the shared right, too. The add-on does not ask who can read a folder yet: accepted
+    for 0.6."""
     word = token()
     private, shared = make_folder(f"{word}-private"), make_folder(f"{word}-shared")
     session._imap.start(30)
@@ -375,7 +376,10 @@ def test_own_folder_that_others_read(
     with addon(ALICE, credentials["ALICE_NARROW"], "organise") as tool:
         result = tool("move_messages", {"ids": message_ids(tool, private, word), "folder": shared})
     if not result.is_error and state(session, shared, word):
-        pytest.xfail("gap: mail was moved into a folder that bob can read, without the right")
+        pytest.xfail(
+            "accepted 0.6 limitation: moving into one's own shared folder is not gated "
+            "- spec 4.1 gap 2"
+        )
     assert "shared" in error(result)
     assert len(state(session, private, word)) == 1
 
