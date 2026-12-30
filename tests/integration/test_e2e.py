@@ -1387,7 +1387,9 @@ class TestMailcowSettings:
 
 @pytest.mark.usefixtures("running")
 def test_conversations_in_a_large_folder(accounts: Accounts) -> None:
-    """Dovecot has never read any of its 20,000 messages. Only the nearest 1,000 are searched."""
+    """Dovecot has never read any of its 20,000 messages. At most the nearest 10,000 are
+    searched, and fewer if that takes more than 20 s; the nearest 1,000 always. Dovecot keeps
+    what it has read, so another call gets further."""
     account, folder = accounts("many", 1024), "Conversations"
     make_folders(account, folder, "Filler")
     fill(account, "Filler", 1000)
@@ -1439,25 +1441,34 @@ def test_conversations_in_a_large_folder(accounts: Accounts) -> None:
     assert total == 20_000
 
     client = sign_in(account)
+    # What is always found, among the nearest 1,000, and what is found with 10,000. "root" is
+    # 1,002 messages away from "late", and "late" as far from "root".
+    linked = ["root", "middle", "late"]
     expected = {
-        "first": ["first", "answer"],
-        "end": ["near", "end"],
-        "late": ["middle", "late"],  # "root" is 1,001 messages away
-        "middle": ["middle", "late"],
-        "root": ["root"],
+        "first": (["first", "answer"], ["first", "answer"]),
+        "end": (["near", "end"], ["near", "end"]),
+        "late": (["middle", "late"], linked),
+        "middle": (["middle", "late"], linked),
+        "root": (["root"], linked),
     }
-    for name, names in expected.items():
+    for name, (always, everything) in expected.items():
         mid = ids.encode(ids.MessageId(folder, uidvalidity, uids[name]))
-        started = time.monotonic()
-        thread = data(client.call("read_thread", {"id": mid}))
-        first = time.monotonic() - started
-        started = time.monotonic()
+        # How far a call gets depends on how fast the server is. All five conversations are
+        # complete after 3,000 messages, which a call reaches at the latest after a few others.
+        for attempt in range(1, 11):
+            started = time.monotonic()
+            thread = data(client.call("read_thread", {"id": mid}))
+            note(f"conversation of {name!r}", attempt=attempt, seconds=time.monotonic() - started)
+            found = [
+                each["untrusted_subject"].removeprefix(f"{word} ") for each in thread["messages"]
+            ]
+            assert set(always) <= set(found) <= set(everything)
+            assert thread["incomplete"] and "may be missing" in thread["notes"][-1]
+            if found == everything:
+                break
+        assert found == everything
+        # What it took to find them is in Dovecot's cache now, so the answer stays the same.
         assert data(client.call("read_thread", {"id": mid})) == thread
-        note(f"conversation of {name!r}", first=first, again=time.monotonic() - started)
-        assert [each["untrusted_subject"] for each in thread["messages"]] == [
-            f"{word} {each}" for each in names
-        ]
-        assert thread["incomplete"] and "may be missing" in thread["notes"][-1]
 
 
 # --- 9. Folders that somebody else shares

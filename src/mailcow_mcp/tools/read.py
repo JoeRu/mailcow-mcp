@@ -412,7 +412,7 @@ TOOLS: list[Tool[Any]] = [
         description=(
             "List the messages of the conversation that a message belongs to, oldest first and "
             "without their text. Covers only the message's folder and at most 50 messages. In a "
-            f"large folder, only the messages nearest to this one are searched, at most "
+            "large folder, only the messages nearest to this one are searched, at most "
             f"{THREAD_WINDOW:,} messages, so others may be missing. "
             "Use read_message for the text."
         ),

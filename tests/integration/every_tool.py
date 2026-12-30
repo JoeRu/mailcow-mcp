@@ -52,11 +52,17 @@ def use_every_tool(
 
     search = {"folder": folder, "subject": subject.split()[0], "limit": 1}
     page = data(call("search_messages", search, mode))
-    assert page["total"] == 2 and len(page["messages"]) == 1
-    page = data(call("search_messages", search | {"cursor": page["next_cursor"]}, mode))
-    [message] = page["messages"]
-    assert message["untrusted_subject"] == subject and "next_cursor" not in page
-    mid: str = message["id"]
+    # The page is full before the older periods are searched, so there is no total yet.
+    assert "total" not in page and page["reached_back"] and page["next_cursor"]
+    pages = [page]
+    while cursor := pages[-1].get("next_cursor"):
+        assert len(pages) < 20
+        pages.append(data(call("search_messages", search | {"cursor": cursor}, mode)))
+    found = [each for page in pages for each in page["messages"]]
+    assert [each["untrusted_subject"] for each in found] == [f"Re: {subject}", subject]
+    assert len({each["id"] for each in found}) == 2
+    assert pages[-1]["total"] == 2 and "reached_back" not in pages[-1]
+    mid: str = found[1]["id"]
     del search["limit"]
     selected = data(call("select_messages", search, mode))
     assert selected["count"] == 2 and selected["name"]

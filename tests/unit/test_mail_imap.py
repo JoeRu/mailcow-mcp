@@ -1457,6 +1457,47 @@ def test_failed_later_period_is_an_error(
         session.search(BY_SUBJECT, None, 10)
 
 
+@pytest.mark.parametrize("limit", [1, 2, 50])
+def test_search_of_the_text_resumes_across_periods(
+    server: Server, session: ImapSession, clock: Clock, limit: int
+) -> None:
+    ages = dict(enumerate([0, 29, 30, 31, 89, 90, 209, 210, 300], start=1))
+    folder = Dated(server, clock, ages)
+    query = SearchQuery(body="word", since=folder.today - timedelta(days=300))
+    pages = every_page(lambda: session, query, limit)
+    assert [message.id.uid for page in pages for message in page.messages] == list(ages)
+    assert pages[-1].total == len(ages) and pages[-1].next_cursor is None
+    assert len({since for since, _ in folder.periods}) == 4  # 30, 60, 120 days and the rest
+    assert all(b"BODY <word>" in sent for sent in server.commands if b"SORT" in sent)
+
+
+def test_timeout_while_a_later_period_is_fetched_gives_a_cursor(
+    server: Server, settings: Settings, clock: Clock
+) -> None:
+    folder = Dated(server, clock, {1: 0, 2: 40})
+
+    def slow(command: bytes) -> bytes:
+        if numbers(command.split(b" ")[2]) == [2]:
+            clock.now += 26
+        return folder.fetch(command)
+
+    server.on(b"UID FETCH", slow)
+    session = ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock)
+    page = session.search(BY_SUBJECT, None, 10)
+    assert [message.id.uid for message in page.messages] == [1]
+    assert page.next_cursor and page.total is None
+    assert page.reached_back == folder.periods[0][0]
+    assert session.broken
+    session.close()
+
+    server.on(b"UID FETCH", folder.fetch)
+    session = ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock)
+    rest = session.search(BY_SUBJECT, page.next_cursor, 10)
+    assert [message.id.uid for message in rest.messages] == [2]
+    assert rest.total == 2 and rest.next_cursor is None
+    session.close()
+
+
 @pytest.mark.parametrize("limit", [1, 2, 3, 50])
 @pytest.mark.parametrize("cost", [0, 4, 9, 26])
 def test_following_the_cursor_gives_every_message_once(
