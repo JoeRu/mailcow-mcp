@@ -925,8 +925,9 @@ The admin allows it with `MCP_ALLOW_CONTACT_WRITE=true`, and the user ticks a bo
 - Folders can be created, renamed and deleted only among a user's own ones, and not the special ones, such as Inbox and Sent. **Deleting moves a folder to the trash** with everything in it. Only the user can delete it for good, in webmail or a mail program.
 - After renaming or deleting a folder, filter rules and mail programs still use its old name.
 - A new folder inside one that you share with others is shared with them, too.
-- Conversations are searched in one folder, among the 1,000 messages nearest to the given one. Messages with only the same subject are not joined.
-- Searching by sender or subject in a very large folder can take longer than the limit of 30 seconds. This is an estimate. A shorter date range helps, and so does a second attempt.
+- Conversations are searched in one folder, among the messages nearest to the given one: at most 10,000, and fewer if the server takes more than 20 seconds. The answer then has `incomplete`. Messages with only the same subject are not joined.
+- A search for sender, recipient, subject or text goes back in time: 30 days, then periods that double. After 25 seconds it returns what it found, with `reached_back`, without `total`, and with a `next_cursor` to go on.
+- With mailcow's full-text search, which new installations have, sender and subject are found by the beginning of a word: `voice` does not find "Invoice".
 - About ten slow requests at once over one connection can get "Too many requests for this mailbox are running". Nothing is lost; try again.
 - Drafts do not keep Bcc recipients.
 - If the connection breaks while a mail is being sent, the answer is that it may have been sent. Look into **Sent** before you repeat it. The add-on never repeats a send by itself.

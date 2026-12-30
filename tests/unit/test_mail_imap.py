@@ -716,7 +716,7 @@ def test_search_criteria(server: Server, session: ImapSession) -> None:
         sender='a" OR ALL',
         recipient="bob",
         subject="Größe",
-        since=date(2026, 1, 2),
+        since=date(2026, 1, 4),
         before=date(2026, 2, 3),
         unread=True,
         flagged=False,
@@ -725,7 +725,7 @@ def test_search_criteria(server: Server, session: ImapSession) -> None:
     page = session.search(query, None, 10)
     assert page == imap.SearchPage((), None, 0)
     assert server.commands[1].decode() == (
-        "UID SORT (REVERSE ARRIVAL) UTF-8 SINCE 02-Jan-2026 BEFORE 03-Feb-2026 UNSEEN UNFLAGGED"
+        "UID SORT (REVERSE ARRIVAL) UTF-8 SINCE 04-Jan-2026 BEFORE 03-Feb-2026 UNSEEN UNFLAGGED"
         ' FROM <a" OR ALL> OR TO <bob> OR CC <bob> BCC <bob> SUBJECT <Größe> BODY <ALL>'
     )
 
@@ -1327,6 +1327,180 @@ def test_quoted_printable_overhead_is_no_reason_to_refuse(
     assert session.attachment(MID, "2").data == b"A" * 1000
 
 
+# --- search in periods
+
+
+class Dated:
+    """A folder with messages that arrived so many days ago. Every SORT takes `cost` seconds."""
+
+    def __init__(self, server: Server, clock: Clock, ages: dict[int, int], cost: int = 0) -> None:
+        self.today = datetime.now(UTC).date()
+        self.days = {uid: self.today - timedelta(days=age) for uid, age in ages.items()}
+        self.clock = clock
+        self.cost = cost
+        self.periods: list[tuple[date | None, date | None]] = []
+        server.on(b"UID SORT", self.sort)
+        server.on(b"UID FETCH", self.fetch)
+
+    def newest_first(self) -> list[tuple[int, date]]:
+        return sorted(self.days.items(), key=lambda item: (-item[1].toordinal(), item[0]))
+
+    def sort(self, command: bytes) -> bytes:
+        def bound(key: bytes) -> date | None:
+            found = re.search(key + rb" (\d\d-\w{3}-\d{4})", command)
+            return datetime.strptime(found[1].decode(), "%d-%b-%Y").date() if found else None
+
+        since, before = bound(b"SINCE"), bound(b"BEFORE")
+        self.periods.append((since, before))
+        self.clock.now += self.cost
+        found_uids = [
+            uid
+            for uid, day in self.newest_first()
+            if (since is None or day >= since) and (before is None or day < before)
+        ]
+        return b"* SORT" + b"".join(b" %d" % uid for uid in found_uids) + b"\r\n"
+
+    def fetch(self, command: bytes) -> bytes:
+        return b"".join(
+            row(
+                uid,
+                b"FLAGS ()",
+                b'INTERNALDATE "%s 10:00:00 +0000"' % self.days[uid].strftime("%d-%b-%Y").encode(),
+                b"RFC822.SIZE 100",
+                b"BODY[HEADER.FIELDS (FROM)]<0> " + literal(b"Subject: s\r\n\r\n"),
+            )
+            for uid in numbers(command.split(b" ")[2])
+            if uid in self.days
+        )
+
+
+BY_SUBJECT = SearchQuery(subject="s")
+
+
+def every_page(
+    login: Callable[[], ImapSession], query: SearchQuery, limit: int
+) -> list[imap.SearchPage]:
+    """Follow the cursors, with a new session when one is lost, as the pool does."""
+    session = login()
+    pages = [session.search(query, None, limit)]
+    while cursor := pages[-1].next_cursor:
+        assert len(pages) < 200
+        if session.broken:
+            session.close()
+            session = login()
+        pages.append(session.search(query, cursor, limit))
+    session.close()
+    return pages
+
+
+def test_small_folder_is_searched_completely(
+    server: Server, session: ImapSession, clock: Clock
+) -> None:
+    folder = Dated(server, clock, {1: 0, 2: 40, 3: 500})
+    page = session.search(BY_SUBJECT, None, 10)
+    assert [message.id.uid for message in page.messages] == [1, 2, 3]
+    assert (page.total, page.next_cursor, page.reached_back) == (3, None, None)
+    first = folder.today - timedelta(days=29)
+    assert folder.periods[:2] == [(first, None), (first - timedelta(days=60), first)]
+    assert folder.periods[-1][0] is None  # everything older
+
+
+def test_slow_search_returns_what_it_found(
+    server: Server, session: ImapSession, clock: Clock
+) -> None:
+    folder = Dated(server, clock, {1: 0, 2: 40, 3: 5000}, cost=10)
+    page = session.search(BY_SUBJECT, None, 10)
+    assert [message.id.uid for message in page.messages] == [1, 2]
+    assert page.total is None and page.next_cursor
+    assert page.reached_back == folder.periods[-1][0]
+    assert len(folder.periods) == 2 and not session.broken  # a third one would not fit
+
+
+def test_slow_search_without_matches_is_not_final(
+    server: Server, session: ImapSession, clock: Clock
+) -> None:
+    Dated(server, clock, {1: 5000}, cost=26)
+    page = session.search(BY_SUBJECT, None, 10)
+    assert page.messages == () and page.total is None
+    assert page.next_cursor and page.reached_back
+
+
+def test_period_that_takes_too_long_keeps_what_was_found(
+    server: Server, session: ImapSession, clock: Clock
+) -> None:
+    folder = Dated(server, clock, {1: 0, 2: 5000})
+
+    def slow(command: bytes) -> bytes:
+        clock.now += 26 if folder.periods else 1
+        return folder.sort(command)
+
+    server.on(b"UID SORT", slow)
+    page = session.search(BY_SUBJECT, None, 10)
+    assert [message.id.uid for message in page.messages] == [1]
+    assert page.total is None and page.next_cursor
+    assert page.reached_back == folder.periods[0][0]
+    assert session.broken  # the answer was not read
+
+
+@pytest.mark.parametrize("answer", [b"close", b"", b"NO x"])
+def test_failed_later_period_is_an_error(
+    server: Server, session: ImapSession, clock: Clock, answer: bytes
+) -> None:
+    folder = Dated(server, clock, {1: 100})
+
+    def fail(command: bytes) -> bytes:
+        server.on(b"UID SORT", answer)
+        return folder.sort(command)
+
+    server.on(b"UID SORT", fail)
+    with pytest.raises(MailError):
+        session.search(BY_SUBJECT, None, 10)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 50])
+@pytest.mark.parametrize("cost", [0, 4, 9, 26])
+def test_following_the_cursor_gives_every_message_once(
+    server: Server, settings: Settings, clock: Clock, limit: int, cost: int
+) -> None:
+    ages = dict(enumerate([0, 0, 1, 29, 30, 31, 89, 90, 200, 700, 701, 702, 790], start=1))
+    folder = Dated(server, clock, ages, cost=cost)
+    # With a start date, as periods that take this long do not get longer.
+    query = SearchQuery(subject="s", since=folder.today - timedelta(days=800))
+
+    def login() -> ImapSession:
+        return ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock)
+
+    pages = every_page(login, query, limit)
+    found = [message.id.uid for page in pages for message in page.messages]
+    assert found == list(ages)
+    assert [page.total for page in pages if page.total is not None] == [13] * sum(
+        page.total is not None for page in pages
+    )
+    assert pages[-1].total == 13
+    for page in pages:
+        assert (page.total is None) == (page.reached_back is not None)
+
+
+def test_search_in_periods_keeps_to_the_dates(
+    server: Server, session: ImapSession, clock: Clock
+) -> None:
+    folder = Dated(server, clock, {1: 5, 2: 45, 3: 200, 4: 400})
+    since, before = folder.today - timedelta(days=250), folder.today - timedelta(days=10)
+    page = session.search(SearchQuery(subject="s", since=since, before=before), None, 10)
+    assert [message.id.uid for message in page.messages] == [2, 3]
+    assert page.total == 2 and page.next_cursor is None
+    assert folder.periods[0] == (before - timedelta(days=30), before)
+    assert folder.periods[-1][0] == since
+
+
+def test_search_without_text_is_not_split(
+    server: Server, session: ImapSession, clock: Clock
+) -> None:
+    folder = Dated(server, clock, {1: 5000})
+    assert session.search(SearchQuery(unread=True), None, 10).total == 1
+    assert folder.periods == [(None, None)]
+
+
 # --- threads
 
 
@@ -1336,6 +1510,7 @@ class Conversations:
     def __init__(self, server: Server, headers: dict[int, bytes]) -> None:
         self.server = server
         self.uids = sorted(headers)
+        self.positions = {uid: number for number, uid in enumerate(self.uids, start=1)}
         self.headers = headers
         self.read = 0
         server.on(b"EXAMINE", b"* %d EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n" % len(self.uids))
@@ -1355,7 +1530,7 @@ class Conversations:
         for uid in numbers(command.split(b" ")[2]):
             if uid not in self.headers:
                 continue
-            sequence = b"* %d FETCH" % (self.uids.index(uid) + 1)
+            sequence = b"* %d FETCH" % self.positions[uid]
             if b"REFERENCES" in command:
                 assert limit
                 self.read += 1
@@ -1435,9 +1610,10 @@ def test_only_the_nearest_messages_are_read(
 
     server.on(b"UID FETCH", count)
     thread = session.thread(replace(MID, uid=uids[position - 1]))
-    assert asked == uids[first - 1 : last]
+    assert asked[:1000] == uids[first - 1 : last]
+    assert sorted(asked) == uids  # then step by step all others
     assert uids[position - 1] in uids_of(thread)
-    assert thread.incomplete
+    assert not thread.incomplete
 
 
 def test_folder_that_is_read_completely(server: Server, session: ImapSession) -> None:
@@ -1455,6 +1631,49 @@ def test_messages_that_vanish_meanwhile(server: Server, session: ImapSession) ->
     del folder.headers[5]
     with pytest.raises(NotFound):
         session.thread(MID)
+
+
+@pytest.mark.parametrize("position", [1, 6000, 12_000])
+def test_very_large_folder_is_not_read_completely(
+    server: Server, session: ImapSession, position: int
+) -> None:
+    folder = Conversations(server, dict.fromkeys(range(1, 12_001), linked(1)))
+    thread = session.thread(replace(MID, uid=position))
+    assert folder.read == 10_000
+    assert thread.incomplete and thread.truncated
+    assert position in uids_of(thread)
+
+
+def test_thread_stops_when_the_time_is_up(
+    server: Server, session: ImapSession, clock: Clock
+) -> None:
+    folder = Conversations(server, dict.fromkeys(range(1, 5001), linked(1)))
+
+    def slow(command: bytes) -> bytes:
+        clock.now += 0.6
+        return folder.fetch(command)
+
+    server.on(b"UID FETCH", slow)
+    thread = session.thread(MID)
+    assert 1000 < folder.read < 2000
+    assert thread.incomplete and len(thread.messages) == 50
+    assert not session.broken
+
+
+def test_long_conversation_says_how_much_memory_it_needs(
+    server: Server, session: ImapSession
+) -> None:
+    """An ordinary amount is not enough for 10,000 messages."""
+    headers = {}
+    for uid in range(1, 10_001):
+        names = b"".join(b"<%x-%x>" % (uid, number) for number in range(10))
+        headers[uid] = b"Message-ID: <%d@x>\r\nReferences: <1@x> " % uid + names + b"\r\n\r\n"
+    Conversations(server, headers)
+    with pytest.raises(NeedsRoom) as caught:
+        session.thread(MID, room=ORDINARY)
+    assert not any(b"SEARCH" in sent for sent in server.commands)
+    size = caught.value.size
+    assert peak_of(lambda: session.thread(MID, room=size)) < size < 40 * MIB
 
 
 def test_headers_that_are_cut_are_mentioned(server: Server, session: ImapSession) -> None:

@@ -9,6 +9,7 @@
 - **This also changes existing connections with Manage filters:** while `sogo` is active, `activate_sieve_script` for another script changes nothing and answers `decision_needed`, until it is called again with `sogo_rules`. `list_sieve_scripts` says how many of SOGo's rules the active script lacks
 - A rule that forwards, rejects or deletes is accepted without the right if exactly the same rule is in `sogo` or in the active script
 - The sign-in page says at **Manage filters** that filters of the application come before those of the webmail
+- **Large folders:** a search for sender, recipient, subject or text now returns what it found after 25 seconds instead of failing, with `reached_back` and a `next_cursor`. **This changes an output field:** `total` of `search_messages` is only given once the whole folder has been searched. Conversations are searched among up to 10,000 messages (before: 1,000)
 - New in the log: the event `forwarding_added` with a count, never an address, and `allow_forward`, `allow_delete`, `allow_shared` in `started`
 - **Contacts can be written.** Three new tools, `create_contact`, `update_contact` and `delete_contact`, work only in the user's own address books. The address list of the domain and shared books stay read-only
 - **Off by default.** It needs the new setting `MCP_ALLOW_CONTACT_WRITE=true` with contacts switched on, and the new tick **Write contacts**. **Changing or removing an existing e-mail address and deleting a contact each need a box of their own.** Existing connections get none of this; they need a new sign-in

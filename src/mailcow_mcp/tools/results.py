@@ -8,7 +8,7 @@ structured result, so nothing in a message can end its field.
 import json
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
 from mcp_types import (
@@ -178,7 +178,20 @@ class Labels(Result):
 
 class Messages(Result):
     messages: list[Summary]
-    total: Annotated[int, Field(description="Number of matches on all pages.")]
+    total: Annotated[
+        int | None,
+        Field(
+            description="Number of matches on all pages. Absent while not the whole folder "
+            "has been searched."
+        ),
+    ] = None
+    reached_back: Annotated[
+        date | None,
+        Field(
+            description="Only while not the whole folder has been searched: the first day of "
+            "arrival that has been searched."
+        ),
+    ] = None
     next_cursor: Annotated[str | None, Field(description="Absent on the last page.")] = None
 
 

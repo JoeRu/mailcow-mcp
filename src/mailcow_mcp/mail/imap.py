@@ -59,10 +59,15 @@ LOGIN_TIMEOUT = 10.0  # connecting, TLS and login together
 SIGN_IN_TIMEOUT = 30.0  # the same with client_ip; Dovecot delays repeated wrong passwords
 COMMAND_TIMEOUT = 30.0
 BODY_SEARCH_TIMEOUT = 60.0
+# After this long, a search of the text or a conversation returns what it has.
+SEARCH_TIME = 25.0
+THREAD_TIME = 20.0
+SEARCH_PERIOD = 30  # days: the first period that is searched; each further one is twice as long
 
 MAX_PAGE = 50
 MAX_THREAD = 50
-THREAD_WINDOW = 1000  # messages that are searched for a conversation
+THREAD_WINDOW = 10_000  # messages at most that are searched for a conversation
+THREAD_STEP = 1000  # of them in each step outwards
 MAX_ITEMS = 50  # messages to organise in one call
 MAX_BULK = 1000  # the same for a selection, which progress is given for
 MAX_JUNK = 100  # of those into or out of Junk: mailcow asks Rspamd three times for each
@@ -87,6 +92,7 @@ _TEXT_FILE_ROOM = 8  # for one byte per character, see room_for_text()
 _FORWARD_ROOM = 4  # until it is sent and the copy is saved
 _UID_LIST_ROOM = 5  # the answer is copied while it is received, and then read into an array
 _MESSAGE_ROOM = 2 * 1024 * 1024  # headers, structure and the text of the caller
+_THREAD_ROOM = 1536  # for each message that is searched for a conversation, beyond one step
 _MAX_TERM = 1000
 # The keywords that SOGo (SOGoMailLabelsColors) and Thunderbird use for their standard labels.
 # confirm against real SOGo in Task 10
@@ -188,7 +194,8 @@ class MessageSummary:
 class SearchPage:
     messages: tuple[MessageSummary, ...]
     next_cursor: str | None
-    total: int
+    total: int | None  # None: not the whole folder has been searched
+    reached_back: date | None = None  # then the first day of arrival that was searched
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,6 +455,7 @@ _TOO_MANY_TEXT = (
 _SELECTION_TEXT = (
     "More than {} messages match. Use more filters, for example a date range, to select fewer."
 )
+_CURSOR_TEXT = "The cursor is not valid. Start the search again without it."
 _CANDIDATES_TEXT = (
     "There are too many possible matches to check. Use more filters, for example a date range."
 )
@@ -648,6 +656,9 @@ _SECTION = b"BODY[]"  # our key for the one body section of a FETCH
 _SEQUENCE = b"SEQUENCE"  # and for the position in the folder
 
 _CURSOR = struct.Struct(">IqI8s")  # UIDVALIDITY, arrival, UID, query
+# Of a search in periods, too: the first day of the next period and the day after its last one
+# (0: none), its length and the number of matches in the newer ones. UID 0: at its start.
+_PERIOD_CURSOR = struct.Struct(">IqI8sIIII")
 
 type _Row = dict[bytes, Any]
 
@@ -1117,6 +1128,9 @@ class ImapSession:
     ) -> SearchPage:
         """Return one page, newest arrival first. Pass next_cursor for the following page.
 
+        A search for sender, recipient, subject or text goes back period by period, and can
+        return less than a page before the whole folder has been searched.
+
         Raises NeedsRoom if that can take more than room bytes of memory. Same below.
         """
         if not 1 <= limit <= MAX_PAGE:
@@ -1124,12 +1138,16 @@ class ImapSession:
         folder_bytes(query.folder)
         criteria = _criteria(query)
         digest = hashlib.sha256(repr(astuple(query)).encode()).digest()[:8]
+        in_periods = any(
+            term is not None for term in (query.sender, query.recipient, query.subject, query.body)
+        )
+        layout = _PERIOD_CURSOR if in_periods else _CURSOR
         position = None
         if cursor is not None:
             data = from_text(cursor)
-            if data is None or len(data) != _CURSOR.size:
-                raise InvalidInput("The cursor is not valid. Start the search again without it.")
-            position = _CURSOR.unpack(data)
+            if data is None or len(data) != layout.size:
+                raise InvalidInput(_CURSOR_TEXT)
+            position = layout.unpack(data)
             if position[3] != digest:
                 raise InvalidInput("The cursor belongs to a different search.")
 
@@ -1138,12 +1156,9 @@ class ImapSession:
         uidvalidity = self._examine(query.folder)
         if position and position[0] != uidvalidity:
             raise StaleId
-        arguments = [
-            b"(REVERSE ARRIVAL)",
-            b"UTF-8",
-            *_normalise_search_criteria(criteria, "UTF-8"),
-        ]
-        uids = self._sort(arguments, room)
+        if in_periods:
+            return self._search_periods(query, position, uidvalidity, digest, limit, room)
+        uids = self._matching(criteria, room)
         total = len(uids)
         start = self._position_after(uids, position[1], position[2]) if position else 0
         messages: list[MessageSummary] = []
@@ -1157,6 +1172,115 @@ class ImapSession:
                 _CURSOR.pack(uidvalidity, int(last.received.timestamp()), last.id.uid, digest)
             )
         return SearchPage(tuple(messages), next_cursor, total)
+
+    def _matching(self, criteria: list[Any], room: int | None) -> array[int]:
+        """Return the UIDs of the open folder that match, newest arrival first."""
+        arguments = _normalise_search_criteria(criteria, "UTF-8")
+        return self._sort([b"(REVERSE ARRIVAL)", b"UTF-8", *arguments], room)
+
+    def _search_periods(
+        self,
+        query: SearchQuery,
+        cursor: tuple[Any, ...] | None,
+        uidvalidity: int,
+        digest: bytes,
+        limit: int,
+        room: int | None,
+    ) -> SearchPage:
+        """Search the last 30 days, then periods that double, until the page is full.
+
+        Stops after SEARCH_TIME with what was found. A period that takes too long leaves the
+        session broken. It counts as not searched, so the first one of a call is an error.
+        """
+        epoch = date(1970, 1, 1)
+        floor = max(query.since, epoch) if query.since else None
+
+        def start_of(end: date, span: int) -> date | None:
+            """Return the first day of a period; None if it takes all that is older."""
+            first = end.toordinal() - span
+            if floor and first <= floor.toordinal():
+                return floor
+            return date.fromordinal(first) if first > epoch.toordinal() else None
+
+        span, counted, after = SEARCH_PERIOD, 0, None
+        hi: date | None = None  # the day after the period; None: it has no end
+        if cursor is None:
+            today = datetime.now(UTC).date()
+            lo = start_of(query.before or today + timedelta(days=1), span)
+        else:
+            _, arrival, uid, _, first_day, end_day, span, counted = cursor
+            if max(first_day, end_day) > date.max.toordinal():
+                raise InvalidInput(_CURSOR_TEXT)
+            lo = date.fromordinal(first_day) if first_day else None
+            hi = date.fromordinal(end_day) if end_day else None
+            after = (arrival, uid) if uid else None
+
+        clock = self._imap._clock
+        begin = clock()
+        messages: list[MessageSummary] = []
+        total: int | None = None
+        searched: date | None = None  # first day of the oldest period that this call searched
+        done = False  # nothing is left for another page
+        while True:
+            last = lo is None or lo == floor
+            period = replace(query, since=lo, before=hi or query.before)
+            started = clock()
+            try:
+                uids = self._matching(_criteria(period), room)
+                found = len(uids)
+                start = self._position_after(uids, *after) if after else 0
+                new: list[MessageSummary] = []
+                while start < len(uids) and len(messages) + len(new) < limit:
+                    chunk = uids[start : start + limit - len(messages) - len(new)]
+                    new += self._summaries(query.folder, uidvalidity, chunk)
+                    start += len(chunk)
+            except TimeoutError:
+                if searched is None:
+                    raise
+                self.broken = True
+                span //= 2  # as long as the one before, which was fast enough
+                lo = start_of(hi, span) if hi else lo
+                break
+            messages += new
+            searched, after = lo, None
+            if last:
+                total = counted + found
+            if start < len(uids):  # the page is full
+                after = (int(messages[-1].received.timestamp()), messages[-1].id.uid)
+                break
+            if last or lo is None:
+                done = True
+                break
+            counted += found
+            took, elapsed = clock() - started, clock() - begin
+            # The next period takes at least as long as this one, as far as one can know.
+            stop = len(messages) >= limit or elapsed + took >= SEARCH_TIME
+            # Not twice as long if that may not fit into the time of the next call.
+            if not (stop and took >= SEARCH_TIME / 3):
+                span *= 2
+            hi = lo
+            lo = start_of(hi, span)
+            if stop:
+                break
+            self._imap.start(SEARCH_TIME - elapsed)
+
+        next_cursor = None
+        if not done:
+            arrival, uid = after or (0, 0)
+            next_cursor = to_text(
+                _PERIOD_CURSOR.pack(
+                    uidvalidity,
+                    arrival,
+                    uid,
+                    digest,
+                    lo.toordinal() if lo else 0,
+                    hi.toordinal() if hi else 0,
+                    span,
+                    counted,
+                )
+            )
+        reached_back = searched if total is None else None
+        return SearchPage(tuple(messages), next_cursor, total, reached_back)
 
     @_guarded
     def select(self, query: SearchQuery, *, limit: int, room: int | None = None) -> SelectionResult:
@@ -1424,45 +1548,74 @@ class ImapSession:
 
     # Threads
 
-    def _around(self, uid: int) -> list[int]:
-        """Return the UIDs of the THREAD_WINDOW messages of the open folder around a message.
-
-        If there are fewer on one side, there are more on the other.
-        """
-        position = self._fetch_one(uid, "FLAGS")[_SEQUENCE]
-        exists = self._opened[b"EXISTS"]
-        first = max(1, min(position - THREAD_WINDOW // 2, exists - THREAD_WINDOW + 1))
-        last = first + THREAD_WINDOW - 1
+    def _search_positions(self, first: int, last: int) -> list[int]:
+        """Return the UIDs of the messages at these positions of the open folder."""
         self._imap.allow(MAX_FOUND_BYTES)
         # "*" because a number above the current last one could be an error.
-        found = self._client.search([f"{first}:{last if last < exists else '*'}"])
-        return sorted({uid, *found})  # positions change when messages are deleted meanwhile
+        end = last if last < self._opened[b"EXISTS"] else "*"
+        found: list[int] = self._client.search([f"{first}:{end}"])
+        return found
 
-    def _conversation(self, uid: int, uids: list[int]) -> tuple[list[int], bool]:
-        """Return which of the messages belong to the same conversation as uid, which is one.
+    def _link(self, uids: list[int], groups: _Groups, first_id: dict[int, int]) -> bool:
+        """Add messages to the conversations. Return whether a header was too long."""
+        limit = len(uids) * _THREAD_HEADER_BYTES + MAX_RESPONSE_BYTES
+        rows = self._fetch(uids, _header_item(_THREAD_FIELDS, _THREAD_HEADER_BYTES), limit)
+        cut = False
+        for each, row in rows.items():
+            raw = row[_SECTION] or b""
+            cut = cut or len(raw) >= _THREAD_HEADER_BYTES
+            if links := _links(raw):
+                first_id[each] = links[0]
+                groups.join(links)
+        return cut
 
-        Also returns whether a header was too long to be read completely.
+    def _conversation(self, uid: int) -> tuple[list[int], bool]:
+        """Return which messages of the open folder belong to the same conversation as uid.
+
+        It is one of them. The messages around it are read, step by step further away, up to
+        THREAD_WINDOW of them or until THREAD_TIME has passed; the first step is always
+        finished. If there are fewer on one side, there are more on the other. Also returns
+        whether some were not read, or a header was too long to be read completely.
         """
+        clock = self._imap._clock
+        begin = clock()
+        position = self._fetch_one(uid, "FLAGS")[_SEQUENCE]
+        exists = self._opened[b"EXISTS"]
         groups = _Groups()
         first_id: dict[int, int] = {}
-        cut = False
-        for start in range(0, len(uids), _THREAD_BATCH):
-            batch = uids[start : start + _THREAD_BATCH]
-            limit = len(batch) * _THREAD_HEADER_BYTES + MAX_RESPONSE_BYTES
-            rows = self._fetch(batch, _header_item(_THREAD_FIELDS, _THREAD_HEADER_BYTES), limit)
-            for each, row in rows.items():
-                raw = row[_SECTION] or b""
-                cut = cut or len(raw) >= _THREAD_HEADER_BYTES
-                if links := _links(raw):
-                    first_id[each] = links[0]
-                    groups.join(links)
+        seen: set[int] = set()
+        cut = stopped = False
+        low, high = 0, 0  # the positions that were searched
+        for size in range(THREAD_STEP, THREAD_WINDOW + 1, THREAD_STEP):
+            first = max(1, min(position - size // 2, exists - size + 1))
+            last = first + size - 1
+            ranges = [(first, low - 1), (high + 1, last)] if low else [(first, last)]
+            found = {
+                each
+                for start, end in ranges
+                if start <= min(end, exists)
+                for each in self._search_positions(start, end)
+            }
+            found |= set() if low else {uid}
+            uids = sorted(found - seen)  # positions change when messages are deleted meanwhile
+            seen |= found
+            for start in range(0, len(uids), _THREAD_BATCH):
+                stopped = bool(low) and clock() - begin >= THREAD_TIME
+                if stopped:
+                    break
+                cut = self._link(uids[start : start + _THREAD_BATCH], groups, first_id) or cut
+            low, high = first, last
+            if stopped or (low == 1 and high >= exists) or clock() - begin >= THREAD_TIME:
+                break
+        incomplete = cut or stopped or low > 1 or high < exists
         if uid not in first_id:
-            return [uid], cut
+            return [uid], incomplete
         group = groups.find(first_id[uid])
-        return [each for each, link in first_id.items() if groups.find(link) == group], cut
+        found_ids = [each for each, link in first_id.items() if groups.find(link) == group]
+        return found_ids, incomplete
 
     @_guarded
-    def thread(self, mid: MessageId) -> Thread:
+    def thread(self, mid: MessageId, *, room: int | None = None) -> Thread:
         """Return the conversation around a message, as far as it is in the same folder.
 
         The IMAP command THREAD is not used: even if it is limited to a few messages, Dovecot
@@ -1470,9 +1623,11 @@ class ImapSession:
         20,000 messages.
         """
         self._open(mid)
+        searched = min(self._opened[b"EXISTS"], THREAD_WINDOW)
+        if searched > THREAD_STEP:
+            _check_room(_MESSAGE_ROOM + searched * _THREAD_ROOM, room)
         try:
-            uids = self._around(mid.uid)
-            found, cut = self._conversation(mid.uid, uids)
+            found, incomplete = self._conversation(mid.uid)
             truncated = len(found) > MAX_THREAD
             chosen = sorted(heapq.nlargest(MAX_THREAD, found))
             if mid.uid not in chosen:
@@ -1482,7 +1637,6 @@ class ImapSession:
             pass
         else:
             messages.sort(key=lambda message: (message.received, message.id.uid))
-            incomplete = cut or self._opened[b"EXISTS"] > THREAD_WINDOW
             return Thread(tuple(messages), truncated, incomplete)
         self.broken = True
         raise TemporaryFailure(_SLOW_THREAD_TEXT)

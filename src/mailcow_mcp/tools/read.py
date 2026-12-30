@@ -101,13 +101,23 @@ class Criteria(Arguments):
         str | None,
         Field(min_length=1, max_length=4096, description="Folder name. Default: INBOX."),
     ] = None
-    sender: Annotated[Term | None, Field(description="Part of the sender's name or address.")] = (
-        None
-    )
+    sender: Annotated[
+        Term | None,
+        Field(
+            description="Part of the sender's name or address. Give the beginning of a word: "
+            'with full-text search, "voice" does not find "Invoice".'
+        ),
+    ] = None
     recipient: Annotated[
         Term | None, Field(description="Part of a name or address in To or Cc.")
     ] = None
-    subject: Annotated[Term | None, Field(description="Part of the subject.")] = None
+    subject: Annotated[
+        Term | None,
+        Field(
+            description="Part of the subject. Give the beginning of a word: with full-text "
+            'search, "voice" does not find "Invoice".'
+        ),
+    ] = None
     body: Annotated[
         Term | None,
         Field(description="Words in the text. Slow; needs since, and a range of at most 366 days."),
@@ -147,6 +157,12 @@ class Search(Criteria):
     ] = None
 
 
+_PARTIAL = (
+    "Only messages that arrived on {} or later have been searched so far. Older ones may match, "
+    "too. To go on, call again with the same arguments and cursor = next_cursor."
+)
+
+
 async def search_messages(call: Call, arguments: Search) -> Answer:
     query = arguments.query()
     page = await call.roomy(
@@ -154,7 +170,14 @@ async def search_messages(call: Call, arguments: Search) -> Answer:
     )
 
     def make(**fields: Any) -> results.Messages:
-        return results.Messages(total=page.total, next_cursor=page.next_cursor, **fields)
+        if page.reached_back:
+            fields["notes"].append(_PARTIAL.format(page.reached_back.isoformat()))
+        return results.Messages(
+            total=page.total,
+            reached_back=page.reached_back,
+            next_cursor=page.next_cursor,
+            **fields,
+        )
 
     return Answer(result=results.summaries(page.messages, make), count=len(page.messages))
 
@@ -209,15 +232,16 @@ class ReadThread(Arguments):
 
 
 _INCOMPLETE = (
-    f"incomplete: only the {THREAD_WINDOW:,} messages of the folder that are nearest to this one "
-    "were searched, or a header was too long. So older or newer messages of the conversation "
-    "may be missing. search_messages may find them, for example by subject and date range."
+    "incomplete: only the messages of the folder that are nearest to this one were searched "
+    f"(at most {THREAD_WINDOW:,}, fewer if the server is slow), or a header was too long. So "
+    "older or newer messages of the conversation may be missing. search_messages may find "
+    "them, for example by subject and date range."
 )
 
 
 async def read_thread(call: Call, arguments: ReadThread) -> Answer:
     mid = ids.decode(arguments.id)
-    thread = await call.mailbox(lambda session: session.thread(mid))
+    thread = await call.roomy(lambda session, room: session.thread(mid, room=room))
 
     def make(**fields: Any) -> results.Conversation:
         if thread.incomplete:
@@ -357,7 +381,10 @@ TOOLS: list[Tool[Any]] = [
         description=(
             "Find messages in one folder, newest first. All filters must match; at least one "
             "filter or a folder is required. Returns at most 50 messages per page without "
-            "their text. For more, call again with the same arguments and cursor = next_cursor."
+            "their text. For more, call again with the same arguments and cursor = next_cursor. "
+            "A search for sender, recipient, subject or text goes back in time step by step. "
+            "If it takes long, it returns what it has, possibly nothing, with reached_back and "
+            "without total; go on with next_cursor before you say that there is no match."
         ),
         permission=Permission.READ,
         arguments=Search,
@@ -385,8 +412,8 @@ TOOLS: list[Tool[Any]] = [
         description=(
             "List the messages of the conversation that a message belongs to, oldest first and "
             "without their text. Covers only the message's folder and at most 50 messages. In a "
-            f"folder with more than {THREAD_WINDOW:,} messages, only the {THREAD_WINDOW:,} "
-            "messages nearest to this one are searched, so others may be missing. "
+            f"large folder, only the messages nearest to this one are searched, at most "
+            f"{THREAD_WINDOW:,} messages, so others may be missing. "
             "Use read_message for the text."
         ),
         permission=Permission.READ,

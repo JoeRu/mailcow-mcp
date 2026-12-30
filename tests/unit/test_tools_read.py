@@ -129,6 +129,21 @@ def test_no_results_and_failures_differ(mcp: McpSite, token: str) -> None:
     assert error(mcp.call(token, "search_messages", {"subject": "x"})) == "too long"
 
 
+def test_partial_search(mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["search"] = SearchPage((), "next", None, date(2026, 3, 1))
+    result = data(mcp.call(token, "search_messages", {"subject": "x"}))
+    assert "total" not in result and result["next_cursor"] == "next"
+    assert result["reached_back"] == "2026-03-01"
+    assert "cursor = next_cursor" in result["notes"][-1] and "2026-03-01" in result["notes"][-1]
+
+
+def test_search_descriptions_say_that_words_are_found_by_their_beginning() -> None:
+    [tool] = [tool for tool in read.TOOLS if tool.name == "search_messages"]
+    fields = tool.arguments.model_json_schema()["properties"]
+    for name in ("sender", "subject"):
+        assert "beginning of a word" in fields[name]["description"]
+
+
 def test_page_with_full_headers_is_cut(mcp: McpSite, token: str) -> None:
     people = tuple(Address('"' * 80, "\\" * 80) for _ in range(100))
     full = [summary(i, subject='"' * 16_000, to=people, cc=people) for i in range(1, 51)]
@@ -243,7 +258,8 @@ def test_hostile_mail_stays_in_its_fields(mode: str, mcp: McpSite, token: str) -
 def test_read_thread(mcp: McpSite, token: str, capsys: Any) -> None:
     mcp.mailbox.answers["thread"] = Thread((summary(1), summary()), True, False)
     result = data(mcp.call(token, "read_thread", {"id": ID}))
-    assert mcp.mailbox.called("thread") == [((MID,), {})]
+    [((asked,), _)] = mcp.mailbox.called("thread")
+    assert asked == MID
     assert "incomplete" not in result and len(result["notes"]) == 1
     assert [each["id"] for each in result["messages"]][1] == ID and result["truncated"] is True
     assert logged(capsys)["count"] == 2
@@ -255,7 +271,7 @@ def test_thread_in_a_large_folder(mcp: McpSite, token: str) -> None:
     assert result["incomplete"] is True and result["truncated"] is False
     assert "older or newer messages of the conversation may be missing" in result["notes"][-1]
     [tool] = [tool for tool in read.TOOLS if tool.name == "read_thread"]
-    assert "1,000 messages" in tool.description
+    assert "10,000 messages" in tool.description
 
 
 def test_stale_id(mcp: McpSite, token: str, capsys: Any) -> None:
