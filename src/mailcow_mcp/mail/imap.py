@@ -64,6 +64,9 @@ MAX_PAGE = 50
 MAX_THREAD = 50
 THREAD_WINDOW = 1000  # messages that are searched for a conversation
 MAX_ITEMS = 50  # messages to organise in one call
+MAX_BULK = 1000  # the same for a selection, which progress is given for
+MAX_JUNK = 100  # of those into or out of Junk: mailcow asks Rspamd three times for each
+BLOCK = 200  # messages that are changed with one command
 MAX_BODY_SEARCH_DAYS = 366
 MAX_ADDRESSES = 100
 BODY_PAGE = 50_000  # characters
@@ -272,12 +275,19 @@ class ItemResult:
 
     `error` is fixed text, None on success. `new_id` is the ID after a move, if the server
     told it; the old one is no longer valid then.
+
+    If the connection ended, `broke` marks those of the block that was being changed, and
+    `untouched` those that certainly were not. `differed` is the number of requested flags
+    that the message did not have as requested before.
     """
 
     id: MessageId
     success: bool | None
     error: str | None = None
     new_id: MessageId | None = None
+    broke: bool = False
+    untouched: bool = False
+    differed: int = 0
 
 
 class NeedsRoom(MailError):
@@ -1628,11 +1638,18 @@ class ImapSession:
         return None
 
     def _organise(
-        self, ids: Sequence[MessageId], change: "_Change", refuse: dict[str, str] | None = None
+        self,
+        ids: Sequence[MessageId],
+        change: "_Change",
+        refuse: dict[str, str] | None = None,
+        progress: "Progress | None" = None,
+        differs: Callable[[_Row], int] | None = None,
     ) -> list[ItemResult]:
-        """Apply change to the messages, folder by folder, and return one result for each.
+        """Apply change to the messages, folder by folder in blocks, and return one result for
+        each. After a break of the connection, no further block is begun.
 
-        `refuse` maps folders to the error for messages in them.
+        `refuse` maps folders to the error for messages in them. With `progress`, more messages
+        are allowed, and it is called with all results so far after each block.
         """
         # INBOX is the one name that may be written in any case.
         given: dict[MessageId, MessageId] = {}
@@ -1640,8 +1657,9 @@ class ImapSession:
             given.setdefault(replace(mid, folder=_canonical(mid.folder)), mid)
         if not given:
             raise InvalidInput("No messages were given.")
-        if len(given) > MAX_ITEMS:
-            raise InvalidInput(f"At most {MAX_ITEMS} messages can be changed in one call.")
+        most = MAX_ITEMS if progress is None else MAX_BULK
+        if len(given) > most:
+            raise InvalidInput(f"At most {most} messages can be changed in one call.")
         groups: dict[str, list[MessageId]] = {}
         for key in given:
             groups.setdefault(key.folder, []).append(key)
@@ -1654,29 +1672,50 @@ class ImapSession:
             text = None if error is None else error.user_message
             results[key] = ItemResult(given[key], error is None, text, new_id)
 
-        for folder, keys in groups.items():
-            failure: MailError | None = None
-            if refuse and folder in refuse:
-                failure = InvalidInput(refuse[folder])
-            elif not self.broken:
-                try:
-                    self._organise_folder(folder, keys, change, record)
-                except MailError as error:
-                    failure = error
-                except Exception as error:
-                    failure, broken = _translate(error)
-                    self.broken = self.broken or broken
-            for key in keys:
-                if key in results:
-                    continue
-                if failure is not None and (not self.broken or isinstance(failure, InvalidInput)):
-                    record(key, failure)
-                else:
-                    results[key] = ItemResult(given[key], None, _UNKNOWN_TEXT)
+        for folder, all_keys in groups.items():
+            for start in range(0, len(all_keys), BLOCK):
+                keys = all_keys[start : start + BLOCK]
+                failure: MailError | None = None
+                sent: dict[MessageId, _Row] = {}  # what was there right before the change
+                if refuse and folder in refuse:
+                    failure = InvalidInput(refuse[folder])
+                elif not self.broken:
+                    try:
+                        if progress:  # each block of a selection has its own time
+                            self._imap.start(COMMAND_TIMEOUT)
+                        self._organise_folder(folder, keys, change, record, sent)
+                    except MailError as error:
+                        failure = error
+                    except Exception as error:
+                        failure, broken = _translate(error)
+                        self.broken = self.broken or broken
+                for key in keys:
+                    if key not in results:
+                        if failure is not None and (
+                            not self.broken or isinstance(failure, InvalidInput)
+                        ):
+                            record(key, failure)
+                        else:
+                            results[key] = ItemResult(
+                                given[key],
+                                None,
+                                _UNKNOWN_TEXT,
+                                broke=self.broken and key in sent,
+                                untouched=self.broken and key not in sent,
+                            )
+                    if differs and key in sent:
+                        results[key] = replace(results[key], differed=differs(sent[key]))
+                if progress:
+                    progress(list(results.values()))
         return [results[key] for key in given]
 
     def _organise_folder(
-        self, folder: str, keys: list[MessageId], change: "_Change", record: "_Record"
+        self,
+        folder: str,
+        keys: list[MessageId],
+        change: "_Change",
+        record: "_Record",
+        sent: dict[MessageId, _Row],
     ) -> None:
         uidvalidity = self._select(folder)
         current = {key.uid: key for key in keys if key.uidvalidity == uidvalidity}
@@ -1688,18 +1727,42 @@ class ImapSession:
         for uid in current.keys() - present.keys():
             record(current[uid], NotFound())
         if present:
+            sent |= {current[uid]: present[uid] for uid in present}
             change({uid: current[uid] for uid in sorted(present)}, record)
 
     @_guarded
+    def look_up(self, ids: Sequence[MessageId]) -> dict[MessageId, frozenset[bytes] | None]:
+        """Return the flags of messages in lower case, or None for one that is not there.
+
+        Those of a folder that was rebuilt are left out. Nothing is changed.
+        """
+        groups: dict[str, list[MessageId]] = {}
+        for mid in ids:
+            groups.setdefault(_canonical(mid.folder), []).append(mid)
+        found: dict[MessageId, frozenset[bytes] | None] = {}
+        for folder, mids in groups.items():
+            uidvalidity = self._examine(folder)
+            current = [mid for mid in mids if mid.uidvalidity == uidvalidity]
+            for start in range(0, len(current), BLOCK):
+                block = current[start : start + BLOCK]
+                self._imap.start(COMMAND_TIMEOUT)
+                rows = self._fetch([mid.uid for mid in block], "FLAGS")
+                for mid in block:
+                    row = rows.get(mid.uid)
+                    found[mid] = None if row is None else _lower_flags(row)
+        return found
+
+    @_guarded
     def set_flags(
-        self, ids: Sequence[MessageId], *, read: bool | None, flagged: bool | None
+        self,
+        ids: Sequence[MessageId],
+        *,
+        read: bool | None,
+        flagged: bool | None,
+        progress: "Progress | None" = None,
     ) -> list[ItemResult]:
         """Mark messages as read or unread, flagged or not flagged. None: leave as it is."""
-        wanted = {
-            flag: value
-            for flag, value in ((b"\\Seen", read), (b"\\Flagged", flagged))
-            if value is not None
-        }
+        wanted = _wanted_flags(read, flagged)
         if not wanted:
             raise InvalidInput("Nothing to change: neither read nor flagged was given.")
 
@@ -1721,8 +1784,7 @@ class ImapSession:
                 if uid not in rows:
                     record(key, NotFound())
                     continue
-                flags = [flag.lower() for flag in rows[uid][b"FLAGS"] if isinstance(flag, bytes)]
-                done = [(flag.lower() in flags) == value for flag, value in wanted.items()]
+                done = _as_wanted(_lower_flags(rows[uid]), wanted)
                 if all(done):
                     record(key, None)
                 elif any(done):
@@ -1730,7 +1792,10 @@ class ImapSession:
                 else:
                     record(key, refused or MailError())
 
-        return self._organise(ids, change)
+        def differs(row: _Row) -> int:
+            return _as_wanted(_lower_flags(row), wanted).count(False)
+
+        return self._organise(ids, change, progress=progress, differs=progress and differs)
 
     def _move_to(self, target: str) -> "_Change":
         def change(keys: dict[int, MessageId], record: _Record) -> None:
@@ -1763,6 +1828,26 @@ class ImapSession:
             # Copying and deleting instead could lose mail.
             raise MailError("The mail server cannot move messages.")
 
+    def _check_junk(
+        self,
+        ids: Sequence[MessageId],
+        folders: list[Folder],
+        progress: "Progress | None",
+        target: str | None = None,
+    ) -> None:
+        if progress is None or len(set(ids)) <= MAX_JUNK:
+            return
+        junk = {
+            _canonical(folder.name)
+            for folder in folders
+            if folder.role == "junk" or _DEFAULT_NAMES.get(folder.name) == "junk"
+        }
+        if junk & ({_canonical(mid.folder) for mid in ids} | {target}):
+            raise InvalidInput(
+                f"too_many_for_junk: at most {MAX_JUNK} messages can be moved into or out of "
+                "the junk folder in one call. Nothing was changed."
+            )
+
     def _check_sources(self, ids: Sequence[MessageId]) -> None:
         """Refuse to take messages away from others who use the same folder."""
         sources = [Folder(name, None, None, None) for name in {mid.folder for mid in ids}]
@@ -1771,7 +1856,12 @@ class ImapSession:
 
     @_guarded
     def move(
-        self, ids: Sequence[MessageId], target_folder: str, *, allow_shared: bool = False
+        self,
+        ids: Sequence[MessageId],
+        target_folder: str,
+        *,
+        allow_shared: bool = False,
+        progress: "Progress | None" = None,
     ) -> list[ItemResult]:
         """Move messages to an existing folder other than Trash.
 
@@ -1780,7 +1870,8 @@ class ImapSession:
         folder_bytes(target_folder)
         self._check_move()
         target = _canonical(target_folder)
-        found = next((f for f in self._folders() if _canonical(f.name) == target), None)
+        folders = self._folders()
+        found = next((f for f in folders if _canonical(f.name) == target), None)
         if found is None or not found.selectable:
             raise NotFound("The target folder does not exist.")
         if found.role == "trash" or _DEFAULT_NAMES.get(found.name) == "trash":
@@ -1793,11 +1884,14 @@ class ImapSession:
                 raise InvalidInput(_TRASH_TARGET_TEXT)
         if not allow_shared:
             self._check_sources(ids)
+        self._check_junk(ids, folders, progress, target)
         refuse = {target: "The message is already in the target folder."}
-        return self._organise(ids, self._move_to(target), refuse)
+        return self._organise(ids, self._move_to(target), refuse, progress)
 
     @_guarded
-    def trash(self, ids: Sequence[MessageId]) -> list[ItemResult]:
+    def trash(
+        self, ids: Sequence[MessageId], *, progress: "Progress | None" = None
+    ) -> list[ItemResult]:
         """Move messages from own folders to Trash. Those in any Trash folder are refused."""
         self._check_move()
         folders = self._folders()
@@ -1805,9 +1899,10 @@ class ImapSession:
         if target is None:
             raise NotFound("This mailbox has no Trash folder. Nothing was changed.")
         self._check_sources(ids)
+        self._check_junk(ids, folders, progress)
         text = "The message is already in Trash."
         refuse = {folder.name: text for folder in folders if folder.role == "trash"}
-        return self._organise(ids, self._move_to(target), refuse)
+        return self._organise(ids, self._move_to(target), refuse, progress)
 
     @_guarded
     def _append(self, role: Literal["drafts", "sent"], message: bytes) -> None:
@@ -1861,6 +1956,7 @@ class ImapSession:
 
 # Changes messages of the open folder, given by UID, and records the results. Messages
 # without a result count as unknown.
+type Progress = Callable[[list[ItemResult]], None]
 type _Record = Callable[..., None]
 type _Change = Callable[[dict[int, MessageId], _Record], None]
 
@@ -1869,13 +1965,36 @@ def _canonical(folder: str) -> str:
     return "INBOX" if folder.upper() == "INBOX" else folder
 
 
+def same_folder(first: str, second: str) -> bool:
+    return _canonical(first) == _canonical(second)
+
+
+def _lower_flags(row: _Row) -> frozenset[bytes]:
+    return frozenset(flag.lower() for flag in row.get(b"FLAGS", ()) if isinstance(flag, bytes))
+
+
+def _wanted_flags(read: bool | None, flagged: bool | None) -> dict[bytes, bool]:
+    named = ((b"\\Seen", read), (b"\\Flagged", flagged))
+    return {flag: value for flag, value in named if value is not None}
+
+
+def _as_wanted(flags: frozenset[bytes], wanted: dict[bytes, bool]) -> list[bool]:
+    """Whether each requested flag is as requested. flags are in lower case."""
+    return [(flag.lower() in flags) == value for flag, value in wanted.items()]
+
+
+def flags_match(flags: frozenset[bytes], read: bool | None, flagged: bool | None) -> bool:
+    """Whether flags, as look_up() returns them, are what set_flags() was asked for."""
+    return all(_as_wanted(flags, _wanted_flags(read, flagged)))
+
+
 def _uid_set(text: bytes) -> list[int]:
     """Expand a set such as 1:3,7. Raise ValueError if it is malformed or implausible."""
     uids: list[int] = []
     for item in text.split(b","):
         first, _, last = item.partition(b":")
         span = range(int(first), int(last or first) + 1)
-        if not 0 < len(span) <= MAX_ITEMS:
+        if not 0 < len(span) <= BLOCK:
             raise ValueError
         uids += span
     return uids

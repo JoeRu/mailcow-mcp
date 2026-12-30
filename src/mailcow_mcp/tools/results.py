@@ -236,7 +236,24 @@ class Change(BaseModel):
 
 
 class Changes(Result):
-    results: list[Change]
+    results: Annotated[
+        list[Change], Field(description="For each id. Empty for a selection, see the numbers.")
+    ]
+    changed: Annotated[int | None, Field(description="Of a selection.")] = None
+    not_changed: int | None = None
+    unknown: int | None = None
+    rest: Annotated[
+        str | None, Field(description="Selection of what was not begun, to go on with.")
+    ] = None
+    rest_count: int | None = None
+    undo: Annotated[
+        str | None,
+        Field(description="Selection of what was changed, for the way back. Kept for 24 hours."),
+    ] = None
+    undo_count: int | None = None
+    untrusted_undo_folder: Annotated[
+        str | None, Field(description="The folder of the messages in undo.")
+    ] = None
 
 
 class ChangedFolder(Result):

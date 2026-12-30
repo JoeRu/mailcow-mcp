@@ -1,6 +1,8 @@
 """Tools that change the mailbox but send nothing."""
 
+from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -11,12 +13,21 @@ from mailcow_mcp.config import Permission
 from mailcow_mcp.logging import Outcome
 from mailcow_mcp.mail import compose, ids
 from mailcow_mcp.mail.compose import Outgoing
-from mailcow_mcp.mail.errors import InvalidInput, Uncertain
+from mailcow_mcp.mail.errors import InvalidInput, MailError, NotFound, Uncertain
 from mailcow_mcp.mail.ids import MessageId
-from mailcow_mcp.mail.imap import FolderChange, ImapSession, ItemResult
+from mailcow_mcp.mail.imap import (
+    MAX_BULK,
+    FolderChange,
+    ImapSession,
+    ItemResult,
+    Progress,
+    flags_match,
+    same_folder,
+)
 from mailcow_mcp.tools import results
-from mailcow_mcp.tools.access import Call, Tool
+from mailcow_mcp.tools.access import Call, ConnectionEnded, Tool
 from mailcow_mcp.tools.results import Answer, Arguments, MessageRef, MessageRefs
+from mailcow_mcp.tools.selections import UNDO_TTL, Selection
 
 _NOTHING = "Nothing was changed."
 _CUT = "The server was stopped before the mail server confirmed the change."
@@ -65,8 +76,221 @@ def _changes(items: list[ItemResult], moves: bool, outcome: Outcome) -> Answer:
     return Answer(result=result, count=done, outcome=outcome)
 
 
-class SetFlags(Arguments):
-    ids: MessageRefs
+# --- Changes of a selection
+
+_STALE = (
+    "selection_stale: there is no such selection (any more), or it is not of this folder, or "
+    "it does not have the expected number of messages. Nothing was changed. Select the "
+    "messages again."
+)
+_INTERRUPTED = "the connection ended before this was done."
+
+
+def _selection(call: Call, name: str, folder: str, expected: int) -> Selection:
+    found = call.services.mailboxes.selections.get(call.credentials.connection_id, name)
+    if found is None or not same_folder(found.folder, folder) or len(found.mids) != expected:
+        raise InvalidInput(_STALE)
+    return found
+
+
+def _counts(items: list[ItemResult], total: int) -> results.Changes:
+    """Count items of a selection of total messages. Those without a result are unknown."""
+    changed = sum(item.success is True for item in items)
+    not_changed = sum(item.success is False or item.untouched for item in items)
+    unknown = total - changed - not_changed
+    return results.Changes(results=[], changed=changed, not_changed=not_changed, unknown=unknown)
+
+
+def _unfinished(items: list[ItemResult], total: int) -> Answer:
+    """What to answer if the server is stopped. The selections would be lost with it."""
+    result = _counts(items, total)
+    result.notes = [_CUT]
+    return Answer(result=result, count=result.changed or 0, outcome="uncertain")
+
+
+async def _look_up(
+    call: Call, items: list[ItemResult], settle: Callable[[ItemResult, Any], ItemResult]
+) -> list[ItemResult]:
+    """Ask once more about the messages of the block during which the connection ended."""
+    asked = [item.id for item in items if item.broke]
+    if not asked:
+        return items
+    try:
+        found = await call.mailbox(lambda session: session.look_up(asked))
+    except (MailError, ConnectionEnded):
+        return items
+    return [
+        settle(item, found[item.id]) if item.broke and item.id in found else item for item in items
+    ]
+
+
+async def _change_selection(
+    call: Call,
+    selection: Selection,
+    change: Callable[[ImapSession, list[MessageId], Progress], list[ItemResult]],
+    settle: Callable[[ItemResult, Any], ItemResult],
+) -> list[ItemResult]:
+    """Apply change within the hourly quota, one call at a time for each mailbox."""
+    store = call.services.mailboxes.selections
+    connection_id, mailbox = call.credentials.connection_id, call.credentials.mailbox
+    total = len(selection.mids)
+
+    def progress(items: list[ItemResult]) -> None:
+        call.known.answer = _unfinished(items, total)
+
+    store.reserve(connection_id, mailbox, total)
+    used: int | None = None  # all of it, unless more is known
+    try:
+        progress([])
+        try:
+            items = await call.mailbox(
+                lambda session: change(session, list(selection.mids), progress)
+            )
+        except (MailError, ConnectionEnded):
+            used = 0  # these are only raised before the first change
+            raise
+        items = await _look_up(call, items, settle)
+        used = total - (_counts(items, total).not_changed or 0)
+    finally:
+        store.release(connection_id, mailbox, used)
+    return items
+
+
+def _selection_changes(
+    call: Call,
+    selection: Selection,
+    items: list[ItemResult],
+    undo: list[MessageId],
+    notes: list[str],
+) -> Answer:
+    """Report numbers instead of each message, and keep the rest and the way back."""
+    store = call.services.mailboxes.selections
+    connection_id = call.credentials.connection_id
+    result = _counts(items, len(items))
+    reasons = Counter(item.error for item in items if item.success is False)
+    notes += [f"{number} not changed: {reason}" for reason, number in reasons.items()]
+    if result.unknown:
+        notes.append(
+            f"{result.unknown} unknown: it is not known whether they were changed. Look at "
+            "the folder before trying again."
+        )
+    rest = tuple(item.id for item in items if item.untouched)
+    if rest:
+        result.rest = store.keep(connection_id, selection.folder, rest, lifetime=UNDO_TTL)
+        result.rest_count = len(rest)
+        notes.append(
+            "rest: these were not changed because the connection ended. To go on, call again "
+            "with this selection, the same source folder and rest_count as expected."
+        )
+    if undo:
+        result.undo = store.keep(connection_id, undo[0].folder, tuple(undo), lifetime=UNDO_TTL)
+        result.undo_count = len(undo)
+        result.untrusted_undo_folder = undo[0].folder
+    result.notes = notes
+    outcome: Outcome = "ok" if result.changed == len(items) else "partial"
+    return Answer(result=result, count=result.changed or 0, outcome=outcome)
+
+
+async def _move_selection(
+    call: Call,
+    selection: Selection,
+    change: Callable[[ImapSession, list[MessageId], Progress], list[ItemResult]],
+) -> Answer:
+    def settle(item: ItemResult, flags: frozenset[bytes] | None) -> ItemResult:
+        if flags is None:  # gone from the source, so it was moved
+            return replace(item, success=True, error=None)
+        return replace(item, success=False, error=_INTERRUPTED, untouched=True)
+
+    items = await _change_selection(call, selection, change, settle)
+    undo = [item.new_id for item in items if item.success and item.new_id]
+    notes = []
+    unnamed = sum(item.success is True and not item.new_id for item in items)
+    if unnamed:
+        notes.append(
+            f"{unnamed} were moved, but their new IDs are not known, so they are not in undo."
+        )
+    if undo:
+        notes.append(
+            "undo: to move them back, call move_messages with it as selection, "
+            "untrusted_undo_folder as source, the old folder as folder and undo_count as expected."
+        )
+    return _selection_changes(call, selection, items, undo, notes)
+
+
+async def _mark_selection(
+    call: Call, selection: Selection, read: bool | None, flagged: bool | None
+) -> Answer:
+    wanted = (read is not None) + (flagged is not None)
+
+    def change(session: ImapSession, mids: list[MessageId], progress: Progress) -> list[ItemResult]:
+        return session.set_flags(mids, read=read, flagged=flagged, progress=progress)
+
+    def settle(item: ItemResult, flags: frozenset[bytes] | None) -> ItemResult:
+        if flags is None:
+            return replace(item, success=False, error=NotFound().user_message)
+        if flags_match(flags, read, flagged):
+            return replace(item, success=True, error=None)
+        return replace(item, success=False, error=_INTERRUPTED, untouched=True)
+
+    items = await _change_selection(call, selection, change, settle)
+    # Only where every mark changed does the opposite call bring back what was there.
+    undo = [item.id for item in items if item.success and item.differed == wanted]
+    notes = []
+    if any(item.success and 0 < item.differed < wanted for item in items):
+        notes.append(
+            "Some had one of the two marks already. They are not in undo. Change one mark per "
+            "call to have all in undo."
+        )
+    if undo:
+        notes.append(
+            "undo: to take the marks back, call set_flags with it as selection, "
+            "untrusted_undo_folder as folder, undo_count as expected and the opposite values."
+        )
+    return _selection_changes(call, selection, items, undo, notes)
+
+
+# --- The tools for messages
+
+SelectionName = Annotated[
+    str | None,
+    Field(
+        min_length=1,
+        max_length=64,
+        description="Instead of ids: a selection from select_messages, or rest or undo.",
+    ),
+]
+Expected = Annotated[
+    int | None,
+    Field(ge=1, le=MAX_BULK, description="With selection: the number of messages in it."),
+]
+SourceFolder = Annotated[
+    str | None,
+    Field(min_length=1, max_length=4096, description="With selection: the folder it is of."),
+]
+
+
+class _Messages(Arguments):
+    ids: Annotated[
+        MessageRefs | None, Field(description="Message IDs, exactly as returned. Or a selection.")
+    ] = None
+    selection: SelectionName = None
+    expected: Expected = None
+
+    def selected(self, call: Call, source: str | None, name: str) -> Selection | None:
+        """Return the selection, or None if ids are given. name is the argument for source."""
+        if (self.ids is None) == (self.selection is None):
+            raise InvalidInput(f"Give either 'ids' or 'selection'. {_NOTHING}")
+        if self.selection is None:
+            if source is not None or self.expected is not None:
+                raise InvalidInput(f"'{name}' and 'expected' go with 'selection'. {_NOTHING}")
+            return None
+        if source is None or self.expected is None:
+            raise InvalidInput(f"With 'selection', give '{name}' and 'expected', too. {_NOTHING}")
+        return _selection(call, self.selection, source, self.expected)
+
+
+class SetFlags(_Messages):
+    folder: SourceFolder = None
     read: Annotated[bool | None, Field(description="true: mark as read, false: unread.")] = None
     flagged: Annotated[bool | None, Field(description="true: add the flag, false: remove.")] = None
 
@@ -75,36 +299,58 @@ async def set_flags(call: Call, arguments: SetFlags) -> Answer:
     read, flagged = arguments.read, arguments.flagged
     if read is None and flagged is None:
         raise InvalidInput(f"Give 'read' or 'flagged'. {_NOTHING}")
+    selection = arguments.selected(call, arguments.folder, "folder")
+    if selection:
+        return await _mark_selection(call, selection, read, flagged)
     return await _change(
         call,
-        arguments.ids,
+        arguments.ids or [],
         lambda session, mids: session.set_flags(mids, read=read, flagged=flagged),
         moves=False,
     )
 
 
-class MoveMessages(Arguments):
-    ids: MessageRefs
+class MoveMessages(_Messages):
     folder: Annotated[
-        str, Field(min_length=1, max_length=4096, description="Name of an existing folder.")
+        str,
+        Field(min_length=1, max_length=4096, description="Target: name of an existing folder."),
     ]
+    source: SourceFolder = None
 
 
 async def move_messages(call: Call, arguments: MoveMessages) -> Answer:
+    target = arguments.folder
+    selection = arguments.selected(call, arguments.source, "source")
+    if selection:
+        # The shared right is for single messages: nobody can call back what others have read.
+        return await _move_selection(
+            call,
+            selection,
+            lambda session, mids, progress: session.move(
+                mids, target, allow_shared=False, progress=progress
+            ),
+        )
     return await _change(
         call,
-        arguments.ids,
-        lambda session, mids: session.move(mids, arguments.folder, allow_shared=call.grant.shared),
+        arguments.ids or [],
+        lambda session, mids: session.move(mids, target, allow_shared=call.grant.shared),
         moves=True,
     )
 
 
-class TrashMessages(Arguments):
-    ids: MessageRefs
+class TrashMessages(_Messages):
+    folder: SourceFolder = None
 
 
 async def trash_messages(call: Call, arguments: TrashMessages) -> Answer:
-    return await _change(call, arguments.ids, lambda session, mids: session.trash(mids), moves=True)
+    selection = arguments.selected(call, arguments.folder, "folder")
+    if selection:
+        return await _move_selection(
+            call, selection, lambda session, mids, progress: session.trash(mids, progress=progress)
+        )
+    return await _change(
+        call, arguments.ids or [], lambda session, mids: session.trash(mids), moves=True
+    )
 
 
 # At most MCP_MAX_RECIPIENTS are allowed; that error names the number.
@@ -294,8 +540,9 @@ TOOLS: list[Tool[Any]] = [
         name="set_flags",
         title="Mark messages",
         description=(
-            "Mark up to 50 messages as read or unread, or add or remove their flag. Returns a "
-            "result for each message."
+            "Mark messages as read or unread, or add or remove their flag: up to 50 by ids, "
+            "with a result for each, or a whole selection, with numbers and a selection for "
+            "the way back (undo)."
         ),
         permission=Permission.ORGANISE,
         arguments=SetFlags,
@@ -313,11 +560,13 @@ TOOLS: list[Tool[Any]] = [
         name="move_messages",
         title="Move messages",
         description=(
-            "Move up to 50 messages to another folder, for example the archive. Moving to or "
-            "out of the junk folder also trains the spam filter. Returns a result for each "
-            "message; use new_id from then on. Moving into or out of folders that other people "
-            "share needs the right that the user ticks at sign-in; without it, only the user's "
-            "own folders work. A Trash folder of another person is refused as the target."
+            "Move messages to another folder, for example the archive: up to 50 by ids, with "
+            "a result for each (use new_id from then on), or a whole selection with its source "
+            "folder and number, at most 100 for the junk folder. A selection moves only "
+            "between own folders and gives one for the way back (undo). Moving to or out of "
+            "the junk folder also trains the spam filter. By ids, moving into or out of folders "
+            "that other people share needs the right that the user ticks at sign-in; without it, "
+            "only the user's own folders work. A Trash folder of another person is refused."
         ),
         permission=Permission.ORGANISE,
         arguments=MoveMessages,
@@ -330,9 +579,10 @@ TOOLS: list[Tool[Any]] = [
         name="trash_messages",
         title="Move messages to the trash",
         description=(
-            "Move up to 50 messages to the trash, from which mailcow may delete them after "
-            "some time. Messages already there are refused, and so is the whole call if one is in "
-            "a folder that other people share. Returns a result for each message."
+            "Move messages to the trash, from which mailcow may delete them after some time: "
+            "up to 50 by ids or a whole selection with its folder and number. Messages already "
+            "there are refused, and so is the whole call if one is in a folder that other "
+            "people share. A selection gives one for the way back (undo)."
         ),
         permission=Permission.ORGANISE,
         arguments=TrashMessages,

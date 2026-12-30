@@ -1507,6 +1507,7 @@ class Store:
         self.announce(b"MOVE UIDPLUS")
         server.on(b"LIST", self.listing)
         server.on(b"SELECT", self.select)
+        server.on(b"EXAMINE", self.select)
         server.on(b"UID FETCH", self.fetch)
         server.on(b"UID STORE", self.store)
         server.on(b"UID MOVE", self.move)
@@ -2662,3 +2663,139 @@ def test_a_connection_broken_at_once_is_temporary(
     with pytest.raises(TemporaryFailure) as caught:
         ImapSession.login(settings, MAILBOX, PASSWORD)
     assert type(caught.value) is TemporaryFailure  # not CertificateInvalid
+
+
+# --- organising many at once
+
+
+def many(store: Store, folder: str = "INBOX", count: int = 812) -> list[MessageId]:
+    store.folders[folder] = {uid: set() for uid in range(1, count + 1)}
+    return ids(folder, *range(1, count + 1))
+
+
+def sent(server: Server, command: bytes) -> list[int]:
+    """The number of messages of each command of this kind."""
+    return [len(each.split(b" ")[2].split(b",")) for each in server.commands if command in each]
+
+
+def test_many_messages_are_moved_in_blocks(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    given = many(store)
+    done: list[int] = []
+    results = organiser.move(given, "Archive", progress=lambda items: done.append(len(items)))
+    assert outcome(results) == [True] * 812
+    assert [result.new_id for result in results][:2] == [
+        MessageId("Archive", 99, 2),
+        MessageId("Archive", 99, 3),
+    ]
+    assert sent(server, b"UID MOVE") == [200, 200, 200, 200, 12]
+    assert done == [200, 400, 600, 800, 812]
+
+
+def test_without_progress_the_limit_stays(organiser: ImapSession, store: Store) -> None:
+    with pytest.raises(InvalidInput, match="At most 50"):
+        organiser.move(many(store, count=51), "Archive")
+
+
+def test_a_selection_is_limited_too(organiser: ImapSession, store: Store) -> None:
+    with pytest.raises(InvalidInput, match="At most 1000"):
+        organiser.trash(many(store, count=1001), progress=lambda _: None)
+
+
+def test_each_block_has_its_own_time(
+    server: Server, settings: Settings, store: Store, clock: Clock
+) -> None:
+    session = ImapSession.login(settings, MAILBOX, PASSWORD, clock=clock)
+
+    def slow(command: bytes) -> bytes:
+        clock.now += 20
+        return store.move(command)
+
+    server.on(b"UID MOVE", slow)
+    results = session.move(many(store), "Archive", progress=lambda _: None)
+    assert outcome(results) == [True] * 812
+    session.close()
+
+
+def test_a_break_leaves_finished_blocks_done(
+    organiser: ImapSession, store: Store, server: Server, settings: Settings
+) -> None:
+    given = many(store)
+    moves: list[bytes] = []
+
+    def move(command: bytes) -> bytes:
+        moves.append(command)
+        if len(moves) == 1:
+            return store.move(command)
+        for uid in store.uids(command)[:150]:  # the server finishes what it has begun
+            del store.folders["INBOX"][uid]
+        return b"close"
+
+    server.on(b"UID MOVE", move)
+    finished: list[list[imap.ItemResult]] = []
+    results = organiser.move(given, "Archive", progress=finished.append)
+    assert [result.success for result in results] == [True] * 200 + [None] * 612
+    assert [result.broke for result in results] == [False] * 200 + [True] * 200 + [False] * 412
+    assert [result.untouched for result in results] == [False] * 400 + [True] * 412
+    assert len(moves) == 2 and organiser.broken
+    assert len(finished[0]) == 200
+
+    again = ImapSession.login(settings, MAILBOX, PASSWORD)
+    server.commands.clear()
+    found = again.look_up([result.id for result in results if result.broke])
+    again.close()
+    assert sum(value is None for value in found.values()) == 150
+    assert sum(value is not None for value in found.values()) == 50
+    assert not any(command.startswith(b"SELECT") for command in server.commands)
+
+
+def test_a_change_that_was_never_sent_is_untouched(organiser: ImapSession, server: Server) -> None:
+    server.on(b"UID FETCH", b"close")
+    (result,) = organiser.set_flags([MID], read=True, flagged=None)
+    assert result.success is None and result.untouched and not result.broke
+
+
+def test_what_differed_before_is_counted(organiser: ImapSession, store: Store) -> None:
+    store.folders["INBOX"][5] = {b"\\Seen"}
+    store.folders["INBOX"][7] = {b"\\Seen", b"\\Flagged"}
+    results = organiser.set_flags(
+        ids("INBOX", 5, 6, 7), read=True, flagged=True, progress=lambda _: None
+    )
+    assert outcome(results) == [True] * 3
+    assert [result.differed for result in results] == [1, 2, 0]
+
+
+def test_looking_up_messages(organiser: ImapSession, store: Store) -> None:
+    store.folders["INBOX"][5] = {b"\\Seen", b"\\Flagged"}
+    stale = MessageId("INBOX", 76, 6)
+    found = organiser.look_up([MID, *ids("INBOX", 999), stale])
+    assert found == {MID: frozenset({b"\\seen", b"\\flagged"}), MessageId("INBOX", 77, 999): None}
+
+
+@pytest.mark.parametrize(
+    ("folder", "target"), [("INBOX", "Junk"), ("Junk", "Archive"), ("Junk", None)]
+)
+def test_only_100_into_or_out_of_junk(
+    organiser: ImapSession, store: Store, server: Server, folder: str, target: str | None
+) -> None:
+    store.folders["Junk"] = {}
+    store.roles["Junk"] = b"\\Junk"
+
+    def call(given: list[MessageId]) -> list[imap.ItemResult]:
+        if target is None:
+            return organiser.trash(given, progress=lambda _: None)
+        return organiser.move(given, target, progress=lambda _: None)
+
+    given = many(store, folder, 101)
+    with pytest.raises(InvalidInput, match="too_many_for_junk"):
+        call(given)
+    assert not any(b"SELECT" in command or b"MOVE" in command for command in server.commands)
+    assert outcome(call(given[:100])) == [True] * 100
+
+
+def test_marks_in_junk_are_not_limited(organiser: ImapSession, store: Store) -> None:
+    store.roles["Junk"] = b"\\Junk"
+    given = many(store, "Junk", 101)
+    results = organiser.set_flags(given, read=True, flagged=None, progress=lambda _: None)
+    assert outcome(results) == [True] * 101

@@ -18,8 +18,11 @@ from mailcow_mcp.mail import errors, ids
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import SearchQuery, SelectionResult
 from mailcow_mcp.tools.selections import (
+    MAX_LASTING_PER_CONNECTION,
     MAX_SELECTIONS_PER_CONNECTION,
     TOOLS,
+    TTL,
+    UNDO_TTL,
     Selection,
     Selections,
     new_name,
@@ -185,6 +188,48 @@ def test_the_periodic_job_sweeps(services: Any, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(services.mailboxes.selections, "sweep", swept.append)
     run_job(Jobs.close_sessions, services, 3)
     assert len(swept) == 3
+
+
+# --- What lasts longer
+
+
+def lasting(name: str, made: float, lifetime: float = UNDO_TTL) -> Selection:
+    return Selection(name, "INBOX", 7, (MessageId("INBOX", 7, 1),), made, 0, lifetime)
+
+
+def test_an_undo_selection_lasts_a_day() -> None:
+    clock = Clock()
+    store = Selections(clock)
+    name = store.keep("one", "INBOX", (MessageId("INBOX", 7, 1),), lifetime=UNDO_TTL)
+    clock.now += UNDO_TTL
+    store.sweep(clock.now)
+    assert store.get("one", name) is not None
+    clock.now += 1
+    assert store.get("one", name) is None
+    store.sweep(clock.now)
+    assert not store._selections
+
+
+def test_previews_do_not_evict_undo_selections() -> None:
+    clock = Clock()
+    store = Selections(clock)
+    store.put("one", lasting("undo", clock.now))
+    for number in range(2 * MAX_SELECTIONS_PER_CONNECTION):
+        clock.now += 1
+        store.put("one", lasting(str(number), clock.now, TTL))
+    assert store.get("one", "undo") is not None
+    assert len(store._selections["one"]) == MAX_SELECTIONS_PER_CONNECTION + 1
+
+
+def test_undo_selections_have_a_cap_of_their_own() -> None:
+    clock = Clock()
+    store = Selections(clock)
+    store.put("one", lasting("preview", clock.now, TTL))
+    for number in range(MAX_LASTING_PER_CONNECTION + 1):
+        clock.now += 1
+        store.put("one", lasting(str(number), clock.now))
+    assert store.get("one", "0") is None and store.get("one", "1") is not None
+    assert "preview" in store._selections["one"]
 
 
 # --- The tool select_messages

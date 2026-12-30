@@ -26,10 +26,14 @@ from mailcow_mcp.tools.results import Answer
 
 TTL = 900
 """Seconds for which a selection is kept."""
+UNDO_TTL = 24 * 3600
+"""The same for what a change leaves behind: the rest and the way back."""
 MAX_PER_HOUR = 5000
 """Messages of one mailbox that may be changed through selections within an hour."""
 MAX_SELECTIONS_PER_CONNECTION = 16
 """Each may hold many ids, and making one has no other limit. The oldest makes room."""
+MAX_LASTING_PER_CONNECTION = 64
+"""The same for those that last longer, which a new preview must not push out."""
 _HOUR = 3600
 
 
@@ -44,6 +48,7 @@ class Selection:
     made: float
     """On the clock of the store, which is time.monotonic()."""
     unread: int
+    lifetime: float = TTL
 
 
 def new_name() -> str:
@@ -75,15 +80,32 @@ class Selections:
         with self._lock:
             selections = self._selections.setdefault(connection_id, {})
             selections[selection.name] = selection
-            # Task 4: make eviction undo-aware
-            while len(selections) > MAX_SELECTIONS_PER_CONNECTION:
-                del selections[min(selections.values(), key=lambda kept: kept.made).name]
+            lasting = selection.lifetime > TTL
+            alike = [kept for kept in selections.values() if (kept.lifetime > TTL) == lasting]
+            most = MAX_LASTING_PER_CONNECTION if lasting else MAX_SELECTIONS_PER_CONNECTION
+            for kept in sorted(alike, key=lambda kept: kept.made)[: max(0, len(alike) - most)]:
+                del selections[kept.name]
+
+    def keep(
+        self,
+        connection_id: str,
+        folder: str,
+        mids: tuple[MessageId, ...],
+        *,
+        lifetime: float,
+    ) -> str:
+        """Put a selection of these messages, which are of one folder, and return its name."""
+        name = new_name()
+        made = self._clock()
+        selection = Selection(name, folder, mids[0].uidvalidity, mids, made, 0, lifetime)
+        self.put(connection_id, selection)
+        return name
 
     def get(self, connection_id: str, name: str) -> Selection | None:
         """Return None if the connection has no such selection, or it is too old."""
         with self._lock:
             selection = self._selections.get(connection_id, {}).get(name)
-        if selection is None or self._clock() - selection.made > TTL:
+        if selection is None or self._clock() - selection.made > selection.lifetime:
             return None
         return selection
 
@@ -124,7 +146,7 @@ class Selections:
         with self._lock:
             for connection_id, selections in list(self._selections.items()):
                 for name, selection in list(selections.items()):
-                    if now - selection.made > TTL:
+                    if now - selection.made > selection.lifetime:
                         del selections[name]
                 if not selections:
                     del self._selections[connection_id]

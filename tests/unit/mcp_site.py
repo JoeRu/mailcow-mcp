@@ -270,11 +270,11 @@ class Mailbox:
             "thread": Thread((summary(1), summary()), False, False),
             "attachment": attachment(b"\x00\x01", "application/octet-stream"),
             "original": lambda _, mid, attachments: Original(message(summary=summary(id=mid))),
-            "set_flags": lambda _, ids, read, flagged: [ItemResult(i, True) for i in ids],
-            "move": lambda _, ids, target, allow_shared: [
+            "set_flags": lambda _, ids, read, flagged, **__: [ItemResult(i, True) for i in ids],
+            "move": lambda _, ids, target, allow_shared=False, **__: [
                 ItemResult(i, True, None, MessageId(target, 9, i.uid)) for i in ids
             ],
-            "trash": lambda _, ids: [
+            "trash": lambda _, ids, **__: [
                 ItemResult(i, True, None, MessageId("Trash", 9, i.uid)) for i in ids
             ],
             "append": None,
@@ -614,11 +614,12 @@ def stopped_during_a_call(
     begun: Callable[[], object],
     filters: bool = False,
     contacts: bool = False,
+    token: str | None = None,
 ) -> Iterator[list[Any]]:
     """Stop the server while a client waits for a call. Afterwards, the list has the answer."""
     answers: list[Any] = []
     with site.serve():
-        token = site.token(filters=filters, contacts=contacts)
+        token = token or site.token(filters=filters, contacts=contacts)
         thread = threading.Thread(
             target=lambda: answers.append(site.post_call(token, tool, arguments))
         )
