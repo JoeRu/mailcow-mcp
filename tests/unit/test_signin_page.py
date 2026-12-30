@@ -160,6 +160,7 @@ def test_permissions_above_the_maximum(
         ("main_password", 200, "allows too much"),
         ("sieve_not_ticked", 200, "also allows Sieve"),
         ("sieve_not_allowed", 200, "does not allow Sieve"),
+        ("pop3_main_password", 200, "also allows POP3"),
         ("dav_not_allowed", 200, "does not allow DAV"),
         ("contacts_unavailable", 200, "No contacts for this mailbox"),
         ("temporary", 200, "did not answer in time"),

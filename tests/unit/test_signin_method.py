@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -235,7 +236,7 @@ POP3 = ("pop3", MAILBOX, PASSWORD, IP)
 def test_order_of_the_checks(mailcow: Mailcow, settings: Settings) -> None:
     verified = verify(settings)
     assert (verified.mailbox, verified.password) == (MAILBOX, PASSWORD)
-    assert mailcow.calls == [IMAP, SMTP, SIEVE]
+    assert mailcow.calls == [IMAP, SMTP, SIEVE, POP3]
     assert mailcow.closed == 1
 
 
@@ -245,7 +246,7 @@ def test_smtp_is_checked_only_for_sending(
 ) -> None:
     mailcow.smtp = CredentialsRejected()
     verify(settings, permission)
-    assert mailcow.calls == [IMAP, SIEVE]
+    assert mailcow.calls == [IMAP, SIEVE, POP3]
 
 
 def test_main_passwords_may_be_allowed(mailcow: Mailcow, settings: Settings) -> None:
@@ -269,6 +270,8 @@ def test_main_passwords_may_be_allowed(mailcow: Mailcow, settings: Settings) -> 
         ("sieve", False, "sieve_not_ticked", 4),
         ("sieve", TemporaryFailure(), "temporary", 3),
         ("sieve", CertificateInvalid(), "certificate", 3),
+        ("pop3", False, "pop3_main_password", 4),
+        ("pop3", TemporaryFailure(), "temporary", 4),
     ],
 )
 def test_first_failure_ends_the_attempt(
@@ -285,7 +288,8 @@ ACCEPTED, REFUSED = False, True  # what login_refused returns
 @pytest.mark.parametrize(
     ("filters", "require", "sieve", "pop3", "result", "asked"),
     [
-        (False, True, REFUSED, None, "ok", ["sieve"]),
+        (False, True, REFUSED, REFUSED, "ok", ["sieve", "pop3"]),
+        (False, True, REFUSED, ACCEPTED, "pop3_main_password", ["sieve", "pop3"]),
         (False, True, ACCEPTED, REFUSED, "sieve_not_ticked", ["sieve", "pop3"]),
         (False, True, ACCEPTED, ACCEPTED, "main_password", ["sieve", "pop3"]),
         (False, False, None, None, "ok", []),
@@ -316,6 +320,7 @@ def test_sieve_and_pop3(
     else:
         assert reason(settings, filters=filters) == result
     assert [call[0] for call in mailcow.calls] == ["imap", "smtp", *asked]
+    assert [call[0] for call in mailcow.calls].count("pop3") <= 1
     assert all(call == (call[0], MAILBOX, PASSWORD, IP) for call in mailcow.calls[2:])
 
 
@@ -358,6 +363,41 @@ def test_unclear_pop3_without_filters(
     assert reason(settings) == expected
 
 
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        # Sieve has refused, so only POP3 can tell. It must not let a password in by not answering.
+        (TemporaryFailure(), "temporary"),
+        (TimeoutError(), "temporary"),
+        (MailError(), "temporary"),
+        (CertificateInvalid(), "certificate"),
+        (ConfigError("ca"), "certificate"),
+    ],
+)
+def test_unclear_pop3_after_sieve_refused(
+    answer: Exception, expected: str, mailcow: Mailcow, settings: Settings
+) -> None:
+    mailcow.sieve, mailcow.pop3 = REFUSED, answer
+    assert reason(settings) == expected
+
+
+@pytest.mark.parametrize("permission", list(Permission))
+def test_main_password_gets_in_if_sieve_and_pop3_are_off(
+    permission: Permission, mailcow: Mailcow, settings: Settings
+) -> None:
+    """The documented gap: a mailbox with both disabled refuses the main password on both."""
+    mailcow.sieve, mailcow.pop3 = REFUSED, REFUSED
+    assert verify(settings, permission).password == PASSWORD
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_pop3_is_tried_only_once(accepted: bool, mailcow: Mailcow, settings: Settings) -> None:
+    mailcow.sieve, mailcow.pop3 = REFUSED, not accepted
+    with contextlib.suppress(SignInFailed):
+        verify(settings)
+    assert mailcow.calls.count(POP3) == 1
+
+
 def test_main_password_is_not_reported_before_the_password_is_known_to_be_right(
     mailcow: Mailcow, settings: Settings
 ) -> None:
@@ -370,9 +410,11 @@ def test_main_password_is_not_reported_before_the_password_is_known_to_be_right(
 def test_time_limits(mailcow: Mailcow, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
     assert (method.TOTAL_SECONDS, method.IMAP_SECONDS, method.LATER_SECONDS) == (50, 30, 10)
     verify(settings)
-    assert 40 < mailcow.sieve_timeout <= 50  # nothing used so far
+    assert 40 < mailcow.sieve_timeout <= 50  # only the share of POP3 is kept back
     # Even if IMAP and SMTP use all their time, ManageSieve has the rest.
-    monkeypatch.setattr(method, "TOTAL_SECONDS", 10.2)
+    monkeypatch.setattr(method, "TOTAL_SECONDS", 3.0)
+    monkeypatch.setattr(method, "IMAP_SECONDS", 2.4)
+    monkeypatch.setattr(method, "QUIT_TIMEOUT", 0.1)
     mailcow.smtp = TimeoutError()
     started = time.monotonic()
     assert reason(settings) == "temporary"
@@ -383,18 +425,17 @@ def test_time_limits(mailcow: Mailcow, settings: Settings, monkeypatch: pytest.M
 @pytest.mark.parametrize(
     ("permission", "require", "filters", "contacts", "limits"),
     [
-        # Without the tick, IMAP, SMTP and ManageSieve have what they had without filters,
-        # and POP3 has what is left.
-        (Permission.READ, True, False, False, [30, None, 50, 50, None]),
-        (Permission.SEND, True, False, False, [30, 40, 50, 50, None]),
+        # Without the tick, POP3 has to answer, too, and has its share like with it.
+        (Permission.READ, True, False, False, [30, None, 40, 50, None]),
+        (Permission.SEND, True, False, False, [30, 50 - 2 * 20 / 3, 50 - 20 / 3, 50, None]),
         (Permission.SEND, False, False, False, [30, 50 - method.QUIT_TIMEOUT, None, None, None]),
         # With the tick, the checks after IMAP share the other 20 s.
         (Permission.SEND, True, True, False, [30, 50 - 2 * 20 / 3, 50 - 20 / 3, 50, None]),
         (Permission.READ, True, True, False, [30, None, 40, 50, None]),
         (Permission.SEND, False, True, False, [30, 40, 50, None, None]),
         # With contacts, too, and SOGo comes last.
-        (Permission.READ, True, False, True, [30, None, 40, 40, 50]),
-        (Permission.SEND, True, False, True, [30, 50 - 2 * 20 / 3, 50 - 20 / 3, 50 - 20 / 3, 50]),
+        (Permission.READ, True, False, True, [30, None, 50 - 2 * 20 / 3, 50 - 20 / 3, 50]),
+        (Permission.SEND, True, False, True, [30, 35, 40, 45, 50]),
         (Permission.READ, True, True, True, [30, None, 50 - 2 * 20 / 3, 50 - 20 / 3, 50]),
         (Permission.SEND, True, True, True, [30, 35, 40, 45, 50]),
         (Permission.READ, False, False, True, [30, None, None, None, 50]),

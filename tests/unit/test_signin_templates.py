@@ -224,7 +224,7 @@ def test_ticks_are_kept(permission: Permission, ticked: set[str]) -> None:
 def test_each_reason_has_its_own_message() -> None:
     summaries = set()
     reasons = ("bad_credentials", "smtp_not_allowed", "main_password", "temporary")
-    for reason in (*reasons, "sieve_not_ticked", "sieve_not_allowed"):
+    for reason in (*reasons, "sieve_not_ticked", "sieve_not_allowed", "pop3_main_password"):
         html, response = render(reason=reason)
         [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
         summaries.add(summary)
@@ -236,7 +236,7 @@ def test_each_reason_has_its_own_message() -> None:
         assert "<title>Error: " in html
         # Only a wrong password may look like an attack to log readers.
         assert response.status_code == (403 if reason == "bad_credentials" else 200)
-    assert len(summaries) == 6
+    assert len(summaries) == 7
     html, response = render()
     assert 'class="error"' not in html and response.status_code == 200
 
@@ -493,6 +493,44 @@ def test_a_main_password_is_warned_about_first(
     assert f"<h2>{title}</h2>\n<p>{first} " in html
 
 
+@pytest.mark.parametrize(
+    ("language", "title", "first", "tick"),
+    [
+        ("en", "This password also allows POP3", "If this is the main password", "Manage filters"),
+        (
+            "de",
+            "Dieses Passwort erlaubt auch POP3",
+            "Wenn dies das Hauptpasswort",
+            "Filter verwalten",
+        ),
+    ],
+)
+@pytest.mark.parametrize("allowed", [True, False])
+def test_refusal_for_pop3(language: str, title: str, first: str, tick: str, allowed: bool) -> None:
+    html, response = render(language, reason="pop3_main_password", allow_filters=allowed)
+    assert response.status_code == 200
+    [summary] = re.findall(r'<div class="error".*?</div>', html, re.S)
+    assert f"<h2>{title}</h2>\n<p>{first} " in summary
+    assert (tick in summary) == allowed
+    assert 'href="#password"' in summary
+
+
+@pytest.mark.parametrize(
+    ("language", "note"),
+    [
+        ("en", "A main password cannot be recognised in every case."),
+        ("de", "Ein Hauptpasswort lässt sich nicht in jedem Fall erkennen."),
+    ],
+)
+@pytest.mark.parametrize("reason", [None, "pop3_main_password", "bad_credentials"])
+def test_page_always_says_that_not_every_main_password_is_recognised(
+    language: str, note: str, reason: Reason | None
+) -> None:
+    for allowed in (True, False):
+        html, _ = render(language, reason=reason, allow_filters=allowed)
+        assert html.count(note) == 1
+
+
 def test_without_filters_nothing_names_them() -> None:
     for language in ("en", "de"):
         html, _ = render(language)
@@ -681,7 +719,14 @@ def test_script_follows_the_box_for_contacts() -> None:
 
 @pytest.mark.parametrize("language", ["en", "de"])
 @pytest.mark.parametrize(
-    "reason", ["smtp_not_allowed", "main_password", "sieve_not_ticked", "sieve_not_allowed"]
+    "reason",
+    [
+        "smtp_not_allowed",
+        "main_password",
+        "pop3_main_password",
+        "sieve_not_ticked",
+        "sieve_not_allowed",
+    ],
 )
 def test_errors_about_the_app_password_name_dav(language: str, reason: Reason) -> None:
     sentence = CONTACTS[language]["password_help_contacts"]
@@ -727,10 +772,11 @@ def test_page_after_the_signin_names_contacts(language: str, expected: str) -> N
     assert f"{expected}</p>" in bytes(response.body).decode()
 
 
-def test_without_contacts_the_page_is_that_of_0_4_0_plus_the_filters_hint() -> None:
-    """Byte for byte, headers included. The baseline: v0.4.0 plus the filters-box hint.
+def test_without_contacts_the_page_is_that_of_0_4_0_plus_two_hints() -> None:
+    """Byte for byte, headers included. The baseline: v0.4.0 plus these two hints.
 
-    The hint changes the pages with the box for filters, so the digest was made again for it.
+    The hint changes the pages with the box for filters, and the note about main passwords all
+    sign-in pages, so the digest was made again for each.
     """
     digest = hashlib.sha256()
 
@@ -759,7 +805,7 @@ def test_without_contacts_the_page_is_that_of_0_4_0_plus_the_filters_hint() -> N
                 url, host = "https://app.example.com/cb", "app.example.com"
                 grant = Grant(permission, filters)
                 add(return_page(request(language), url, host, False, grant))
-    assert digest.hexdigest() == "726f34ea70ecfbda51154ea7ae4b35465443c7926c09764acff7723a6992dca5"
+    assert digest.hexdigest() == "7ea3f2ec90db74be2796b0d0fc42f978f3868ee31dd675ce7e242317dbd66142"
 
 
 # --- the critical rights

@@ -1,8 +1,8 @@
 """POP3 (RFC 1939, 5034): tells main passwords from app passwords at sign-in.
 
-With the permission for filters an app password has to open ManageSieve, as a main password
-does. POP3 accepts the main password and refuses an app password without POP3. Nothing but
-the login is done here.
+POP3 accepts the main password and refuses an app password without POP3. So it catches a main
+password where ManageSieve cannot: if Sieve is disabled for the mailbox, and with the permission
+for filters, where an app password has to open ManageSieve. Nothing but the login is done here.
 """
 
 import base64

@@ -1313,12 +1313,12 @@ class TestMailcowSettings:
         assert channel.wait(account.mailbox, 1).total() == 1
 
     def test_without_sieve(self, accounts: Accounts, user: Account, running: Addon) -> None:
-        """The known gap: here the add-on cannot tell a main password from an app password."""
+        """Without ManageSieve, POP3 still tells the main password apart."""
         account = accounts("nosieve")
         account.edit(sieve_access=0)
         assert outcome(running, account.mailbox, account.password) == "ok"
         assert outcome(running, user.mailbox, user.main) == "main_password"
-        assert outcome(running, account.mailbox, account.main) == "ok"
+        assert outcome(running, account.mailbox, account.main) == "pop3_main_password"
 
     def test_senders(
         self, accounts: Accounts, recipient: Account, subject: str, running: Addon

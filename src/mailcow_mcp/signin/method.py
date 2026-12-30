@@ -31,6 +31,7 @@ Reason = Literal[
     "bad_credentials",
     "smtp_not_allowed",
     "main_password",
+    "pop3_main_password",
     "sieve_not_allowed",
     "sieve_not_ticked",
     "dav_not_allowed",
@@ -97,18 +98,13 @@ class AppPasswordMethod:
         if contacts and not is_supported(form.mailbox):
             raise SignInFailed("contacts_unavailable")
         need_app_password = self._settings.require_app_password
-        # ManageSieve tells main passwords apart, and filters need it. With filters, or if
-        # ManageSieve accepts, POP3 has to tell them apart.
+        # ManageSieve and POP3 tell main passwords apart, and filters need ManageSieve.
         ask_sieve = need_app_password or filters
+        ask_pop3 = need_app_password
         # IMAP always has its time: a delayed wrong password must still count as one, or
-        # nobody gets banned. With filters, POP3 must answer, and with contacts SOGo, so the
-        # checks after IMAP share the rest. Without filters, POP3 only explains a refusal and
-        # takes what is left.
-        ask_pop3 = filters and need_app_password
-        share = 0.0
-        if filters or contacts:
-            later = send + ask_sieve + ask_pop3 + contacts
-            share = min(LATER_SECONDS, (TOTAL_SECONDS - IMAP_SECONDS) / later)
+        # nobody gets banned. Every check after it has to answer, so they share the rest.
+        later = send + ask_sieve + ask_pop3 + contacts
+        share = max(0.0, min(LATER_SECONDS, (TOTAL_SECONDS - IMAP_SECONDS) / (later or 1)))
         dav_reserve = share * contacts
         pop3_reserve = share * ask_pop3 + dav_reserve
 
@@ -128,10 +124,7 @@ class AppPasswordMethod:
                 await loop.run_in_executor(self._threads, imap)
             if send:
                 rejected = "smtp_not_allowed"
-                if filters or contacts:
-                    reserve = max(QUIT_TIMEOUT, share * ask_sieve + pop3_reserve)
-                else:
-                    reserve = LATER_SECONDS if need_app_password else QUIT_TIMEOUT
+                reserve = max(QUIT_TIMEOUT, share * ask_sieve + pop3_reserve)
                 async with asyncio.timeout_at(deadline - reserve):
                     await check_login(self._settings, form.mailbox, form.password)
             if ask_sieve:
@@ -144,9 +137,9 @@ class AppPasswordMethod:
                 )
                 if filters and not accepted:
                     refusal = "sieve_not_allowed"
-                elif need_app_password and accepted:
+                elif need_app_password:
                     refusal = await self._ask_pop3(
-                        form, client_ip, deadline - dav_reserve - loop.time()
+                        form, client_ip, accepted, deadline - dav_reserve - loop.time()
                     )
             if contacts and not refusal:
                 await self._ask_sogo(form, deadline - loop.time())
@@ -173,8 +166,13 @@ class AppPasswordMethod:
 
         await in_thread(check, timeout, self._threads)
 
-    async def _ask_pop3(self, form: SignInForm, client_ip: str, timeout: float) -> Reason | None:
-        """Judge a password that ManageSieve accepted. Return None if the sign-in may go on."""
+    async def _ask_pop3(
+        self, form: SignInForm, client_ip: str, sieve_accepted: bool, timeout: float
+    ) -> Reason | None:
+        """Judge the password by POP3, in one attempt. Return None if the sign-in may go on.
+
+        A main password gets through only if the mailbox has Sieve and POP3 disabled.
+        """
         try:
             refused = await pop3.login_refused(
                 self._settings, form.mailbox, form.password, client_ip, timeout=timeout
@@ -182,10 +180,10 @@ class AppPasswordMethod:
         except CertificateInvalid:
             raise
         except (MailError, TimeoutError):
-            if form.grant.filters:
+            if form.grant.filters or not sieve_accepted:
                 raise
             # Refused in any case: only the explanation depends on the answer.
             return "main_password"
         if not refused:
-            return "main_password"
-        return None if form.grant.filters else "sieve_not_ticked"
+            return "main_password" if sieve_accepted else "pop3_main_password"
+        return "sieve_not_ticked" if sieve_accepted and not form.grant.filters else None

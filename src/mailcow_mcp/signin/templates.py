@@ -55,6 +55,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "warning_elsewhere": "<strong>Access is sent to {target}, not to {publisher}.</strong>",
         "mailbox": "Mailbox address",
         "password": "App password",
+        "main_password_note": "A main password cannot be recognised in every case.",
         "password_help": "Do not use your main password. Create an app password for this "
         "application in mailcow. Under “Allowed protocols”, select only IMAP.",
         "password_help_send": "Do not use your main password. Create an app password for this "
@@ -156,6 +157,18 @@ TEXTS: dict[Language, dict[str, str]] = {
         "allows POP3. POP3 is another way to fetch mail, which this application does not need. "
         "Nothing was stored. Create an app password with only IMAP and Sieve, plus SMTP for "
         "sending.",
+        # If Sieve is disabled for a mailbox, its main password looks like this, too.
+        "pop3_main_password": "This password also allows POP3",
+        "pop3_main_password_help": "If this is the main password of your mailbox, do not use it "
+        "here. Create an app password in mailcow instead. POP3 is another way to fetch mail, "
+        "which this application does not need. Nothing was stored. The app password must not "
+        "allow POP3: under “Allowed protocols”, select only IMAP, plus SMTP for sending. If the "
+        "application may manage your filters, tick “Manage filters” and select Sieve, too.",
+        "pop3_main_password_help_off": "If this is the main password of your mailbox, do not use "
+        "it here. Create an app password in mailcow instead. POP3 is another way to fetch mail, "
+        "which this application does not need. Nothing was stored. The app password must not "
+        "allow POP3: under “Allowed protocols”, select only IMAP, plus SMTP for sending.",
+        "pop3_main_password_link": "Enter another app password",
         # If POP3 is disabled for a mailbox, its main password looks like this, too.
         "sieve_not_ticked": "This password also allows Sieve",
         "sieve_not_ticked_help": "If this is the main password of your mailbox, do not use it "
@@ -237,6 +250,7 @@ TEXTS: dict[Language, dict[str, str]] = {
         "warning_elsewhere": "<strong>Der Zugriff geht an {target}, nicht an {publisher}.</strong>",
         "mailbox": "E-Mail-Adresse des Postfachs",
         "password": "App-Passwort",
+        "main_password_note": "Ein Hauptpasswort lässt sich nicht in jedem Fall erkennen.",
         "password_help": "Verwenden Sie nicht Ihr Hauptpasswort. Erstellen Sie in mailcow ein "
         "App-Passwort für diese Anwendung. Wählen Sie bei „Zugelassene Protokolle“ nur IMAP.",
         "password_help_send": "Verwenden Sie nicht Ihr Hauptpasswort. Erstellen Sie in mailcow "
@@ -344,6 +358,19 @@ TEXTS: dict[Language, dict[str, str]] = {
         "POP3 erlaubt. POP3 ist ein weiterer Weg, E-Mails abzurufen, den diese Anwendung nicht "
         "braucht. Es wurde nichts gespeichert. Erstellen Sie ein App-Passwort nur mit IMAP und "
         "Sieve und zum Senden zusätzlich SMTP.",
+        "pop3_main_password": "Dieses Passwort erlaubt auch POP3",
+        "pop3_main_password_help": "Wenn dies das Hauptpasswort Ihres Postfachs ist, verwenden "
+        "Sie es hier nicht. Erstellen Sie stattdessen in mailcow ein App-Passwort. POP3 ist ein "
+        "weiterer Weg, E-Mails abzurufen, den diese Anwendung nicht braucht. Es wurde nichts "
+        "gespeichert. Das App-Passwort darf POP3 nicht erlauben: Wählen Sie bei „Zugelassene "
+        "Protokolle“ nur IMAP und zum Senden zusätzlich SMTP. Wenn die Anwendung Ihre Filter "
+        "verwalten darf, kreuzen Sie „Filter verwalten“ an und wählen Sie zusätzlich Sieve.",
+        "pop3_main_password_help_off": "Wenn dies das Hauptpasswort Ihres Postfachs ist, "
+        "verwenden Sie es hier nicht. Erstellen Sie stattdessen in mailcow ein App-Passwort. "
+        "POP3 ist ein weiterer Weg, E-Mails abzurufen, den diese Anwendung nicht braucht. Es "
+        "wurde nichts gespeichert. Das App-Passwort darf POP3 nicht erlauben: Wählen Sie bei "
+        "„Zugelassene Protokolle“ nur IMAP und zum Senden zusätzlich SMTP.",
+        "pop3_main_password_link": "Anderes App-Passwort eingeben",
         "sieve_not_ticked": "Dieses Passwort erlaubt auch Sieve",
         "sieve_not_ticked_help": "Wenn dies das Hauptpasswort Ihres Postfachs ist, verwenden Sie "
         "es hier nicht. Erstellen Sie stattdessen in mailcow ein App-Passwort. Sieve ist das "
@@ -823,9 +850,10 @@ class SignInPage:
         if self.reason is None:
             return ""
         help_key, link_key = f"{self.reason}_help", f"{self.reason}_link"
-        if self.reason == "sieve_not_ticked" and not self.allow_filters:
+        if self.reason in ("sieve_not_ticked", "pop3_main_password") and not self.allow_filters:
             help_key += "_off"  # there is no box to tick
-            link_key += "_off"
+            if self.reason == "sieve_not_ticked":
+                link_key += "_off"
         elif self.filters and self.reason in ("smtp_not_allowed", "main_password"):
             help_key += "_filters"
         help_text = text[help_key]
@@ -833,6 +861,7 @@ class SignInPage:
         if self.contacts and self.reason in (
             "smtp_not_allowed",
             "main_password",
+            "pop3_main_password",
             "sieve_not_ticked",
             "sieve_not_allowed",
         ):
@@ -883,7 +912,7 @@ class SignInPage:
             password_help += "_send"
         if self.allow_filters:
             password_help += "_filters"
-        help_text = text[password_help]
+        help_text = f"{text['main_password_note']} {text[password_help]}"
         if self.allow_contacts:
             help_text += f" {text['password_help_contacts']}"
         return (

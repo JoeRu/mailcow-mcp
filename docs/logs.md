@@ -263,7 +263,7 @@ The add-on names itself in each request. This shows its requests. It has not yet
 docker compose logs --no-log-prefix --since 24h nginx-mailcow | grep -F '"mailcow-mcp/'
 ```
 
-**Refused sign-ins that are normal.** To recognise a main password, the add-on tries Sieve at each sign-in, or POP3 if the user has ticked **Manage filters**. For a good app password, mailcow refuses that and logs `Login denied for user ... with service sieve` or `... pop3`, with the user's address. netfilter does not count these lines, only `Login failed`.
+**Refused sign-ins that are normal.** To recognise a main password, the add-on tries Sieve and POP3 at each sign-in; with **Manage filters** ticked, Sieve has to work and only POP3 is meant to fail. For a good app password, mailcow refuses these and logs `Login denied for user ... with service sieve` or `... pop3`, with the user's address. netfilter does not count these lines, only `Login failed`.
 
 ## Which lines are for CrowdSec and netfilter
 

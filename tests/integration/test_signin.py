@@ -62,7 +62,7 @@ def sign_in(
         (ALICE, "ALICE_BROAD", Permission.SEND, "main_password"),
         (ALICE, "ALICE_MAIN", Permission.READ, "main_password"),
         (BOB, "BOB_NARROW", Permission.SEND, "ok"),
-        (BOB, "BOB_MAIN", Permission.READ, "ok"),  # known gap: bob has no ManageSieve
+        (BOB, "BOB_MAIN", Permission.READ, "pop3_main_password"),  # bob has no ManageSieve
     ],
 )
 def test_passwords(
@@ -85,7 +85,7 @@ def test_passwords(
         (ALICE, "ALICE_BROAD", "main_password", "main_password"),
         (ALICE, "ALICE_MAIN", "main_password", "main_password"),
         (BOB, "BOB_NARROW", "ok", "sieve_not_allowed"),
-        (BOB, "BOB_MAIN", "ok", "sieve_not_allowed"),  # bob has no ManageSieve
+        (BOB, "BOB_MAIN", "pop3_main_password", "sieve_not_allowed"),  # bob has no ManageSieve
     ],
 )
 @pytest.mark.parametrize("permission", [Permission.READ, Permission.SEND])

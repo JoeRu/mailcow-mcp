@@ -63,6 +63,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 |---|---|
 | "Sign-in failed" | Wrong address or password, or IMAP is not allowed for the app password. Mind spaces when copying |
 | "This password allows too much" | A main password, or an app password that allows nearly everything. Create one with only IMAP, plus SMTP for sending, plus Sieve for filters |
+| "This password also allows POP3" | **If it is your main password, do not use it here:** create an app password instead. If it is an app password, create one without POP3. mailcow ticks POP3 for you, so untick it |
 | "This password also allows Sieve" | **If it is your main password, do not use it here:** create an app password instead. The page cannot tell the two apart if POP3 is disabled for the mailbox. If it is an app password, tick **Manage filters** if the application may manage filters. If not, create one without Sieve |
 | "This app password does not allow Sieve" | **Manage filters** is ticked. Allow Sieve for the app password in mailcow, or remove the tick. If you have just allowed it, wait up to 5 minutes, because Dovecot remembers passwords. If it still fails, an admin may have disabled Sieve for the mailbox |
 | "This app password cannot send mail" | SMTP is not allowed for it. Create another one, or remove the tick at **Send** |
