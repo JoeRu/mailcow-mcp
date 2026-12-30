@@ -13,7 +13,7 @@ from mailcow_mcp.config import Permission
 from mailcow_mcp.logging import Outcome
 from mailcow_mcp.mail import compose, ids
 from mailcow_mcp.mail.compose import Outgoing
-from mailcow_mcp.mail.errors import InvalidInput, MailError, NotFound, Uncertain
+from mailcow_mcp.mail.errors import InvalidInput, MailError, NotFound, SharedFolder, Uncertain
 from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import (
     MAX_BULK,
@@ -48,7 +48,10 @@ async def _change(
         mids = [ids.decode(text) for text in texts]
     except InvalidInput as error:
         raise InvalidInput(f"{error.user_message} {_NOTHING}") from None
-    call.known.answer = _changes([ItemResult(mid, None, _CUT) for mid in mids], moves, "uncertain")
+    cut = [ItemResult(mid, None, _CUT) for mid in mids]
+    # Whether the target is shared is not known here, so this warning says "if".
+    warning = [_MAYBE_SHARED] if target and call.grant.shared else []
+    call.known.answer = _changes(cut, moves, "uncertain", notes=warning)
     items = await call.mailbox(lambda session: change(session, mids))
     done = all(item.success for item in items)
     return _changes(items, moves, "ok" if done else "partial", target)
@@ -58,12 +61,20 @@ _NOW_SHARED = (
     "Others may now be able to read the messages in untrusted_shared_folder. Nobody can call "
     "back what they have read."
 )
+_MAYBE_SHARED = (
+    "If the target is a folder that other people share, they may now be able to read the "
+    "messages. Nobody can call back what they have read."
+)
 
 
 def _changes(
-    items: list[ItemResult], moves: bool, outcome: Outcome, target: str | None = None
+    items: list[ItemResult],
+    moves: bool,
+    outcome: Outcome,
+    target: str | None = None,
+    notes: list[str] | None = None,
 ) -> Answer:
-    notes = []
+    notes = list(notes or ())
     # Also if it is not known whether a message arrived there.
     shared = any(item.shared and item.success is not False for item in items)
     if shared:
@@ -100,6 +111,10 @@ _STALE = (
     "messages again."
 )
 _INTERRUPTED = "the connection ended before this was done."
+_SHARED_BY_IDS = (
+    "Messages are moved into or out of folders that other people share only by ids (at most "
+    "50), not with a selection. Nothing was changed."
+)
 
 
 def _selection(call: Call, name: str, folder: str, expected: int) -> Selection:
@@ -402,13 +417,18 @@ async def move_messages(call: Call, arguments: MoveMessages) -> Answer:
     selection = arguments.selected(call, arguments.source, "source")
     if selection:
         # The shared right is for single messages: nobody can call back what others have read.
-        return await _move_selection(
-            call,
-            selection,
-            lambda session, mids, progress: session.move(
-                mids, target, allow_shared=False, progress=progress
-            ),
-        )
+        try:
+            return await _move_selection(
+                call,
+                selection,
+                lambda session, mids, progress: session.move(
+                    mids, target, allow_shared=False, progress=progress
+                ),
+            )
+        except SharedFolder:
+            if call.grant.shared:  # they can be moved, so say how
+                raise SharedFolder(_SHARED_BY_IDS) from None
+            raise
     return await _change(
         call,
         arguments.ids or [],

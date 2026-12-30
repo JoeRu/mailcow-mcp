@@ -100,6 +100,21 @@ def test_no_warning_for_an_own_folder(mcp: McpSite, token: str) -> None:
     assert "untrusted_shared_folder" not in result and result["notes"] == []
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_a_selection_refused_for_a_shared_folder_points_to_ids(mcp: McpSite, shared: bool) -> None:
+    grant = Grant(Permission.ORGANISE, shared=shared)
+    issued = asyncio.run(issue_tokens(mcp.provider, Permission.ORGANISE, grant=grant))
+    token = issued["access_token"]
+    mcp.mailbox.answers["move"] = errors.SharedFolder("generic")
+    name = selected(mcp, token, 2)
+    text = error(mcp.call(token, "move_messages", moved(name, 2, folder="Shared/x")))
+    if shared:
+        assert "by ids" in text and "at most 50" in text and "Nothing was changed" in text
+    else:
+        assert text == "generic"
+    free(mcp, token)
+
+
 def test_trash_with_different_results(mcp: McpSite, token: str, capsys: Any) -> None:
     mcp.mailbox.answers["trash"] = [ItemResult(A, False, "why"), ItemResult(B, None, "unclear")]
     result = data(mcp.call(token, "trash_messages", {"ids": IDS}))
@@ -626,3 +641,28 @@ def test_set_labels_needs_a_label_and_organise(mcp: McpSite, token: str) -> None
     reader = mcp.token(Permission.READ)
     assert "Organise" in error(mcp.call(reader, "set_labels", {"ids": IDS, "add": ["work"]}))
     assert mcp.mailbox.calls == []
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_stopped_during_a_move_with_the_shared_right(
+    shared: bool, tmp_path: Path, mailbox: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It is not known yet whether the target is shared, so the warning says "if"."""
+    monkeypatch.setattr("mailcow_mcp.app.FINISH_SECONDS", 0.3)
+
+    def move(session: Any, found: list[MessageId], target: str, **_: Any) -> list[ItemResult]:
+        session.interrupted.wait(30)
+        raise errors.TemporaryFailure
+
+    mailbox.answers["move"] = move
+    site = McpSite(make_settings(tmp_path), mailbox)
+    grant = Grant(Permission.ORGANISE, shared=shared)
+    issued = asyncio.run(issue_tokens(site.provider, Permission.ORGANISE, grant=grant))
+    begun = lambda: mailbox.called("move")  # noqa: E731
+    arguments = {"ids": IDS, "folder": "Shared/x"}
+    with stopped_during_a_call(
+        site, "move_messages", arguments, begun, token=issued["access_token"]
+    ) as answers:
+        pass
+    notes = structured(answers)["structuredContent"]["notes"]
+    assert any("other people share" in note for note in notes) is shared

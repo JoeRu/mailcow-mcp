@@ -1962,7 +1962,10 @@ class ImapSession:
 
         rights = b""
         if self._client.has_capability("ACL") and not self._attempt(ask) and data != [None]:
-            rights = parse.parse_response(data)[-1]
+            # Only the second of exactly two is the rights; a name alone must not count.
+            answer = parse.parse_response(data)
+            if len(answer) == 2 and isinstance(answer[1], bytes):
+                rights = answer[1]
         if not (b"i" in rights and b"r" in rights):
             raise SharedFolder(_RIGHT_MISSING_TEXT)
 

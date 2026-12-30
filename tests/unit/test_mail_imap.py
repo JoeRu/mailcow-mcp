@@ -1889,6 +1889,29 @@ def test_a_shared_target_needs_the_rights_to_insert_and_read(
     assert not any(b"MOVE" in command for command in server.commands)
 
 
+@pytest.mark.parametrize("answer", [b'"Shared/rig"', b'"Shared/rig" NIL', b'"Shared/rig" 7'])
+def test_an_answer_without_rights_is_not_read_as_rights(
+    organiser: ImapSession, store: Store, server: Server, answer: bytes
+) -> None:
+    """The name has an i and an r, which must not count."""
+    store.folders["Shared/rig"] = {}
+    server.on(b"MYRIGHTS", b"* MYRIGHTS " + answer + b"\r\n")
+    with pytest.raises(SharedFolder, match="folder_right_missing"):
+        organiser.move([MID], "Shared/rig", allow_shared=True)
+    assert not organiser.broken
+    assert not any(b"MOVE" in command for command in server.commands)
+
+
+def test_at_most_50_messages_go_into_a_shared_folder(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    store.folders["Shared/bob/Box"] = {}
+    with pytest.raises(InvalidInput, match="At most 50"):
+        organiser.move(ids("INBOX", *range(1, 52)), "Shared/bob/Box", allow_shared=True)
+    assert not any(b"MOVE" in command for command in server.commands)
+    assert not store.folders["Shared/bob/Box"]
+
+
 def test_a_server_without_acl_cannot_tell_the_rights(
     server: Server, settings: Settings, store: Store
 ) -> None:
