@@ -11,7 +11,12 @@ from test_app import run_job
 from mailcow_mcp.app import Jobs, create_app
 from mailcow_mcp.mail import errors
 from mailcow_mcp.mail.ids import MessageId
-from mailcow_mcp.tools.selections import Selection, Selections, new_name
+from mailcow_mcp.tools.selections import (
+    MAX_SELECTIONS_PER_CONNECTION,
+    Selection,
+    Selections,
+    new_name,
+)
 
 MAILBOX = "user@example.org"
 
@@ -61,6 +66,33 @@ def test_a_selection_is_kept_for_its_connection_until_it_expires(
     assert store.get("one", "other") is None
     clock.now += 2  # made + 901
     assert store.get("one", "abc") is None
+
+
+def test_a_selection_is_still_there_at_exactly_its_lifetime(
+    store: Selections, clock: Clock
+) -> None:
+    store.put("one", selection())
+    clock.now = 1900.0  # made + 900
+    store.sweep(clock.now)
+    assert store.get("one", "abc") is not None
+    clock.now = 1901.0
+    assert store.get("one", "abc") is None
+    store.sweep(clock.now)
+    clock.now = 1000.0
+    assert store.get("one", "abc") is None
+
+
+def test_only_the_newest_selections_of_a_connection_are_kept(store: Selections) -> None:
+    count = MAX_SELECTIONS_PER_CONNECTION + 3
+    store.put("two", selection(made=500.0, name="other"))
+    # Not put in the order in which they were made.
+    for number in reversed(range(count)):
+        store.put("one", selection(made=1000.0 + number, name=f"n{number}"))
+    store.put("one", selection(made=1000.0 + count, name="last"))
+    kept = [name for name in (f"n{i}" for i in range(count)) if store.get("one", name)]
+    assert kept == [f"n{i}" for i in range(4, count)]
+    assert store.get("one", "last") is not None
+    assert store.get("two", "other") is not None
 
 
 def test_drop_removes_the_selections_of_one_connection(store: Selections) -> None:

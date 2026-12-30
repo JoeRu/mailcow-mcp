@@ -17,6 +17,8 @@ TTL = 900
 """Seconds for which a selection is kept."""
 MAX_PER_HOUR = 5000
 """Messages of one mailbox that may be changed through selections within an hour."""
+MAX_SELECTIONS_PER_CONNECTION = 16
+"""Each may hold many ids, and making one has no other limit. The oldest makes room."""
 _HOUR = 3600
 
 
@@ -40,7 +42,6 @@ def new_name() -> str:
 @dataclass
 class _Running:
     connection_id: str
-    when: float
     count: int
 
 
@@ -61,13 +62,17 @@ class Selections:
 
     def put(self, connection_id: str, selection: Selection) -> None:
         with self._lock:
-            self._selections.setdefault(connection_id, {})[selection.name] = selection
+            selections = self._selections.setdefault(connection_id, {})
+            selections[selection.name] = selection
+            # Task 4: make eviction undo-aware
+            while len(selections) > MAX_SELECTIONS_PER_CONNECTION:
+                del selections[min(selections.values(), key=lambda kept: kept.made).name]
 
     def get(self, connection_id: str, name: str) -> Selection | None:
         """Return None if the connection has no such selection, or it is too old."""
         with self._lock:
             selection = self._selections.get(connection_id, {}).get(name)
-        if selection is None or self._clock() - selection.made >= TTL:
+        if selection is None or self._clock() - selection.made > TTL:
             return None
         return selection
 
@@ -89,7 +94,7 @@ class Selections:
             self._forget_old(mailbox, now)
             if sum(count for _, count in self._changed.get(mailbox, ())) + n > MAX_PER_HOUR:
                 raise errors.TooMany
-            self._running[mailbox] = _Running(connection_id, now, n)
+            self._running[mailbox] = _Running(connection_id, n)
 
     def release(self, connection_id: str, mailbox: str, changed: int | None = None) -> None:
         """End the call. changed is the number that counts towards the quota. Without it, all
@@ -108,7 +113,7 @@ class Selections:
         with self._lock:
             for connection_id, selections in list(self._selections.items()):
                 for name, selection in list(selections.items()):
-                    if now - selection.made >= TTL:
+                    if now - selection.made > TTL:
                         del selections[name]
                 if not selections:
                     del self._selections[connection_id]
