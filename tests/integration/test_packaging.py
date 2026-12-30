@@ -219,7 +219,16 @@ def test_service(file: Path, tmp_path: Path) -> None:
 
 
 def test_without_gate_is_as_in_0_3_0(tmp_path: Path) -> None:
-    assert merged(tmp_path, WITHOUT_GATE.read_text()) == merged(tmp_path, RELEASED.read_text())
+    """The no-gate deployment stays the 0.3.0 one, grown only by the filter-right switches of 0.6.
+    Those rights extend the filters, which already worked without the gate; only contacts need it."""
+    now = merged(tmp_path, WITHOUT_GATE.read_text())
+    then = merged(tmp_path, RELEASED.read_text())
+    added = ["MCP_ALLOW_FILTER_FORWARD", "MCP_ALLOW_FILTER_DELETE", "MCP_ALLOW_SHARED_FOLDERS"]
+    environment = now["services"]["mailcow-mcp"]["environment"]
+    assert all(environment.get(name) == "true" for name in added)
+    for name in added:
+        del environment[name]
+    assert now == then
 
 
 def test_gate(tmp_path: Path) -> None:
@@ -305,6 +314,7 @@ def test_contacts_settings(conf: str, allowed: str, port: str, tmp_path: Path) -
     services = merged(tmp_path, OVERRIDE.read_text(), CONF + conf)["services"]
     gate, addon = services["mailcow-mcp-gate"], services["mailcow-mcp"]
     assert addon["environment"]["MCP_ALLOW_CONTACTS"] == allowed
+    assert addon["environment"]["MCP_ALLOW_CONTACT_WRITE"] == "false"  # default, off until set
     assert gate["environment"]["MCP_ALLOW_CONTACTS"] == allowed
     assert gate["environment"]["HTTPS_PORT"] == port
 
@@ -318,6 +328,7 @@ def split(config: dict[str, Any]) -> tuple[dict[str, str], str]:
         address = gate["networks"]["mailcow-network"]["ipv4_address"]
         # Only with the gate. test_contacts_settings looks at the values.
         contacts = settings.pop("MCP_ALLOW_CONTACTS")
+        settings.pop("MCP_ALLOW_CONTACT_WRITE")  # add-on only, needs the gate; default seen there
         assert gate["environment"].keys() == {
             "MCP_GATE_ADDRESS",
             "MCP_ALLOW_CONTACTS",
