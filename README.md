@@ -951,8 +951,8 @@ The admin allows it with `MCP_ALLOW_CONTACT_WRITE=true`, and the user ticks a bo
 - claude.ai and ChatGPT with the tools for folders and filters
 - filters together with a real SOGo, beyond the take-over: in the test mailcow, the settings were saved through SOGo's API as the webmail saves them, not by clicking in it, and SOGo's button was not clicked
 - the critical rights and the take-over of webmail filters with the add-on as installed, on a live server, or with a real AI application. The take-over was tried in the test mailcow with its SOGo: a filter, a forwarding and an automatic reply, with mail before and after
-- a search for contacts, or reading one, with the finished add-on on a live server. The way to SOGo was measured with a real SOGo before the add-on was built. The add-on's own tests use stand-ins. Also not tried: an international domain, and a real AI application with contacts
-- creating, changing and deleting contacts with a real SOGo or a real AI application. The add-on's tests of writing use stand-ins
+- a search for contacts, or reading one, with the finished add-on on a live server, or with a real AI application. Searching and reading were tried in the test mailcow with its SOGo. Also not tried: an international domain
+- creating, changing and deleting contacts on a live server, or with a real AI application. Creating, changing and deleting were tried in the test mailcow with its SOGo, a kept photo and a concurrent change included
 - the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
 - going back by more than one version
 - IPv6, apart from signing in, single calls of tools, and netfilter's count and ban
