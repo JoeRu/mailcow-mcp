@@ -160,16 +160,16 @@ def test_rights_in_a_shared_folder(
         print(f"\n[measured] MYRIGHTS with {rights}: {answer}")
         append(bob, own, simple("to share"))
         mid = bob.search(SearchQuery(folder=own), None, 50).messages[0].id
-        with pytest.raises(SharedFolder):
+        # Without "r", Dovecot may not offer the folder as a target at all.
+        unread = "r" not in rights
+        refusals = (SharedFolder, NotFound) if unread else (SharedFolder,)
+        with pytest.raises(refusals):
             bob.move([mid], name)  # never without the right of the connection
         if may:
             [done] = bob.move([mid], name, allow_shared=True)
             assert done.success and done.shared
             assert subjects(session, shared) == ["to share"]
         else:
-            # Without "r", Dovecot may not offer the folder as a target at all.
-            unread = "r" not in rights
-            refusals = (SharedFolder, NotFound) if unread else (SharedFolder,)
             text = "folder_right_missing" + ("|does not exist" if unread else "")
             with pytest.raises(refusals, match=text) as refused:
                 bob.move([mid], name, allow_shared=True)

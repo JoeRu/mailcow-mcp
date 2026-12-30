@@ -73,6 +73,13 @@ def seed(session: ImapSession, folder: str, word: str, count: int = 1000, few: i
         session._client.multiappend(folder, messages[start : start + 500])
 
 
+def message_id(row: dict[bytes, Any]) -> str:
+    """The Message-ID of a fetched row, by which the tests tell the messages apart."""
+    header = row[b"BODY[HEADER.FIELDS (MESSAGE-ID)]"]
+    assert b":" in header, "a message was seeded without a Message-ID"
+    return str(header.split(b":", 1)[1].strip().decode())
+
+
 def state(session: ImapSession, folder: str, word: str) -> State:
     """Return flags by Message-ID of the messages with the word in the subject."""
     session._imap.start(120)
@@ -83,7 +90,7 @@ def state(session: ImapSession, folder: str, word: str) -> State:
         session._imap.start(120)
         header = "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"
         for row in session._client.fetch(found, ["FLAGS", header]).values():
-            mid = row[b"BODY[HEADER.FIELDS (MESSAGE-ID)]"].split(b":", 1)[1].strip().decode()
+            mid = message_id(row)
             assert mid not in result, "a message is there twice"
             result[mid] = frozenset(row[b"FLAGS"]) - {rb"\Recent"}
     return result
@@ -179,7 +186,8 @@ def test_mark_and_undo(
         # Those that were read already are not in undo.
         assert marked["undo_count"] == count - count // 10
         after = state(session, folder, word)
-        assert sum(rb"\Seen" in flags for flags in after.values()) >= count
+        # The selected ones, and every tenth of the others, which was read before.
+        assert sum(rb"\Seen" in flags for flags in after.values()) == count + (1000 - count) // 10
         back = {
             "selection": marked["undo"],
             "folder": marked["untrusted_undo_folder"],
@@ -258,10 +266,7 @@ def by_uid(session: ImapSession, folder: str) -> dict[int, str]:
     session._client.select_folder(folder, readonly=True)
     header = "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"
     rows = session._client.fetch(session._client.search(["ALL"]), [header])
-    return {
-        uid: row[b"BODY[HEADER.FIELDS (MESSAGE-ID)]"].split(b":", 1)[1].strip().decode()
-        for uid, row in rows.items()
-    }
+    return {uid: message_id(row) for uid, row in rows.items()}
 
 
 @pytest.mark.parametrize("delay", [None, 0.01], ids=["between-blocks", "inside-a-block"])
@@ -333,7 +338,8 @@ def test_moving_into_a_shared_folder(
     bob._imap.start(60)
     bob._client.create_folder(own)
     try:
-        append(bob, own, *[simple(f"{word} {i}") for i in range(3)])
+        seeded = [simple(f"{word} {i}", Message_ID=f"<{word}-{i}@example.org>") for i in range(3)]
+        append(bob, own, *seeded)
         password = credentials["BOB_NARROW"]
         with addon(BOB, password, "organise") as tool:
             move = {"ids": message_ids(tool, own, word)[:2], "folder": name}
@@ -365,7 +371,7 @@ def test_own_folder_that_others_read(
     private, shared = make_folder(f"{word}-private"), make_folder(f"{word}-shared")
     session._imap.start(30)
     session._client.setacl(shared, BOB, "lr")
-    append(session, private, simple(f"{word} private"))
+    append(session, private, simple(f"{word} private", Message_ID=f"<{word}@example.org>"))
     with addon(ALICE, credentials["ALICE_NARROW"], "organise") as tool:
         result = tool("move_messages", {"ids": message_ids(tool, private, word), "folder": shared})
     if not result.is_error and state(session, shared, word):
