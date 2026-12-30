@@ -17,7 +17,9 @@ import ssl
 import struct
 import sys
 import time
+import unicodedata
 from array import array
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import astuple, dataclass, field, replace
@@ -87,6 +89,9 @@ _CHUNK = 1024 * 1024
 _SUMMARY_HEADER_BYTES = 16 * 1024
 _THREAD_HEADER_BYTES = 4 * 1024
 _THREAD_BATCH = 50
+_SELECT_BATCH = 100
+_SELECT_SENDERS = 10
+_SELECT_SAMPLE = 5
 
 # IMAPClient logs whole commands and responses at DEBUG, and undecodable text at WARNING.
 logging.getLogger("imapclient").setLevel(logging.CRITICAL + 1)
@@ -164,6 +169,25 @@ class SearchPage:
     messages: tuple[MessageSummary, ...]
     next_cursor: str | None
     total: int
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionResult:
+    """The messages that matched a selection, newest arrival first, and figures about them.
+
+    `oldest` and `newest` are days of arrival, date.min if nothing matched. `senders` are the
+    most frequent ones with their number of messages. `sample_new` is newest first,
+    `sample_old` oldest first.
+    """
+
+    mids: tuple[MessageId, ...]
+    unread: int
+    oldest: date
+    newest: date
+    senders: tuple[tuple[str, int], ...] = field(repr=False)
+    uidvalidity: int
+    sample_new: tuple[MessageSummary, ...]
+    sample_old: tuple[MessageSummary, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +415,9 @@ _TOO_LARGE_TEXT = "The message or the list of results is too large to be process
 _TOO_MANY_TEXT = (
     "There are too many messages in this folder to put them in order. "
     "Use more filters, for example a date range."
+)
+_SELECTION_TEXT = (
+    "More than {} messages match. Use more filters, for example a date range, to select fewer."
 )
 _SLOW_THREAD_TEXT = (
     "The mail server took too long to read the messages around this one. A second attempt "
@@ -685,6 +712,38 @@ def _criteria(query: SearchQuery) -> list[Any]:
     if query.body is not None:
         criteria += ["BODY", term(query.body)]
     return criteria or ["ALL"]
+
+
+def _fold(text: str) -> str:
+    """Return text as Dovecot compares it: without regard to case or way of composition."""
+    return unicodedata.normalize("NFKD", text.casefold())
+
+
+def _header_matches(query: SearchQuery, raw: bytes) -> bool:
+    """Whether the headers really contain the sender, recipient and subject of the query.
+
+    With full-text search, the server also returns messages that only resemble them.
+    """
+    headers = parse.parse_headers(raw)
+
+    def found(term: str | None, *names: str) -> bool:
+        if term is None:
+            return True
+        texts: list[str] = []
+        for name in names:
+            values = headers.get(name, [])
+            texts += map(parse.header_text, values)
+            if name != "subject":  # also as a program shows it, without quotes
+                for each in parse.parse_addresses(values, MAX_ADDRESSES)[0]:
+                    texts += [each.name, f"{each.name} <{each.email}>"]
+        wanted = _fold(term)
+        return any(wanted in _fold(text) for text in texts)
+
+    return (
+        found(query.sender, "from")
+        and found(query.recipient, "to", "cc", "bcc")
+        and found(query.subject, "subject")
+    )
 
 
 @dataclass
@@ -1049,6 +1108,62 @@ class ImapSession:
                 _CURSOR.pack(uidvalidity, int(last.received.timestamp()), last.id.uid, digest)
             )
         return SearchPage(tuple(messages), next_cursor, total)
+
+    @_guarded
+    def select(self, query: SearchQuery, *, limit: int, room: int | None = None) -> SelectionResult:
+        """Return all messages that match, to be acted on later, and figures about them.
+
+        Raises TooLarge if the server finds more than limit, so that none is left out unsaid.
+        """
+        if limit < 1:
+            raise InvalidInput("The limit must be at least 1.")
+        folder_bytes(query.folder)
+        criteria = _criteria(query)
+        if query.body is not None:
+            self._imap.start(BODY_SEARCH_TIMEOUT)
+        uidvalidity = self._examine(query.folder)
+        uids = self._sort(
+            [b"(REVERSE ARRIVAL)", b"UTF-8", *_normalise_search_criteria(criteria, "UTF-8")], room
+        )
+        if len(uids) > limit:
+            raise TooLarge(_SELECTION_TEXT.format(limit))
+
+        mids: list[MessageId] = []
+        unread = 0
+        days: list[date] = []
+        senders: Counter[str] = Counter()
+        newest: list[MessageSummary] = []
+        oldest: list[MessageSummary] = []  # the last ones so far, newest first
+        items = _summary_items(f"{_SUMMARY_FIELDS} BCC", _SUMMARY_HEADER_BYTES)
+        for start in range(0, len(uids), _SELECT_BATCH):
+            batch = uids[start : start + _SELECT_BATCH]
+            rows = self._fetch(
+                batch, items, len(batch) * _SUMMARY_HEADER_BYTES + MAX_RESPONSE_BYTES
+            )
+            for uid in batch:
+                row = rows.get(uid)
+                if row is None or not _header_matches(query, row[_SECTION] or b""):
+                    continue
+                mid = MessageId(query.folder, uidvalidity, uid)
+                summary = self._summary(mid, row, _SUMMARY_HEADER_BYTES)
+                mids.append(mid)
+                unread += summary.unread
+                days.append(summary.received.date())
+                if sender := summary.sender:
+                    senders[sender.email.lower() or sender.name] += 1
+                if len(newest) < _SELECT_SAMPLE:
+                    newest.append(summary)
+                oldest = [*oldest, summary][-_SELECT_SAMPLE:]
+        return SelectionResult(
+            mids=tuple(mids),
+            unread=unread,
+            oldest=min(days, default=date.min),
+            newest=max(days, default=date.min),
+            senders=tuple(senders.most_common(_SELECT_SENDERS)),
+            uidvalidity=uidvalidity,
+            sample_new=tuple(newest),
+            sample_old=tuple(reversed(oldest)),
+        )
 
     # Messages
 

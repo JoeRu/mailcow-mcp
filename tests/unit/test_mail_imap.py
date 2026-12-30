@@ -866,6 +866,139 @@ def test_cursor_belongs_to_folder_state_and_query(server: Server, session: ImapS
         session.search(SearchQuery(), cursor, 3)
 
 
+class Selectable:
+    """Messages given as uid -> (header, unread), arrived on day `uid` of December.
+
+    SORT returns all of them whatever was asked for, as full-text search over-matches.
+    """
+
+    def __init__(self, server: Server, messages: dict[int, tuple[bytes, bool]]) -> None:
+        self.messages = messages
+        server.on(b"UID SORT", self.sort)
+        server.on(b"UID FETCH", self.fetch)
+
+    def sort(self, _: bytes) -> bytes:
+        order = sorted(self.messages, reverse=True)
+        return b"* SORT" + b"".join(b" %d" % uid for uid in order) + b"\r\n"
+
+    def fetch(self, command: bytes) -> bytes:
+        return b"".join(
+            row(
+                uid,
+                b"FLAGS (%s)" % (b"" if self.messages[uid][1] else b"\\SEEN"),
+                b'INTERNALDATE "%02d-Dec-2026 10:00:00 +0100"' % uid,
+                b"RFC822.SIZE 100",
+                b"BODY[HEADER.FIELDS (FROM)]<0> " + literal(self.messages[uid][0]),
+            )
+            for uid in numbers(command.split(b" ")[2])
+        )
+
+
+def mail(sender: str, subject: str = "s", to: str = "me@x.org", extra: str = "") -> bytes:
+    return f"From: {sender}\r\nTo: {to}\r\nSubject: {subject}\r\n{extra}\r\n".encode()
+
+
+def test_select_computes_the_statistics(server: Server, session: ImapSession) -> None:
+    messages = {uid: (mail("Ann <ann@x.org>"), uid % 3 == 0) for uid in range(1, 13)}
+    messages[2] = (mail("BOB@x.org"), False)
+    messages[3] = (mail("Bob <bob@x.org>"), True)
+    Selectable(server, messages)
+    result = session.select(SearchQuery(), limit=1000)
+    assert result.mids == tuple(MessageId("INBOX", 77, uid) for uid in range(12, 0, -1))
+    assert result.uidvalidity == 77
+    assert result.unread == 4
+    assert (result.oldest, result.newest) == (date(2026, 12, 1), date(2026, 12, 12))
+    assert result.senders == (("ann@x.org", 10), ("bob@x.org", 2))
+    assert [m.id.uid for m in result.sample_new] == [12, 11, 10, 9, 8]
+    assert [m.id.uid for m in result.sample_old] == [1, 2, 3, 4, 5]
+    assert server.commands[1] == b"UID SORT (REVERSE ARRIVAL) UTF-8 ALL"
+
+
+def test_select_names_at_most_ten_senders(server: Server, session: ImapSession) -> None:
+    Selectable(server, {uid: (mail(f"a{uid % 12}@x.org"), False) for uid in range(1, 26)})
+    result = session.select(SearchQuery(), limit=1000)
+    assert len(result.senders) == 10
+    assert result.senders[0] == ("a1@x.org", 3)
+
+
+def test_select_fetches_in_blocks(server: Server, session: ImapSession) -> None:
+    Selectable(server, {uid: (mail("a@x.org"), False) for uid in range(1, 251)})
+    server.on(b"EXAMINE ", b"* 250 EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n")
+    server.on(
+        b"UID FETCH",
+        lambda command: b"".join(summary_row(uid) for uid in numbers(command.split(b" ")[2])),
+    )
+    result = session.select(SearchQuery(), limit=1000)
+    assert [mid.uid for mid in result.mids] == list(range(250, 0, -1))
+    fetches = [command for command in server.commands if command.startswith(b"UID FETCH")]
+    assert [len(numbers(command.split(b" ")[2])) for command in fetches] == [100, 100, 50]
+
+
+@pytest.mark.parametrize(
+    ("query", "matching"),
+    [
+        ({"sender": "ANN@x.org"}, [1, 4]),
+        ({"sender": "Ann Müller"}, [4]),
+        ({"subject": "invoice"}, [1, 2]),
+        ({"subject": "GRÜSSE"}, [3]),
+        ({"recipient": "carl"}, [2, 3, 4]),
+        ({"sender": "ann", "subject": "invoice"}, [1]),
+    ],
+)
+def test_select_checks_the_headers_itself(
+    server: Server, session: ImapSession, query: dict[str, str], matching: list[int]
+) -> None:
+    Selectable(
+        server,
+        {
+            1: (mail("ann@x.org", "Your Invoice 7"), True),
+            2: (mail("bob@x.org", "=?utf-8?q?invoice?=", extra="Cc: carl@x.org\r\n"), True),
+            3: (mail("eve@x.org", "=?utf-8?b?R3LDvMOfZQ==?=", to="Carl <c@y.org>"), False),
+            4: (
+                mail('"=?utf-8?q?Ann_M=C3=BCller?=" <ann@x.org>', "x", extra="Bcc: carl@x\r\n"),
+                False,
+            ),
+        },
+    )
+    since = date(2026, 12, 1)
+    result = session.select(SearchQuery(body="text", since=since, **query), limit=10)  # type: ignore[arg-type]
+    assert sorted(mid.uid for mid in result.mids) == matching
+    assert result.unread == len({1, 2} & set(matching))
+    assert sum(count for _, count in result.senders) == len(matching)
+    assert b"BCC" in server.commands[-1]
+
+
+def test_select_leaves_out_messages_that_are_gone(server: Server, session: ImapSession) -> None:
+    fake = Selectable(server, {uid: (mail("a@x.org"), True) for uid in range(1, 5)})
+    server.on(b"UID SORT", fake.sort(b""))
+    del fake.messages[2]
+    server.on(
+        b"UID FETCH",
+        lambda command: b"".join(summary_row(uid) for uid in (1, 3, 4)),
+    )
+    assert [mid.uid for mid in session.select(SearchQuery(), limit=10).mids] == [4, 3, 1]
+
+
+def test_select_of_nothing_is_empty(server: Server, session: ImapSession) -> None:
+    server.on(b"UID SORT", b"* SORT\r\n")
+    result = session.select(SearchQuery(), limit=10)
+    assert result == imap.SelectionResult((), 0, date.min, date.min, (), 77, (), ())
+
+
+def test_select_takes_up_to_the_limit_and_refuses_more(
+    server: Server, session: ImapSession
+) -> None:
+    fake = Selectable(server, {uid: (mail("a@x.org"), False) for uid in range(1, 6)})
+    assert len(session.select(SearchQuery(), limit=5).mids) == 5
+    fake.messages[6] = (mail("a@x.org"), False)
+    server.commands.clear()
+    with pytest.raises(TooLarge) as caught:
+        session.select(SearchQuery(), limit=5)
+    assert "5" in str(caught.value)
+    assert not any(command.startswith(b"UID FETCH") for command in server.commands)
+    assert not session.broken
+
+
 def test_summary(server: Server, session: ImapSession) -> None:
     header = (
         b"From: =?utf-8?q?J=C3=B6rg?= <j@example.org>\r\nTo: a@example.org, b@example.org\r\n"
