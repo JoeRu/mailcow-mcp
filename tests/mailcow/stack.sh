@@ -465,6 +465,27 @@ cmd_sogo() { # on or off. The address books are in MySQL and stay.
   log "SOGo is $1"
 }
 
+# Full-text search (mailcow's default for new installations) is off in the test stack. The tests of
+# searching and of bulk changes are run with it and without.
+cmd_fts() { # on or off
+  local reason skip
+  case ${1:-} in on) skip=n ;; off) skip=y ;; *) die "usage: $0 fts on|off" ;; esac
+  reason=$(check_dir ours "$REQUESTED_DIR") || die "$reason"
+  check_stack_dir
+  exec 9>>"$DIR/lock"
+  flock -n 9 || die "a test is running"
+  [ "$1" = off ] || check_resources
+  sed -i "s/^SKIP_FTS=.*/SKIP_FTS=$skip/" "$CHECKOUT/mailcow.conf"
+  check_config
+  compose up -d
+  local deadline=$((SECONDS + 300))
+  until ready; do
+    [ "$SECONDS" -lt "$deadline" ] || die "not ready after 5 minutes"
+    sleep 3
+  done
+  log "full-text search is $1"
+}
+
 # Calls the mailcow API and fails unless every returned message is a success.
 api() { # path [json]
   local body args=(-H "@$DIR/api-header")
@@ -550,8 +571,9 @@ case ${1:-} in
   status) cmd_status ;;
   seed) cmd_seed ;;
   sogo) cmd_sogo "${2:-}" ;;
+  fts) cmd_fts "${2:-}" ;;
   *)
-    echo "usage: $0 up|down|status|seed|sogo on|off" >&2
+    echo "usage: $0 up|down|status|seed|sogo on|off|fts on|off" >&2
     exit 2
     ;;
 esac

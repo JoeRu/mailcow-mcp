@@ -4,7 +4,7 @@ import secrets
 from collections.abc import Iterator
 
 import pytest
-from helpers import ALICE, append, simple
+from helpers import ALICE, BOB, MakeFolder, append, simple
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail.errors import InvalidInput, MailError, NotFound, SharedFolder
@@ -132,3 +132,63 @@ def test_another_session_has_the_folder_open(
     finally:
         other.close()
     assert subjects(session, f"{token} new") == ["kept"]
+
+
+# --- Folders that somebody shares (mail organisation spec 4 and 9)
+
+
+@pytest.mark.parametrize(
+    ("rights", "may"), [("lrwstipekxa", True), ("lr", False), ("li", False), ("lrws", False)]
+)
+def test_rights_in_a_shared_folder(
+    rights: str,
+    may: bool,
+    session: ImapSession,
+    bob: ImapSession,
+    make_folder: MakeFolder,
+) -> None:
+    """Real MYRIGHTS of Dovecot: moving there needs both inserting and reading."""
+    shared = make_folder(f"mcptest-shared-{secrets.token_hex(4)}")
+    session._imap.start(30)
+    session._client.setacl(shared, BOB, rights)
+    name = f"Shared/{ALICE}/{shared}"
+    own = f"mcptest-{secrets.token_hex(4)}"
+    bob._imap.start(30)
+    bob._client.create_folder(own)
+    try:
+        answer = bob._client._command_and_check("myrights", bob._client._normalise_folder(name))
+        print(f"\n[measured] MYRIGHTS with {rights}: {answer}")
+        append(bob, own, simple("to share"))
+        mid = bob.search(SearchQuery(folder=own), None, 50).messages[0].id
+        with pytest.raises(SharedFolder):
+            bob.move([mid], name)  # never without the right of the connection
+        if may:
+            [done] = bob.move([mid], name, allow_shared=True)
+            assert done.success and done.shared
+            assert subjects(session, shared) == ["to share"]
+        else:
+            # Without "r", Dovecot may not offer the folder as a target at all.
+            unread = "r" not in rights
+            refusals = (SharedFolder, NotFound) if unread else (SharedFolder,)
+            text = "folder_right_missing" + ("|does not exist" if unread else "")
+            with pytest.raises(refusals, match=text) as refused:
+                bob.move([mid], name, allow_shared=True)
+            print(f"\n[measured] refusal with {rights}: {refused.value}")
+            assert subjects(bob, own) == ["to share"] and subjects(session, shared) == []
+    finally:
+        bob._imap.start(30)
+        if bob._imap.state == "SELECTED":
+            bob._client.unselect_folder()
+        bob._client.delete_folder(own)
+
+
+def test_who_can_read_a_folder(session: ImapSession, make_folder: MakeFolder) -> None:
+    """A measurement for the spec: what Dovecot tells the owner about a folder that is shared.
+    The add-on does not ask this yet."""
+    folder = make_folder(f"mcptest-shared-{secrets.token_hex(4)}")
+    session._imap.start(30)
+    before = session._client.getacl(folder)
+    session._client.setacl(folder, BOB, "lr")
+    after = session._client.getacl(folder)
+    print(f"\n[measured] GETACL before {before}, after {after}")
+    assert BOB not in str(before) and BOB in str(after)

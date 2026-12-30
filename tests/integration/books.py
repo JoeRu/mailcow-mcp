@@ -10,6 +10,7 @@ import socket
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from typing import Any
 from urllib.parse import quote
 
 from mailcow_mcp import __version__
@@ -149,8 +150,18 @@ def _type() -> dict[str, str]:
 def save_preferences(
     mailbox: str, password: str, preferences: dict[str, object], host: str = "sogo"
 ) -> None:
-    """Save preferences as SOGo's web interface does. SOGo itself is asked, and told the user
-    like mailcow's nginx does it: nginx allows no password there."""
+    """Save preferences as SOGo's web interface does."""
+    _webmail(mailbox, password, "Preferences/save", {"defaults": preferences}, host)
+
+
+def webmail(mailbox: str, password: str, target: str, host: str = "sogo") -> Any:
+    """Read from SOGo what its web interface reads, such as Preferences/jsonDefaults."""
+    return json.loads(_webmail(mailbox, password, target, None, host))
+
+
+def _webmail(mailbox: str, password: str, target: str, body: object, host: str) -> bytes:
+    """Ask SOGo itself, and tell it the user like mailcow's nginx does it: nginx allows no
+    password there. Without a body it is a GET."""
     login = base64.b64encode(f"{mailbox}:{password}".encode()).decode()
     headers = {
         "Authorization": f"Basic {login}",
@@ -164,13 +175,17 @@ def save_preferences(
     }
     web = http.client.HTTPConnection(host, 20000, timeout=60)
     try:
-        target = f"/SOGo/so/{mailbox}/Preferences/save"
-        web.request("POST", target, json.dumps({"defaults": preferences}), headers)
-        status = web.getresponse().status
+        sent = None if body is None else json.dumps(body)
+        web.request(
+            "GET" if body is None else "POST", f"/SOGo/so/{mailbox}/{target}", sent, headers
+        )
+        answer = web.getresponse()
+        content = answer.read()
     finally:
         web.close()
-    if status != 200:
-        raise AssertionError(f"saving the preferences answered {status}")
+    if answer.status != 200:
+        raise AssertionError(f"SOGo answered {answer.status} for {target}")
+    return content
 
 
 def collect_addresses(settings: Settings, mailbox: str, password: str) -> None:

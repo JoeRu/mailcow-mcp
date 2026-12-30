@@ -25,8 +25,15 @@ def pytest_configure(config: pytest.Config) -> None:
         kinds.visible = capture.global_and_fixture_disabled
 
 
+def skip_without_stack() -> None:
+    """run.sh mounts these files. Elsewhere there is no test mailcow to test with."""
+    if not (RUN / "credentials.env").exists():
+        pytest.skip("no test mailcow: start with tests/integration/run.sh")
+
+
 @pytest.fixture(scope="session")
 def credentials() -> dict[str, str]:
+    skip_without_stack()
     lines = (RUN / "credentials.env").read_text().splitlines()
     pairs = (line.partition("=") for line in lines)
     return {name: Password(value.strip("'\"")) for name, _, value in pairs}
@@ -39,6 +46,7 @@ def password(credentials: dict[str, str]) -> str:
 
 @pytest.fixture(scope="session")
 def settings() -> Settings:
+    skip_without_stack()
     return Settings.from_env(
         {
             "MAILCOW_HOSTNAME": "mail.mcptest.example",

@@ -10,6 +10,9 @@
 #
 # The tests marked "sogo" run only while SOGo is on (stack.sh sogo on).
 #
+# MCPTEST_LARGE_SIZES: messages in the large folders of test_imap.py, default 20000. For the
+# measurement of the spec: MCPTEST_LARGE_SIZES=20000,100000.
+#
 # Waits for other tests: with MCPTEST_FORWARDING=1 for all of them, otherwise only for those that
 # change the test mailcow.
 set -eu
@@ -85,6 +88,7 @@ docker run --rm --network mcptest_mailcow-network ${address:+--ip "$address"} \
     -v "$stack/credentials.env:/run/mcptest/credentials.env:ro" \
     -v "$stack/api-header:/run/mcptest/api-header:ro" \
     -e MCPTEST_FORWARDING="${MCPTEST_FORWARDING:-}" \
+    -e MCPTEST_LARGE_SIZES="${MCPTEST_LARGE_SIZES:-}" \
     -e PYTHONPATH=/site -e PYTHONDONTWRITEBYTECODE=1 \
     -w /repo "$image" \
     python3 -m pytest -p no:cacheprovider -m "$marks" --tb=short tests/integration "$@"

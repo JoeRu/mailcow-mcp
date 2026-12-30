@@ -7,6 +7,7 @@ tests/mailcow/stack.sh up       # about 5 minutes the first time (pulls images),
 tests/mailcow/stack.sh seed     # test domain, mailboxes, app passwords; safe to repeat
 tests/mailcow/stack.sh status
 tests/mailcow/stack.sh sogo on  # or off; see below
+tests/mailcow/stack.sh fts on   # or off (default): mailcow's full-text search
 tests/mailcow/stack.sh down     # removes containers, volumes, networks and data; keeps images
 ```
 
@@ -57,6 +58,17 @@ SOGo. Both refuse while a test runs. Of the app passwords, `ALICE_DAV` and `BOB_
 and `ALICE_SIEVE_DAV` allows Sieve as well. An older stack gets them with `stack.sh seed`.
 
 `run.sh` leaves out the tests marked `sogo` while SOGo is off.
+
+## Organising many mails
+
+`test_organise.py` should run once with full-text search and once without (`stack.sh fts on|off`).
+The large folders in `test_imap.py` have 20,000 messages; set `MCPTEST_LARGE_SIZES=20000,100000`
+for the sizes of the spec. That no ban line comes from the POP3 check is tested on the host, because
+only there netfilter's channel can be read:
+
+```sh
+uv run pytest -m e2e -s tests/integration/test_signin_pop3.py
+```
 
 ## Tests
 

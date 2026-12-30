@@ -1,14 +1,17 @@
 """Reading mail from the test mailcow. Start with tests/integration/run.sh."""
 
+import os
 import re
 import secrets
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from email.message import EmailMessage
 
 import pytest
 from helpers import ALICE, MakeFolder, Password, append, simple
+from imapclient.exceptions import IMAPClientError
 
 from mailcow_mcp.config import Settings
 from mailcow_mcp.mail import imap
@@ -249,6 +252,124 @@ def test_pool(settings: Settings, password: str) -> None:
         assert third is not first
         third.folders()
     pool.close_all()
+
+
+# --- Large folders (mail organisation spec 9)
+
+LARGE_SIZES = [int(size) for size in (os.environ.get("MCPTEST_LARGE_SIZES") or "20000").split(",")]
+RARE = "rare.sender@example.org"
+RARE_COUNT = 3
+_DEADLINE = imap.SEARCH_TIME + 10
+
+
+@pytest.fixture(scope="module", params=LARGE_SIZES)
+def large(
+    request: pytest.FixtureRequest, settings: Settings, password: str
+) -> Iterator[tuple[str, int]]:
+    """A folder with this many messages, arrived evenly over 1,000 days. A few from RARE arrived
+    900 days ago, so that only a search far back finds them."""
+    size: int = request.param
+    token = f"mcptest{secrets.token_hex(4)}"
+    filler, folder = f"{token}-filler", f"{token}-{size}"
+    now = datetime.now(UTC)
+    session = ImapSession.login(settings, ALICE, password)
+    try:
+        session._imap.start(120)
+        session._client.create_folder(filler)
+        session._client.create_folder(folder)
+        block = [
+            {"msg": simple(f"{token} filler {i}"), "date": now - timedelta(days=i)}
+            for i in range(1000)
+        ]
+        session._imap.start(600)
+        session._client.multiappend(filler, block)
+        rare = f"From: {RARE}\r\nTo: {ALICE}\r\nSubject: {token} rare\r\n\r\nrare{token}".encode()
+        append(session, folder, *[rare] * RARE_COUNT, when=now - timedelta(days=900))
+        session._imap.start(120)
+        session._client.select_folder(filler, readonly=True)
+        left = size - RARE_COUNT
+        try:
+            while left:
+                count = min(1000, left)
+                session._imap.start(120)
+                # COPY keeps the day of arrival.
+                session._client.copy(f"{1000 - count + 1}:1000", folder)
+                left -= count
+        except IMAPClientError as error:
+            pytest.skip(f"the test mailbox cannot hold {size} messages: {type(error).__name__}")
+        yield folder, size
+    finally:
+        session.close()
+        cleanup = ImapSession.login(settings, ALICE, password)
+        for name in (folder, filler):
+            cleanup._imap.start(600)
+            cleanup._client.delete_folder(name)
+        cleanup.close()
+
+
+def walk(
+    settings: Settings, password: str, query: SearchQuery
+) -> tuple[list[imap.MessageSummary], int]:
+    """Follow the cursors to the end. Each call has to answer within the deadline, and an answer
+    without a cursor has to have covered everything. Return the messages and the total."""
+    session = ImapSession.login(settings, ALICE, password)
+    found: list[imap.MessageSummary] = []
+    cursor = None
+    try:
+        for call in range(1, 200):
+            if session.broken:  # a period that took too long; the add-on takes a new session
+                session.close()
+                session = ImapSession.login(settings, ALICE, password)
+            started = time.monotonic()
+            page = session.search(query, cursor, 50)
+            took = time.monotonic() - started
+            print(
+                f"\n[measured] call {call}: {took:.2f} s, {len(page.messages)} found, "
+                f"reached back to {page.reached_back}, cursor: {page.next_cursor is not None}"
+            )
+            assert took < _DEADLINE
+            found += page.messages
+            cursor = page.next_cursor
+            if cursor is None:
+                # Never an answer that looks final although something was not searched.
+                assert page.total is not None and page.reached_back is None
+                return found, page.total
+        pytest.fail("the search did not end")
+    finally:
+        session.close()
+
+
+def test_large_folder_first_page(session: ImapSession, large: tuple[str, int]) -> None:
+    folder, size = large
+    for query in (SearchQuery(folder=folder), SearchQuery(folder=folder, sender="joerg")):
+        started = time.monotonic()
+        page = session.search(query, None, 50)
+        took = time.monotonic() - started
+        print(f"\n[measured] first page of {size}, sender {query.sender}: {took:.2f} s")
+        assert took < _DEADLINE
+        assert len(page.messages) == 50 and page.next_cursor
+        assert page.total in (None, size if query.sender is None else size - RARE_COUNT)
+        assert (page.total is None) == (page.reached_back is not None)
+
+
+def test_large_folder_rare_sender(
+    settings: Settings, password: str, large: tuple[str, int]
+) -> None:
+    folder, _ = large
+    found, total = walk(settings, password, SearchQuery(folder=folder, sender=RARE))
+    assert total == len(found) == RARE_COUNT
+    assert {message.sender.email for message in found if message.sender} == {RARE}
+
+
+@pytest.mark.parametrize("field", ["sender", "subject", "body"])
+def test_large_folder_no_match(
+    field: str, settings: Settings, password: str, large: tuple[str, int]
+) -> None:
+    folder, _ = large
+    since = datetime.now(UTC).date() - timedelta(days=360) if field == "body" else None
+    term = {field: f"nothing{secrets.token_hex(4)}"}
+    query = SearchQuery(folder=folder, since=since, **term)  # type: ignore[arg-type]
+    assert walk(settings, password, query) == ([], 0)
 
 
 def test_zz_wrong_password(settings: Settings) -> None:
