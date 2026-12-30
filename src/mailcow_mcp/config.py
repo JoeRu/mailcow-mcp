@@ -337,7 +337,7 @@ class Settings:
             allow_contact_write=_boolean(env, "MCP_ALLOW_CONTACT_WRITE", False),
             send_limit_per_hour=_number(env, "MCP_SEND_LIMIT_PER_HOUR", 20, minimum=0),
             max_recipients=_number(env, "MCP_MAX_RECIPIENTS", 20),
-            bulk_max=_number(env, "MCP_BULK_MAX", 50, minimum=0, maximum=1000),
+            bulk_max=_number(env, "MCP_BULK_MAX", 1000, minimum=0, maximum=1000),
             attachment_max_bytes=_megabytes(env, "MCP_ATTACHMENT_MAX_MB", 5, MAX_ATTACHMENT_MB),
             forward_max_bytes=_megabytes(env, "MCP_FORWARD_MAX_MB", 25, MAX_FORWARD_MB),
             refresh_token_days=_number(env, "MCP_REFRESH_TOKEN_DAYS", 90),

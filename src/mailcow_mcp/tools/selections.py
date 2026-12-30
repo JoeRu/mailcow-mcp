@@ -201,5 +201,6 @@ TOOLS: list[Tool[Any]] = [
         run=select_messages,
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
         selects=True,
+        not_done="Nothing was changed.",
     ),
 ]

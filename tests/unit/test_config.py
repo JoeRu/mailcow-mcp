@@ -29,7 +29,7 @@ def test_hostname_alone_gives_every_default() -> None:
         allow_contact_write=False,
         send_limit_per_hour=20,
         max_recipients=20,
-        bulk_max=50,
+        bulk_max=1000,
         attachment_max_bytes=5 * 1024 * 1024,
         forward_max_bytes=25 * 1024 * 1024,
         refresh_token_days=90,
@@ -230,9 +230,9 @@ def test_send_limit_may_be_zero() -> None:
 
 
 def test_bulk_max() -> None:
-    assert load().bulk_max == 50
+    assert load().bulk_max == 1000
     assert load(MCP_BULK_MAX="0").bulk_max == 0
-    assert load(MCP_BULK_MAX="1000").bulk_max == 1000
+    assert load(MCP_BULK_MAX="50").bulk_max == 50
     for value in ("1001", "-1", "many"):
         with pytest.raises(ConfigError, match="MCP_BULK_MAX"):
             load(MCP_BULK_MAX=value)

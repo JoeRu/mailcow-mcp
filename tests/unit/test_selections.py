@@ -1,5 +1,6 @@
 """The store of selections: how long they live, the hourly quota and one call at a time."""
 
+import dataclasses
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
@@ -7,6 +8,8 @@ from typing import Any
 
 import pytest
 from mcp_site import MODES, NOW, McpSite, data, error, make_settings, summary
+from mcp_types import ToolAnnotations
+from oauth_server import events
 from test_app import run_job
 
 from mailcow_mcp.app import Jobs, create_app
@@ -16,6 +19,7 @@ from mailcow_mcp.mail.ids import MessageId
 from mailcow_mcp.mail.imap import SearchQuery, SelectionResult
 from mailcow_mcp.tools.selections import (
     MAX_SELECTIONS_PER_CONNECTION,
+    TOOLS,
     Selection,
     Selections,
     new_name,
@@ -218,7 +222,7 @@ def test_select_messages(mode: str, mcp: McpSite, token: str) -> None:
     arguments = {"folder": "INBOX", "sender": "joerg", "body": "offer", "since": "2026-01-01"}
     result = data(mcp.call(token, "select_messages", arguments, mode))
     query = SearchQuery(sender="joerg", body="offer", since=date(2026, 1, 1))
-    assert mcp.mailbox.called("select") == [((query,), {"limit": 50})]
+    assert mcp.mailbox.called("select") == [((query,), {"limit": 1000})]
     assert (result["count"], result["unread"]) == (3, 2)
     assert (result["period_start"], result["period_end"]) == ("2026-01-02", "2026-12-24")
     assert result["untrusted_top_senders"] == [
@@ -252,6 +256,24 @@ def test_select_messages_needs_a_criterion(mcp: McpSite, token: str) -> None:
 def test_a_selection_that_is_too_large(mcp: McpSite, token: str) -> None:
     mcp.mailbox.answers["select"] = errors.TooLarge("too many")
     assert error(mcp.call(token, "select_messages", {"folder": "INBOX"})) == "too many"
+
+
+def test_an_internal_error_says_that_nothing_was_changed(
+    mcp: McpSite, token: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mcp.mailbox.answers["select"] = RuntimeError("secret")
+    text = error(mcp.call(token, "select_messages", {"folder": "INBOX"}))
+    assert "internal error" in text and "Nothing was changed." in text
+    assert "not known" not in text and "secret" not in text
+    [call] = [event for event in events(capsys) if event["event"] == "tool_call"]
+    assert call["outcome"] == "internal_error"
+
+
+def test_only_the_annotation_makes_a_tool_above_read_harmless() -> None:
+    [tool] = TOOLS
+    assert tool.selects and not tool.changes
+    bulk = ToolAnnotations(read_only_hint=False)
+    assert dataclasses.replace(tool, annotations=bulk).changes  # though it selects
 
 
 def test_select_messages_needs_organise(mcp: McpSite) -> None:

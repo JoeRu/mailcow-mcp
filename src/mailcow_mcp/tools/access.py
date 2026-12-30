@@ -828,13 +828,15 @@ class Tool[A: Arguments]:
     selects: bool = False
     """Whether it makes selections, which the administrator can switch off."""
     changes: bool = False
-    """Whether it changes something. Always so above READ and for writing contacts."""
+    """Whether it changes something. Always so for writing contacts, and above READ unless the
+    annotations say that it only reads."""
 
     def __post_init__(self) -> None:
         nested = self.contacts_write_address or self.contacts_write_delete
         assert self.contacts_write or not nested
         assert self.contacts or not self.contacts_write
-        if self.permission is not Permission.READ or self.contacts_write:
+        above_read = self.permission is not Permission.READ
+        if (above_read and not self.annotations.read_only_hint) or self.contacts_write:
             object.__setattr__(self, "changes", True)
 
     def allowed(self, grant: Grant) -> bool:
@@ -880,7 +882,7 @@ def _describe(error: Exception, tool: Tool[Any] | None, begun: bool = True) -> t
             return "storage_unavailable", f"{_STORAGE} {not_done}".strip()
     log_internal_error(error)
     if not changes:
-        return "internal_error", _INTERNAL
+        return "internal_error", f"{_INTERNAL} {not_done}".strip()
     if tool and tool.filters and not begun:
         return "internal_error", f"{_INTERNAL} {not_done}"
     return "internal_error", (
