@@ -160,7 +160,7 @@ def test_permissions_and_wrong_passwords(server: Server, credentials: dict[str, 
     with running(server.env) as process:
         token = server.sign_in(ALICE, credentials["ALICE_NARROW"])
         tools = server.client(lambda client: client.list_tools(), "legacy", token).tools
-        assert [tool.name for tool in tools][-1] == "get_attachment" and len(tools) == 5
+        assert [tool.name for tool in tools][-1] == "list_labels" and len(tools) == 6
         message = {"to": [BOB], "subject": "mcptest", "text": "no"}
         assert "'Send'" in error(server.call(token, "send_message", message))
         with pytest.raises(BaseException):  # noqa: B017 - a group of the SDK's exceptions

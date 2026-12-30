@@ -18,6 +18,7 @@ from mailcow_mcp.config import Permission
 from mailcow_mcp.mail import ids
 from mailcow_mcp.mail.errors import InvalidInput
 from mailcow_mcp.mail.imap import (
+    STANDARD_LABELS,
     TEXT_TYPE,
     THREAD_WINDOW,
     Attachment,
@@ -25,6 +26,7 @@ from mailcow_mcp.mail.imap import (
     NeedsRoom,
     SearchQuery,
     room_for_text,
+    split_labels,
 )
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.access import Call, Tool
@@ -60,6 +62,35 @@ async def list_folders(call: Call, _: NoArguments) -> Answer:
     return Answer(result=result, count=len(items))
 
 
+FolderName = Annotated[
+    str,
+    Field(min_length=1, max_length=4096, description="Name of the folder, as in list_folders."),
+]
+
+
+class OneFolder(Arguments):
+    folder: FolderName
+
+
+_RENAMED = (
+    "A user may have renamed a standard label in their mail program. This server does not see "
+    "such names."
+)
+_UNNAMED = (
+    "Some keywords have no name that this server knows. They are shown as stored; they can be "
+    "added and removed in this folder."
+)
+
+
+async def list_labels(call: Call, arguments: OneFolder) -> Answer:
+    found = await call.mailbox(lambda session: session.labels(arguments.folder))
+    names, others = split_labels(found)
+    present = [*names, *results.keywords(others)]
+    notes = [results.UNTRUSTED, _RENAMED, *([_UNNAMED] if others else [])]
+    result = results.Labels(standard=list(STANDARD_LABELS), untrusted_present=present, notes=notes)
+    return Answer(result=result, count=len(present))
+
+
 Term = Annotated[str, Field(min_length=1, max_length=500)]
 
 
@@ -87,6 +118,15 @@ class Criteria(Arguments):
     ] = None
     unread: Annotated[bool | None, Field(description="Only unread or only read messages.")] = None
     flagged: Annotated[bool | None, Field(description="Only with or only without flag.")] = None
+    label: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=100,
+            description="Only with this label: important, work, personal, to do, later, or a "
+            "keyword from list_labels.",
+        ),
+    ] = None
 
     def query(self) -> SearchQuery:
         filters = self.model_dump(include=set(Criteria.model_fields), exclude_none=True)
@@ -367,6 +407,19 @@ TOOLS: list[Tool[Any]] = [
         arguments=GetAttachment,
         result=results.File,
         run=get_attachment,
+        annotations=_READ_ONLY,
+    ),
+    Tool(
+        name="list_labels",
+        title="List labels",
+        description=(
+            "List the labels that can be used: the standard ones, and the labels and keywords "
+            "that one folder already has."
+        ),
+        permission=Permission.READ,
+        arguments=OneFolder,
+        result=results.Labels,
+        run=list_labels,
         annotations=_READ_ONLY,
     ),
 ]

@@ -22,10 +22,12 @@ from mailcow_mcp.mail.imap import (
     ItemResult,
     Progress,
     flags_match,
+    labels_match,
     same_folder,
 )
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.access import Call, ConnectionEnded, Tool
+from mailcow_mcp.tools.read import FolderName, OneFolder
 from mailcow_mcp.tools.results import Answer, Arguments, MessageRef, MessageRefs
 from mailcow_mcp.tools.selections import UNDO_TTL, Selection
 
@@ -218,17 +220,20 @@ async def _move_selection(
 
 
 async def _mark_selection(
-    call: Call, selection: Selection, read: bool | None, flagged: bool | None
+    call: Call,
+    selection: Selection,
+    wanted: int,
+    change: Callable[[ImapSession, list[MessageId], Progress], list[ItemResult]],
+    matches: Callable[[frozenset[bytes]], bool],
+    partly: str,
+    way_back: str,
 ) -> Answer:
-    wanted = (read is not None) + (flagged is not None)
-
-    def change(session: ImapSession, mids: list[MessageId], progress: Progress) -> list[ItemResult]:
-        return session.set_flags(mids, read=read, flagged=flagged, progress=progress)
+    """Change marks or labels of a selection. wanted is how many are changed per message."""
 
     def settle(item: ItemResult, flags: frozenset[bytes] | None) -> ItemResult:
         if flags is None:
             return replace(item, success=False, error=NotFound().user_message)
-        if flags_match(flags, read, flagged):
+        if matches(flags):
             return replace(item, success=True, error=None)
         return replace(item, success=False, error=_INTERRUPTED, untouched=True)
 
@@ -237,16 +242,28 @@ async def _mark_selection(
     undo = [item.id for item in items if item.success and item.differed == wanted]
     notes = []
     if any(item.success and 0 < item.differed < wanted for item in items):
-        notes.append(
-            "Some had one of the two marks already. They are not in undo. Change one mark per "
-            "call to have all in undo."
-        )
+        notes.append(partly)
     if undo:
-        notes.append(
-            "undo: to take the marks back, call set_flags with it as selection, "
-            "untrusted_undo_folder as folder, undo_count as expected and the opposite values."
-        )
+        notes.append(way_back)
     return _selection_changes(call, selection, items, undo, notes)
+
+
+_SOME_MARKED = (
+    "Some had one of the two marks already. They are not in undo. Change one mark per "
+    "call to have all in undo."
+)
+_SOME_LABELLED = (
+    "Some had a part of this already. They are not in undo. Change one label per call to have "
+    "all in undo."
+)
+_MARKS_BACK = (
+    "undo: to take the marks back, call set_flags with it as selection, "
+    "untrusted_undo_folder as folder, undo_count as expected and the opposite values."
+)
+_LABELS_BACK = (
+    "undo: to take this back, call set_labels with it as selection, "
+    "untrusted_undo_folder as folder, undo_count as expected and add and remove swapped."
+)
 
 
 # --- The tools for messages
@@ -301,11 +318,59 @@ async def set_flags(call: Call, arguments: SetFlags) -> Answer:
         raise InvalidInput(f"Give 'read' or 'flagged'. {_NOTHING}")
     selection = arguments.selected(call, arguments.folder, "folder")
     if selection:
-        return await _mark_selection(call, selection, read, flagged)
+        return await _mark_selection(
+            call,
+            selection,
+            (read is not None) + (flagged is not None),
+            lambda session, mids, progress: session.set_flags(
+                mids, read=read, flagged=flagged, progress=progress
+            ),
+            lambda flags: flags_match(flags, read, flagged),
+            _SOME_MARKED,
+            _MARKS_BACK,
+        )
     return await _change(
         call,
         arguments.ids or [],
         lambda session, mids: session.set_flags(mids, read=read, flagged=flagged),
+        moves=False,
+    )
+
+
+Labels = Annotated[list[Annotated[str, Field(min_length=1, max_length=100)]], Field(max_length=26)]
+
+
+class SetLabels(_Messages):
+    folder: SourceFolder = None
+    add: Annotated[
+        Labels,
+        Field(description="important, work, personal, to do, later, or one from list_labels."),
+    ] = []
+    remove: Annotated[Labels, Field(description="The same, to take away.")] = []
+
+
+async def set_labels(call: Call, arguments: SetLabels) -> Answer:
+    add = list({name.lower(): name for name in arguments.add}.values())
+    remove = list({name.lower(): name for name in arguments.remove}.values())
+    if not add and not remove:
+        raise InvalidInput(f"Give 'add' or 'remove'. {_NOTHING}")
+    selection = arguments.selected(call, arguments.folder, "folder")
+    if selection:
+        return await _mark_selection(
+            call,
+            selection,
+            len(add) + len(remove),
+            lambda session, mids, progress: session.set_labels(
+                mids, add=add, remove=remove, progress=progress
+            ),
+            lambda flags: labels_match(flags, add, remove),
+            _SOME_LABELLED,
+            _LABELS_BACK,
+        )
+    return await _change(
+        call,
+        arguments.ids or [],
+        lambda session, mids: session.set_labels(mids, add=add, remove=remove),
         moves=False,
     )
 
@@ -460,10 +525,6 @@ async def _change_folder(
     return Answer(result=result, count=1, outcome="ok" if changed.complete else "partial")
 
 
-FolderName = Annotated[
-    str,
-    Field(min_length=1, max_length=4096, description="Name of the folder, as in list_folders."),
-]
 NewFolderName = Annotated[
     str,
     Field(
@@ -494,10 +555,6 @@ async def rename_folder(call: Call, arguments: RenameFolder) -> Answer:
         _NEW_IDS,
         _OLD_NAME,
     )
-
-
-class OneFolder(Arguments):
-    folder: FolderName
 
 
 async def delete_folder(call: Call, arguments: OneFolder) -> Answer:
@@ -548,6 +605,27 @@ TOOLS: list[Tool[Any]] = [
         arguments=SetFlags,
         result=results.Changes,
         run=set_flags,
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+        not_done=_NOTHING,
+    ),
+    Tool(
+        name="set_labels",
+        title="Label messages",
+        description=(
+            "Add or remove labels: up to 50 by ids, with a result for each, or a whole "
+            "selection, with numbers and a selection for the way back (undo). Only the standard "
+            "labels (important, work, personal, to do, later) and those that the folder already "
+            "has; new ones are not created."
+        ),
+        permission=Permission.ORGANISE,
+        arguments=SetLabels,
+        result=results.Changes,
+        run=set_labels,
         annotations=ToolAnnotations(
             read_only_hint=False,
             destructive_hint=False,

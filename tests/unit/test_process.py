@@ -62,7 +62,7 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         store.close()
         for mode in MODES:
             tools = site.client(lambda client: client.list_tools(), mode, token).tools
-            assert len(tools) == 5
+            assert len(tools) == 6
             assert "not available" in error(site.call(token, "list_folders", mode=mode))
         process.send_signal(number)
         out, err = process.communicate(timeout=30)

@@ -106,6 +106,7 @@ def test_search(mode: str, mcp: McpSite, token: str, capsys: Any) -> None:
         "received": "2026-12-24T10:00:00+00:00",
         "unread": True,
         "flagged": False,
+        "labels": [],
         "size": 1234,
     }
     assert second["cc"] == [{"untrusted_email": "c@x.example"}]
@@ -418,3 +419,32 @@ def test_dates_without_a_time_zone(mcp: McpSite, token: str) -> None:
     mcp.mailbox.answers["message"] = message(summary=summary(date=naive, sender=None))
     result = data(mcp.call(token, "read_message", {"id": ID}))
     assert result["date"] == "2026-01-01T00:00:00" and "sender" not in result
+
+
+def test_labels_of_messages_are_shown_and_searched(mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["search"] = SearchPage(
+        (summary(labels=("work",), keywords=("Project",)),), None, 1
+    )
+    result = data(mcp.call(token, "search_messages", {"label": "work"}))
+    (((query, _, _), _),) = mcp.mailbox.called("search")
+    assert query == SearchQuery(label="work")
+    (found,) = result["messages"]
+    assert found["labels"] == ["work"] and found["untrusted_labels"] == ["Project"]
+
+
+def test_list_labels(mcp: McpSite, token: str, capsys: Any) -> None:
+    mcp.mailbox.answers["labels"] = ("$Label2", "Project", "$label4")
+    result = data(mcp.call(token, "list_labels", {"folder": "Archive"}))
+    assert mcp.mailbox.called("labels") == [(("Archive",), {})]
+    assert result["standard"] == ["important", "work", "personal", "to do", "later"]
+    assert result["untrusted_present"] == ["work", "to do", "Project"]
+    assert any("renamed" in note for note in result["notes"])
+    assert any("no name" in note for note in result["notes"])
+    assert logged(capsys)["count"] == 3
+
+
+def test_list_labels_without_others(mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["labels"] = ()
+    result = data(mcp.call(token, "list_labels", {"folder": "INBOX"}))
+    assert result["untrusted_present"] == []
+    assert not any("no name" in note for note in result["notes"])

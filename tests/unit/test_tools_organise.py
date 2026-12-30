@@ -538,3 +538,56 @@ def test_one_selection_at_a_time(mcp: McpSite, token: str, capsys: Any) -> None:
     assert error(mcp.call(token, "move_messages", moved(name, 3))) == errors.Busy.default
     assert mcp.mailbox.calls == []
     assert last(capsys) == ("move_messages", 0, "busy")
+
+
+# --- Labels
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_set_labels(mode: str, mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["set_labels"] = [ItemResult(A, True), ItemResult(B, True)]
+    result = data(mcp.call(token, "set_labels", {"ids": IDS, "add": ["work"]}, mode))
+    assert mcp.mailbox.called("set_labels") == [(([A, B],), {"add": ["work"], "remove": []})]
+    assert [item["status"] for item in result["results"]] == ["done", "done"]
+
+
+def test_labels_of_a_selection_and_the_way_back(mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["set_labels"] = lambda _, given, **__: [
+        ItemResult(i, True, differed=i.uid % 2) for i in given
+    ]
+    name = selected(mcp, token, 6)
+    arguments = {"selection": name, "folder": "INBOX", "expected": 6, "add": ["work"]}
+    result = data(mcp.call(token, "set_labels", arguments))
+    assert (result["changed"], result["undo_count"]) == (6, 3)
+    assert kept(mcp, token, result["undo"]).mids == mids(6)[::2]
+    assert any("set_labels" in note for note in result["notes"])
+    free(mcp, token, MAX_PER_HOUR - 6)
+
+
+def test_a_break_during_labelling(mcp: McpSite, token: str) -> None:
+    def change(_: Any, given: list[MessageId], **__: Any) -> list[ItemResult]:
+        return [ItemResult(i, None, "?", broke=True) for i in given]
+
+    mcp.mailbox.answers["set_labels"] = change
+    mcp.mailbox.answers["look_up"] = lambda _, given: {
+        mid: frozenset({b"$label2"}) if mid.uid == 1 else frozenset() for mid in given
+    }
+    name = selected(mcp, token, 3)
+    arguments = {"selection": name, "folder": "INBOX", "expected": 3, "add": ["work"]}
+    result = data(mcp.call(token, "set_labels", arguments))
+    assert (result["changed"], result["not_changed"], result["rest_count"]) == (1, 2, 2)
+
+
+def test_a_refused_label_uses_no_quota(mcp: McpSite, token: str) -> None:
+    mcp.mailbox.answers["set_labels"] = errors.InvalidInput("label_unknown: no")
+    name = selected(mcp, token, 3)
+    arguments = {"selection": name, "folder": "INBOX", "expected": 3, "add": ["x"]}
+    assert "label_unknown" in error(mcp.call(token, "set_labels", arguments))
+    free(mcp, token)
+
+
+def test_set_labels_needs_a_label_and_organise(mcp: McpSite, token: str) -> None:
+    assert "Nothing was changed" in error(mcp.call(token, "set_labels", {"ids": IDS}))
+    reader = mcp.token(Permission.READ)
+    assert "Organise" in error(mcp.call(reader, "set_labels", {"ids": IDS, "add": ["work"]}))
+    assert mcp.mailbox.calls == []

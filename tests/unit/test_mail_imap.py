@@ -1502,6 +1502,7 @@ class Store:
             "Trash": {7: set()},
         }
         self.roles = {"Trash": b"\\Trash", "Archive": b"\\Archive"}
+        self.keywords: dict[str, list[bytes]] = {}  # defined in a folder, besides those in use
         self.subscribed = {"Trash"}
         self.open = ""
         self.announce(b"MOVE UIDPLUS")
@@ -1528,7 +1529,14 @@ class Store:
         if name not in self.folders:
             return b"NO Mailbox doesn't exist: " + name.encode()
         self.open = name
-        return b"* 3 EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n* OK [READ-WRITE] x\r\n"
+        used = {flag for flags in self.folders[name].values() for flag in flags}
+        keywords = {*self.keywords.get(name, []), *(f for f in used if f[:1] != b"\\")}
+        flags = b" ".join([b"\\Answered \\Flagged \\Deleted \\Seen \\Draft", *sorted(keywords)])
+        permanent = b"" if command.startswith(b"EXAMINE") else flags + b" \\*"
+        return (
+            b"* 3 EXISTS\r\n* FLAGS (%s)\r\n* OK [PERMANENTFLAGS (%s)] ok\r\n"
+            b"* OK [UIDVALIDITY 77] valid\r\n" % (flags, permanent)
+        )
 
     def uids(self, command: bytes) -> list[int]:
         given = [int(uid) for uid in command.split(b" ")[2].split(b",")]
@@ -2799,3 +2807,107 @@ def test_marks_in_junk_are_not_limited(organiser: ImapSession, store: Store) -> 
     given = many(store, "Junk", 101)
     results = organiser.set_flags(given, read=True, flagged=None, progress=lambda _: None)
     assert outcome(results) == [True] * 101
+
+
+# --- labels
+
+
+def test_a_label_is_set_and_read_back(organiser: ImapSession, store: Store, server: Server) -> None:
+    store.folders["INBOX"] = {5: {b"\\Seen", b"$Junk"}}
+    (result,) = organiser.set_labels([MID], add=["work", "To Do"], remove=[])
+    assert result == imap.ItemResult(MID, True)
+    assert store.folders["INBOX"][5] == {b"\\Seen", b"$Junk", b"$label2", b"$label4"}
+    server.on(b"UID SORT", b"* SORT 5\r\n")
+    server.on(
+        b"UID FETCH",
+        row(
+            5,
+            b"FLAGS (\\Seen $Label2 $label4 $Junk)",
+            b'INTERNALDATE "23-Dec-2026 10:00:00 +0100"',
+            b"RFC822.SIZE 100",
+            b"BODY[HEADER.FIELDS (FROM)]<0> " + literal(b"Subject: s\r\n\r\n"),
+        ),
+    )
+    (summary,) = organiser.search(SearchQuery(), None, 5).messages
+    assert summary.labels == ("work", "to do")
+    assert summary.keywords == ("$Junk",)
+    assert not summary.unread
+
+
+def test_a_label_is_removed(organiser: ImapSession, store: Store) -> None:
+    store.folders["INBOX"][5] = {b"$label1", b"$label2"}
+    (result,) = organiser.set_labels([MID], add=["later"], remove=["important"])
+    assert result.success is True
+    assert store.folders["INBOX"][5] == {b"$label2", b"$label5"}
+
+
+def test_a_keyword_of_the_folder_can_be_set(organiser: ImapSession, store: Store) -> None:
+    store.keywords["INBOX"] = [b"Project"]
+    (result,) = organiser.set_labels([MID], add=["project"], remove=[])
+    assert result.success is True and store.folders["INBOX"][5] == {b"Project"}
+
+
+@pytest.mark.parametrize("name", ["invented", "two words", "\\Deleted", "a)b", "x\r\ny", "\u00fc"])
+@pytest.mark.parametrize("how", ["add", "remove"])
+def test_no_new_keyword_is_made(
+    organiser: ImapSession, server: Server, name: str, how: str
+) -> None:
+    wanted: dict[str, list[str]] = {"add": [], "remove": []} | {how: [name]}
+    with pytest.raises(InvalidInput, match="label_unknown"):
+        organiser.set_labels([MID], **wanted)
+    assert not any(b"STORE" in c or c.startswith(b"SELECT") for c in server.commands)
+
+
+@pytest.mark.parametrize(("add", "remove"), [([], []), (["work"], ["Work"])])
+def test_labels_without_a_clear_wish(
+    organiser: ImapSession, server: Server, add: list[str], remove: list[str]
+) -> None:
+    with pytest.raises(InvalidInput):
+        organiser.set_labels([MID], add=add, remove=remove)
+    assert not server.commands
+
+
+def test_a_full_folder_takes_no_new_label(
+    organiser: ImapSession, store: Store, server: Server
+) -> None:
+    store.keywords["INBOX"] = [b"$label1", *(b"k%d" % n for n in range(24))]
+    with pytest.raises(InvalidInput, match="label_limit"):
+        organiser.set_labels([MID], add=["work", "later"], remove=[])
+    store.keywords["INBOX"].append(b"k99")
+    with pytest.raises(InvalidInput, match="label_limit.*26"):
+        organiser.set_labels([MID], add=["work"], remove=[])
+    assert not any(b"STORE" in c for c in server.commands)
+    (result,) = organiser.set_labels([MID], add=["important", "k99"], remove=["work"])
+    assert result.success is True
+
+
+def test_labels_of_a_folder(organiser: ImapSession, store: Store, server: Server) -> None:
+    store.keywords["Archive"] = [b"Project", b"$label1"]
+    assert organiser.labels("Archive") == ("$label1", "Project")
+    assert not any(c.startswith(b"SELECT") for c in server.commands)
+
+
+def test_search_by_label(organiser: ImapSession, server: Server) -> None:
+    server.on(b"UID SORT", b"* SORT\r\n")
+    organiser.search(SearchQuery(label="To Do"), None, 5)
+    organiser.search(SearchQuery(label="Project"), None, 5)
+    sorts = [c for c in server.commands if c.startswith(b"UID SORT")]
+    assert sorts[0].endswith(b"KEYWORD $label4") and sorts[1].endswith(b"KEYWORD Project")
+    with pytest.raises(InvalidInput, match="label_unknown"):
+        organiser.search(SearchQuery(label="a b"), None, 5)
+
+
+def test_labels_of_many_messages(organiser: ImapSession, store: Store) -> None:
+    given = many(store)
+    store.folders["INBOX"][1] = {b"$label2"}
+    results = organiser.set_labels(given, add=["work"], remove=[], progress=lambda _: None)
+    assert outcome(results) == [True] * 812
+    assert [result.differed for result in results][:2] == [0, 1]
+    assert all(b"$label2" in flags for flags in store.folders["INBOX"].values())
+
+
+def test_labels_match_looked_up_flags() -> None:
+    flags = frozenset({b"$label2", b"project"})
+    assert imap.labels_match(flags, ["work", "Project"], ["later"])
+    assert not imap.labels_match(flags, ["later"], [])
+    assert not imap.labels_match(flags, [], ["work"])

@@ -88,6 +88,18 @@ _FORWARD_ROOM = 4  # until it is sent and the copy is saved
 _UID_LIST_ROOM = 5  # the answer is copied while it is received, and then read into an array
 _MESSAGE_ROOM = 2 * 1024 * 1024  # headers, structure and the text of the caller
 _MAX_TERM = 1000
+# The keywords that SOGo (SOGoMailLabelsColors) and Thunderbird use for their standard labels.
+# confirm against real SOGo in Task 10
+_LABEL_KEYWORDS = {
+    "important": "$label1",
+    "work": "$label2",
+    "personal": "$label3",
+    "to do": "$label4",
+    "later": "$label5",
+}
+STANDARD_LABELS = tuple(_LABEL_KEYWORDS)
+_LABEL_NAMES = {keyword: name for name, keyword in _LABEL_KEYWORDS.items()}
+MAX_KEYWORDS = 26  # Dovecot's Maildir has room for no more in one folder
 _CHUNK = 1024 * 1024
 _SUMMARY_HEADER_BYTES = 16 * 1024
 _THREAD_HEADER_BYTES = 4 * 1024
@@ -143,6 +155,7 @@ class SearchQuery:
     unread: bool | None = None
     flagged: bool | None = None
     body: str | None = field(default=None, repr=False)
+    label: str | None = field(default=None, repr=False)  # a standard label or a keyword
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +165,7 @@ class MessageSummary:
     `partial`: some headers or addresses were left out because there were too many.
     `sender_ambiguous`: the header does not clearly name one sender, or was cut off, so
     that a second one may follow. `sender` is then only the first that was found.
+    `labels` are the standard ones, by name; `keywords` all others, as stored.
     """
 
     id: MessageId
@@ -166,6 +180,8 @@ class MessageSummary:
     size: int
     partial: bool
     sender_ambiguous: bool
+    labels: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -460,6 +476,14 @@ _REFUSED_NAME_TEXT = (
 # Control characters, line separators and characters that hide text or turn it around. Not
 # those that join letters and emoji.
 _INVISIBLE = "\\x00-\\x1f\\x7f-\\x9f\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff"
+_LABEL_UNKNOWN_TEXT = (
+    "label_unknown: only the standard labels ({}) and those that the folder already has can be "
+    "used. New ones are not created."
+)
+_LABEL_LIMIT_TEXT = (
+    "label_limit: a folder has room for only {} labels and keywords, and this one has no room "
+    "for a new one."
+)
 _SPECIAL_FOLDER_TEXT = (
     "This is a special folder, such as the inbox, Sent, Drafts, Junk, Archive or Trash, or it "
     "contains one. These cannot be renamed or deleted. Nothing was changed."
@@ -716,6 +740,8 @@ def _criteria(query: SearchQuery) -> list[Any]:
         criteria.append("UNSEEN" if query.unread else "SEEN")
     if query.flagged is not None:
         criteria.append("FLAGGED" if query.flagged else "UNFLAGGED")
+    if query.label is not None:
+        criteria += ["KEYWORD", _keyword(query.label).encode()]
     if query.sender is not None:
         criteria += ["FROM", term(query.sender)]
     if query.recipient is not None:
@@ -1020,6 +1046,7 @@ class ImapSession:
         to, more_to = parse.parse_addresses(headers.get("to", []), MAX_ADDRESSES)
         cc, more_cc = parse.parse_addresses(headers.get("cc", []), MAX_ADDRESSES)
         flags = {flag.lower() for flag in row[b"FLAGS"] if isinstance(flag, bytes)}
+        labels, keywords = split_labels(_keywords(row[b"FLAGS"]))
         return MessageSummary(
             id=mid,
             sender=sender,
@@ -1033,6 +1060,8 @@ class ImapSession:
             size=row[b"RFC822.SIZE"],
             partial=more_to or more_cc or cut,
             sender_ambiguous=ambiguous or cut,
+            labels=labels,
+            keywords=keywords,
         )
 
     def _summaries(
@@ -1609,7 +1638,8 @@ class ImapSession:
         """Open a folder for writing and return its UIDVALIDITY."""
         folder_bytes(folder)
         with suppress(IMAP4.readonly):
-            return int(self._client.select_folder(folder)[b"UIDVALIDITY"])
+            self._opened = self._client.select_folder(folder)
+            return int(self._opened[b"UIDVALIDITY"])
         # imaplib raises this again with every command as long as the answer is there.
         self._imap.untagged_responses.pop("READ-ONLY", None)
         raise MailError("This folder is read-only.")
@@ -1765,6 +1795,65 @@ class ImapSession:
         wanted = _wanted_flags(read, flagged)
         if not wanted:
             raise InvalidInput("Nothing to change: neither read nor flagged was given.")
+        return self._mark(ids, wanted, progress)
+
+    def _folder_keywords(self) -> tuple[str, ...]:
+        """Return the keywords of the open folder.
+
+        Dovecot names none in PERMANENTFLAGS of a folder that is open read-only, so those in
+        FLAGS count, too.
+        """
+        flags = (*self._opened.get(b"FLAGS", ()), *self._opened.get(b"PERMANENTFLAGS", ()))
+        return _keywords(flags)
+
+    @_guarded
+    def labels(self, folder: str) -> tuple[str, ...]:
+        """Return the keywords that a folder has, as stored."""
+        self._examine(folder)
+        return self._folder_keywords()
+
+    @_guarded
+    def set_labels(
+        self,
+        ids: Sequence[MessageId],
+        *,
+        add: Sequence[str],
+        remove: Sequence[str],
+        progress: "Progress | None" = None,
+    ) -> list[ItemResult]:
+        """Add and remove labels: standard ones, and keywords that the folder already has.
+
+        All folders are checked before anything is changed.
+        """
+        adding = {_keyword(name).lower(): _keyword(name) for name in add}
+        removing = {_keyword(name).lower(): _keyword(name) for name in remove}
+        if not adding and not removing:
+            raise InvalidInput("Nothing to change: no label was given.")
+        if adding.keys() & removing.keys():
+            raise InvalidInput("A label cannot be added and removed at once.")
+        standard = {keyword.lower() for keyword in _LABEL_NAMES}
+        spelling: dict[str, str] = {}
+        for folder in {_canonical(mid.folder) for mid in ids}:
+            if self._attempt(functools.partial(self._examine, folder)):
+                continue  # _organise() reports it for each message
+            present = {keyword.lower(): keyword for keyword in self._folder_keywords()}
+            if (adding.keys() | removing.keys()) - standard - present.keys():
+                raise InvalidInput(_LABEL_UNKNOWN_TEXT.format(", ".join(STANDARD_LABELS)))
+            new = adding.keys() - present.keys()
+            if new and len(present) + len(new) > MAX_KEYWORDS:
+                raise InvalidInput(_LABEL_LIMIT_TEXT.format(MAX_KEYWORDS))
+            spelling |= present
+        wanted = {spelling.get(low, name).encode(): True for low, name in adding.items()}
+        wanted |= {spelling.get(low, name).encode(): False for low, name in removing.items()}
+        return self._mark(ids, wanted, progress)
+
+    def _mark(
+        self,
+        ids: Sequence[MessageId],
+        wanted: dict[bytes, bool],
+        progress: "Progress | None",
+    ) -> list[ItemResult]:
+        """Add the flags that are True in wanted and remove the others."""
 
         def change(keys: dict[int, MessageId], record: _Record) -> None:
             uids = list(keys)
@@ -1971,6 +2060,46 @@ def same_folder(first: str, second: str) -> bool:
 
 def _lower_flags(row: _Row) -> frozenset[bytes]:
     return frozenset(flag.lower() for flag in row.get(b"FLAGS", ()) if isinstance(flag, bytes))
+
+
+def _keyword(name: str) -> str:
+    """Return the keyword for a standard label, or the name itself if it can be a keyword."""
+    standard = _LABEL_KEYWORDS.get(name.lower())
+    if standard:
+        return standard
+    # An atom (RFC 3501): no system flag, and nothing that could end the command.
+    if name and all("!" <= each <= "~" and each not in '(){%*"\\]' for each in name):
+        return name
+    raise InvalidInput(_LABEL_UNKNOWN_TEXT.format(", ".join(STANDARD_LABELS)))
+
+
+def _keywords(flags: Iterable[object]) -> tuple[str, ...]:
+    """Return the keywords among flags, without system flags, each once."""
+    found = {
+        flag.lower(): flag.decode("ascii", "replace")
+        for flag in flags
+        if isinstance(flag, bytes) and not flag.startswith(b"\\")
+    }
+    return tuple(found[low] for low in sorted(found))
+
+
+def split_labels(keywords: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return the names of the standard labels among keywords, and the other keywords."""
+    found, others = set(), []
+    for keyword in keywords:
+        name = _LABEL_NAMES.get(keyword.lower())
+        if name:
+            found.add(name)
+        else:
+            others.append(keyword)
+    return tuple(name for name in STANDARD_LABELS if name in found), tuple(others)
+
+
+def labels_match(flags: frozenset[bytes], add: Sequence[str], remove: Sequence[str]) -> bool:
+    """Whether flags, as look_up() returns them, are what set_labels() was asked for."""
+    wanted = {_keyword(name).encode(): True for name in add}
+    wanted |= {_keyword(name).encode(): False for name in remove}
+    return all(_as_wanted(flags, wanted))
 
 
 def _wanted_flags(read: bool | None, flagged: bool | None) -> dict[bytes, bool]:

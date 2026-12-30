@@ -42,6 +42,7 @@ from mailcow_mcp.tools.results import Answer, Result
 type Capture = pytest.CaptureFixture[str]
 
 READ = ["list_folders", "search_messages", "read_message", "read_thread", "get_attachment"]
+READ += ["list_labels"]
 FOLDERS = [
     "create_folder",
     "rename_folder",
@@ -49,7 +50,7 @@ FOLDERS = [
     "subscribe_folder",
     "unsubscribe_folder",
 ]
-ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft", *FOLDERS]
+ORGANISE = ["set_flags", "set_labels", "move_messages", "trash_messages", "save_draft", *FOLDERS]
 ORGANISE += ["select_messages"]
 SEND = ["send_message"]
 CONTACT_TOOLS = ["find_contacts", "get_contact"]
@@ -132,6 +133,7 @@ def test_annotations(mcp: McpSite) -> None:
     assert found == dict.fromkeys(READ + FILTERS[:4], (True, None, None, False)) | {
         "select_messages": (True, None, None, False),
         "set_flags": (False, False, True, False),
+        "set_labels": (False, False, True, False),
         "move_messages": (False, True, True, False),
         "trash_messages": (False, True, True, False),
         "save_draft": (False, False, False, False),

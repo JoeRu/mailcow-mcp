@@ -35,6 +35,8 @@ MAX_FILENAME = 200
 MAX_PEOPLE = 100  # in each address field of a message that is read
 LISTED_PEOPLE = 10  # the same in lists
 MAX_ATTACHMENTS = 200
+MAX_KEYWORD = 100
+LISTED_KEYWORDS = 50
 CUT = " [cut]"
 
 UNTRUSTED = (
@@ -135,6 +137,10 @@ class Summary(BaseModel):
     received: Annotated[str, Field(description="When the mail server received it.")]
     unread: bool
     flagged: bool
+    labels: Annotated[list[str], Field(description="The standard labels of the message.")] = []
+    untrusted_labels: Annotated[
+        list[str] | None, Field(description="Other keywords of the message, as stored.")
+    ] = None
     size: Annotated[int, Field(description="Bytes.")]
     partial: bool | None = None
     sender_ambiguous: bool | None = None
@@ -158,6 +164,16 @@ class FolderItem(BaseModel):
 class Folders(Result):
     folders: list[FolderItem]
     truncated: bool | None = None
+
+
+class Labels(Result):
+    standard: Annotated[
+        list[str], Field(description="The labels that can be used in every folder.")
+    ]
+    untrusted_present: Annotated[
+        list[str],
+        Field(description="The labels and keywords of this folder. Use them as given."),
+    ]
 
 
 class Messages(Result):
@@ -570,6 +586,10 @@ def _time(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
+def keywords(names: Sequence[str]) -> list[str]:
+    return [cut(name, MAX_KEYWORD) for name in names[:LISTED_KEYWORDS]]
+
+
 def summary_fields(message: MessageSummary, limit: int) -> dict[str, Any]:
     left_out = sum(max(0, len(group) - limit) for group in (message.to, message.cc))
     long = [message.subject[MAX_SUBJECT:]] + [
@@ -588,6 +608,8 @@ def summary_fields(message: MessageSummary, limit: int) -> dict[str, Any]:
         "received": _time(message.received),
         "unread": message.unread,
         "flagged": message.flagged,
+        "labels": list(message.labels),
+        "untrusted_labels": keywords(message.keywords) or None,
         "size": message.size,
         "partial": message.partial or left_out > 0 or any(long) or None,
         "sender_ambiguous": message.sender_ambiguous or None,
