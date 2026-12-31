@@ -455,6 +455,7 @@ def test_a_series_sends_no_mail(world: World) -> None:
 
 def test_the_reading_tools(world: World) -> None:
     calendars = world.alice.use(list_calendars, NoArguments())["calendars"]
+    assert not {each["name"] for each in calendars} & {"personal.ics", "personal.xml"}
     [personal] = [each for each in calendars if each["name"] == "personal"]
     assert personal["kind"] == "own" and personal["writable"]
 
@@ -625,28 +626,23 @@ def test_measure_a_time_that_summer_time_skips(world: World) -> None:
     found = world.find(first, last)
     measured("skipped time: the add-on finds", [each["start"] for each in found])
     measured("skipped time: SOGo shows", sogo_shows(world, name, first, last))
-    skipped = [each for each in found if each["start"].startswith(gap.isoformat())]
-    if not skipped:
-        measured("skipped time", "the add-on lists none on that day, so nothing to exclude")
-    else:
-        occurrence = skipped[0]["occurrence"]
-        version = world.read(created["id"], occurrence)["version"]
-        arguments = DeleteEvent(
-            id=created["id"], version=version, scope="this", occurrence=occurrence
-        )
-        try:
-            deleted = world.alice.use(delete_event, arguments)
-        except errors.MailError as error:
-            measured("skipped time: delete_event refuses", type(error).__name__)
-        else:
-            _, after = world.alice.get(name)
-            written = lines_of(after, "EXDATE"), deleted["differs"]
-            measured("skipped time: EXDATE as stored, differs", written)
-            measured("skipped time: SOGo shows then", sogo_shows(world, name, first, last))
-            left = [each["start"] for each in world.find(first, last)]
-            measured("skipped time: the add-on finds then", left)
+    [skipped] = [each for each in found if each["start"].startswith(gap.isoformat())]
+    occurrence = skipped["occurrence"]
+    version = world.read(created["id"], occurrence)["version"]
+    arguments = DeleteEvent(id=created["id"], version=version, scope="this", occurrence=occurrence)
+    deleted = world.alice.use(delete_event, arguments)
+    _, after = world.alice.get(name)
+    written = lines_of(after, "EXDATE"), deleted["differs"]
+    measured("skipped time: EXDATE as stored, differs", written)
+    shown = sogo_shows(world, name, first, last)
+    measured("skipped time: SOGo shows then", shown)
+    assert isinstance(shown, list) and len(shown) == 4, shown
+    assert not [each for each in shown if each.startswith(f"{gap:%m-%d}")], shown
+    left = [each["start"] for each in world.find(first, last)]
+    measured("skipped time: the add-on finds then", left)
+    assert len(left) == 4, left
 
-    # Both spellings, whatever delete_event did: as in the rule, and an hour later
+    # Both spellings, without delete_event: as in the rule, and an hour later
     for clock in ("023000", "033000"):
         lines = unfolded(text)
         rule = next(i for i, line in enumerate(lines) if "COUNT=" in line)
@@ -745,6 +741,7 @@ def test_a_skipped_time_is_not_changed_alone(world: World) -> None:
     _, text = world.alice.get(name)
     text = text.replace("T043000", "T023000").replace("T050000", "T030000")
     assert world.alice.put(name, text) in (201, 204)
+    before = world.alice.get(name)
     [skipped] = [e for e in world.find(first, last) if e["start"].startswith(gap.isoformat())]
     occurrence = skipped["occurrence"]
     change = ChangeEvent(
@@ -757,4 +754,6 @@ def test_a_skipped_time_is_not_changed_alone(world: World) -> None:
     # SOGo does not replace such a time by a changed one, so the add-on refuses.
     with pytest.raises(errors.UnsupportedEvent):
         world.alice.use(change_event, change)
-    assert len(sogo_shows(world, name, first, last)) == 5
+    assert world.alice.get(name) == before
+    shown = sogo_shows(world, name, first, last)
+    assert isinstance(shown, list) and len(shown) == 5, shown

@@ -1438,17 +1438,31 @@ def _like(time: datetime, moment: Moment) -> Moment:
     return local if local_time(local, UTC) == time else in_utc
 
 
-def _named(time: datetime, start: Moment) -> Moment:
+def _is_skipped(moment: Moment) -> bool:
+    """Whether summer time skips this local time."""
+    time = local_time(moment, UTC)
+    return (
+        time is not None and isinstance(moment.when, datetime) and time.time() != moment.when.time()
+    )
+
+
+def _named(time: datetime, master: Event, start: Moment) -> Moment:
     """Name one time of the series that starts at `start`, for EXDATE and RECURRENCE-ID.
 
-    A time that summer time skips is named as the rule says, not as it is shown: SOGo does not
-    find it under the hour after.
+    An added time (RDATE) keeps its own spelling. A time that summer time skips is named as the
+    rule says, not as it is shown: SOGo does not find it under the hour after.
     """
+    for added in master.rdates:
+        if is_zoned(added) == is_zoned(start) and local_time(added, UTC) == time:
+            return added
     stored = _like(time, start)
-    local = isinstance(stored.when, datetime) and stored.when.tzinfo is None
-    if local and isinstance(start.when, datetime) and is_zoned(start):
-        assert isinstance(stored.when, datetime)
-        ruled = Moment(datetime.combine(stored.when.date(), start.when.time()), start.tzid)
+    if not (isinstance(stored.when, datetime) and isinstance(start.when, datetime)):
+        return stored
+    if stored.when.tzinfo or not is_zoned(start) or stored.when.time() == start.when.time():
+        return stored
+    day = stored.when.date()
+    for each in (day, day - timedelta(days=1)):  # the skip can cross midnight
+        ruled = Moment(datetime.combine(each, start.when.time()), start.tzid)
         if local_time(ruled, UTC) == time:
             return ruled
     return stored
@@ -1530,12 +1544,13 @@ def _changed(opened: _Opened, a: ChangeEvent) -> ICalendar:
     old = event = opened.event
     parsed = opened.parsed
     if opened.time is not None and event.dtstart:  # one time of the series, not changed so far
-        start, name = _like(opened.time, event.dtstart), _named(opened.time, event.dtstart)
-        if name != start:  # measured: SOGo would show the old time beside the changed one
+        start = _like(opened.time, event.dtstart)
+        name = _named(opened.time, event, event.dtstart)
+        if _is_skipped(name):  # measured: SOGo would show the old time beside the changed one
             raise UnsupportedEvent(_SKIPPED)
         if a.start is None or a.end is None:  # else the old end is not needed
             event = _moved(event, start)
-        event = replace(event, dtstart=start, recurrence_id=start, rrule="", exdates=(), rdates=())
+        event = replace(event, dtstart=start, recurrence_id=name, rrule="", exdates=(), rdates=())
     event = _with_times(event, a)
     texts = {"summary": a.title, "location": a.location, "description": a.description}
     fields: dict[str, Any] = {name: text for name, text in texts.items() if text is not None}
@@ -1756,7 +1771,7 @@ def _without(opened: _Opened, occurrence: str) -> tuple[ICalendar, set[Moment]]:
     if start is None or time is None or not clear:
         raise UnsupportedEvent(_NOT_EXCLUDED)
     if master is not None:
-        excluded = _named(time, start)
+        excluded = _named(time, master, start)
         exdates = master.exdates if excluded in master.exdates else (*master.exdates, excluded)
         rdates = tuple(each for each in master.rdates if _name(each) != occurrence)
         result = replace(result, master=replace(master, exdates=exdates, rdates=rdates))

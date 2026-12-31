@@ -1968,6 +1968,52 @@ def test_a_skipped_time_is_not_changed_alone(
     assert methods(dav) == []
 
 
+def test_a_time_skipped_over_midnight_is_excluded_as_the_rule_says(
+    mcp: McpSite, stored: dict[str, str]
+) -> None:
+    zone = "TZID=America/Nuuk"  # 27 March 2027 ends at 23:00 there
+    text = one(
+        f"DTSTART;{zone}:20270326T233000",
+        f"DTEND;{zone}:20270326T234500",
+        "RRULE:FREQ=DAILY;COUNT=5",
+    )
+    this = {"scope": "this", "occurrence": "2027-03-28T01:30:00Z"}
+    assert "summer time" in error(change(mcp, stored, text, title="Moved", **this))
+    data(delete(mcp, stored, text, **this))
+    assert f"EXDATE;{zone}:20270327T233000" in stored["0.ics"]
+
+
+def with_added(added: str) -> str:
+    """A weekly series at 02:30, with a time added on the day that skips 02:30."""
+    return one(
+        f"{BERLIN}20270326T023000",
+        f"{BERLIN.replace('DTSTART', 'DTEND')}20270326T030000",
+        "RRULE:FREQ=WEEKLY;COUNT=5",
+        f"RDATE{added}",
+    )
+
+
+@pytest.mark.parametrize("added", [f"{ZONE}20270328T033000", ":20270328T013000Z"])
+def test_an_added_time_keeps_its_own_spelling(
+    mcp: McpSite, stored: dict[str, str], added: str
+) -> None:
+    this = {"scope": "this", "occurrence": "2027-03-28T01:30:00Z"}
+    data(change(mcp, stored, with_added(added), title="Moved", **this))
+    assert f"RECURRENCE-ID{added}" in stored["0.ics"]
+    data(delete(mcp, stored, with_added(added), **this))
+    assert f"EXDATE{added}" in stored["0.ics"]
+
+
+def test_an_added_time_that_is_skipped_is_not_changed_alone(
+    mcp: McpSite, stored: dict[str, str]
+) -> None:
+    this = {"scope": "this", "occurrence": "2027-03-28T01:30:00Z"}
+    text = with_added(f"{ZONE}20270328T023000")
+    assert "summer time" in error(change(mcp, stored, text, title="Moved", **this))
+    data(delete(mcp, stored, text, **this))
+    assert f"EXDATE{ZONE}20270328T023000" in stored["0.ics"]
+
+
 # --- Limits
 
 
