@@ -423,7 +423,7 @@ Then enter `/mcp` in Claude Code and sign in.
 | Read calendars | [list calendars, find and read appointments, find free time](#calendar). Can be combined with each of the others. Shown only if the admin [has switched calendars on](#switching-calendars-on). Needs an app password with DAV, **which also opens the contacts** | **off** |
 | Create, change and delete appointments | [changes in the user's own calendars](#calendar). Needs **Read calendars**. Shown only if the admin allows `write` | **off** |
 
-Below **Organise** and **Manage filters** there are boxes for [critical rights](#critical-rights). Below **Read contacts**, if the admin has switched writing on, there is **Write contacts**, with its own two boxes, see [changing contacts](#changing-contacts). Below the boxes for calendars there is another critical right, and one that [has no use yet](#calendar). None of them is ticked.
+Below **Organise** and **Manage filters** there are boxes for [critical rights](#critical-rights). Below **Read contacts**, if the admin has switched writing on, there is **Write contacts**, with its own two boxes, see [changing contacts](#changing-contacts). Below the boxes for calendars there is one more critical right, for calendars of others. None of them is ticked.
 
 The check takes 3 to 5 seconds, longer during an attack. The page is valid for 10 minutes and only in the browser that opened it. To change the permission later, disconnect and connect again.
 
@@ -774,7 +774,7 @@ To switch it off again, set `MCP_ALLOW_CONTACT_WRITE=false` and run `docker comp
 
 ### Switching contacts off again
 
-Set `MCP_ALLOW_CONTACTS=false` in `mailcow.conf`, then `docker compose up -d mailcow-mcp`. All connections lose the permission at once. Mail stays. Users can then take DAV away from their app passwords again. Going back to the version before is possible, too: older versions ignore permissions that they do not know. This was read in the code, and tried only with filters.
+Set `MCP_ALLOW_CONTACTS=false` in `mailcow.conf`, then `docker compose up -d mailcow-mcp`. All connections lose the permission at once. Mail stays. Users can then take DAV away from their app passwords again, unless they use calendars. Going back to the version before is possible, too: older versions ignore permissions that they do not know. This was read in the code, and tried only with filters.
 
 ## Switching calendars on
 
@@ -790,7 +790,7 @@ Calendars are off. **An update alone changes nothing:** no new box, no new tool,
 1. **You need the gate.** If you do not have it, [switch to the gate](#switching-to-the-gate) first. Without it, calendars stay off, and the log has `calendar_inactive`.
 2. **Update the add-on**, see [Updating](#updating). Both containers need the new image.
 3. **Older Compose file?** Copy it again, or add the lines by hand, see [New settings](#new-settings). **The gate needs two of them,** `MCP_ALLOW_CALENDAR` and `HTTPS_PORT`.
-4. **Allow calendars** in `mailcow.conf`, with `read` or `write`. `write` includes reading. The third line removes a box that [has no use yet](#calendar):
+4. **Allow calendars** in `mailcow.conf`, with `read` or `write`. `write` includes reading. The third line is the default, keep it so, because [no tool invites yet](#calendar):
 
    ```
    MCP_ALLOW_CALENDAR=write
@@ -805,7 +805,7 @@ Calendars are off. **An update alone changes nothing:** no new box, no new tool,
    docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tail -n 1
    ```
 
-   The line must show `"allow_calendar":"write"`, or `"read"`.
+   The line must show `"allow_calendar":"write"`, or `"read"`. This does not check the two lines of the gate; compare them with step 3.
 5. **Each user** creates an app password with DAV, or adds DAV to the present one. Then they disconnect, connect again and tick **Read calendars**, and, if wanted, the boxes below it.
 
 **To switch them off again,** set `MCP_ALLOW_CALENDAR=no`, or `read` to forbid only changes, and run `docker compose up -d mailcow-mcp`. All connections lose the rights at once. Appointments that were created stay.
@@ -1029,7 +1029,7 @@ Off until the admin [switches it on](#switching-calendars-on). The app password 
 | Limit | Value |
 |---|---|
 | Changes | 30 per hour and 100 per day for each mailbox: creating, changing and deleting together. What was sent to SOGo counts, also if SOGo refused it. **Kept in memory only: a restart of the add-on begins again at zero** |
-| Events in a result of `find_events`; gaps in one of `find_free_time` | 50; 20. More are reported |
+| Events in a result of `find_events`; gaps in one of `find_free_time` | 25, at most 50, plus up to 20 whose times are not known; 20. More are reported |
 | Calendars in a call; answer of one calendar | 20; 20 MB |
 | One appointment when reading; when writing | 1 MB; 256 KB |
 | Title and place; description | 500 characters each; 10,000 |
@@ -1096,10 +1096,10 @@ Off until the admin [switches it on](#switching-calendars-on). The app password 
 - **Text in a contact can contain instructions, too.** Others write into shared books and into the address list. The add-on marks all of it as untrusted.
 - **With Manage filters, a hostile mail could make the AI create a filter.** Without a [critical right](#critical-rights) it cannot write a new rule that forwards, rejects or deletes mail, but it can hide it, for example in the trash or in a folder that nobody reads, and with **Send** answer automatically. Look [at the log](docs/logs.md#every-day) for changes, and set `MCP_ALLOW_FILTERS=false` where nobody needs it.
 - **With a critical right, a hostile mail can do more:** forward future mail to a listed address, delete or reject mail, or move mail where others read it. Tell users to tick a box only if they need it, or remove the boxes with [the settings](#settings).
-- **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. But the add-on does not reach mailcow's internal services: the gate leads to none of them, and Postfix asks for a password. **With contacts or calendars, the gate also leads to mailcow's public website,** through nginx, but never to SOGo itself. So nobody can control mailcow's containers or send mail as anybody from there. What remains:
+- **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. But the add-on does not reach mailcow's internal services: the gate leads to none of them, and Postfix asks for a password. **With contacts or calendars, the gate also leads to mailcow's public website,** through nginx, but never to SOGo itself. So nobody can control mailcow's containers from there, or send mail through Postfix without a password. But see DAV below. What remains:
   - **The add-on's pages are on mailcow's own web address.** A taken-over add-on could show a page that acts with the mailcow session of whoever opens it, or asks for the main password. If that is an admin, all of mailcow is open. **So do not open the add-on's pages in a browser that is signed in to mailcow as admin.** Use a private window.
   - **It can guess passwords and give any client address.** A ban then hits others, not the attacker. With contacts or calendars, this works through nginx, too.
-  - **With contacts or calendars, the app passwords that are used meanwhile open DAV.** DAV can also change contacts and calendar, even where the add-on itself only reads.
+  - **With contacts or calendars, the app passwords that are used meanwhile open DAV.** DAV can also change contacts and calendar, even where the add-on itself only reads. With such a password, it can also make SOGo send invitations by e-mail to anybody in the name of these users, even without **Send** or SMTP.
   - **It reaches the server's own public web address,** like anybody on the internet. But mailcow's nginx may believe a client address that the add-on sends there. This was read in mailcow's template, not tried.
   - **It can send data to the internet.** Nobody can change [the gate's log](docs/logs.md#every-day) from the add-on, so look there. It names only hosts that were really connected. Names that do not resolve or are not public are only counted, and data can leave inside such names.
   - Whoever takes over the gate as well can do as much as without it.
