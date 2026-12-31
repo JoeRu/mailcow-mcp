@@ -562,3 +562,15 @@ def test_days_over_a_change_of_the_clock(
     fill(one(f"{BERLIN}{start}", f"DURATION:{duration}", *rule))
     day = f"{start[:4]}-{start[4:6]}-{start[6:8]}"
     assert [each["end"] for each in find(mcp, day, day)["events"]] == [end]
+
+
+def test_covered_events_that_began_long_ago_are_mentioned(mcp: McpSite, fill: Any) -> None:
+    fill(one("DTSTART:20260115T080000Z", "DURATION:P90D", "RRULE:FREQ=MONTHLY"))
+    result = find(mcp)
+    assert starts(result) == ["2026-12-15T08:00:00+00:00"]
+    assert any("overlap" in note for note in result["notes"])
+    # Those of October and November are over.
+    fill(one("DTSTART:20260115T080000Z", "DURATION:P40D", "RRULE:FREQ=MONTHLY"))
+    result = find(mcp)
+    assert len(result["events"]) == 1
+    assert not any("overlap" in note for note in result["notes"])

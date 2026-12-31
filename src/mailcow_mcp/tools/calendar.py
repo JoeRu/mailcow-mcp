@@ -374,8 +374,8 @@ class _Search:
         near = max(first, begin - _MONTH)
         times = part(near, stop)
         before = [time for time in times if time < begin]
-        if not before and first < near:
-            before = part(first, near)
+        if len(before) < 2 and first < near:  # two, to know whether one is left out
+            before = part(first, near) + before
         if len(before) > 1 and ((end := length.end(before[-2])) is None or end > begin):
             self.covered = True
         times = before[-1:] + [time for time in times if time >= begin]
