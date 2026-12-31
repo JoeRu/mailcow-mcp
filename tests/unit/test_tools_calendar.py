@@ -733,3 +733,243 @@ def test_find_with_an_end_after_the_last_day(mcp: McpSite, fill: Any) -> None:
     (event,) = result["events"]
     assert event["start"] == "2027-01-05T10:00:00+09:00" and "end" not in event
     assert result["incomplete"] == []
+
+
+# --- find_free_time
+
+
+def free(mcp: McpSite, day: str = "2027-01-05", to: str = "", **more: Any) -> Any:
+    arguments = {"from": day, "to": to or day, "minutes": 30, "time_zone": "Europe/Berlin"}
+    arguments |= {"hours_from": 8, "hours_to": 18, **more}
+    return data(mcp.call(token(mcp), "find_free_time", arguments))
+
+
+def gaps(result: Any) -> list[str]:
+    """Each as day and hours, without the offset."""
+    return [f"{gap['start'][8:16]}-{gap['end'][11:16]}" for gap in result["gaps"]]
+
+
+def busy(start: str, end: str, *lines: str) -> str:
+    return one(f"DTSTART;TZID=Europe/Berlin:{start}", f"DTEND;TZID=Europe/Berlin:{end}", *lines)
+
+
+def test_free_time(mcp: McpSite, fill: Any, dav: DavServer, capsys: Any) -> None:
+    fill(
+        busy("20270105T100000", "20270105T110000"),
+        busy("20270105T103000", "20270105T120000"),
+        busy("20270105T122000", "20270105T130000"),  # 20 minutes are too short
+        one("DTSTART:20270105T150000Z", "DURATION:PT5H"),
+    )
+    result = free(mcp)
+    assert result["gaps"] == [
+        {"start": "2027-01-05T08:00:00+01:00", "end": "2027-01-05T10:00:00+01:00"},
+        {"start": "2027-01-05T13:00:00+01:00", "end": "2027-01-05T16:00:00+01:00"},
+    ]
+    assert result["certain"] and not result["truncated"] and result["incomplete"] == []
+    assert outcome(capsys) == ("find_free_time", 2, "ok")
+    # Only the own calendars are read.
+    assert {path for method, path, _ in dav.requests if method == "REPORT"} == {OWN}
+
+
+def test_free_time_of_whole_days_is_not_cut_at_midnight(mcp: McpSite, fill: Any) -> None:
+    fill(one("DTSTART;VALUE=DATE:20270106"))
+    result = free(mcp, "2027-01-04", "2027-01-07", hours_from=0, hours_to=24, minutes=1440)
+    assert [(g["start"][:16], g["end"][:16]) for g in result["gaps"]] == [
+        ("2027-01-04T00:00", "2027-01-06T00:00"),
+        ("2027-01-07T00:00", "2027-01-08T00:00"),
+    ]
+
+
+def test_free_time_without_what_does_not_block(mcp: McpSite, fill: Any) -> None:
+    zone = "RECURRENCE-ID;TZID=Europe/Berlin:"
+    fill(
+        busy("20270105T080000", "20270105T180000", "STATUS:CANCELLED"),
+        busy("20270105T080000", "20270105T180000", "TRANSP:TRANSPARENT"),
+        one(f"{BERLIN}20270105T080000", "RRULE:FREQ=HOURLY", "TRANSP:TRANSPARENT"),
+        ics(
+            vevent(f"{BERLIN}20270104T090000", "DURATION:PT1H", "RRULE:FREQ=DAILY"),
+            vevent(
+                f"{zone}20270105T090000",
+                f"{BERLIN}20270105T090000",
+                "DURATION:PT1H",
+                "TRANSP:TRANSPARENT",
+            ),
+        ),
+        ics(
+            vevent(
+                f"{BERLIN}20270104T120000",
+                "DURATION:PT1H",
+                "RRULE:FREQ=DAILY",
+                "TRANSP:TRANSPARENT",
+            ),
+            vevent(f"{zone}20270106T120000", f"{BERLIN}20270106T120000", "DURATION:PT1H"),
+        ),
+    )
+    result = free(mcp, "2027-01-05", "2027-01-06")
+    assert gaps(result) == ["05T08:00-18:00", "06T08:00-09:00", "06T10:00-12:00", "06T13:00-18:00"]
+    assert result["certain"]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [("TRANSP:TRANSPARENT", "TRANSP:OPAQUE"), ("STATUS:CANCELLED", "STATUS:CONFIRMED")],
+)
+def test_contradictions_block(mcp: McpSite, fill: Any, lines: tuple[str, str]) -> None:
+    fill(busy("20270105T080000", "20270105T170000", *lines))
+    assert gaps(free(mcp)) == ["05T17:00-18:00"]
+
+
+def test_free_time_takes_local_times_in_the_zone(mcp: McpSite, fill: Any) -> None:
+    fill(
+        one("DTSTART:20270105T090000", "DURATION:PT1H"),
+        one("DTSTART;VALUE=DATE:20270106", "RRULE:FREQ=WEEKLY"),
+    )
+    for zone in ("Asia/Tokyo", "America/Los_Angeles"):
+        result = free(mcp, "2027-01-05", "2027-01-07", time_zone=zone)
+        assert gaps(result) == ["05T08:00-09:00", "05T10:00-18:00", "07T08:00-18:00"]
+
+
+@pytest.mark.parametrize(
+    ("event", "day", "expected"),
+    [
+        # The clock goes forward on 2027-03-28 and back on 2027-10-31.
+        (["DTSTART;VALUE=DATE:20270328"], "2027-03-28", ["29T00:00-06:00"]),
+        (["DTSTART;VALUE=DATE:20271031"], "2027-10-31", ["01T00:00-06:00"]),
+        (
+            [f"{BERLIN}20271030T200000", "DTEND;TZID=Europe/Berlin:20271031T050000"],
+            "2027-10-31",
+            ["31T05:00-06:00", "01T00:00-06:00"],
+        ),
+        (
+            ["DTSTART:20270327T200000", "DTEND:20270328T050000"],
+            "2027-03-28",
+            ["28T05:00-06:00", "29T00:00-06:00"],
+        ),
+        # The first night has 9 hours; whether this one has 9 or 10 is read differently.
+        (
+            [
+                f"{BERLIN}20271002T200000",
+                "DTEND;TZID=Europe/Berlin:20271003T050000",
+                "RRULE:FREQ=WEEKLY",
+            ],
+            "2027-10-31",
+            ["31T05:00-06:00", "01T00:00-06:00"],
+        ),
+    ],
+)
+def test_free_time_and_summer_time(
+    mcp: McpSite, fill: Any, event: list[str], day: str, expected: list[str]
+) -> None:
+    fill(one(*event))
+    following = (datetime.fromisoformat(day) + timedelta(days=1)).date().isoformat()
+    result = free(mcp, day, following, hours_from=0, hours_to=6)
+    assert gaps(result) == expected and result["certain"]
+
+
+def test_find_events_shows_the_end_after_a_change_of_the_clock(mcp: McpSite, fill: Any) -> None:
+    fill(busy("20271030T200000", "20271031T080000"))
+    (event,) = find(mcp, "2027-10-30", "2027-10-31")["events"]
+    assert event["end"] == "2027-10-31T08:00:00+01:00"
+
+
+def test_long_events_block_until_the_last_ends(mcp: McpSite, fill: Any) -> None:
+    fill(one("DTSTART:20270101T080000Z", "DURATION:PT100H", "RRULE:FREQ=DAILY;COUNT=2"))
+    # Until 2027-01-06 at 13:00 in Berlin.
+    result = free(mcp, "2027-01-05", "2027-01-06")
+    assert gaps(result) == ["06T13:00-18:00"] and result["certain"]
+
+
+def test_more_events_than_find_events_lists(mcp: McpSite, fill: Any) -> None:
+    every = [
+        busy(f"20270105T{n // 6:02}{n % 6}000", f"20270105T{n // 6:02}{n % 6}900")
+        for n in range(120)
+    ]
+    fill(*every)
+    assert gaps(free(mcp, hours_to=24, minutes=10)) == ["05T19:59-00:00"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "nonsense",
+        ics(),
+        ics(vevent(f"{BERLIN}20270105T080000", "STATUS:CANCELLED"), vevent(title="Hidden")),
+        one("X-A:" + "a" * client.MAX_EVENT_READ),
+        one(f"{BERLIN}20270101T100000", "RRULE:FREQ=HOURLY"),
+        one("DTSTART;TZID=Nowhere:20270105T100000"),
+        one(f"{BERLIN}20270105T100000", "DTEND;TZID=Nowhere:20270105T110000"),
+        one(f"{BERLIN}20270105T100000", "DTEND:nonsense"),
+        one("DTSTART:19000101T080000Z", "RRULE:FREQ=DAILY;COUNT=999999999"),
+    ],
+)
+def test_gaps_that_are_not_certain(mcp: McpSite, fill: Any, text: str) -> None:
+    fill(text)
+    result = free(mcp)
+    assert not result["certain"]
+    assert result["incomplete"] or result["unclear_events"] == 1
+    assert any("not certain" in note for note in result["notes"])
+
+
+def test_free_time_reaches_the_limit_of_occurrences(
+    mcp: McpSite, fill: Any, monkeypatch: Any
+) -> None:
+    fill(one("DTSTART:20270104T080000Z", "DURATION:PT1H", "RRULE:FREQ=DAILY"))
+    monkeypatch.setattr(calendar, "MAX_OCCURRENCES", 2)
+    assert not free(mcp, "2027-01-04", "2027-01-08")["certain"]
+
+
+def test_free_time_if_calendars_fail(mcp: McpSite, fill: Any, dav: DavServer, capsys: Any) -> None:
+    two = [collection("personal", MAILBOX, "read"), collection("work", MAILBOX, "read")]
+    dav.answers[BASE] = (207, multistatus(*two))
+    dav.answers[f"{BASE}work/"] = (500, b"")
+    result = free(mcp)
+    assert not result["certain"]
+    assert result["incomplete"] == [{"untrusted_calendar": "Title work", "reason": "failed"}]
+    dav.answers[OWN] = (500, b"")
+    range_ = {"from": "2027-01-05", "to": "2027-01-05", "minutes": 30, "time_zone": "UTC"}
+    assert error(mcp.call(token(mcp), "find_free_time", range_))
+    assert outcome(capsys) == ("find_free_time", 0, "temporary")
+    # Without any own calendar, nothing is known.
+    dav.answers[BASE] = (207, multistatus(collection("team", "boss@example.org", "read")))
+    assert "own calendar" in error(mcp.call(token(mcp), "find_free_time", range_))
+    # A calendar whose owner is not known can be an own one.
+    nobody = collection("lost", "", "read")
+    dav.answers[BASE] = (207, multistatus(two[0], nobody))
+    dav.answers[OWN] = (207, multistatus())
+    assert not free(mcp)["certain"]
+
+
+def test_free_time_of_the_21st_calendar(mcp: McpSite, dav: DavServer) -> None:
+    names = [f"c{number}" for number in range(21)]
+    dav.answers[BASE] = (207, multistatus(*(collection(n, MAILBOX, "read") for n in names)))
+    for name in names:
+        dav.answers[f"{BASE}{name}/"] = (207, multistatus())
+    result = free(mcp)
+    assert [e["reason"] for e in result["incomplete"]] == ["too_many_calendars"]
+    assert not result["certain"]
+
+
+def test_at_most_20_gaps(mcp: McpSite, fill: Any) -> None:
+    result = free(mcp, "2027-01-01", "2027-01-20")
+    assert len(result["gaps"]) == 20 and not result["truncated"]
+    result = free(mcp, "2027-01-01", "2027-01-31")
+    assert len(result["gaps"]) == 20 and result["truncated"] and result["certain"]
+    assert any("more gaps" in note for note in result["notes"])
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"to": "2027-02-05"},
+        {"to": "2027-01-04"},
+        {"time_zone": "Nowhere/City"},
+        {"time_zone": "localtime"},
+        {"hours_from": 18, "hours_to": 18},
+    ],
+)
+def test_refused_free_time(mcp: McpSite, dav: DavServer, wrong: dict[str, Any]) -> None:
+    arguments = {"from": "2027-01-05", "to": "2027-01-05", "minutes": 30, "time_zone": "UTC"}
+    assert error(mcp.call(token(mcp), "find_free_time", {**arguments, **wrong}))
+    del arguments["time_zone"]
+    assert error(mcp.call(token(mcp), "find_free_time", arguments))
+    assert dav.requests == []

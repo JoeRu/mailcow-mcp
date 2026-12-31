@@ -153,6 +153,7 @@ class Calendar:
     kind: BookKind
     writable: bool
     reason: str | None  # why it is not writable
+    owner_known: bool = True  # False: it may also be an own one
 
 
 @dataclass(frozen=True, slots=True)
@@ -821,7 +822,7 @@ class CalendarSession(_Session):
         if steps == self._steps:
             return None
         if len(steps) != 5 or steps[:4] != self._steps:
-            return Calendar("", "", "shared", False, "It cannot be read here.")
+            return Calendar("", "", "shared", False, "It cannot be read here.", False)
         components = entry.values.get("components")
         if components is not None and b"VEVENT" not in components.split():
             return None
@@ -831,7 +832,7 @@ class CalendarSession(_Session):
         writable = bool(_WRITE_PRIVILEGES & set(entry.values.get("privileges", b"").split()))
         reason = None if writable else "You may only read this calendar."
         title = entry.values.get("name", b"").decode() or name
-        return Calendar(name, title, kind, writable, reason)
+        return Calendar(name, title, kind, writable, reason, len(owner) > 2)
 
 
 def _found(entry: xml.Entry, book: list[str], steps: list[str]) -> Found | None:

@@ -622,6 +622,26 @@ class Events(Result):
     ]
 
 
+class Gap(BaseModel):
+    start: str
+    end: str
+
+
+class FreeTime(Result):
+    gaps: Annotated[list[Gap], Field(description="In the time zone asked for, by start.")]
+    certain: Annotated[
+        bool,
+        Field(description="False: there may be appointments in the gaps. Never call them free."),
+    ]
+    truncated: Annotated[bool, Field(description="There are more gaps than listed.")]
+    unclear_events: Annotated[
+        int, Field(description="Events whose times are not certain. find_events shows them.")
+    ]
+    incomplete: Annotated[
+        list[IncompleteCalendar], Field(description="Calendars that were not read completely.")
+    ]
+
+
 class Participant(BaseModel):
     role: Literal["organizer", "attendee"]
     untrusted_email: str

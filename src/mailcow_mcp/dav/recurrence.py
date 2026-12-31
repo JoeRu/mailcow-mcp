@@ -364,6 +364,10 @@ def _zones() -> frozenset[str]:
     return frozenset(available_timezones() - {"localtime", "Factory"})
 
 
+def zone_named(name: str) -> ZoneInfo | None:
+    return ZoneInfo(name) if name in _zones() else None
+
+
 def _zone(moment: Moment, local: tzinfo) -> tzinfo:
     if _kind(moment) != "zone":
         return local

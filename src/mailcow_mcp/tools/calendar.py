@@ -7,7 +7,7 @@ What others can write, such as the title of a calendar, is in a field whose name
 import heapq
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Annotated, Any, NamedTuple
 from unicodedata import normalize
 
@@ -25,7 +25,7 @@ from mailcow_mcp.dav.client import (
     writable_name,
 )
 from mailcow_mcp.dav.ical import Event, ICalendar, Moment
-from mailcow_mcp.dav.recurrence import Used, is_zoned, local_time, occurrences
+from mailcow_mcp.dav.recurrence import Used, is_zoned, local_time, occurrences, zone_named
 from mailcow_mcp.mail import ids
 from mailcow_mcp.mail.errors import InvalidInput, NotFound, TemporaryFailure
 from mailcow_mcp.tools import results
@@ -37,6 +37,7 @@ _MAX_ZONE = 100
 MAX_STEPS, MAX_ALL_STEPS = 20_000, 300_000  # for one series, and for all of a call
 MAX_SERIES, MAX_OCCURRENCES = 400, 2_000  # occurrences, in the same way
 _MAX_DAYS = 92
+_MAX_FREE_DAYS, _MAX_GAPS = 31, 20
 _MAX_WITHOUT_TIME = 20  # events in a result whose times are not known
 _DAY = timedelta(days=1)
 _MONTH = timedelta(days=32)
@@ -138,6 +139,31 @@ class FindEvents(Arguments):
     ] = 25
 
 
+class FreeTime(Arguments):
+    from_: Annotated[date, Field(alias="from", description="First day, YYYY-MM-DD.")]
+    to: Annotated[
+        date,
+        Field(
+            description=f"Last day, inclusive, YYYY-MM-DD. At most {_MAX_FREE_DAYS} days in all."
+        ),
+    ]
+    minutes: Annotated[int, Field(ge=1, le=1440, description="Length of a gap at least.")]
+    time_zone: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=_MAX_ZONE,
+            description="Of the user, such as Europe/Berlin. Ask the user if you do not know it.",
+        ),
+    ]
+    hours_from: Annotated[
+        int, Field(ge=0, le=23, description="Only from this hour of each day, in time_zone.")
+    ] = 8
+    hours_to: Annotated[
+        int, Field(ge=1, le=24, description="Only until this hour of each day. 24 is midnight.")
+    ] = 18
+
+
 def _folded(text: str) -> str:
     # Cut first: normalize() is slow with many combining characters in a row.
     return normalize("NFKC", normalize("NFKC", text[:_MAX_TITLE]).casefold())
@@ -148,6 +174,7 @@ class _Length:
     most: timedelta | None  # None: not known at all
     exact: bool
     days: int = 0  # how much of it is whole days in local time
+    by_clock: timedelta | None = None  # from the time on the clock at the start to that at the end
 
     def end(self, start: datetime) -> datetime | None:
         """Return the latest end in UTC, or None if it is not known."""
@@ -162,22 +189,44 @@ class _Length:
         except OverflowError:
             return None
 
+    def latest(self, start: datetime) -> datetime | None:
+        """Like end(), but also as programs read it that keep the clock time of the end.
 
-def _length(event: Event) -> _Length:
+        In a series over a change of the clock, the two differ.
+        """
+        end = self.end(start)
+        if end is None or self.by_clock is None:
+            return end
+        try:
+            local = start.replace(tzinfo=None) + self.by_clock
+            return max(end, local.replace(tzinfo=start.tzinfo).astimezone(UTC))
+        except OverflowError:
+            return None
+
+
+def _length(event: Event, zone: tzinfo = UTC) -> _Length:
+    """Times without a zone are taken in `zone`."""
     start = event.dtstart
     assert start is not None
     if event.times_unread:
         return _Length(None, False)
     if (last := event.last_day) is not None:
-        return _Length(last - date(start.when.year, start.when.month, start.when.day) + _DAY, True)
+        whole = last - date(start.when.year, start.when.month, start.when.day) + _DAY
+        return _Length(whole, True, whole.days)
     if event.dtend is None:
         length = event.duration or timedelta(0)
         if length < timedelta(0):
             return _Length(timedelta(0), False)
         return _Length(length, True, event.duration_days if event.duration else 0)
-    begin, end = local_time(start, UTC), local_time(event.dtend, UTC)
+    begin, end = local_time(start, zone), local_time(event.dtend, zone)
     if begin and end and is_zoned(start) == is_zoned(event.dtend):
-        return _Length(max(end - begin, timedelta(0)), end >= begin)
+        # In UTC: within one zone, Python subtracts the times on the clock.
+        length = end.astimezone(UTC) - begin.astimezone(UTC)
+        by_clock = end.replace(tzinfo=None) - begin.replace(tzinfo=None)
+        same = begin.tzinfo == end.tzinfo and bool(event.rrule or event.rdates)
+        return _Length(
+            max(length, timedelta(0)), length >= timedelta(0), by_clock=by_clock if same else None
+        )
     # A zone is unknown: as long as it can be with any offset.
     first, final = start.when, event.dtend.when
     assert isinstance(first, datetime) and isinstance(final, datetime)
@@ -221,6 +270,8 @@ class _Row(NamedTuple):
     time: datetime | None
     item: results.EventItem
     ends: datetime | None = None  # only if it began before the range
+    until: datetime | None = None  # the latest end, if it is known
+    exact: bool = True  # whether the end is certain
 
 
 def _without_covered(rows: list[_Row]) -> list[_Row]:
@@ -242,24 +293,37 @@ def _without_covered(rows: list[_Row]) -> list[_Row]:
     return kept + list(best.values())
 
 
-class _Search:
-    """One call of find_events. The limits of steps and occurrences are for all its series."""
+def _at(day: date, hour: int, zone: tzinfo) -> datetime:
+    """Return an hour of a day in UTC. One that summer time skips is moved."""
+    local = datetime(day.year, day.month, day.day) + timedelta(hours=hour)
+    return local.replace(tzinfo=zone).astimezone(UTC)
 
-    def __init__(self, arguments: FindEvents) -> None:
-        self.words = _folded(arguments.query or "").split()
-        self.begin = datetime(*arguments.from_.timetuple()[:3], tzinfo=UTC)
-        self.stop = datetime(*arguments.to.timetuple()[:3], tzinfo=UTC) + _DAY
+
+class _Search:
+    """One call of find_events. The limits of steps and occurrences are for all its series.
+
+    With the zone of the user, the days are exactly those there, and only what blocks time is found.
+    """
+
+    def __init__(self, arguments: FindEvents | FreeTime, zone: tzinfo | None = None) -> None:
+        query = arguments.query if isinstance(arguments, FindEvents) else None
+        self.words = _folded(query or "").split()
+        self.busy, self.zone = zone is not None, zone or UTC
+        self.begin = _at(arguments.from_, 0, self.zone)
+        self.stop = _at(arguments.to, 24, self.zone)
         self.steps, self.occurrences = MAX_ALL_STEPS, MAX_OCCURRENCES
         self.limited = self.covered = False
         self.long_text = False  # a text that did not fit was not searched to its end
 
     def _window(self, moment: Moment) -> tuple[datetime, datetime]:
-        """Return the range in UTC. A day or a time without a zone is taken as UTC, too."""
-        if is_zoned(moment):  # the days of the user can begin at any offset
+        """Return the range in UTC. A day or a time without a zone is in self.zone."""
+        if is_zoned(moment) and not self.busy:  # the days of the user can begin at any offset
             return self.begin - timedelta(hours=14), self.stop + timedelta(hours=12)
         return self.begin, self.stop
 
     def _fits(self, event: Event) -> bool:
+        if self.busy and event.free:
+            return False
         text = f"{_folded(event.summary)}\n{_folded(event.location)}"
         fits = all(word in text for word in self.words)
         if not fits and max(len(event.summary), len(event.location)) > _MAX_TITLE:
@@ -303,14 +367,14 @@ class _Search:
             start = event.dtstart
             assert start is not None
             begin, stop = self._window(start)
-            length = _length(event)
+            length = _length(event, self.zone)
             if not length.exact:
                 more["untrusted_unknown_time_zone"] = _unknown_zone(iter([event]))
             found = []
             for time in times:
                 if time >= stop:
                     continue
-                end = length.end(time)
+                end = length.latest(time) if self.busy else length.end(time)
                 if time < begin and end and end <= begin:
                     continue
                 fields = {"start": _stored(time, start), **more}
@@ -319,6 +383,7 @@ class _Search:
                 if "occurrence" not in more and (event.rrule or event.rdates or parsed.overrides):
                     fields["occurrence"] = _occurrence(time, start)
                 row = item(event, time, expanded, **fields)
+                row = row._replace(until=end, exact=length.exact)
                 found.append(row._replace(ends=end or _LATEST) if time < begin else row)
             return found
 
@@ -328,14 +393,14 @@ class _Search:
                 which = local_time(event.recurrence_id, UTC)
                 more["occurrence"] = which and _occurrence(which, event.recurrence_id)
             start = event.dtstart
-            time = local_time(start, UTC) if start else None
+            time = local_time(start, self.zone) if start else None
             if start and time:
                 return timed(event, [time], not (unclear or event.times_unread), **more)
             if start and isinstance(start.when, datetime):
                 # Whatever the zone is, it is less than a day away from UTC.
                 stored = start.when.replace(tzinfo=UTC)
                 begin, stop = self._window(start)
-                most = _length(event).most
+                most = _length(event, self.zone).most
                 if stored - _DAY >= stop or (most is not None and stored < begin - _DAY - most):
                     return []
             zone = _unknown_zone(iter([event]))
@@ -355,18 +420,21 @@ class _Search:
                 rows += found
             else:
                 rows += single(master)
-        result = _without_covered(rows)
+        result = rows if self.busy else _without_covered(rows)
         self.covered = self.covered or len(result) < len(rows)
         return result
 
     def _expand(self, parsed: ICalendar, master: Event) -> tuple[list[datetime], bool]:
-        """Return the starts in the range, and the last one before it that can still last."""
+        """Return the starts in the range, and the last one before it that can still last.
+
+        All of a series are equally long, so until that one ends, it covers those before it.
+        """
         if master.dtstart is None or master.times_unread:
             return [], True
         begin, stop = self._window(master.dtstart)
-        length = _length(master)
+        length = _length(master, self.zone)
         most = length.most or timedelta(0)
-        if length.days:
+        if length.days or length.by_clock:
             most += _DAY  # for changes of the clock
         first = begin - most if most < begin - _EARLIEST else _EARLIEST
         left = min(MAX_STEPS, self.steps)
@@ -377,7 +445,12 @@ class _Search:
             used = Used()
             # The steps also limit the occurrences. With a lower limit, the last would be missing.
             found = occurrences(
-                parsed, start, end, max_steps=left, max_occurrences=MAX_STEPS, used=used
+                parsed,
+                start.astimezone(self.zone),  # it tells the zone of times without one
+                end,
+                max_steps=left,
+                max_occurrences=MAX_STEPS,
+                used=used,
             )
             left = max(left - used.steps, 0)
             self.steps = max(self.steps - used.steps, 0)
@@ -401,6 +474,62 @@ class _Search:
         return times, not_expanded
 
 
+class _Reader:
+    """Reads calendars for a search, and keeps what could not be read."""
+
+    def __init__(self, session: CalendarSession, search: _Search) -> None:
+        self.session, self.search = session, search
+        self.incomplete: list[results.IncompleteCalendar] = []
+        self.read = False  # whether there was any answer
+
+    def failed(self, calendar: Calendar, reason: Any) -> None:
+        title = results.cut(calendar.title, _MAX_TITLE)
+        self.incomplete.append(results.IncompleteCalendar(untrusted_calendar=title, reason=reason))
+
+    def _rows_of(self, calendar: Calendar, raw: RawEvent) -> list[_Row] | None:
+        """Return None if something in it could not be read."""
+        if raw.data is None:
+            return None
+        try:
+            parsed = ical.parse(raw.data)
+            rows = self.search.rows(calendar, raw.name, parsed)
+        except (ical.BadCalendar, InvalidInput, OverflowError):
+            return None
+        # What is unusual can hide another event, which is only seen if nothing else is shown.
+        empty = parsed.master is None and not parsed.overrides
+        return None if not rows and (empty or ical.unsupported(parsed)) else rows
+
+    def rows(self, calendars: list[Calendar]) -> Iterator[_Row]:
+        search = self.search
+        for calendar in calendars[:MAX_CALENDARS]:
+            problems = dict[str, None]()  # each once, in order
+            search.long_text = False
+            try:
+                for raw in self.session.query(
+                    calendar.name, search.begin - _DAY, search.stop + _DAY
+                ):
+                    self.read = True
+                    if raw.too_large:
+                        problems["event_too_large"] = None
+                        continue
+                    rows = self._rows_of(calendar, raw)
+                    if rows is None:
+                        problems["unreadable_events"] = None
+                    yield from rows or ()
+            except Incomplete as error:
+                problems[error.reason] = None
+            else:
+                self.read = True
+            if search.long_text:
+                problems["text_too_long"] = None
+            for problem in problems:
+                self.failed(calendar, problem)
+        if not self.read:
+            raise TemporaryFailure
+        for calendar in calendars[MAX_CALENDARS : 2 * MAX_CALENDARS]:
+            self.failed(calendar, "too_many_calendars")
+
+
 def _find(session: CalendarSession, arguments: FindEvents) -> results.Events:
     search = _Search(arguments)
     calendars = session.calendars()
@@ -408,64 +537,23 @@ def _find(session: CalendarSession, arguments: FindEvents) -> results.Events:
         calendars = [each for each in calendars if each.name == arguments.calendar]
         if not calendars:
             raise NotFound("There is no such calendar. Use a name from list_calendars.")
-    incomplete: list[results.IncompleteCalendar] = []
+    reader = _Reader(session, search)
+    incomplete = reader.incomplete
     unknown: list[results.EventItem] = []  # without a time
-    more_unknown = read = False
-
-    def failed(calendar: Calendar, reason: Any) -> None:
-        title = results.cut(calendar.title, _MAX_TITLE)
-        incomplete.append(results.IncompleteCalendar(untrusted_calendar=title, reason=reason))
-
-    def rows_of(calendar: Calendar, raw: RawEvent) -> list[_Row] | None:
-        """Return None if something in it could not be read."""
-        if raw.data is None:
-            return None
-        try:
-            parsed = ical.parse(raw.data)
-            rows = search.rows(calendar, raw.name, parsed)
-        except (ical.BadCalendar, InvalidInput, OverflowError):
-            return None
-        # What is unusual can hide another event, which is only seen if nothing else is shown.
-        empty = parsed.master is None and not parsed.overrides
-        return None if not rows and (empty or ical.unsupported(parsed)) else rows
+    more_unknown = False
 
     def timed() -> Iterator[tuple[datetime, int, results.EventItem]]:
-        nonlocal more_unknown, read
-        number = 0  # so that two items are never compared
-        for calendar in calendars[:MAX_CALENDARS]:
-            problems = dict[str, None]()  # each once, in order
-            search.long_text = False
-            try:
-                for raw in session.query(calendar.name, search.begin - _DAY, search.stop + _DAY):
-                    read = True
-                    if raw.too_large:
-                        problems["event_too_large"] = None
-                        continue
-                    rows = rows_of(calendar, raw)
-                    if rows is None:
-                        problems["unreadable_events"] = None
-                    for time, item, _ in rows or ():
-                        if time is not None:
-                            number += 1
-                            yield time, number, item
-                        elif len(unknown) < _MAX_WITHOUT_TIME:
-                            unknown.append(item)
-                        else:
-                            more_unknown = True
-            except Incomplete as error:
-                problems[error.reason] = None
+        nonlocal more_unknown
+        # The number is there so that two items are never compared.
+        for number, row in enumerate(reader.rows(calendars)):
+            if row.time is not None:
+                yield row.time, number, row.item
+            elif len(unknown) < _MAX_WITHOUT_TIME:
+                unknown.append(row.item)
             else:
-                read = True
-            if search.long_text:
-                problems["text_too_long"] = None
-            for problem in problems:
-                failed(calendar, problem)
+                more_unknown = True
 
     best = heapq.nsmallest(arguments.limit + 1, timed())  # keeps only so many
-    if not read:
-        raise TemporaryFailure
-    for calendar in calendars[MAX_CALENDARS : 2 * MAX_CALENDARS]:
-        failed(calendar, "too_many_calendars")
     events = [item for *_, item in best[: arguments.limit]] + unknown
     truncated = len(best) > arguments.limit or more_unknown
     reached = (
@@ -495,14 +583,96 @@ def _find(session: CalendarSession, arguments: FindEvents) -> results.Events:
     )
 
 
-async def find_events(call: Call, arguments: FindEvents) -> Answer:
+def _check_range(arguments: FindEvents | FreeTime, most: int) -> None:
     days = (arguments.to - arguments.from_).days + 1
-    if not 1 <= days <= _MAX_DAYS:
-        raise InvalidInput(f"'to' must not be before 'from', and at most {_MAX_DAYS} days in all.")
+    if not 1 <= days <= most:
+        raise InvalidInput(f"'to' must not be before 'from', and at most {most} days in all.")
     if arguments.from_.year < 1900 or arguments.to.year > 2200:
         raise InvalidInput("The years must be from 1900 to 2200.")
+
+
+async def find_events(call: Call, arguments: FindEvents) -> Answer:
+    _check_range(arguments, _MAX_DAYS)
     result = await call.calendar(lambda session: _find(session, arguments))
     return Answer(result=result, count=len(result.events))
+
+
+# --- Free time
+
+_NOT_CERTAIN = (
+    "The gaps are not certain: some appointments could not be read, or their times are not known, "
+    "see incomplete and unclear_events. Tell the user, and never call the time free."
+)
+_MORE_GAPS = "There are more gaps than listed. Ask for later days, or for longer gaps."
+
+
+def _merged(spans: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    """Sort them and join those that overlap or touch."""
+    result: list[tuple[datetime, datetime]] = []
+    for start, end in sorted(spans):
+        if result and start <= result[-1][1]:
+            result[-1] = result[-1][0], max(end, result[-1][1])
+        else:
+            result.append((start, end))
+    return result
+
+
+def _free(session: CalendarSession, arguments: FreeTime, zone: tzinfo) -> results.FreeTime:
+    calendars = session.calendars()
+    own = [each for each in calendars if each.kind == "own"]
+    if not own:
+        raise NotFound("No own calendar of the user was found, so free time is not known.")
+    reader = _Reader(session, _Search(arguments, zone))
+    busy: list[tuple[datetime, datetime]] = []
+    unclear = set[str]()
+    for row in reader.rows(own):
+        if row.item.not_expanded or not row.exact or row.time is None:
+            unclear.add(row.item.id)
+        if row.time is not None:
+            busy.append((row.time.astimezone(UTC), row.until or _LATEST))
+    for calendar in calendars:
+        if calendar.kind != "own" and not calendar.owner_known:
+            reader.failed(calendar, "failed")
+
+    days = (arguments.from_ + _DAY * n for n in range((arguments.to - arguments.from_).days + 1))
+    hours = [
+        (_at(day, arguments.hours_from, zone), _at(day, arguments.hours_to, zone)) for day in days
+    ]
+    blocked = _merged(busy)
+    least = timedelta(minutes=arguments.minutes)
+    gaps: list[results.Gap] = []
+    for start, stop in _merged(hours):
+        for begin, end in [*blocked, (stop, stop)]:
+            until = min(begin, stop)
+            if until - start >= least:
+                shown = (each.astimezone(zone).isoformat() for each in (start, until))
+                gaps.append(results.Gap(start=next(shown), end=next(shown)))
+            start = max(start, end)
+    certain = not unclear and not reader.incomplete
+    notes = [results.UNTRUSTED]
+    if not certain:
+        notes.append(_NOT_CERTAIN)
+    if len(gaps) > _MAX_GAPS:
+        notes.append(_MORE_GAPS)
+    return results.FreeTime(
+        gaps=gaps[:_MAX_GAPS],
+        certain=certain,
+        truncated=len(gaps) > _MAX_GAPS,
+        unclear_events=len(unclear),
+        incomplete=reader.incomplete,
+        notes=notes,
+    )
+
+
+async def find_free_time(call: Call, arguments: FreeTime) -> Answer:
+    _check_range(arguments, _MAX_FREE_DAYS)
+    if arguments.hours_to <= arguments.hours_from:
+        raise InvalidInput("'hours_to' must be after 'hours_from'.")
+    zone = zone_named(arguments.time_zone)
+    if zone is None:
+        raise InvalidInput("'time_zone' is not known. Use a name such as Europe/Berlin.")
+    result = await call.calendar(lambda session: _free(session, arguments, zone))
+    return Answer(result=result, count=len(result.gaps))
 
 
 # --- One event
@@ -730,6 +900,22 @@ TOOLS: list[Tool[Any]] = [
         arguments=FindEvents,
         result=results.Events,
         run=find_events,
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+    ),
+    Tool(
+        name="find_free_time",
+        title="Find free time",
+        description=(
+            "Find gaps between the appointments in the user's own calendars in SOGo. Calendars "
+            "that others share are not looked at. Appointments that are cancelled or marked as "
+            "free (transparent) do not block time; whole days do. If certain is false, tell the "
+            "user that there may be appointments in the gaps."
+        ),
+        permission=Permission.READ,
+        calendar=True,
+        arguments=FreeTime,
+        result=results.FreeTime,
+        run=find_free_time,
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
     ),
 ]
