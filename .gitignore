@@ -5,3 +5,7 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 dist/
+
+# Local handover / memory export (not part of the repo)
+/HANDOVER.md
+/PROJECT-MEMORY.md
