@@ -5,11 +5,14 @@ import pytest
 from mailcow_mcp.mail.errors import InvalidInput
 from mailcow_mcp.mail.ids import (
     ContactId,
+    EventId,
     MessageId,
     decode,
     decode_contact,
+    decode_event,
     encode,
     encode_contact,
+    encode_event,
     to_text,
 )
 
@@ -135,3 +138,15 @@ def test_message_and_contact_ids_are_not_taken_for_each_other() -> None:
 
 def test_repr_hides_the_contact() -> None:
     assert "vcf" not in repr(CONTACTS[0]) and "personal" not in repr(CONTACTS[0])
+
+
+def test_event_ids() -> None:
+    event = EventId("personal", "A1-B2.ics")
+    text = encode_event(event)
+    assert decode_event(text) == event and "personal" not in repr(event)
+    contact = encode_contact(ContactId("personal", "A1-B2.ics"))
+    for wrong, read in ((contact, decode_event), (text, decode_contact), (text, decode)):
+        with pytest.raises(InvalidInput):
+            read(wrong)
+    with pytest.raises(InvalidInput):
+        encode_event(EventId("..", "a"))

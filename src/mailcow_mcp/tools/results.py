@@ -552,6 +552,72 @@ class Calendars(Result):
     calendars: list[CalendarItem]
 
 
+class EventItem(BaseModel):
+    """One time of an appointment."""
+
+    id: str
+    occurrence: Annotated[
+        str | None, Field(description="Which one of a series. Together with id.")
+    ] = None
+    start: Annotated[
+        str | None,
+        Field(
+            description="With the offset of time_zone. Without an offset, it is local time "
+            "wherever the user is. Missing if it could not be calculated."
+        ),
+    ] = None
+    end: Annotated[
+        str | None,
+        Field(description="Of whole days the last day, inclusive. Missing if it is not known."),
+    ] = None
+    all_day: bool
+    time_zone: str | None = None
+    untrusted_unknown_time_zone: Annotated[
+        str | None,
+        Field(description="A time zone in the event that this server does not know."),
+    ] = None
+    stored_start: Annotated[
+        str | None,
+        Field(description="Only without start: what is stored, for a series its first time."),
+    ] = None
+    untrusted_summary: str
+    untrusted_calendar: str
+    calendar_kind: BookKind
+    recurring: bool
+    visibility: Literal["public", "private", "confidential"]
+    has_participants: bool
+    not_expanded: Annotated[
+        bool,
+        Field(description="It may take place at more or other times than listed here."),
+    ] = False
+    untrusted_rule: Annotated[
+        str | None, Field(description="The rule of the series, only if not_expanded.")
+    ] = None
+
+
+class IncompleteCalendar(BaseModel):
+    untrusted_calendar: str
+    reason: Literal[
+        "time",
+        "too_large",
+        "failed",
+        "event_too_large",
+        "unreadable_events",
+        "too_many_calendars",
+    ]
+
+
+class Events(Result):
+    events: list[EventItem]
+    truncated: Annotated[bool, Field(description="There are more events than listed.")]
+    reached_limit: Annotated[
+        bool, Field(description="A limit of this server was reached, so events may be missing.")
+    ]
+    incomplete: Annotated[
+        list[IncompleteCalendar], Field(description="Calendars that were not read completely.")
+    ]
+
+
 # --- What a tool returns
 
 

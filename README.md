@@ -439,7 +439,7 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 | `MCP_ALLOW_SHARED_FOLDERS` | `true` | Offer the box **Move mail into and out of shared folders**. Needs **Organise**. `false` also takes it from existing connections |
 | `MCP_ALLOW_CONTACTS` | `false` | Let users allow reading [contacts](#contacts). Needs the gate. `false` also takes it from existing connections. See [Switching contacts on](#switching-contacts-on) |
 | `MCP_ALLOW_CONTACT_WRITE` | `false` | Let users allow [changing contacts](#changing-contacts). Needs `MCP_ALLOW_CONTACTS`. `false` also takes it from existing connections. See [Switching writing on](#switching-writing-on) |
-| `MCP_ALLOW_CALENDAR` | `no` | Let users allow calendars: `no`, `read` or `write`. Needs the gate. Lowering it also takes it from existing connections. So far the only calendar tool is `list_calendars`, which lists the calendars; appointments cannot be read or changed yet |
+| `MCP_ALLOW_CALENDAR` | `no` | Let users allow calendars: `no`, `read` or `write`. Needs the gate. Lowering it also takes it from existing connections. So far, `list_calendars` lists the calendars and `find_events` finds appointments; they cannot be changed yet |
 | `MCP_ALLOW_CALENDAR_SHARED` | `true` | With `write`, offer the box **Write into calendars that belong to others**. `false` also takes the right from existing connections |
 | `MCP_ALLOW_CALENDAR_INVITE` | `true` | With `write`, offer the box **Invite people to appointments**, which also needs **Send**. `false` also takes the right from existing connections |
 | `MCP_BULK_MAX` | `1000` | The most messages in one [selection](#many-messages-at-once), at most 1000. `0` switches selections off |

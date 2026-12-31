@@ -1,8 +1,10 @@
 """The tools for calendars, over HTTP with the SDK's client, and a CalDAV server behind them."""
 
 import asyncio
+import time
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +12,14 @@ import pytest
 from dav_server import MAILBOX, DavServer, multistatus, response
 from mcp_site import MODES, McpSite, data, error, issue_tokens, make_settings
 from oauth_server import PASSWORD, events
-from test_dav_calendar import BASE, collection
+from test_dav_calendar import BASE, collection, found
 
 from mailcow_mcp.config import CalendarLevel, Grant, Permission
 from mailcow_mcp.dav import client
+from mailcow_mcp.dav.ical import parse
 from mailcow_mcp.mail import errors
+from mailcow_mcp.mail.ids import EventId, decode_event
+from mailcow_mcp.tools import access, calendar
 
 
 @pytest.fixture
@@ -141,3 +146,301 @@ def test_a_failure_is_not_an_empty_list(mcp: McpSite, dav: DavServer, capsys: An
     dav.answers[BASE] = (500, b"")
     assert error(mcp.call(token(mcp), "list_calendars"))
     assert outcome(capsys) == ("list_calendars", 0, "temporary")
+
+
+# --- find_events
+
+BERLIN = "DTSTART;TZID=Europe/Berlin:"
+OWN = f"{BASE}personal/"
+
+
+def vevent(*lines: str, title: str = "Dentist", uid: str = "1") -> str:
+    return "\r\n".join(["BEGIN:VEVENT", f"UID:{uid}", f"SUMMARY:{title}", *lines, "END:VEVENT"])
+
+
+def ics(*events: str) -> str:
+    return "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", *events, "END:VCALENDAR", ""])
+
+
+def one(*lines: str, title: str = "Dentist") -> str:
+    return ics(vevent(*lines, title=title))
+
+
+@pytest.fixture
+def fill(dav: DavServer) -> Any:
+    """Put events into the calendar "personal"; the others are empty."""
+
+    def fill(*texts: str, calendar: str = "personal") -> None:
+        for name in ("team", "holidays", "personal"):
+            dav.answers.setdefault(f"{BASE}{name}/", (207, multistatus()))
+        entries = [found(f"{i}.ics", text) for i, text in enumerate(texts)]
+        answer = multistatus(*entries).replace(OWN.encode(), f"{BASE}{calendar}/".encode())
+        dav.answers[f"{BASE}{calendar}/"] = (207, answer)
+
+    fill()
+    return fill
+
+
+def find(mcp: McpSite, first: str = "2027-01-04", to: str = "2027-01-10", **more: Any) -> Any:
+    return data(mcp.call(token(mcp), "find_events", {"from": first, "to": to, **more}))
+
+
+def starts(result: Any) -> list[Any]:
+    return [each.get("start") for each in result["events"]]
+
+
+def test_find_one(mcp: McpSite, fill: Any, capsys: Any) -> None:
+    fill(one(f"{BERLIN}20270105T100000", "DTEND;TZID=Europe/Berlin:20270105T103000"))
+    result = find(mcp)
+    (event,) = result["events"]
+    assert decode_event(event.pop("id")) == EventId("personal", "0.ics")
+    assert event == {
+        "start": "2027-01-05T10:00:00+01:00",
+        "end": "2027-01-05T10:30:00+01:00",
+        "all_day": False,
+        "time_zone": "Europe/Berlin",
+        "untrusted_summary": "Dentist",
+        "untrusted_calendar": "Title personal",
+        "calendar_kind": "own",
+        "recurring": False,
+        "visibility": "public",
+        "has_participants": False,
+        "not_expanded": False,
+    }
+    assert (result["truncated"], result["reached_limit"], result["incomplete"]) == (False,) * 2 + (
+        [],
+    )
+    assert outcome(capsys) == ("find_events", 1, "ok")
+
+
+def test_nothing_found(mcp: McpSite, fill: Any) -> None:
+    result = find(mcp)
+    assert result["events"] == [] and result["incomplete"] == [] and not result["reached_limit"]
+
+
+def test_series_with_a_moved_and_an_excluded_one(mcp: McpSite, fill: Any) -> None:
+    zone = "RECURRENCE-ID;TZID=Europe/Berlin:"
+    fill(
+        ics(
+            vevent(
+                f"{BERLIN}20261201T100000",
+                "DURATION:PT1H",
+                "RRULE:FREQ=DAILY",
+                "EXDATE;TZID=Europe/Berlin:20270105T100000",
+            ),
+            vevent(f"{zone}20270106T100000", f"{BERLIN}20270106T150000", title="Later"),
+            vevent(f"{zone}20270107T100000", f"{BERLIN}20270301T100000", title="Out"),
+            vevent("RECURRENCE-ID:20270201T090000Z", f"{BERLIN}20270108T080000", title="In"),
+        )
+    )
+    result = find(mcp, "2027-01-05", "2027-01-08")
+    assert [
+        (e["start"][:16], e["untrusted_summary"], e["occurrence"]) for e in result["events"]
+    ] == [
+        ("2027-01-06T15:00", "Later", "2027-01-06T09:00:00Z"),
+        ("2027-01-08T08:00", "In", "2027-02-01T09:00:00Z"),
+        ("2027-01-08T10:00", "Dentist", "2027-01-08T09:00:00Z"),
+        ("2027-01-09T10:00", "Dentist", "2027-01-09T09:00:00Z"),  # the 8th, west of the ocean
+    ]
+    assert all(e["recurring"] and not e["not_expanded"] for e in result["events"])
+    assert result["events"][2]["end"] == "2027-01-08T11:00:00+01:00"
+
+
+def test_what_is_already_running(mcp: McpSite, fill: Any) -> None:
+    fill(
+        one("DTSTART;VALUE=DATE:20270101", "DTEND;VALUE=DATE:20270105", title="Holiday"),
+        one("DTSTART;VALUE=DATE:20270101", "DTEND;VALUE=DATE:20270104", title="Over"),
+        one("DTSTART:20261227T080000", "DURATION:P9D", "RRULE:FREQ=MONTHLY", title="Shift"),
+    )
+    holiday, shift = sorted(find(mcp)["events"], key=lambda e: e["untrusted_summary"])
+    assert (holiday["start"], holiday["end"], holiday["all_day"]) == (
+        "2027-01-01",
+        "2027-01-04",
+        True,
+    )
+    assert (shift["start"], shift["end"]) == ("2026-12-27T08:00:00", "2027-01-05T08:00:00")
+    assert shift["occurrence"] == "2026-12-27T08:00:00" and "time_zone" not in shift
+
+
+def test_any_offset_of_the_user(mcp: McpSite, fill: Any, dav: DavServer) -> None:
+    fill(
+        *(
+            one(f"DTSTART:{time}", title=time)
+            for time in ("20270103T095900Z", "20270103T100000Z", "20270105T115900Z")
+        ),
+        one("DTSTART:20270105T120000Z", title="too late"),
+    )
+    assert starts(find(mcp, "2027-01-04", "2027-01-04")) == [
+        "2027-01-03T10:00:00+00:00",
+        "2027-01-05T11:59:00+00:00",
+    ]
+    assert any(b'start="20270103T000000Z" end="20270106T000000Z"' in body for body in dav.bodies)
+
+
+@pytest.mark.parametrize("rule", ["", "RRULE:FREQ=DAILY"])
+def test_unknown_zone(mcp: McpSite, fill: Any, rule: str) -> None:
+    fill(one("DTSTART;TZID=Nowhere/City:20270105T100000", *filter(None, [rule])))
+    result = find(mcp)
+    (event,) = result["events"]
+    assert event["untrusted_unknown_time_zone"] == "Nowhere/City"
+    assert event["stored_start"] == "2027-01-05T10:00:00" and event["not_expanded"]
+    assert "start" not in event and "time_zone" not in event
+    assert any("does not know the zone" in note for note in result["notes"])
+
+
+def test_unknown_zone_of_the_end(mcp: McpSite, fill: Any) -> None:
+    fill(one(f"{BERLIN}20270102T100000", "DTEND;TZID=Nowhere:20270104T100000"))
+    (event,) = find(mcp)["events"]
+    assert event["untrusted_unknown_time_zone"] == "Nowhere" and "end" not in event
+
+
+def test_rule_that_is_not_expanded(mcp: McpSite, fill: Any) -> None:
+    fill(
+        one(f"{BERLIN}20270105T100000", "RRULE:FREQ=HOURLY", title="Odd"),
+        *(one(f"{BERLIN}20270106T100000") for _ in range(3)),
+    )
+    result = find(mcp, limit=1)
+    assert result["truncated"]
+    timed, odd = result["events"]
+    assert timed["start"] and odd["untrusted_summary"] == "Odd"
+    assert odd["not_expanded"] and odd["untrusted_rule"] == "FREQ=HOURLY" and "start" not in odd
+    assert any("never call the time free" in note for note in result["notes"])
+
+
+def test_times_are_shown_also_if_not_expanded(mcp: McpSite, fill: Any) -> None:
+    # The start does not fit the rule, which the standard does not define.
+    fill(one(f"{BERLIN}20270105T100000", "RRULE:FREQ=WEEKLY;BYDAY=WE"))
+    events = find(mcp)["events"]
+    assert [e["start"][:10] for e in events] == ["2027-01-05", "2027-01-06"]
+    assert all(e["not_expanded"] and e["untrusted_rule"] for e in events)
+
+
+def test_series_share_the_limits(mcp: McpSite, fill: Any, monkeypatch: Any) -> None:
+    series = one("DTSTART:20270104T080000Z", "RRULE:FREQ=DAILY;COUNT=5", title="Series")
+    fill(series, series, one("DTSTART:20270105T090000Z", title="Single"))
+    assert len(find(mcp)["events"]) == 11
+    # The first series takes 5 occurrences, and 6 steps to see its end.
+    for name, value, expected in (("MAX_STEPS", 7, 7), ("MAX_OCCURRENCES", 7, 8)):
+        with monkeypatch.context() as patch:
+            patch.setattr(calendar, name, value)
+            result = find(mcp)
+        assert result["reached_limit"] and len([s for s in starts(result) if s]) == expected
+        assert any(e["not_expanded"] for e in result["events"])
+        assert "Single" in [e["untrusted_summary"] for e in result["events"]]
+        assert any("Not everything was read" in note for note in result["notes"])
+
+
+def test_many_events_without_times(mcp: McpSite, fill: Any) -> None:
+    fill(*[one("DTSTART:20270104T080000Z", "RRULE:FREQ=HOURLY")] * 21)
+    result = find(mcp)
+    assert len(result["events"]) == 20 and result["truncated"] and result["reached_limit"]
+
+
+def test_query(mcp: McpSite, fill: Any) -> None:
+    fill(
+        one("DTSTART:20270105T080000Z", "LOCATION:Große Straße", title="Arzt"),
+        one("DTSTART:20270106T080000Z", title="Other"),
+    )
+    assert starts(find(mcp, query="STRASSE arzt")) == ["2027-01-05T08:00:00+00:00"]
+    assert find(mcp, query="nobody")["events"] == []
+
+
+def test_one_calendar(mcp: McpSite, fill: Any, dav: DavServer) -> None:
+    fill(one("DTSTART:20270105T080000Z"), calendar="team")
+    assert len(find(mcp, calendar="team")["events"]) == 1
+    assert [path for method, path, _ in dav.requests if method == "REPORT"] == [f"{BASE}team/"]
+    text = {"from": "2027-01-05", "to": "2027-01-05", "calendar": "nobody"}
+    assert "list_calendars" in error(mcp.call(token(mcp), "find_events", text))
+
+
+@pytest.mark.parametrize(
+    ("first", "to"),
+    [("2027-01-01", "2027-04-03"), ("2027-01-02", "2027-01-01"), ("0001-01-01", "0001-01-02")],
+)
+def test_refused_ranges(mcp: McpSite, dav: DavServer, first: str, to: str) -> None:
+    assert error(mcp.call(token(mcp), "find_events", {"from": first, "to": to}))
+    assert dav.requests == []
+
+
+def test_longest_range(mcp: McpSite, fill: Any) -> None:
+    assert find(mcp, "2027-01-01", "2027-04-02")["events"] == []
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("nonsense", "unreadable_events"),
+        (ics(), "unreadable_events"),
+        # The second event is not read, so it is not known whether it fits.
+        (ics(vevent(), vevent(title="Hidden")), "unreadable_events"),
+        (one("X-A:" + "a" * client.MAX_EVENT_READ), "event_too_large"),
+    ],
+)
+def test_events_that_cannot_be_read(mcp: McpSite, fill: Any, text: str, reason: str) -> None:
+    fill(text)
+    result = find(mcp, query="hidden")
+    assert result["events"] == []
+    assert result["incomplete"] == [{"untrusted_calendar": "Title personal", "reason": reason}]
+    assert result["reached_limit"] == (reason == "event_too_large")
+    assert any("Not everything was read" in note for note in result["notes"])
+
+
+def test_calendars_that_fail(mcp: McpSite, fill: Any, dav: DavServer, capsys: Any) -> None:
+    dav.answers[f"{BASE}team/"] = (500, b"")
+    result = find(mcp)
+    assert result["incomplete"] == [{"untrusted_calendar": "Title team", "reason": "failed"}]
+    dav.answers[OWN] = dav.answers[f"{BASE}holidays/"] = (500, b"")
+    range_ = {"from": "2027-01-05", "to": "2027-01-05"}
+    assert error(mcp.call(token(mcp), "find_events", range_))
+    assert outcome(capsys) == ("find_events", 0, "temporary")
+
+
+def test_deadline(mcp: McpSite, fill: Any, dav: DavServer, monkeypatch: Any) -> None:
+    fill(one("DTSTART:20270105T080000Z"))
+    monkeypatch.setattr(access, "CONTACT_SECONDS", 2.0)
+    dav.answers[f"{BASE}team/"] = lambda handler: time.sleep(1.5)
+    result = find(mcp)
+    assert len(result["events"]) == 1 and result["reached_limit"]
+    assert [each["reason"] for each in result["incomplete"]] == ["time", "time"]
+
+
+def test_the_21st_calendar(mcp: McpSite, dav: DavServer) -> None:
+    names = [f"c{number}" for number in range(21)]
+    dav.answers[BASE] = (207, multistatus(*(collection(n, MAILBOX, "read") for n in names)))
+    for name in names:
+        dav.answers[f"{BASE}{name}/"] = (207, multistatus())
+    result = find(mcp)
+    assert [each["reason"] for each in result["incomplete"]] == ["too_many_calendars"]
+    assert result["reached_limit"]
+
+
+def test_hostile_events_end_soon() -> None:
+    arguments = calendar.FindEvents.model_validate_json('{"from":"2027-01-01","to":"2027-04-02"}')
+    own = client.Calendar("personal", "Mine", "own", True, None)
+    override = "BEGIN:VEVENT\r\nUID:1\r\nRECURRENCE-ID:{0}\r\nDTSTART:{0}\r\nEND:VEVENT"
+    times = [
+        (datetime(2027, 1, 1) + timedelta(minutes=n)).strftime("%Y%m%dT%H%M%SZ")
+        for n in range(10_000)
+    ]
+    marks = "\u0301\u0316" * 100_000
+    for text in (
+        ics(
+            vevent("DTSTART:20270101T000000Z", "RRULE:FREQ=DAILY"),
+            *(override.format(each) for each in times),
+        ),
+        one("DTSTART:20270101T000000Z", "RDATE:" + ",".join(times * 4)),
+        one("DTSTART:20270101T000000Z", "DURATION:P99999W", "RRULE:FREQ=DAILY"),
+        one("DTSTART:00010101T000000Z", "RRULE:FREQ=DAILY;COUNT=999999999"),
+        one("DTSTART:20270101T000000Z", f"LOCATION:{marks}", title=marks),
+    ):
+        search = calendar._Search(arguments)
+        began = time.process_time()
+        assert search.rows(own, "a.ics", parse(text.encode()))
+        assert time.process_time() - began < 3
+
+
+def test_no_text_in_the_log(mcp: McpSite, fill: Any, capsys: Any) -> None:
+    fill(one("DTSTART:20270105T080000Z", title="Secret"), "Secret nonsense")
+    find(mcp, query="secret", calendar="personal")
+    logged = str(events(capsys)).lower()
+    assert "secret" not in logged and "personal" not in logged

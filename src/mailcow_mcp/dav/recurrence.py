@@ -32,6 +32,14 @@ class Expansion(NamedTuple):
     not_expanded: bool  # there may be more: show the rule, and never call the time free
 
 
+@dataclass(slots=True)
+class Used:
+    """What a call of occurrences() needed, so that several can share one limit."""
+
+    steps: int = 0
+    limited: bool = False  # a limit was reached, so times may be missing
+
+
 class _Unsupported(Exception):
     """The rule or a time cannot be read reliably."""
 
@@ -56,6 +64,7 @@ def occurrences(
     *,
     max_steps: int,
     max_occurrences: int,
+    used: Used | None = None,
 ) -> Expansion:
     """Return the starts from `window_start` until before `window_end`.
 
@@ -73,7 +82,13 @@ def occurrences(
         return Expansion([], unclear)
     try:
         times, not_expanded = _expand(
-            master, overrides, window_start, window_end, max_steps, max_occurrences
+            master,
+            overrides,
+            window_start,
+            window_end,
+            max_steps,
+            max_occurrences,
+            used or Used(),
         )
         return Expansion(times, not_expanded or unclear)
     except (_Unsupported, OverflowError):  # OverflowError: at the first or last day there is
@@ -87,13 +102,16 @@ def _expand(
     window_end: datetime,
     max_steps: int,
     max_occurrences: int,
+    used: Used,
 ) -> Expansion:
     start = event.dtstart
     if start is None or event.times_unread:
         raise _Unsupported
     steps = len(event.exdates) + len(event.rdates) + len(overrides)
     if steps > max_steps:
+        used.limited = True
         raise _Unsupported
+    used.steps = steps
     local = window_start.tzinfo
     assert local is not None
 
@@ -115,11 +133,12 @@ def _expand(
     if event.rrule:
         rule = _rule(event.rrule, start, local)
         inside, limited = _series(
-            rule, start, local, removed, begin, end, max_steps - steps, max_occurrences
+            rule, start, local, removed, begin, end, max_steps - steps, max_occurrences, used
         )
         found |= inside
         complete = not limited
     ordered = sorted(found)
+    used.limited = used.limited or len(ordered) > max_occurrences
     zone = _zone(start, local)
     return Expansion(
         [time.astimezone(zone) for time in ordered[:max_occurrences]],
@@ -136,6 +155,7 @@ def _series(
     end: datetime,
     max_steps: int,
     max_occurrences: int,
+    used: Used,
 ) -> tuple[set[datetime], bool]:
     """Return the occurrences of the rule in the window, and whether some may be missing."""
     first = _instant(start, local)
@@ -149,7 +169,9 @@ def _series(
     steps = counted = 0
     for number, (cost, days) in enumerate(_periods(rule, start.when, low, high)):
         steps += cost
+        used.steps += cost
         if steps > max_steps:
+            used.limited = True
             return found, True
         times = [_instant(_on(start, day), local) for day in days]
         if number == 0:
@@ -358,6 +380,19 @@ def _instant(moment: Moment, local: tzinfo) -> datetime:
     if not isinstance(when, datetime):
         when = datetime(when.year, when.month, when.day)
     return when.replace(tzinfo=_zone(moment, local)).astimezone(UTC)
+
+
+def local_time(moment: Moment, local: tzinfo) -> datetime | None:
+    """Return the time in its own zone, or None if the zone is unknown."""
+    try:
+        return _instant(moment, local).astimezone(_zone(moment, local))
+    except (_Unsupported, OverflowError):
+        return None
+
+
+def is_zoned(moment: Moment) -> bool:
+    """Whether it is an instant, and not a whole day or a time without a zone."""
+    return _kind(moment) == "zone"
 
 
 def _is_moved(time: datetime, start: Moment, local: tzinfo) -> bool:
