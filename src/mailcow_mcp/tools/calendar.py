@@ -6,7 +6,6 @@ What others can write, such as the title of a calendar, is in a field whose name
 
 import heapq
 from collections.abc import Iterator
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, NamedTuple
@@ -200,6 +199,15 @@ def _occurrence(time: datetime, moment: Moment) -> str:
     return _stored(time, moment)
 
 
+def _shown_end(event: Event, start: Moment, time: datetime, end: datetime) -> str | None:
+    """Return the end as results show it, or None if it cannot be computed."""
+    try:  # in the zone of the start, the end can be after the last day there is
+        shown = end - _DAY if event.all_day else end.astimezone(time.tzinfo)
+    except OverflowError:
+        return None
+    return _stored(shown, start)
+
+
 def _unknown_zone(events: Iterator[Event]) -> str | None:
     for event in events:
         moments = (event.dtstart, event.dtend, event.recurrence_id, *event.exdates, *event.rdates)
@@ -306,9 +314,8 @@ class _Search:
                 if time < begin and end and end <= begin:
                     continue
                 fields = {"start": _stored(time, start), **more}
-                if end and length.exact:
-                    shown = end - _DAY if event.all_day else end.astimezone(time.tzinfo)
-                    fields["end"] = _stored(shown, start)
+                if end and length.exact and (last := _shown_end(event, start, time, end)):
+                    fields["end"] = last
                 if "occurrence" not in more and (event.rrule or event.rdates or parsed.overrides):
                     fields["occurrence"] = _occurrence(time, start)
                 row = item(event, time, expanded, **fields)
@@ -586,11 +593,9 @@ def _details(
     if start and time:
         fields["start"] = _stored(time, start)
         length = _length(event)
-        if length.exact and (end := length.end(time)):
-            # In the zone of the start, the end can be after the last day there is.
-            with suppress(OverflowError):
-                shown = end - _DAY if event.all_day else end.astimezone(time.tzinfo)
-                fields["end"] = _stored(shown, start)
+        end = length.end(time) if length.exact else None
+        if end and (last := _shown_end(event, start, time, end)):
+            fields["end"] = last
         if is_zoned(start):
             fields["time_zone"] = cut(start.tzid or "UTC", _MAX_ZONE, "time_zone")
     elif start:

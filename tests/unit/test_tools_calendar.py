@@ -725,3 +725,11 @@ def test_get_occurrence_of_a_series_without_a_rule(mcp: McpSite, dav: DavServer)
     text = ics(vevent("DTSTART:20270105T100000Z"), moved)
     event = data(get(mcp, dav, text, "2027-01-05T10:00:00Z"))["event"]
     assert event["start"] == "2027-01-05T10:00:00+00:00"
+
+
+def test_find_with_an_end_after_the_last_day(mcp: McpSite, fill: Any) -> None:
+    fill(one("DTSTART;TZID=Asia/Tokyo:20270105T100000", "DTEND:99991231T235900Z"))
+    result = find(mcp)
+    (event,) = result["events"]
+    assert event["start"] == "2027-01-05T10:00:00+09:00" and "end" not in event
+    assert result["incomplete"] == []
