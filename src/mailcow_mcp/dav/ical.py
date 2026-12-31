@@ -99,6 +99,10 @@ class Event:
     other_alarms: int = 0  # they are in extra_lines
     times_unread: bool = False  # a time or a rule is not in the fields above: do not expand
     strange: bool = False  # see unsupported()
+    # Only read, never written, so they do not count when events are compared.
+    cancelled: bool = field(default=False, compare=False)  # its line is in extra_lines
+    # The part of `duration` in days and weeks: whole days in local time, not 24 hours each.
+    duration_days: int = field(default=0, compare=False)
 
     @property
     def all_day(self) -> bool:
@@ -279,6 +283,14 @@ def _duration(value: str) -> timedelta | None:
     return -duration if found[1] == "-" else duration
 
 
+def _whole_days(value: str) -> int:
+    found = _DURATION.fullmatch(value.upper())
+    if found is None:
+        return 0
+    days = int(found[2] or 0) * 7 + int(found[3] or 0)
+    return -days if found[1] == "-" else days
+
+
 def _reminder(item: _Line | _Component) -> int | None:
     """Return the minutes if this is the alarm that the tools made."""
     if not isinstance(item, _Component) or item.name != "VALARM":
@@ -311,7 +323,7 @@ def _event(component: _Component) -> Event:
     extra: list[str] = []
     reminder: int | None = None
     alarms = 0
-    strange = unread = False
+    strange = unread = cancelled = False
     for item in component.items:
         strange = strange or any(line.odd for line in _flat(item))
         if isinstance(item, _Line) and item.name in _MODELLED and _hides_person(item):
@@ -334,6 +346,8 @@ def _event(component: _Component) -> Event:
         else:
             strange = strange or item.name in _ONCE
             unread = unread or item.name in ("EXRULE", "RRULE")
+            if item.name == "STATUS":
+                cancelled = cancelled or item.value.strip().upper() == "CANCELLED"
         extra += [line.text for line in _flat(item)]
 
     def value(name: str) -> str:
@@ -385,6 +399,8 @@ def _event(component: _Component) -> Event:
         other_alarms=alarms,
         times_unread=unread,
         strange=strange or unread or not uid or ("SEQUENCE" in once and not numbered),
+        cancelled=cancelled,
+        duration_days=_whole_days(value("DURATION")),
     )
 
 

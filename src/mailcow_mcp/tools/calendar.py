@@ -8,7 +8,7 @@ import heapq
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 from unicodedata import normalize
 
 from mcp_types import ToolAnnotations
@@ -27,11 +27,14 @@ from mailcow_mcp.tools.results import Answer, Arguments
 
 _MAX_TITLE = 500
 _MAX_ZONE = 100
-MAX_STEPS, MAX_OCCURRENCES = 20_000, 2_000  # for all series of a call
+MAX_STEPS, MAX_ALL_STEPS = 20_000, 300_000  # for one series, and for all of a call
+MAX_SERIES, MAX_OCCURRENCES = 400, 2_000  # occurrences, in the same way
 _MAX_DAYS = 92
 _MAX_WITHOUT_TIME = 20  # events in a result whose times are not known
 _DAY = timedelta(days=1)
+_MONTH = timedelta(days=32)
 _EARLIEST = datetime(1, 1, 3, tzinfo=UTC)
+_LATEST = datetime.max.replace(tzinfo=UTC)
 _NO_WRITE = "This connection may only read calendars."
 _NOT_SHARED = "This connection may not write into calendars that belong to others."
 
@@ -77,6 +80,13 @@ _NOT_EXPANDED = (
 _UNKNOWN_ZONE = (
     "untrusted_unknown_time_zone: this server does not know the zone, so the time is not certain. "
     "Tell the user."
+)
+_COVERED = (
+    "Of a series whose events overlap, only the latest that began before the range is listed."
+)
+_LONG_TEXT = (
+    f"text_too_long: only the first {_MAX_TITLE} characters of a title or place are searched. An "
+    "event with a longer one was left out, although the query may fit it."
 )
 _INCOMPLETE = (
     "Not everything was read, see incomplete and reached_limit. So there may be more "
@@ -130,6 +140,20 @@ def _folded(text: str) -> str:
 class _Length:
     most: timedelta | None  # None: not known at all
     exact: bool
+    days: int = 0  # how much of it is whole days in local time
+
+    def end(self, start: datetime) -> datetime | None:
+        """Return the latest end in UTC, or None if it is not known."""
+        if self.most is None:
+            return None
+        days = timedelta(self.days)
+        try:
+            if days:  # over a change of the clock, a day has 23 or 25 hours
+                zone = start.tzinfo
+                start = (start.replace(tzinfo=None) + days).replace(tzinfo=zone)
+            return start.astimezone(UTC) + (self.most - days)
+        except OverflowError:
+            return None
 
 
 def _length(event: Event) -> _Length:
@@ -141,7 +165,9 @@ def _length(event: Event) -> _Length:
         return _Length(last - date(start.when.year, start.when.month, start.when.day) + _DAY, True)
     if event.dtend is None:
         length = event.duration or timedelta(0)
-        return _Length(max(length, timedelta(0)), length >= timedelta(0))
+        if length < timedelta(0):
+            return _Length(timedelta(0), False)
+        return _Length(length, True, event.duration_days if event.duration else 0)
     begin, end = local_time(start, UTC), local_time(event.dtend, UTC)
     if begin and end and is_zoned(start) == is_zoned(event.dtend):
         return _Length(max(end - begin, timedelta(0)), end >= begin)
@@ -175,7 +201,29 @@ def _unknown_zone(events: Iterator[Event]) -> str | None:
     return None
 
 
-_Row = tuple[datetime | None, results.EventItem]
+class _Row(NamedTuple):
+    time: datetime | None
+    item: results.EventItem
+    ends: datetime | None = None  # only if it began before the range
+
+
+def _without_covered(rows: list[_Row]) -> list[_Row]:
+    """Of the events of a series that began before the range, keep the one that ends last.
+
+    Otherwise one series with long events could fill the whole result.
+    """
+    kept: list[_Row] = []
+    # Another state is not covered: a cancelled event must not hide one that takes place.
+    best: dict[tuple[bool, bool], _Row] = {}
+    for row in rows:
+        if row.time is None or row.ends is None:
+            kept.append(row)
+            continue
+        state = (row.item.cancelled, row.item.not_expanded)
+        other = best.get(state)
+        if other is None or (row.ends, row.time) > (other.ends, other.time):
+            best[state] = row
+    return kept + list(best.values())
 
 
 class _Search:
@@ -185,8 +233,9 @@ class _Search:
         self.words = _folded(arguments.query or "").split()
         self.begin = datetime(*arguments.from_.timetuple()[:3], tzinfo=UTC)
         self.stop = datetime(*arguments.to.timetuple()[:3], tzinfo=UTC) + _DAY
-        self.steps, self.occurrences = MAX_STEPS, MAX_OCCURRENCES
-        self.limited = False
+        self.steps, self.occurrences = MAX_ALL_STEPS, MAX_OCCURRENCES
+        self.limited = self.covered = False
+        self.long_text = False  # a text that did not fit was not searched to its end
 
     def _window(self, moment: Moment) -> tuple[datetime, datetime]:
         """Return the range in UTC. A day or a time without a zone is taken as UTC, too."""
@@ -196,7 +245,10 @@ class _Search:
 
     def _fits(self, event: Event) -> bool:
         text = f"{_folded(event.summary)}\n{_folded(event.location)}"
-        return all(word in text for word in self.words)
+        fits = all(word in text for word in self.words)
+        if not fits and max(len(event.summary), len(event.location)) > _MAX_TITLE:
+            self.long_text = True
+        return fits
 
     def rows(self, calendar: Calendar, name: str, parsed: ICalendar) -> list[_Row]:
         """Return what takes place in the range, or may do so. Raises InvalidInput."""
@@ -215,7 +267,7 @@ class _Search:
                 more["time_zone"] = start.tzid or "UTC"
             if not expanded and (rule := event.rrule or (master.rrule if master else "")):
                 more["untrusted_rule"] = results.cut(rule, _MAX_TITLE)
-            return time, results.EventItem(
+            result = results.EventItem(
                 id=event_id,
                 all_day=event.all_day,
                 untrusted_summary=results.cut(event.summary, _MAX_TITLE),
@@ -224,9 +276,11 @@ class _Search:
                 recurring=bool(parsed.overrides or event.rrule or event.rdates),
                 visibility=event.visibility,
                 has_participants=people,
+                cancelled=event.cancelled,
                 not_expanded=not expanded,
                 **more,
             )
+            return _Row(time, result)
 
         def timed(event: Event, times: list[datetime], expanded: bool, **more: Any) -> list[_Row]:
             """Leave out the times that are over before the range."""
@@ -240,10 +294,7 @@ class _Search:
             for time in times:
                 if time >= stop:
                     continue
-                try:
-                    end = None if length.most is None else time.astimezone(UTC) + length.most
-                except OverflowError:
-                    end = None
+                end = length.end(time)
                 if time < begin and end and end <= begin:
                     continue
                 fields = {"start": _stored(time, start), **more}
@@ -252,7 +303,8 @@ class _Search:
                     fields["end"] = _stored(shown, start)
                 if "occurrence" not in more and (event.rrule or event.rdates or parsed.overrides):
                     fields["occurrence"] = _occurrence(time, start)
-                found.append(item(event, time, expanded, **fields))
+                row = item(event, time, expanded, **fields)
+                found.append(row._replace(ends=end or _LATEST) if time < begin else row)
             return found
 
         def single(event: Event) -> list[_Row]:
@@ -288,27 +340,50 @@ class _Search:
                 rows += found
             else:
                 rows += single(master)
-        return rows
+        result = _without_covered(rows)
+        self.covered = self.covered or len(result) < len(rows)
+        return result
 
     def _expand(self, parsed: ICalendar, master: Event) -> tuple[list[datetime], bool]:
+        """Return the starts in the range, and the last one before it that can still last."""
         if master.dtstart is None or master.times_unread:
             return [], True
         begin, stop = self._window(master.dtstart)
-        length = _length(master).most or timedelta(0)
-        begin = begin - length if length < begin - _EARLIEST else _EARLIEST
-        used = Used()
-        found = occurrences(
-            parsed,
-            begin,
-            stop,
-            max_steps=self.steps,
-            max_occurrences=self.occurrences,
-            used=used,
-        )
-        self.steps = max(self.steps - used.steps, 0)
-        self.occurrences -= len(found.times)
-        self.limited = self.limited or used.limited
-        return found
+        length = _length(master)
+        most = length.most or timedelta(0)
+        if length.days:
+            most += _DAY  # for changes of the clock
+        first = begin - most if most < begin - _EARLIEST else _EARLIEST
+        left = min(MAX_STEPS, self.steps)
+        not_expanded = False
+
+        def part(start: datetime, end: datetime) -> list[datetime]:
+            nonlocal left, not_expanded
+            used = Used()
+            # The steps also limit the occurrences. With a lower limit, the last would be missing.
+            found = occurrences(
+                parsed, start, end, max_steps=left, max_occurrences=MAX_STEPS, used=used
+            )
+            left = max(left - used.steps, 0)
+            self.steps = max(self.steps - used.steps, 0)
+            self.limited = self.limited or used.limited
+            not_expanded = not_expanded or found.not_expanded
+            return found.times
+
+        # Not all at once: with very long events, the steps would end before the range.
+        near = max(first, begin - _MONTH)
+        times = part(near, stop)
+        before = [time for time in times if time < begin]
+        if not before and first < near:
+            before = part(first, near)
+        if len(before) > 1 and ((end := length.end(before[-2])) is None or end > begin):
+            self.covered = True
+        times = before[-1:] + [time for time in times if time >= begin]
+        most_times = min(MAX_SERIES, self.occurrences)
+        if len(times) > most_times:
+            times, not_expanded, self.limited = times[:most_times], True, True
+        self.occurrences -= len(times)
+        return times, not_expanded
 
 
 def _find(session: CalendarSession, arguments: FindEvents) -> results.Events:
@@ -344,6 +419,7 @@ def _find(session: CalendarSession, arguments: FindEvents) -> results.Events:
         number = 0  # so that two items are never compared
         for calendar in calendars[:MAX_CALENDARS]:
             problems = dict[str, None]()  # each once, in order
+            search.long_text = False
             try:
                 for raw in session.query(calendar.name, search.begin - _DAY, search.stop + _DAY):
                     read = True
@@ -353,7 +429,7 @@ def _find(session: CalendarSession, arguments: FindEvents) -> results.Events:
                     rows = rows_of(calendar, raw)
                     if rows is None:
                         problems["unreadable_events"] = None
-                    for time, item in rows or ():
+                    for time, item, _ in rows or ():
                         if time is not None:
                             number += 1
                             yield time, number, item
@@ -365,6 +441,8 @@ def _find(session: CalendarSession, arguments: FindEvents) -> results.Events:
                 problems[error.reason] = None
             else:
                 read = True
+            if search.long_text:
+                problems["text_too_long"] = None
             for problem in problems:
                 failed(calendar, problem)
 
@@ -387,6 +465,10 @@ def _find(session: CalendarSession, arguments: FindEvents) -> results.Events:
         notes.append(_NOT_EXPANDED)
     if any(event.untrusted_unknown_time_zone for event in events):
         notes.append(_UNKNOWN_ZONE)
+    if search.covered:
+        notes.append(_COVERED)
+    if any(each.reason == "text_too_long" for each in incomplete):
+        notes.append(_LONG_TEXT)
     if incomplete or reached:
         notes.append(_INCOMPLETE)
     return results.Events(

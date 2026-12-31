@@ -205,6 +205,7 @@ def test_find_one(mcp: McpSite, fill: Any, capsys: Any) -> None:
         "recurring": False,
         "visibility": "public",
         "has_participants": False,
+        "cancelled": False,
         "not_expanded": False,
     }
     assert (result["truncated"], result["reached_limit"], result["incomplete"]) == (False,) * 2 + (
@@ -320,7 +321,7 @@ def test_series_share_the_limits(mcp: McpSite, fill: Any, monkeypatch: Any) -> N
     fill(series, series, one("DTSTART:20270105T090000Z", title="Single"))
     assert len(find(mcp)["events"]) == 11
     # The first series takes 5 occurrences, and 6 steps to see its end.
-    for name, value, expected in (("MAX_STEPS", 7, 7), ("MAX_OCCURRENCES", 7, 8)):
+    for name, value, expected in (("MAX_ALL_STEPS", 7, 7), ("MAX_OCCURRENCES", 7, 8)):
         with monkeypatch.context() as patch:
             patch.setattr(calendar, name, value)
             result = find(mcp)
@@ -444,3 +445,120 @@ def test_no_text_in_the_log(mcp: McpSite, fill: Any, capsys: Any) -> None:
     find(mcp, query="secret", calendar="personal")
     logged = str(events(capsys)).lower()
     assert "secret" not in logged and "personal" not in logged
+
+
+WEEKLY = one(f"{BERLIN}20260107T100000", "DURATION:PT1H", "RRULE:FREQ=WEEKLY", title="Weekly")
+
+
+def titles(result: Any) -> list[str]:
+    return [each["untrusted_summary"] for each in result["events"]]
+
+
+def test_a_hostile_series_leaves_steps_for_others(mcp: McpSite, fill: Any) -> None:
+    hostile = "RRULE:FREQ=DAILY;COUNT=999999999"
+    fill(one("DTSTART:19000101T080000Z", hostile, title="Hostile"), WEEKLY)
+    result = find(mcp)
+    assert titles(result) == ["Weekly", "Hostile"] and result["reached_limit"]
+    assert [e["not_expanded"] for e in result["events"]] == [False, True]
+
+
+@pytest.mark.parametrize("rule", ["FREQ=DAILY", "FREQ=DAILY;COUNT=5000"])
+def test_long_events_of_one_series_do_not_fill_the_result(
+    mcp: McpSite, fill: Any, rule: str
+) -> None:
+    fill(
+        one("DTSTART:20200101T000000Z", "DTEND:20400101T000000Z", f"RRULE:{rule}", title="Long"),
+        WEEKLY,
+        one("DTSTART:20270107T080000Z", title="Single"),
+    )
+    result = find(mcp, limit=50)
+    assert not result["truncated"] and not result["reached_limit"]
+    assert {"Weekly", "Single"} <= set(titles(result))
+    long = [e["start"] for e in result["events"] if e["untrusted_summary"] == "Long"]
+    assert long[:2] == ["2027-01-03T00:00:00+00:00", "2027-01-04T00:00:00+00:00"]
+    assert len(long) == 9
+    assert any("overlap" in note for note in result["notes"])
+
+
+def test_long_events_far_apart(mcp: McpSite, fill: Any) -> None:
+    fill(one("DTSTART:20200601T000000Z", "DURATION:P3650D", "RRULE:FREQ=YEARLY"))
+    assert starts(find(mcp)) == ["2026-06-01T00:00:00+00:00"]
+
+
+def test_the_one_that_ends_last_is_kept(mcp: McpSite, fill: Any) -> None:
+    fill(
+        ics(
+            vevent("DTSTART:20270101T080000Z", "DURATION:PT72H", "RRULE:FREQ=DAILY;COUNT=3"),
+            vevent(
+                "RECURRENCE-ID:20270101T080000Z",
+                "DTSTART:20270101T080000Z",
+                "DTEND:20270201T080000Z",
+                title="Longest",
+            ),
+            vevent(
+                "RECURRENCE-ID:20270102T080000Z",
+                "DTSTART:20270102T080000Z",
+                "DTEND:20270301T080000Z",
+                "STATUS:CANCELLED",
+                title="Cancelled",
+            ),
+        )
+    )
+    result = find(mcp)
+    assert titles(result) == ["Longest", "Cancelled"]
+    assert [e["cancelled"] for e in result["events"]] == [False, True]
+
+
+def test_one_series_takes_only_its_share(mcp: McpSite, fill: Any) -> None:
+    times = [f"20270105T{n // 60:02}{n % 60:02}00Z" for n in range(500)]
+    fill(one("DTSTART:20270105T000000Z", "RDATE:" + ",".join(times), title="Many"), WEEKLY)
+    search = calendar._Search(
+        calendar.FindEvents.model_validate_json('{"from":"2027-01-04","to":"2027-01-10"}')
+    )
+    own = client.Calendar("personal", "Mine", "own", True, None)
+    many = one("DTSTART:20270105T000000Z", "RDATE:" + ",".join(times))
+    rows = search.rows(own, "a.ics", parse(many.encode()))
+    assert len(rows) == 400 and search.limited and search.occurrences == 1600
+    assert all(row.item.not_expanded for row in rows)
+    assert find(mcp)["reached_limit"]
+
+
+def test_cancelled(mcp: McpSite, fill: Any) -> None:
+    text = one("DTSTART:20270105T080000Z", "STATUS:Cancelled")
+    fill(text)
+    (event,) = find(mcp)["events"]
+    assert event["cancelled"]
+    master = parse(text.encode()).master
+    assert master and "STATUS:Cancelled" in master.extra_lines
+
+
+@pytest.mark.parametrize("field", ["SUMMARY", "LOCATION"])
+def test_text_that_is_not_searched_to_its_end(mcp: McpSite, fill: Any, field: str) -> None:
+    line = f"{field}:needle {'x' * 500} hidden"
+    fill(ics(f"BEGIN:VEVENT\r\nUID:1\r\nDTSTART:20270105T080000Z\r\n{line}\r\nEND:VEVENT"))
+    result = find(mcp, query="hidden")
+    assert result["events"] == [] and result["reached_limit"]
+    assert [each["reason"] for each in result["incomplete"]] == ["text_too_long"]
+    assert any("text_too_long" in note for note in result["notes"])
+    result = find(mcp, query="needle")
+    assert len(result["events"]) == 1 and result["incomplete"] == []
+
+
+@pytest.mark.parametrize(
+    ("start", "duration", "end"),
+    [
+        ("20270327T120000", "P1D", "2027-03-28T12:00:00+02:00"),
+        ("20270327T120000", "PT24H", "2027-03-28T13:00:00+02:00"),
+        ("20270327T120000", "P1DT2H", "2027-03-28T14:00:00+02:00"),
+        ("20271030T120000", "P1D", "2027-10-31T12:00:00+01:00"),
+        ("20271030T120000", "P1W", "2027-11-06T12:00:00+01:00"),
+        ("20271030T120000", "PT24H", "2027-10-31T11:00:00+01:00"),
+    ],
+)
+@pytest.mark.parametrize("rule", [[], ["RRULE:FREQ=MONTHLY"]])
+def test_days_over_a_change_of_the_clock(
+    mcp: McpSite, fill: Any, start: str, duration: str, end: str, rule: list[str]
+) -> None:
+    fill(one(f"{BERLIN}{start}", f"DURATION:{duration}", *rule))
+    day = f"{start[:4]}-{start[4:6]}-{start[6:8]}"
+    assert [each["end"] for each in find(mcp, day, day)["events"]] == [end]

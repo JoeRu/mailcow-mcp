@@ -586,6 +586,9 @@ class EventItem(BaseModel):
     recurring: bool
     visibility: Literal["public", "private", "confidential"]
     has_participants: bool
+    cancelled: Annotated[
+        bool, Field(description="It is marked as cancelled: it does not take place.")
+    ]
     not_expanded: Annotated[
         bool,
         Field(description="It may take place at more or other times than listed here."),
@@ -603,6 +606,7 @@ class IncompleteCalendar(BaseModel):
         "failed",
         "event_too_large",
         "unreadable_events",
+        "text_too_long",
         "too_many_calendars",
     ]
 
