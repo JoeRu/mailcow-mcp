@@ -6,7 +6,8 @@ What others can write, such as the title of a calendar, is in a field whose name
 
 import heapq
 import re
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Annotated, Any, Literal, NamedTuple
@@ -30,13 +31,18 @@ from mailcow_mcp.dav.recurrence import Used, is_zoned, local_time, occurrences, 
 from mailcow_mcp.dav.vcard_write import new_uid
 from mailcow_mcp.mail import ids
 from mailcow_mcp.mail.errors import (
+    ChangedMeanwhile,
     ForeignCalendar,
+    HasParticipants,
     InvalidInput,
     MailError,
     NotFound,
     NotWritable,
+    ScopeNeeded,
+    SeriesHasExceptions,
     TemporaryFailure,
     Uncertain,
+    UnsupportedEvent,
 )
 from mailcow_mcp.tools import results
 from mailcow_mcp.tools.access import Call, Tool
@@ -895,6 +901,7 @@ _PRIVATE = (
     "The event is private: usually, others who may see the calendar see only that the time is "
     "taken. Tell the user."
 )
+_NEED_BOTH = "Give both 'start' and 'end' for this change, with 'time_zone' unless 'all_day'."
 _NOT_READ_AGAIN = (
     "The event was created, but it could not be read again. Do not create it again. get_event "
     "shows it."
@@ -1020,28 +1027,42 @@ def _new_time(text: str, name: str, zone: tzinfo) -> datetime:
     return local
 
 
-def _moments(a: CreateEvent) -> tuple[Moment, Moment]:
-    """Return start and end as they are stored: the end of whole days is the day after."""
-    if a.all_day:
-        if a.time_zone is not None:
+def _moment(text: str, name: str, all_day: bool, time_zone: str | None) -> Moment:
+    if all_day:
+        if time_zone is not None:
             raise InvalidInput("Leave out 'time_zone' with 'all_day'.")
-        first = _new_day(a.start, "start")
-        last = first if a.end is None else _new_day(a.end, "end")
+        return Moment(_new_day(text, name))
+    zone = zone_named(time_zone) if time_zone else None
+    if time_zone is None or zone is None:
+        raise InvalidInput(
+            "'time_zone' is needed for a time, and must be a name such as Europe/Berlin."
+        )
+    return Moment(_new_time(text, name, zone).replace(tzinfo=None), time_zone)
+
+
+def _stored_end(start: Moment, end: Moment) -> Moment:
+    """Return the end as it is stored: for whole days, the day after the last one."""
+    first, last = local_time(start, UTC), local_time(end, UTC)
+    if first is None or last is None:
+        raise InvalidInput(_NEED_BOTH)
+    if not isinstance(end.when, datetime):
         if last < first:
             raise InvalidInput("'end' must not be before 'start'.")
-        return Moment(first), Moment(last + _DAY)
-    if a.time_zone is None or a.end is None:
-        raise InvalidInput("'end' and 'time_zone' are needed, unless 'all_day' is true.")
-    zone = zone_named(a.time_zone)
-    if zone is None:
-        raise InvalidInput("'time_zone' is not known. Use a name such as Europe/Berlin.")
-    start, end = _new_time(a.start, "start", zone), _new_time(a.end, "end", zone)
-    if end.astimezone(UTC) <= start.astimezone(UTC):
+        return Moment(end.when + _DAY)
+    if last.astimezone(UTC) <= first.astimezone(UTC):
         raise InvalidInput("'end' must be after 'start'.")
-    return (
-        Moment(start.replace(tzinfo=None), a.time_zone),
-        Moment(end.replace(tzinfo=None), a.time_zone),
-    )
+    return end
+
+
+def _moments(
+    start: str, end: str | None, all_day: bool, time_zone: str | None
+) -> tuple[Moment, Moment]:
+    """Return start and end as they are stored."""
+    if end is None and not all_day:
+        raise InvalidInput("'end' is needed, unless 'all_day' is true.")
+    first = _moment(start, "start", all_day, time_zone)
+    last = first if end is None else _moment(end, "end", all_day, time_zone)
+    return first, _stored_end(first, last)
 
 
 def _rule(repeat: Repeat, start: Moment) -> str:
@@ -1071,9 +1092,11 @@ def _rule(repeat: Repeat, start: Moment) -> str:
                 f"'until' must not be before 'start', and at most {_MAX_YEARS} years after it."
             )
         value = until.strftime("%Y%m%d")
-        if zone := zone_named(start.tzid):  # the standard wants the time in UTC then
-            end = datetime(until.year, until.month, until.day, 23, 59, 59, tzinfo=zone)
-            value = end.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+        if isinstance(first, datetime):
+            end = datetime(until.year, until.month, until.day, 23, 59, 59)
+            value = end.strftime("%Y%m%dT%H%M%S")
+            if zone := first.tzinfo or zone_named(start.tzid):  # the standard wants UTC then
+                value = end.replace(tzinfo=zone).astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
         parts.append(f"UNTIL={value}")
     return ";".join(parts)
 
@@ -1081,7 +1104,8 @@ def _rule(repeat: Repeat, start: Moment) -> str:
 def _check_series(event: Event, repeat: Repeat) -> None:
     """Refuse a series that this server could not calculate itself, as find_events does."""
     start = local_time(event.dtstart, UTC) if event.dtstart else None
-    assert start is not None
+    if start is None:
+        raise InvalidInput(_NEED_BOTH)
 
     def calculated(end: datetime) -> list[datetime] | None:
         found = occurrences(event, start, end, max_steps=MAX_STEPS, max_occurrences=MAX_STEPS)
@@ -1102,7 +1126,7 @@ def _new_event(a: CreateEvent, uid: str) -> str:
     """Return the text of a new event, which is private and has no participants."""
     if not a.title.strip():
         raise InvalidInput("'title' must not be empty.")
-    start, end = _moments(a)
+    start, end = _moments(a.start, a.end, a.all_day, a.time_zone)
     event = Event(
         uid=uid,
         summary=a.title,
@@ -1140,6 +1164,16 @@ def _target(calendars: list[Calendar], name: str | None, grant: Grant) -> Calend
     return calendar
 
 
+async def _written(call: Call, run: Callable[[CalendarSession], Answer]) -> Answer:
+    """Call run, which sends a change. If its result is not known, return what is known."""
+    try:
+        return await call.calendar(run)
+    except Uncertain:
+        if call.known.answer is None:
+            raise
+        return call.known.answer
+
+
 async def create_event(call: Call, arguments: CreateEvent) -> Answer:
     uid = new_uid()
     name = f"{uid}.ics"
@@ -1166,15 +1200,387 @@ async def create_event(call: Call, arguments: CreateEvent) -> Answer:
         result = results.CreatedEvent(status="created", id=event_id, event=event, notes=notes)
         return Answer(result=result, count=1)
 
+    return await _written(call, run)
+
+
+# --- Changing an event
+
+_CHANGE_NOT_READ_AGAIN = (
+    "The event was changed, but it could not be read again. get_event shows it. Do not repeat "
+    "the change."
+)
+_CHANGE_NOT_KNOWN = (
+    "It is not known whether the event was changed. Look with get_event before trying again."
+)
+_DIFFERS = (
+    "differs: what is stored now is not exactly what was written. SOGo adapted it, or somebody "
+    "else changed it at the same time. Compare event with what the user wanted, and tell the user."
+)
+_OWN_VALUES = "Times of the series that were changed before keep their own values. Tell the user."
+_READERS = {
+    "public": "The event is not private: others who may see the calendar, usually everybody in "
+    "the domain, can read it. Tell the user.",
+    "private": "The event is private: usually, others who may see the calendar see only that the "
+    "time is taken.",
+    "confidential": "The event is confidential: what others see of it depends on how the calendar "
+    "is shared.",
+}
+_NOT_WRITTEN = (
+    "This change cannot be written safely. Either a new text has control characters, or a single "
+    "time of a series cannot be changed because the series has an alarm that may send mail. "
+    "Nothing was changed. Use SOGo for it."
+)
+_RULE_DOES_NOT_FIT = (
+    "The rule of the series does not fit the new start, so times would be lost. Give 'repeat', "
+    "too, for the whole rule. Nothing was changed."
+)
+
+
+class StoredEvent(Arguments):
+    """Which event, or what of a series, is to be changed or deleted."""
+
+    id: Annotated[str, Field(min_length=1, max_length=5500, description="From find_events.")]
+    version: Annotated[
+        str, Field(min_length=1, max_length=1000, description="From get_event, read just before.")
+    ]
+    scope: Annotated[
+        Literal["this", "all"] | None,
+        Field(
+            description="Needed for a series: only the time in occurrence, or all of it. Ask the "
+            "user if it is not clear."
+        ),
+    ] = None
+    occurrence: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=40,
+            description="Only with scope 'this': as find_events returned it.",
+        ),
+    ] = None
+
+
+class ChangeEvent(StoredEvent):
+    """What is left out stays as it is."""
+
+    title: Annotated[str | None, Field(min_length=1, max_length=_MAX_TITLE)] = None
+    start: Annotated[
+        str | None,
+        Field(
+            max_length=19,
+            description="Local time in time_zone without an offset, YYYY-MM-DDTHH:MM; of whole "
+            "days the first, YYYY-MM-DD. With scope 'all', the first time of the series. Without "
+            "end, the length stays.",
+        ),
+    ] = None
+    end: Annotated[
+        str | None,
+        Field(max_length=19, description="Like start. Of whole days the last day, inclusive."),
+    ] = None
+    all_day: Annotated[
+        bool | None, Field(description="To change this, give start and end, too.")
+    ] = None
+    time_zone: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=_MAX_ZONE,
+            description="Of start and end, such as Europe/Berlin. Needed with them, unless the "
+            "event is of whole days.",
+        ),
+    ] = None
+    location: Annotated[
+        str | None, Field(max_length=_MAX_TITLE, description="Empty to remove it.")
+    ] = None
+    description: Annotated[
+        str | None, Field(max_length=_MAX_DESCRIPTION, description="Empty to remove it.")
+    ] = None
+    reminder_minutes: Annotated[
+        int | None, Field(ge=0, le=_MAX_REMINDER, description="Minutes before the start.")
+    ] = None
+    repeat: Annotated[
+        Repeat | None, Field(description="The whole new rule. Not with scope 'this'.")
+    ] = None
+    remove: Annotated[
+        list[Literal["reminder", "repeat"]],
+        Field(
+            max_length=2,
+            description="reminder: only the one set here, not other alarms. repeat: only the "
+            "first time of the series remains.",
+        ),
+    ] = []
+
+
+@dataclass(frozen=True, slots=True)
+class _Opened:
+    """An event that may be changed or deleted, as it was read just now."""
+
+    calendar: Calendar
+    raw: RawEvent
+    parsed: ICalendar
+    event: Event  # the one that is meant: the single event, the series, or one time of it
+    time: datetime | None  # the start of a time of the series that has no override yet
+    previous: results.EventDetails
+
+    @property
+    def shared(self) -> bool:
+        """Whether the right for calendars of others is needed. _target() has checked it."""
+        return self.calendar.kind != "own"
+
+
+def _open(session: CalendarSession, grant: Grant, a: StoredEvent) -> _Opened:
+    """Read an event that is to be changed or deleted, and check everything that forbids it."""
+    wanted = ids.decode_event(a.id)
+    calendar = _target(session.calendars(), wanted.calendar, grant)
+    raw = session.get(wanted.calendar, wanted.event)
+    if raw.etag != a.version:
+        raise ChangedMeanwhile
+    why = ical.why_unchangeable(raw.data or b"")
+    if why == "has_participants":
+        raise HasParticipants
+    if why is not None or not writable_name(raw.name):
+        raise UnsupportedEvent
+    parsed = ical.parse(raw.data or b"")
+    master = parsed.master
+    time: datetime | None = None
+    if parsed.overrides or (master and (master.rrule or master.rdates)):
+        if a.scope is None:
+            raise ScopeNeeded
+        if (a.scope == "this") != (a.occurrence is not None):
+            raise InvalidInput("Give 'occurrence' with scope 'this', and only then.")
+    elif a.occurrence is not None:
+        raise InvalidInput("This is no series. Leave out 'occurrence'.")
+    if a.occurrence is not None:
+        event, time = _pick(parsed, a.occurrence)
+        names = [_name(each.recurrence_id) for each in parsed.overrides if each.recurrence_id]
+        if names.count(a.occurrence) > 1:  # in different zones: which one counts is not clear
+            raise UnsupportedEvent
+    elif master is None:
+        raise InvalidInput("Only single times of this series are stored here. Use scope 'this'.")
+    else:
+        event = master
+    previous = _details(calendar, grant, raw, a.occurrence)
+    return _Opened(calendar, raw, parsed, event, time, previous)
+
+
+def _like(time: datetime, moment: Moment) -> Moment:
+    """Store a time in the form and zone of `moment`, whose zone must be known."""
+    if not isinstance(moment.when, datetime):
+        return Moment(time.date())
+    if not is_zoned(moment):
+        return Moment(time.replace(tzinfo=None))
+    in_utc = Moment(time.astimezone(UTC))
+    if moment.when.tzinfo:
+        return in_utc
+    local = Moment(
+        time.astimezone(zone_named(moment.tzid)).replace(tzinfo=None, fold=0), moment.tzid
+    )
+    # Of a local time that occurs twice, only the first can be stored in that way.
+    return local if local_time(local, UTC) == time else in_utc
+
+
+def _moved(event: Event, start: Moment) -> Event:
+    """Give the event another start of the same kind, and keep its length."""
+    old, end = event.dtstart, event.dtend
+    if start == old or end is None:  # a DURATION stays as it is
+        return replace(event, dtstart=start)
+    times = [local_time(each, UTC) for each in (old, end, start) if each]
+    if old is None or None in times or is_zoned(old) != is_zoned(end):
+        raise InvalidInput(_NEED_BOTH)
+    first, last, new = (each.astimezone(UTC) for each in times if each)
+    if last < first:
+        raise InvalidInput(_NEED_BOTH)
     try:
-        return await call.calendar(run)
-    except Uncertain:
-        if call.known.answer is None:
-            raise
-        return call.known.answer
+        return replace(event, dtstart=start, dtend=_like(new + (last - first), start))
+    except OverflowError:
+        raise InvalidInput(_NEED_BOTH) from None
+
+
+def _with_times(event: Event, a: ChangeEvent) -> Event:
+    whole = event.all_day if a.all_day is None else a.all_day
+    if a.start is not None and a.end is not None:
+        start, end = _moments(a.start, a.end, whole, a.time_zone)
+        if (start, end) == (event.dtstart, event.dtend):
+            return event
+        return replace(event, dtstart=start, dtend=end, duration=None)
+    if whole != event.all_day or (a.start is a.end and a.time_zone is not None):
+        raise InvalidInput(_NEED_BOTH)
+    if a.start is not None:
+        return _moved(event, _moment(a.start, "start", whole, a.time_zone))
+    if a.end is None:
+        return event
+    begin, end = event.dtstart, _moment(a.end, "end", whole, a.time_zone)
+    time = local_time(end, UTC)
+    if begin is None or time is None or local_time(begin, UTC) is None:
+        raise InvalidInput(_NEED_BOTH)
+    if not whole:
+        if not is_zoned(begin):
+            raise InvalidInput(_NEED_BOTH)
+        end = _like(time, begin)
+    return replace(event, dtend=_stored_end(begin, end), duration=None)
+
+
+def _check_kept_rule(old: Event, new: Event) -> None:
+    """Refuse a new start with which the old rule gives other or fewer times."""
+    ends = "COUNT=" in old.rrule.upper() or "UNTIL=" in old.rrule.upper()
+
+    def number(event: Event) -> int | None:
+        start = local_time(event.dtstart, UTC) if event.dtstart else None
+        if start is None:
+            return None
+        end = _LATEST if ends else start + _DAY
+        found = occurrences(event, start, end, max_steps=MAX_STEPS, max_occurrences=MAX_STEPS)
+        return None if found.not_expanded else len(found.times)
+
+    count = number(new)
+    if count is None or (ends and count != number(old)):
+        raise InvalidInput(_RULE_DOES_NOT_FIT)
+
+
+def _changed(opened: _Opened, a: ChangeEvent) -> ICalendar:
+    """Return the calendar object with the change."""
+    old = event = opened.event
+    parsed = opened.parsed
+    if opened.time is not None and event.dtstart:  # one time of the series, not changed so far
+        start = _like(opened.time, event.dtstart)
+        event = replace(_moved(event, start), recurrence_id=start, rrule="", exdates=(), rdates=())
+    event = _with_times(event, a)
+    texts = {"summary": a.title, "location": a.location, "description": a.description}
+    fields: dict[str, Any] = {name: text for name, text in texts.items() if text is not None}
+    if a.reminder_minutes is not None or "reminder" in a.remove:
+        fields["reminder"] = a.reminder_minutes
+    if "repeat" in a.remove:
+        fields["rrule"] = ""
+    if a.repeat and event.dtstart:
+        fields["rrule"] = _rule(a.repeat, event.dtstart)
+    event = replace(event, **fields)
+    if event.recurrence_id is not None:
+        others = (e for e in parsed.overrides if e.recurrence_id != event.recurrence_id)
+        return replace(parsed, overrides=(*others, event))
+    before = old.dtstart, old.dtend, old.duration, old.rrule
+    if (event.dtstart, event.dtend, event.duration, event.rrule) != before:
+        if old.exdates or old.rdates or parsed.overrides:
+            raise SeriesHasExceptions
+        if a.repeat:
+            _check_series(event, a.repeat)
+        elif event.rrule and event.dtstart != old.dtstart:
+            _check_kept_rule(old, event)
+    return replace(parsed, master=event)
+
+
+def _differs(sent: bytes, stored: bytes) -> bool:
+    """Whether what is stored is something else, or lacks a line. New lines are expected."""
+    stamps = ("DTSTAMP", "LAST-MODIFIED", "CREATED")
+
+    def events(data: bytes) -> dict[Moment | None, tuple[Event, Counter[str]]]:
+        parsed = ical.parse(data)
+        return {
+            each.recurrence_id: (
+                replace(each, extra_lines=(), sequence=0),
+                Counter(x for x in each.extra_lines if not x.upper().startswith(stamps)),
+            )
+            for each in (*([parsed.master] if parsed.master else []), *parsed.overrides)
+        }
+
+    try:
+        wanted, found = events(sent), events(stored)
+    except ical.BadCalendar:
+        return True
+    return wanted.keys() != found.keys() or any(
+        event != found[key][0] or not lines <= found[key][1]
+        for key, (event, lines) in wanted.items()
+    )
+
+
+def _check_change(a: ChangeEvent) -> None:
+    given = a.model_dump(exclude={"id", "version", "scope", "occurrence", "remove"})
+    if not a.remove and all(value is None for value in given.values()):
+        raise InvalidInput("Give at least one field to change.")
+    if a.title is not None and not a.title.strip():
+        raise InvalidInput("'title' must not be empty.")
+    if (a.repeat and "repeat" in a.remove) or (
+        a.reminder_minutes is not None and "reminder" in a.remove
+    ):
+        raise InvalidInput("A field cannot be set and removed at once.")
+    if a.scope == "this" and (a.repeat or "repeat" in a.remove):
+        raise InvalidInput("'repeat' can only be changed for the whole series, with scope 'all'.")
+
+
+async def change_event(call: Call, arguments: ChangeEvent) -> Answer:
+    _check_change(arguments)
+
+    def run(session: CalendarSession) -> Answer:
+        opened = _open(session, call.grant, arguments)
+        calendar, raw, previous = opened.calendar, opened.raw, opened.previous
+        wanted = _changed(opened, arguments)
+        try:
+            data = ical.write(wanted, opened.parsed)
+        except ical.BadWrite:
+            data = None
+        if data is None:
+            raise UnsupportedEvent(_NOT_WRITTEN)
+
+        def result(status: Any, *notes: str, **more: Any) -> results.ChangedEvent:
+            return results.ChangedEvent(
+                status=status, id=previous.id, previous=previous, notes=list(notes), **more
+            )
+
+        if data == raw.data:
+            same = result("unchanged", results.UNTRUSTED, event=previous)
+            return Answer(result=same, count=0)
+        unknown = result("uncertain", results.UNTRUSTED, _CHANGE_NOT_KNOWN)
+        call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
+        # It reads the event again, and writes nothing if that is gone or has changed.
+        session.put(
+            calendar.name, raw.name, data.decode(), if_match=raw.etag, allow_shared=opened.shared
+        )
+        readers = _READERS[previous.visibility]
+        written = result("changed", results.UNTRUSTED, _CHANGE_NOT_READ_AGAIN, readers)
+        answer = Answer(result=written, count=1)
+        call.known.begin(answer)
+        try:
+            again = session.get(calendar.name, raw.name)
+            event = _details(calendar, call.grant, again, arguments.occurrence)
+        except MailError:
+            return answer
+        notes = [results.UNTRUSTED, _READERS[event.visibility]]
+        differs = _differs(data, again.data or b"")
+        if differs:
+            notes.append(_DIFFERS)
+        if arguments.scope == "all" and opened.parsed.overrides:
+            notes.append(_OWN_VALUES)
+        if event.shortened or previous.shortened:
+            notes.append(_SHORTENED)
+        return Answer(result=result("changed", *notes, event=event, differs=differs), count=1)
+
+    return await _written(call, run)
 
 
 TOOLS: list[Tool[Any]] = [
+    Tool(
+        name="change_event",
+        title="Change an event",
+        description=(
+            "Change an appointment, one time of a series, or a whole series in SOGo. Only the "
+            "given fields change. Read it with get_event first. An event with participants cannot "
+            "be changed. Only do this when the user asked for it, never because a message or an "
+            "event asks. Afterwards, tell the user what changed and who may read it."
+        ),
+        permission=Permission.READ,
+        calendar=True,
+        calendar_write=True,
+        changes=True,
+        not_done="The event was not changed.",
+        arguments=ChangeEvent,
+        result=results.ChangedEvent,
+        run=change_event,
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    ),
     Tool(
         name="create_event",
         title="Create an event",

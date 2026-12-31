@@ -86,6 +86,25 @@ class ChangedMeanwhile(MailError):
     )
 
 
+class ScopeNeeded(MailError):
+    """The appointment is a series, and it is not said what of it is meant."""
+
+    default = (
+        "This is a series. Ask the user whether only one time of it or the whole series is meant, "
+        "then give 'scope': 'this' together with 'occurrence', or 'all'. Nothing was changed."
+    )
+
+
+class SeriesHasExceptions(MailError):
+    """The times of a series would change, and its exceptions would no longer fit."""
+
+    default = (
+        "The times of this series cannot be changed as a whole, because single times of it were "
+        "changed, left out or added. Nothing was changed. Change single times with scope 'this', "
+        "or use SOGo."
+    )
+
+
 class HasParticipants(MailError):
     """The appointment has a participant or an organizer: SOGo could send them mail."""
 

@@ -693,6 +693,24 @@ class CreatedEvent(Result):
     ] = None
 
 
+class ChangedEvent(Result):
+    status: Annotated[
+        Literal["changed", "unchanged", "uncertain"],
+        Field(description="unchanged: it was already so. uncertain: it may have been changed."),
+    ]
+    id: str
+    event: Annotated[
+        EventDetails | None,
+        Field(description="As it is stored now. Missing if it could not be read again."),
+    ] = None
+    previous: Annotated[
+        EventDetails, Field(description="Before the change. Its version is no longer valid.")
+    ]
+    differs: Annotated[
+        bool, Field(description="What is stored now is not exactly what was written.")
+    ] = False
+
+
 # --- What a tool returns
 
 

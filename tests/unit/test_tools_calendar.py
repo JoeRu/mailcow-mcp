@@ -1274,3 +1274,332 @@ def test_create_with_a_connection_that_ends_afterwards(
     assert len(stored) == 1 and (answer.count, answer.outcome) == (1, "ok")
     assert isinstance(answer.result, results.CreatedEvent)
     assert answer.result.status == "created" and answer.result.event is None
+
+
+# --- change_event
+
+ZONE = ";TZID=Europe/Berlin:"
+TIMES = (f"DTSTART{ZONE}20270105T100000", f"DTEND{ZONE}20270105T103000")
+SERIES = (*TIMES, "RRULE:FREQ=DAILY;COUNT=5")
+SECOND = "2027-01-06T09:00:00Z"
+THIS = {"scope": "this", "occurrence": SECOND}
+MOVED = {"start": "2027-01-05T15:00", "time_zone": "Europe/Berlin"}
+OVERRIDE = vevent(
+    f"RECURRENCE-ID{ZONE}20270106T100000", f"DTSTART{ZONE}20270106T120000", title="Later"
+)
+MAIL_ALARM = ("BEGIN:VALARM", "ACTION:EMAIL", "TRIGGER:-PT5M", "SUMMARY:x", "END:VALARM")
+
+
+def change(mcp: McpSite, stored: dict[str, str], text: str = "", **more: Any) -> Any:
+    calendar = more.pop("calendar", "personal")
+    access = more.pop("access", None) or token(mcp, "write")
+    if text:
+        stored["0.ics"] = text
+    event_id = encode_event(EventId(calendar, "0.ics"))
+    arguments = {"id": event_id, "version": etag(stored.get("0.ics", "")), **more}
+    return mcp.call(access, "change_event", arguments)
+
+
+def test_change_keeps_unknown_lines(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any
+) -> None:
+    text = one(*TIMES, "X-ODD;A=b:c", "LOCATION:Main street", "CLASS:PUBLIC", *MAIL_ALARM)
+    result = data(change(mcp, stored, text, title="Surgeon"))
+    assert stored["0.ics"] == text.replace("Dentist", "Surgeon")
+    assert (result["status"], result["differs"]) == ("changed", False)
+    assert result["event"]["untrusted_summary"] == "Surgeon"
+    assert result["event"]["version"] == etag(stored["0.ics"])
+    before = result["previous"]
+    assert (before["untrusted_summary"], before["start"], before["untrusted_location"]) == (
+        "Dentist",
+        "2027-01-05T10:00:00+01:00",
+        "Main street",
+    )
+    assert any("not private" in note for note in result["notes"])
+    put = next(headers for method, _, headers in dav.requests if method == "PUT")
+    assert put["If-Match"] == etag(text)
+    output = capsys.readouterr().out
+    assert "Surgeon" not in output and "Dentist" not in output and '"outcome":"ok"' in output
+
+
+def test_change_and_clear_fields(mcp: McpSite, stored: dict[str, str]) -> None:
+    text = one(*TIMES, "LOCATION:Main street", "DESCRIPTION:Card")
+    event = data(change(mcp, stored, text, location="", description="", reminder_minutes=5))
+    assert event["event"]["reminder_minutes"] == 5
+    assert "LOCATION" not in stored["0.ics"] and "Card" not in stored["0.ics"]
+    result = data(change(mcp, stored, remove=["reminder"]))
+    assert "VALARM" not in stored["0.ics"] and result["previous"]["reminder_minutes"] == 5
+    result = data(change(mcp, stored, title="Dentist"))
+    assert result["status"] == "unchanged"
+
+
+@pytest.mark.parametrize(
+    "lines, more, start, end",
+    [
+        (TIMES, MOVED, "2027-01-05T15:00:00+01:00", "2027-01-05T15:30:00+01:00"),
+        (
+            (TIMES[0], "DURATION:PT2H"),
+            MOVED,
+            "2027-01-05T15:00:00+01:00",
+            "2027-01-05T17:00:00+01:00",
+        ),
+        (
+            TIMES,
+            {"end": "2027-01-05T10:30", "time_zone": "Europe/London"},
+            "2027-01-05T10:00:00+01:00",
+            "2027-01-05T11:30:00+01:00",
+        ),
+        (
+            ("DTSTART:20270105T090000Z", "DTEND:20270105T100000Z"),
+            {"end": "2027-01-05T12:00", "time_zone": "Europe/Berlin"},
+            "2027-01-05T09:00:00+00:00",
+            "2027-01-05T11:00:00+00:00",
+        ),
+        (
+            ("DTSTART;VALUE=DATE:20270105", "DTEND;VALUE=DATE:20270107"),
+            {"start": "2027-02-01"},
+            "2027-02-01",
+            "2027-02-02",
+        ),
+        (
+            TIMES,
+            {"all_day": True, "start": "2027-01-05", "end": "2027-01-06"},
+            "2027-01-05",
+            "2027-01-06",
+        ),
+    ],
+)
+def test_change_times(
+    mcp: McpSite, stored: dict[str, str], lines: Any, more: Any, start: str, end: str
+) -> None:
+    result = data(change(mcp, stored, one(*lines), **more))
+    assert (result["event"]["start"], result["event"]["end"]) == (start, end)
+    assert not result["differs"]
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {},
+        {"title": " "},
+        {"start": "2027-01-05T15:00"},
+        {"time_zone": "Europe/Berlin"},
+        {"all_day": True},
+        {"all_day": True, "start": "2027-01-05"},
+        {**MOVED, "time_zone": "Nowhere"},
+        {**MOVED, "start": "2027-03-28T02:30"},
+        {"end": "2027-01-05T10:00", "time_zone": "Europe/Berlin"},
+        {"remove": ["reminder"], "reminder_minutes": 1},
+        {"title": "x", "occurrence": SECOND},
+        {"attendees": ["a@example.org"]},
+    ],
+)
+def test_change_refuses(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], wrong: Any, capsys: Any
+) -> None:
+    assert error(change(mcp, stored, one(*TIMES), **wrong))
+    assert outcome(capsys) == ("change_event", 0, "invalid_input") and sent(dav) == []
+
+
+@pytest.mark.parametrize(
+    "text, more, expected",
+    [
+        (one(*TIMES), {"version": '"old"'}, "changed_meanwhile"),
+        (one(*TIMES, "ATTENDEE:mailto:a@example.org"), {}, "has_participants"),
+        (one(*TIMES, "ORGANIZER:mailto:a@example.org"), {}, "has_participants"),
+        (one(*TIMES, "no name"), {}, "unsupported_event"),
+        (one(*TIMES), {"title": "a\x01b"}, "unsupported_event"),
+        (one(*SERIES), {}, "scope_needed"),
+        (one(*SERIES), {"scope": "this"}, "invalid_input"),
+        (one(*SERIES), {"scope": "all", "occurrence": SECOND}, "invalid_input"),
+        (one(*SERIES), {**THIS, "occurrence": "2027-01-06T10:00:00Z"}, "not_found"),
+        (one(*SERIES, f"EXDATE{ZONE}20270106T100000"), THIS, "not_found"),
+        (one(*SERIES), {**THIS, "repeat": {"frequency": "daily"}}, "invalid_input"),
+        (one(*SERIES, *MAIL_ALARM), THIS, "unsupported_event"),
+        (
+            one(*SERIES, f"EXDATE{ZONE}20270106T100000"),
+            {**MOVED, "scope": "all"},
+            "series_has_exceptions",
+        ),
+        (
+            one(*SERIES, f"RDATE{ZONE}20270206T100000"),
+            {**MOVED, "scope": "all"},
+            "series_has_exceptions",
+        ),
+        (ics(vevent(*SERIES), OVERRIDE), {**MOVED, "scope": "all"}, "series_has_exceptions"),
+        (
+            ics(vevent(*SERIES), OVERRIDE),
+            {"scope": "all", "remove": ["repeat"]},
+            "series_has_exceptions",
+        ),
+        # The rule would lose its last time, or does not fit the weekday.
+        (
+            one(*TIMES, "RRULE:FREQ=DAILY;UNTIL=20270108T090000Z"),
+            {**MOVED, "scope": "all"},
+            "invalid_input",
+        ),
+        (
+            one(*TIMES, "RRULE:FREQ=WEEKLY;BYDAY=TU"),
+            {**MOVED, "start": "2027-01-06T10:00", "scope": "all"},
+            "invalid_input",
+        ),
+    ],
+)
+def test_change_writes_nothing(
+    mcp: McpSite,
+    dav: DavServer,
+    stored: dict[str, str],
+    capsys: Any,
+    text: str,
+    more: Any,
+    expected: str,
+) -> None:
+    assert error(change(mcp, stored, text, **{"title": "New", **more}))
+    assert outcome(capsys) == ("change_event", 0, expected)
+    assert sent(dav) == [] and stored["0.ics"] == text
+
+
+def test_change_one_time_of_a_series(mcp: McpSite, stored: dict[str, str]) -> None:
+    text = one(*SERIES, "X-ODD:1", f"EXDATE{ZONE}20270108T100000")
+    result = data(change(mcp, stored, text, title="Surgeon", **THIS))
+    parsed = parse(stored["0.ics"].encode())
+    (override,) = parsed.overrides
+    assert parsed.master == parse(text.encode()).master
+    assert f"RECURRENCE-ID{ZONE}20270106T100000" in stored["0.ics"]
+    assert "X-ODD:1" in override.extra_lines and not (override.rrule or override.exdates)
+    assert result["event"]["start"] == "2027-01-06T10:00:00+01:00"
+    assert result["event"]["end"] == "2027-01-06T10:30:00+01:00"
+    assert result["previous"]["untrusted_summary"] == "Dentist"
+    assert result["previous"]["start"] == "2027-01-06T10:00:00+01:00" and not result["differs"]
+    # The same one again: its override is changed, no second one is made.
+    moved = {"start": "2027-01-07T08:00", "time_zone": "Europe/Berlin"}
+    result = data(change(mcp, stored, **moved, **THIS))
+    (override,) = parse(stored["0.ics"].encode()).overrides
+    assert override.summary == "Surgeon" and result["event"]["start"][:16] == "2027-01-07T08:00"
+    assert result["event"]["end"][:16] == "2027-01-07T08:30"
+
+
+def test_change_an_override_that_is_stored_in_utc(mcp: McpSite, stored: dict[str, str]) -> None:
+    override = vevent("RECURRENCE-ID:20270106T090000Z", "DTSTART:20270106T110000Z")
+    data(change(mcp, stored, ics(vevent(*SERIES), override), title="New", **THIS))
+    (event,) = parse(stored["0.ics"].encode()).overrides
+    assert event.summary == "New"
+
+
+def test_change_refuses_two_overrides_of_one_time(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any
+) -> None:
+    twice = vevent("RECURRENCE-ID:20270106T090000Z", "DTSTART:20270106T110000Z")
+    assert error(change(mcp, stored, ics(vevent(*SERIES), OVERRIDE, twice), title="New", **THIS))
+    assert outcome(capsys) == ("change_event", 0, "unsupported_event") and sent(dav) == []
+
+
+def test_change_one_time_after_a_change_of_the_clock(mcp: McpSite, stored: dict[str, str]) -> None:
+    text = one(*TIMES, "RRULE:FREQ=DAILY")
+    this = {"scope": "this", "occurrence": "2027-04-01T08:00:00Z"}
+    event = data(change(mcp, stored, text, title="New", **this))["event"]
+    assert f"RECURRENCE-ID{ZONE}20270401T100000" in stored["0.ics"]
+    assert (event["start"], event["end"]) == (
+        "2027-04-01T10:00:00+02:00",
+        "2027-04-01T10:30:00+02:00",
+    )
+
+
+def test_change_one_of_whole_days(mcp: McpSite, stored: dict[str, str]) -> None:
+    text = one("DTSTART;VALUE=DATE:20270105", "RRULE:FREQ=WEEKLY")
+    data(change(mcp, stored, text, title="New", scope="this", occurrence="2027-01-12"))
+    assert "RECURRENCE-ID;VALUE=DATE:20270112" in stored["0.ics"]
+
+
+def test_change_all_of_a_series(mcp: McpSite, stored: dict[str, str]) -> None:
+    result = data(change(mcp, stored, one(*SERIES), scope="all", **MOVED))
+    assert result["event"]["start"] == "2027-01-05T15:00:00+01:00"
+    assert result["event"]["untrusted_rule"] == "FREQ=DAILY;COUNT=5"
+    repeat = {"frequency": "weekly", "until": "2027-02-02"}
+    result = data(change(mcp, stored, scope="all", repeat=repeat))
+    assert result["event"]["untrusted_rule"] == "FREQ=WEEKLY;UNTIL=20270202T225959Z"
+    assert not data(change(mcp, stored, scope="all", remove=["repeat"]))["event"]["recurring"]
+    # Texts can be changed also with exceptions, which keep their own.
+    result = data(change(mcp, stored, ics(vevent(*SERIES), OVERRIDE), scope="all", title="New"))
+    assert "SUMMARY:Later" in stored["0.ics"]
+    assert any("their own values" in note for note in result["notes"])
+
+
+@pytest.mark.parametrize(
+    "start, end",
+    [
+        ("DTSTART:20270105T090000Z", "20270202T235959Z"),
+        ("DTSTART:20270105T090000", "20270202T235959"),
+    ],
+)
+def test_change_until_has_the_form_of_the_start(
+    mcp: McpSite, stored: dict[str, str], start: str, end: str
+) -> None:
+    repeat = {"frequency": "weekly", "until": "2027-02-02"}
+    event = data(change(mcp, stored, one(start), repeat=repeat))["event"]
+    assert event["untrusted_rule"] == f"FREQ=WEEKLY;UNTIL={end}" and not event["not_expanded"]
+
+
+def test_change_in_calendars_of_others(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any
+) -> None:
+    team = dav.books["team"][1]
+    assert error(change(mcp, team, one(*TIMES), title="New", calendar="team"))
+    assert outcome(capsys) == ("change_event", 0, "foreign_calendar") and sent(dav) == []
+    shared = token(mcp, "write", shared=True)
+    data(change(mcp, team, title="New", calendar="team", access=shared))
+    assert "SUMMARY:New" in team["0.ics"]
+
+
+@pytest.mark.parametrize("gone", [True, False])
+def test_change_of_what_changes_meanwhile(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], monkeypatch: Any, gone: bool, capsys: Any
+) -> None:
+    def act(_: str, status: int) -> int:  # after the first time it was read
+        stored.pop("0.ics", None)
+        if not gone:
+            stored["0.ics"] = one(*TIMES, title="Other")
+        return status
+
+    on_request(dav, monkeypatch, act)
+    assert error(change(mcp, stored, one(*TIMES), title="New"))
+    assert outcome(capsys)[2] == ("not_found" if gone else "changed_meanwhile")
+    assert sent(dav) == [] and ("0.ics" in stored) != gone
+
+
+def test_change_with_a_connection_that_breaks(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], monkeypatch: Any, capsys: Any
+) -> None:
+    def act(method: str, status: int) -> int:
+        if method == "PUT":
+            raise ConnectionError
+        return status
+
+    on_request(dav, monkeypatch, act)
+    result = data(change(mcp, stored, one(*TIMES), title="New"))
+    assert result["status"] == "uncertain" and "event" not in result
+    assert result["previous"]["untrusted_summary"] == "Dentist"
+    assert outcome(capsys) == ("change_event", 0, "uncertain") and len(sent(dav)) == 1
+
+
+@pytest.mark.parametrize("lost", ["X-ODD:1\r\n", "SUMMARY:New\r\n"])
+def test_change_that_the_server_does_not_keep(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], monkeypatch: Any, lost: str
+) -> None:
+    def act(method: str, status: int) -> int:
+        if method == "PUT":
+            stored["0.ics"] = stored["0.ics"].replace(lost, "")
+        return status
+
+    on_request(dav, monkeypatch, act)
+    result = data(change(mcp, stored, one(*TIMES, "X-ODD:1"), title="New"))
+    assert result["differs"] and any("differs" in note for note in result["notes"])
+
+
+def test_change_needs_the_right(mcp: McpSite, dav: DavServer, stored: Any, capsys: Any) -> None:
+    access = token(mcp)
+    assert "change_event" not in listed(mcp, access)
+    assert error(change(mcp, stored, one(*TIMES), title="New", access=access))
+    assert outcome(capsys) == ("change_event", 0, "permission_denied") and dav.requests == []
+    tool = next(each for each in calendar.TOOLS if each.name == "change_event")
+    assert tool.changes and tool.annotations.destructive_hint is True

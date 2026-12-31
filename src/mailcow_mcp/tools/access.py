@@ -110,6 +110,8 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.CalendarNotAllowed, "calendar_not_allowed"),
     (errors.CalendarUnavailable, "calendar_unavailable"),
     (errors.ChangedMeanwhile, "changed_meanwhile"),
+    (errors.ScopeNeeded, "scope_needed"),
+    (errors.SeriesHasExceptions, "series_has_exceptions"),
     (errors.HasParticipants, "has_participants"),
     (errors.UnsupportedEvent, "unsupported_event"),
     (errors.ForeignCalendar, "foreign_calendar"),
