@@ -238,3 +238,36 @@ def test_an_event_too_large_to_read_is_reported(
     del server.answers[OWN]
     with pytest.raises(TooLarge, match="appointment"):
         session.get("personal", "a.ics")
+
+
+def read_twenty_others(server: DavServer, session: CalendarSession) -> None:
+    for number in range(20):
+        server.answers[f"{BASE}c{number}/"] = (207, multistatus())
+        list(session.query(f"c{number}", FROM, TO))
+
+
+def test_a_create_without_etag_succeeds_past_the_calendar_limit(
+    server: DavServer, session: CalendarSession
+) -> None:
+    session.calendars()
+    read_twenty_others(server, session)
+    server.answers[f"{OWN}n.ics"] = (200, b"")  # without an ETag
+    assert session.put("personal", "n.ics", event(), if_match=None) == ""
+    assert methods(server)[-1] == "PUT"
+
+
+@pytest.mark.parametrize("name", ["a.ics", "a'b.ics"])
+def test_the_calendar_limit_is_too_large(
+    name: str, server: DavServer, session: CalendarSession
+) -> None:
+    session.calendars()
+    read_twenty_others(server, session)
+    with pytest.raises(TooLarge, match="calendars"):
+        session.get("personal", name)
+    if name == "a.ics":
+        with pytest.raises(TooLarge):
+            session.put("personal", name, event("N"), if_match=etag(event()))
+        with pytest.raises(TooLarge):
+            session.delete("personal", name, if_match=etag(event()))
+    assert "PUT" not in methods(server) and "DELETE" not in methods(server)
+    assert list(session.query("c0", FROM, TO)) == []  # those already read stay readable

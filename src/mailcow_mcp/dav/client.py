@@ -74,6 +74,7 @@ _BAD_BOOK = re.compile(r"""["'\\/%\0-\x1f\x7f]""")
 
 _NO_EVENT = "The appointment does not exist (any more), or it cannot be read here. Search again."
 _EVENT_TOO_LARGE = "The appointment is larger than this server allows."
+_TOO_MANY_CALENDARS = "Too many calendars for one request. Ask for fewer."
 _EVENT_UNCHANGEABLE = "This appointment cannot be changed here; change it in SOGo."
 _EVENT_REJECTED = "The server did not allow this change to the appointment."
 _EVENT_UNCERTAIN = (
@@ -653,6 +654,10 @@ class CalendarSession(_Session):
         """Return an event as it is stored, with the ETag that a change of it needs."""
         if not _usable(calendar) or not name:
             raise NotFound(_NO_EVENT)
+        try:
+            self._count(calendar)
+        except Incomplete:
+            raise TooLarge(_TOO_MANY_CALENDARS) from None
         if not _PLAIN_CARD.fullmatch(name):
             try:
                 events = self.multiget(calendar, [name])
@@ -663,7 +668,6 @@ class CalendarSession(_Session):
             if events[0].too_large:
                 raise TooLarge(_EVENT_TOO_LARGE)
             return events[0]
-        self._count(calendar)
         answer = self._request("GET", f"{self._home}{_step(calendar)}/{_step(name)}")
         if answer.status != 200:
             self._discard()
@@ -769,9 +773,9 @@ class CalendarSession(_Session):
         raise TemporaryFailure
 
     def _count(self, calendar: str) -> None:
-        self._asked.add(calendar)
-        if len(self._asked) > MAX_CALENDARS:
+        if calendar not in self._asked and len(self._asked) >= MAX_CALENDARS:
             raise Incomplete("too_large")
+        self._asked.add(calendar)
 
     def _report(self, calendar: str, kind: str, inner: str) -> Iterator[RawEvent]:
         if not _usable(calendar):
