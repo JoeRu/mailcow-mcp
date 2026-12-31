@@ -63,7 +63,7 @@ Labels are IMAP keywords. There are five that SOGo and Thunderbird both know: im
 1. **With Organise, the AI can move messages out of a shared folder** or into the trash, if the user may do so. They are then gone for all others.
 2. **A folder of the user's own can be shared with others.** Moving into it gives messages away. A filter with `fileinto` does so permanently.
 
-**In future, both need `mail:shared`.** For the second, the add-on asks Dovecot who can read the target. The right is needed if somebody can read it who cannot read the source; for a filter, the inbox is compared. Read marks and flags in shared folders stay possible with Organise. **Existing connections lose something here.** The changelog says so.
+**The aim is that both need `mail:shared`; 0.6 does this for the first only (see below).** For the second, the add-on asks Dovecot who can read the target. The right is needed if somebody can read it who cannot read the source; for a filter, the inbox is compared. Read marks and flags in shared folders stay possible with Organise. **Existing connections lose something here.** The changelog says so.
 
 **In 0.6, gap 2 is deliberately not closed.** Mail can be moved into a folder of the user's own that others can read, by IDs or with a selection, and filed there by a filter with `fileinto`, without `mail:shared` and without asking who can read it. This is an accepted, known limitation of 0.6, so success criterion 2 does not hold for such folders yet. Closing it is planned for a later version.
 
