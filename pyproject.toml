@@ -18,6 +18,7 @@ dependencies = [
     "starlette",
     "uvicorn",
     "h11",
+    "tzdata>=2026.6",
 ]
 
 [dependency-groups]

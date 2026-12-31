@@ -477,6 +477,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "selectolax" },
     { name = "starlette" },
+    { name = "tzdata" },
     { name = "uvicorn" },
     { name = "vobject" },
 ]
@@ -498,6 +499,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "selectolax", specifier = ">=1.0,<2" },
     { name = "starlette" },
+    { name = "tzdata", specifier = ">=2026.6" },
     { name = "uvicorn" },
     { name = "vobject", specifier = ">=0.9.9,<1" },
 ]
