@@ -1618,24 +1618,82 @@ class DeleteEvent(StoredEvent):
     pass
 
 
+def _can_repeat(event: Event) -> bool:
+    """Whether create_event could make the rule of this series again."""
+    start = event.dtstart
+    if start is None or event.times_unread:
+        return False
+    parts = dict(part.partition("=")[::2] for part in event.rrule.upper().split(";"))
+    frequency = parts.pop("FREQ", "").lower()
+    fields: dict[str, Any] = {"frequency": frequency, "interval": int(parts.pop("INTERVAL", "1"))}
+    # What only repeats the start, or has no effect, is not needed.
+    if frequency in ("monthly", "yearly") and parts.get("BYMONTHDAY") == str(start.when.day):
+        del parts["BYMONTHDAY"]
+        if frequency == "yearly" and parts.get("BYMONTH") == str(start.when.month):
+            del parts["BYMONTH"]
+    if frequency != "weekly" or fields["interval"] == 1 or parts.get("WKST") == "MO":
+        parts.pop("WKST", None)
+    if days := parts.pop("BYDAY", ""):
+        fields["weekdays"] = [day[-2:] for day in days.split(",")]
+        if which := days.split(",")[0][:-2]:
+            fields["week_of_month"] = int(which)
+    if count := parts.pop("COUNT", ""):
+        fields["times"] = int(count)
+    if until := parts.pop("UNTIL", ""):
+        fields["until"] = datetime.strptime(until[:8], "%Y%m%d").date()
+    if parts:
+        return False
+    repeat = Repeat(**fields)
+    _check_series(replace(event, rrule=_rule(repeat, start)), repeat)
+    return True
+
+
+def _lost(opened: _Opened, whole: bool) -> tuple[list[Any], list[str]]:
+    """Return what the tools cannot create again, and the names of the lost properties."""
+    parsed, master = opened.parsed, opened.parsed.master
+    gone = [opened.event]
+    if whole:
+        gone = [*([master] if master else []), *parsed.overrides]
+    names = list(dict.fromkeys(name for each in gone for name in ical.other_properties(each)))
+    rule = False
+    if whole and master and master.rrule:
+        try:
+            rule = not _can_repeat(master)
+        except (InvalidInput, ValueError, OverflowError):  # beyond what Repeat takes
+            rule = True
+    # The rule and the exceptions stay if only one time is deleted.
+    cut = set(opened.previous.shortened) - (set() if whole else {"rule", "exceptions"})
+    lost = {
+        "other_alarms": any(each.other_alarms for each in gone),
+        "properties": bool(names),
+        "changed_occurrences": whole and bool(parsed.overrides),
+        "rule": rule,
+        "added_times": whole and master is not None and bool(master.rdates),
+        "visibility": any(each.visibility != "private" for each in gone),
+        "shortened": bool(cut),
+    }
+    return [what for what, is_lost in lost.items() if is_lost], names
+
+
 def _without(opened: _Opened, occurrence: str) -> tuple[ICalendar, set[Moment]]:
     """Return the series without one of its times, and the override to remove."""
     parsed, master = opened.parsed, opened.parsed.master
     override = opened.event.recurrence_id if opened.time is None else None
     others = tuple(each for each in parsed.overrides if each.recurrence_id != override)
     result = replace(parsed, overrides=others)
+    start = master.dtstart if master else override
+    time = local_time(override, UTC) if override else opened.time
+    replaced = [each.recurrence_id for each in parsed.overrides if each.recurrence_id]
+    # Times of another kind, or in an unknown zone, could be the same one.
+    clear = start is not None and all(
+        local_time(each, UTC) is not None
+        and isinstance(each.when, datetime) == isinstance(start.when, datetime)
+        and is_zoned(each) == is_zoned(start)
+        for each in (start, *(master.rdates if master else ()), *replaced)
+    )
+    if start is None or time is None or not clear:
+        raise UnsupportedEvent(_NOT_EXCLUDED)
     if master is not None:
-        start = master.dtstart
-        time = local_time(override, UTC) if override else opened.time
-        # Times of another kind, or in an unknown zone, could be the same one.
-        clear = start is not None and all(
-            local_time(each, UTC) is not None
-            and isinstance(each.when, datetime) == isinstance(start.when, datetime)
-            and is_zoned(each) == is_zoned(start)
-            for each in (start, *master.rdates, *([override] if override else []))
-        )
-        if start is None or time is None or not clear:
-            raise UnsupportedEvent(_NOT_EXCLUDED)
         excluded = _like(time, start)
         exdates = master.exdates if excluded in master.exdates else (*master.exdates, excluded)
         rdates = tuple(each for each in master.rdates if _name(each) != occurrence)
@@ -1650,6 +1708,9 @@ def _without(opened: _Opened, occurrence: str) -> tuple[ICalendar, set[Moment]]:
 
 
 async def delete_event(call: Call, arguments: DeleteEvent) -> Answer:
+    if arguments.scope == "this" and arguments.occurrence is None:
+        raise InvalidInput("With scope 'this', give 'occurrence'. Leave both out if no series.")
+
     def run(session: CalendarSession) -> Answer:
         opened = _open(session, call.grant, arguments, delete=True)
         calendar, raw, previous = opened.calendar, opened.raw, opened.previous
@@ -1663,15 +1724,7 @@ async def delete_event(call: Call, arguments: DeleteEvent) -> Answer:
             if data is None:
                 raise UnsupportedEvent(_NOT_EXCLUDED)
 
-        gone = [opened.event]
-        changed = data is None and bool(opened.parsed.overrides)
-        if changed:
-            master = opened.parsed.master
-            gone = [*([master] if master else []), *opened.parsed.overrides]
-        names = list(dict.fromkeys(name for e in gone for name in ical.other_properties(e)))
-        lost: list[Any] = ["other_alarms"] if any(each.other_alarms for each in gone) else []
-        lost += ["properties"] if names else []
-        lost += ["changed_occurrences"] if changed else []
+        lost, names = _lost(opened, whole=data is None)
         notes = [results.UNTRUSTED]
         if lost:
             notes.append(_LOST)

@@ -734,10 +734,22 @@ class DeletedEvent(Result):
         EventDetails, Field(description="What was deleted. Its version is no longer valid.")
     ]
     lost: Annotated[
-        list[Literal["other_alarms", "properties", "changed_occurrences"]],
+        list[
+            Literal[
+                "other_alarms",
+                "properties",
+                "changed_occurrences",
+                "rule",
+                "added_times",
+                "visibility",
+                "shortened",
+            ]
+        ],
         Field(
             description="What the tools cannot create again. changed_occurrences: previous has "
-            "only the start and title of times of the series that were changed."
+            "only the start and title of times of the series that were changed. rule: repeat "
+            "cannot express it. added_times: outside the rule. visibility: a new event is always "
+            "private. shortened: previous does not have the whole text."
         ),
     ]
     untrusted_lost_properties: Annotated[

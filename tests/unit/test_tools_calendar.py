@@ -1696,7 +1696,7 @@ def test_delete(mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: An
         "Main street",
     )
     assert previous["start"] == "2027-01-05T10:00:00+01:00" and previous["other_alarms"] == 1
-    assert result["lost"] == ["other_alarms", "properties"]
+    assert result["lost"] == ["other_alarms", "properties", "visibility"]
     assert result["untrusted_lost_properties"] == ["X-ODD"]
     output = capsys.readouterr().out
     assert "Dentist" not in output and "X-ODD" not in output and '"outcome":"ok"' in output
@@ -1705,7 +1705,7 @@ def test_delete(mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: An
 def test_delete_a_whole_series(mcp: McpSite, dav: DavServer, stored: dict[str, str]) -> None:
     result = data(delete(mcp, stored, ics(vevent(*SERIES), OVERRIDE), scope="all"))
     assert stored == {} and methods(dav) == ["DELETE"]
-    assert result["lost"] == ["changed_occurrences"]
+    assert result["lost"] == ["changed_occurrences", "visibility"]
     (changed,) = result["previous"]["exceptions"]["changed"]
     assert changed["untrusted_summary"] == "Later"
 
@@ -1792,6 +1792,25 @@ def test_delete_the_last_time_only_with_all(
         (one(*SERIES), {"scope": "this"}, "invalid_input"),
         (one(*SERIES), {**THIS, "occurrence": "2027-01-06T10:00:00Z"}, "not_found"),
         (one(*TIMES), THIS, "invalid_input"),
+        (one(*TIMES), {"scope": "this"}, "invalid_input"),
+        # A second override may be of the same time.
+        *(
+            (
+                ics(
+                    *series,
+                    OVERRIDE,
+                    vevent(f"RECURRENCE-ID{second}", f"DTSTART{ZONE}20270106T130000"),
+                ),
+                THIS,
+                "unsupported_event",
+            )
+            for series in ((vevent(*SERIES),), ())
+            for second in (
+                ";VALUE=DATE:20270106",
+                ":20270106T100000",
+                ";TZID=Odd:20270106T100000",
+            )
+        ),
         # Whether anything is left is not known.
         (ics(vevent(*TIMES, "RRULE:FREQ=HOURLY"), OVERRIDE), THIS, "unsupported_event"),
         # Is the added day the same occurrence?
@@ -1867,3 +1886,57 @@ def test_delete_needs_the_right(mcp: McpSite, dav: DavServer, stored: Any, capsy
     assert outcome(capsys) == ("delete_event", 0, "permission_denied") and dav.requests == []
     tool = next(each for each in calendar.TOOLS if each.name == "delete_event")
     assert tool.changes and tool.annotations.destructive_hint is True
+
+
+PRIVATE = (*TIMES, "CLASS:PRIVATE")
+
+
+@pytest.mark.parametrize(
+    "lines, more, lost",
+    [
+        (PRIVATE, {}, []),
+        ((*TIMES, "CLASS:CONFIDENTIAL"), {}, ["visibility"]),
+        ((*PRIVATE, "DESCRIPTION:" + "a" * 10_001), {}, ["shortened"]),
+        ((*PRIVATE, "RDATE:20270106T090000Z"), {"scope": "all"}, ["added_times"]),
+        # Of the series, only what is true for the one time counts.
+        ((*PRIVATE, "RRULE:FREQ=YEARLY;COUNT=800", "RDATE:20270106T090000Z"), THIS, []),
+        ((*PRIVATE, "RRULE:FREQ=DAILY", "DESCRIPTION:" + "a" * 10_001), THIS, ["shortened"]),
+        ((*TIMES, "RRULE:FREQ=DAILY"), THIS, ["visibility"]),
+    ],
+)
+def test_delete_names_what_is_lost(
+    mcp: McpSite, stored: dict[str, str], lines: Any, more: Any, lost: list[str]
+) -> None:
+    result = data(delete(mcp, stored, one(*lines), **more))
+    assert result["lost"] == lost
+    assert any("lost" in note for note in result["notes"]) == bool(lost)
+
+
+@pytest.mark.parametrize(
+    "rule, lost",
+    [
+        ("FREQ=DAILY;INTERVAL=2;COUNT=5", False),
+        ("FREQ=WEEKLY;WKST=SU;BYDAY=TH,TU;UNTIL=20270301T080000Z", False),
+        ("FREQ=MONTHLY;BYDAY=1TU", False),
+        ("FREQ=MONTHLY;BYMONTHDAY=5", False),
+        ("FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=5", False),
+        ("FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=-1", True),
+        ("FREQ=MONTHLY;BYMONTHDAY=5,20", True),
+        ("FREQ=DAILY;BYDAY=TU,WE", True),
+        ("FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=TU,SU", True),
+        ("FREQ=WEEKLY;BYDAY=WE", True),
+        ("FREQ=DAILY;COUNT=800", True),
+        ("FREQ=DAILY;UNTIL=20400101T000000Z", True),
+        ("FREQ=HOURLY", True),
+    ],
+)
+def test_delete_says_if_the_rule_is_lost(
+    mcp: McpSite, stored: dict[str, str], rule: str, lost: bool
+) -> None:
+    result = data(delete(mcp, stored, one(*PRIVATE, f"RRULE:{rule}"), scope="all"))
+    assert result["lost"] == (["rule"] if lost else [])
+
+
+def test_delete_a_series_at_the_last_year(mcp: McpSite, stored: dict[str, str]) -> None:
+    text = one("DTSTART:99950105T090000Z", "RRULE:FREQ=DAILY", "CLASS:PRIVATE")
+    assert data(delete(mcp, stored, text, scope="all"))["lost"] == ["rule"]
