@@ -53,6 +53,9 @@ Outcome = Literal[
     "calendar_not_allowed",  # by the app password
     "calendar_unavailable",  # this mailbox has none
     "changed_meanwhile",  # the appointment is not the one that was read
+    "has_participants",  # SOGo could send mail to them
+    "unsupported_event",  # an unusual form of an appointment
+    "foreign_calendar",  # not an own calendar, without the right for others
     "not_writable",  # not an own address book
     "address_change_forbidden",
     "conflict",  # changed since it was read, or exists already

@@ -23,7 +23,7 @@ from xml.sax.saxutils import escape
 
 from mailcow_mcp import __version__
 from mailcow_mcp.config import Settings, is_hostname
-from mailcow_mcp.dav import vcard, xml
+from mailcow_mcp.dav import ical, vcard, xml
 from mailcow_mcp.dav.vcard import Card
 from mailcow_mcp.mail.errors import (
     CalendarNotAllowed,
@@ -33,6 +33,8 @@ from mailcow_mcp.mail.errors import (
     Conflict,
     ContactsNotAllowed,
     ContactsUnavailable,
+    ForeignCalendar,
+    HasParticipants,
     InvalidInput,
     MailError,
     NotFound,
@@ -40,6 +42,7 @@ from mailcow_mcp.mail.errors import (
     TemporaryFailure,
     TooLarge,
     Uncertain,
+    UnsupportedEvent,
     WriteRejected,
 )
 from mailcow_mcp.mail.imap import check_credentials
@@ -714,9 +717,10 @@ class CalendarSession(_Session):
             raise InvalidInput  # outside the handler: the error would hold the text
         if len(data) > MAX_EVENT_WRITE:
             raise TooLarge(_EVENT_TOO_LARGE)
-        self._guard(text, allow_invite, allow_shared, self._writable[calendar])
-        if if_match is not None:
-            self._unchanged(calendar, name, if_match)
+        texts = [data]
+        if if_match is not None:  # the old text too: SOGo mails those that a change removes
+            texts.append(self._unchanged(calendar, name, if_match))
+        self._guard(calendar, texts, allow_invite, allow_shared)
         condition = {"If-None-Match": "*"} if if_match is None else {"If-Match": if_match}
         headers = condition | {"Content-Type": "text/calendar; charset=utf-8"}
         answer = self._send("PUT", path, headers, data)
@@ -739,12 +743,25 @@ class CalendarSession(_Session):
         """Delete an event that had this ETag directly before. SOGo itself does not check it."""
         path = self._path(calendar, name)
         data = self._unchanged(calendar, name, if_match)
-        text = data.decode(errors="replace")
-        self._guard(text, allow_invite, allow_shared, self._writable[calendar])
+        self._guard(calendar, [data], allow_invite, allow_shared)
         self._send("DELETE", path, {"If-Match": if_match})
 
-    def _guard(self, text: str, allow_invite: bool, allow_shared: bool, writable_own: bool) -> None:
-        """The last check before anything is changed. Everything passes so far."""
+    def _guard(
+        self, calendar: str, texts: list[bytes], allow_invite: bool, allow_shared: bool
+    ) -> None:
+        """The last check before a PUT or DELETE, on the bytes that are stored or sent.
+
+        SOGo mails every participant by itself, so no caller may be trusted to have checked.
+        """
+        if not allow_shared and not self._writable[calendar]:
+            raise ForeignCalendar
+        for reason in map(ical.why_unchangeable, texts):
+            if reason == "has_participants" and allow_invite:
+                continue
+            if reason == "has_participants":
+                raise HasParticipants
+            if reason is not None:
+                raise UnsupportedEvent
 
     def _path(self, calendar: str, name: str) -> str:
         """Return the path of an event that may be written."""

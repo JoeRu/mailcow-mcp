@@ -15,6 +15,7 @@ from mailcow_mcp.dav.ical import (
     has_participants,
     parse,
     unsupported,
+    why_unchangeable,
     write,
 )
 
@@ -382,6 +383,13 @@ def test_unusual_forms_are_unsupported(line):
     assert unsupported(calendar)
     with pytest.raises(BadWrite):
         write(calendar, None)
+
+
+@pytest.mark.parametrize("line", ["BEGIN:VEVENT", "END:VEVENT", "BEGIN:VCALENDAR", "END:VCALENDAR"])
+@pytest.mark.parametrize("change", ["{}\x00", "{}\x85", "{}\r", "{} ", "\r\n{}", "{};"])
+def test_odd_lines_around_components_are_unsupported(line, change):
+    odd = _event().replace(line.encode(), change.format(line).encode())
+    assert why_unchangeable(odd) == "unsupported_event"
 
 
 def test_other_unsupported_forms():

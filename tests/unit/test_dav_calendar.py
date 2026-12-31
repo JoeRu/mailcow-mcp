@@ -14,11 +14,14 @@ from mailcow_mcp.mail.errors import (
     CalendarNotAllowed,
     CalendarUnavailable,
     ChangedMeanwhile,
+    ForeignCalendar,
+    HasParticipants,
     InvalidInput,
     NotFound,
     NotWritable,
     TooLarge,
     Uncertain,
+    UnsupportedEvent,
     WriteRejected,
 )
 
@@ -28,8 +31,12 @@ FROM, TO = datetime(2027, 1, 1, tzinfo=UTC), datetime(2027, 2, 1, tzinfo=UTC)
 
 
 def event(title: str = "Dentist") -> str:
-    lines = ["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:1", f"SUMMARY:{title}", "END:VEVENT"]
-    return "\r\n".join([*lines, "END:VCALENDAR", ""])
+    return calendar_text(f"SUMMARY:{title}")
+
+
+def calendar_text(*lines: str) -> str:
+    head = ["BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:1", "DTSTART:20270105T100000Z"]
+    return "\r\n".join([*head, *lines, "END:VEVENT", "END:VCALENDAR", ""])
 
 
 def collection(name: str, owner: str, *privileges: str, component: str = "VEVENT") -> str:
@@ -271,3 +278,131 @@ def test_the_calendar_limit_is_too_large(
             session.delete("personal", name, if_match=etag(event()))
     assert "PUT" not in methods(server) and "DELETE" not in methods(server)
     assert list(session.query("c0", FROM, TO)) == []  # those already read stay readable
+
+
+ATTENDEE = "ATTENDEE;CN=Eve:mailto:eve@example.net"
+WITH_PEOPLE = [
+    calendar_text(ATTENDEE),
+    calendar_text("organizer:mailto:eve@example.net"),
+    calendar_text("ATT\r\n ENDEE:mailto:eve@example.net"),
+    calendar_text("BEGIN:VALARM", "ACTION:EMAIL", ATTENDEE, "END:VALARM"),
+    calendar_text("BEGIN:X-A", "BEGIN:VTODO", ATTENDEE, "END:VTODO", "END:X-A"),
+    calendar_text("END:VEVENT", "BEGIN:X-A", ATTENDEE, "END:X-A", "BEGIN:VEVENT")
+    .replace("BEGIN:VEVENT\r\nEND:VEVENT\r\n", ""),
+    calendar_text("END:VEVENT", "BEGIN:VEVENT", "UID:1", "RECURRENCE-ID:20270106T100000Z",
+                  "DTSTART:20270106T100000Z", ATTENDEE),
+    event().replace("VERSION:2.0", f"VERSION:2.0\r\n{ATTENDEE}"),
+]  # fmt: skip
+UNCLEAR = [
+    "",
+    "nonsense",
+    "\ufeff" + event(),
+    "\r\n" + event(),
+    event() + event(),
+    event() + calendar_text(ATTENDEE),
+    event() + ATTENDEE,
+    event().replace("VEVENT", "VTODO"),
+    event().replace("END:VCALENDAR\r\n", ""),
+    event().replace("VERSION:2.0", "VERSION:1.0"),
+    event().replace("BEGIN:VEVENT", "BEGIN:VEVENT\x00"),
+    event().replace("END:VEVENT", "END:VEVENT\r\n"),
+    calendar_text("item1.ATTENDEE:mailto:eve@example.net"),
+    calendar_text("ATTENDEE :mailto:eve@example.net"),
+    calendar_text("ATT\u200bENDEE:mailto:eve@example.net"),
+    calendar_text("ATTENDEE.X:mailto:eve@example.net"),
+    calendar_text(f"SUMMARY:x\r{ATTENDEE}"),
+    calendar_text(f"SUMMARY:x\u2028{ATTENDEE}"),
+    calendar_text(f"SUMMARY:x\r\n\r\n {ATTENDEE}"),
+    calendar_text("DESCRIPTION;ENCODING=QUOTED-PRINTABLE:a=0D=0AATTENDEE:mailto:eve@example.net"),
+    calendar_text("DESCRIPTION; ENCODING=QUOTED-PRINTABLE:=0AATTENDEE:mailto:eve@example.net"),
+]
+
+
+def refused(
+    server: DavServer,
+    session: CalendarSession,
+    error: type[Exception],
+    old: str,
+    new: str,
+    **allow: bool,
+) -> None:
+    """Neither a change nor a deletion of `old`, nor a new event `new`, reaches the server."""
+    server.books["personal"][1]["a.ics"] = old
+    session.calendars()
+    attempts = [lambda: session.put("personal", "a.ics", new, if_match=etag(old), **allow)]
+    if old == event():
+        attempts.append(lambda: session.put("personal", "n.ics", new, if_match=None, **allow))
+    else:
+        attempts.append(lambda: session.delete("personal", "a.ics", if_match=etag(old), **allow))
+    for attempt in attempts:
+        with pytest.raises(error) as raised:
+            attempt()
+        assert "eve" not in str(raised.value).lower().replace("event", "")
+        assert raised.value.__context__ is None
+    assert "PUT" not in methods(server) and "DELETE" not in methods(server)
+    assert server.books["personal"][1] == {"a.ics": old}
+
+
+@pytest.mark.parametrize("text", WITH_PEOPLE)
+def test_participants_are_never_written(
+    text: str, server: DavServer, session: CalendarSession
+) -> None:
+    refused(server, session, HasParticipants, event(), text)
+    refused(server, session, HasParticipants, event(), text, allow_shared=True)
+
+
+@pytest.mark.parametrize("text", WITH_PEOPLE)
+def test_an_event_with_participants_is_not_changed_or_deleted(
+    text: str, server: DavServer, session: CalendarSession
+) -> None:
+    refused(server, session, HasParticipants, text, event())  # the change strips them
+
+
+@pytest.mark.parametrize("text", UNCLEAR)
+def test_an_unclear_form_is_always_refused(
+    text: str, server: DavServer, session: CalendarSession
+) -> None:
+    refused(server, session, UnsupportedEvent, event(), text, allow_invite=True, allow_shared=True)
+    refused(server, session, UnsupportedEvent, text, event(), allow_invite=True, allow_shared=True)
+
+
+def test_stored_bytes_are_judged_as_they_are(
+    session: CalendarSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.calendars()
+    stored = RawEvent("a.ics", '"e"', event("caf\u00e9").encode("latin-1"))
+    monkeypatch.setattr(session, "get", lambda *_: stored)
+    monkeypatch.setattr(session, "_send", lambda *_: pytest.fail("sent"))
+    with pytest.raises(UnsupportedEvent):
+        session.put("personal", "a.ics", event(), if_match='"e"', allow_invite=True)
+    with pytest.raises(UnsupportedEvent):
+        session.delete("personal", "a.ics", if_match='"e"', allow_invite=True)
+
+
+def test_participants_with_the_right_to_invite(server: DavServer, session: CalendarSession) -> None:
+    text = calendar_text(ATTENDEE)
+    session.calendars()
+    session.put("personal", "a.ics", text, if_match=etag(event()), allow_invite=True)
+    session.delete("personal", "a.ics", if_match=etag(text), allow_invite=True)
+    assert methods(server)[-3:] == ["PUT", "GET", "DELETE"]
+
+
+def test_the_calendar_of_another_person(server: DavServer, session: CalendarSession) -> None:
+    server.books["team"] = ("boss@example.org", {"a.ics": event()})
+    server.answers[BASE] = (
+        207,
+        multistatus(collection("team", "boss@example.org", "read", "write")),
+    )
+    session.calendars()
+    old = etag(event())
+    with pytest.raises(ForeignCalendar):
+        session.put("team", "n.ics", event(), if_match=None, allow_invite=True)
+    with pytest.raises(ForeignCalendar):
+        session.put("team", "a.ics", event("N"), if_match=old, allow_invite=True)
+    with pytest.raises(ForeignCalendar):
+        session.delete("team", "a.ics", if_match=old, allow_invite=True)
+    assert "PUT" not in methods(server) and "DELETE" not in methods(server)
+    with pytest.raises(HasParticipants):
+        session.put("team", "n.ics", calendar_text(ATTENDEE), if_match=None, allow_shared=True)
+    session.delete("team", "a.ics", if_match=old, allow_shared=True)
+    assert methods(server)[-1] == "DELETE"

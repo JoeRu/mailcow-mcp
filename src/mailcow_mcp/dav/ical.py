@@ -22,6 +22,7 @@ MAX_DEPTH = 8  # components in each other; an alarm in an event is at 3
 
 _BREAK = re.compile(rb"\r\n|\n|\r")
 _NAME = re.compile(r"[A-Za-z0-9-]+(?=[;:])")
+_KEY = re.compile(r"[A-Z0-9-]+")
 _LOOSE_NAME = re.compile(r'[^:;="]*+')
 # All repetitions are possessive: a hostile line must not make the matcher go back.
 _HEAD = re.compile(r'((?:;(?:[^;:"]++|"[^"]*+")*+)*+):')
@@ -176,7 +177,8 @@ def _line(raw: bytes, content: bytes, odd: bool) -> _Line:
     for parameter in _PARAMETER.finditer(head[1]):
         key, equals, value = parameter[1].partition("=")
         key = key.upper()
-        odd = odd or not equals or key in parameters
+        # Another program may ignore a space here, and then see an encoding.
+        odd = odd or not equals or key in parameters or not _KEY.fullmatch(key)
         parameters[key] = value.strip('"')
     # An encoding could hide lines. Base64 is only for attachments, which are not read.
     if "CHARSET" in parameters or (
@@ -216,6 +218,8 @@ def _tree(data: bytes) -> tuple[list[_Line | _Component], bool]:
     for line in _lines(data):
         items = stack[-1].items if stack else top
         kind = line.value.strip().upper()
+        # Those of an event are not in its fields, so they are only checked here.
+        odd = odd or (line.odd and line.name in ("BEGIN", "END"))
         if line.name == "BEGIN":
             if len(stack) >= MAX_DEPTH:
                 raise BadCalendar
@@ -444,7 +448,6 @@ def parse(data: bytes) -> ICalendar:
         strange
         or versions != 1
         or any(line.odd for line in extra)
-        or top[0].begin.odd
         or len({event.uid for event in events}) != 1
         or len({event.recurrence_id for event in overrides}) != len(overrides)
     )

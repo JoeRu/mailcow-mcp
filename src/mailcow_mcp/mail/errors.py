@@ -86,6 +86,33 @@ class ChangedMeanwhile(MailError):
     )
 
 
+class HasParticipants(MailError):
+    """The appointment has a participant or an organizer: SOGo could send them mail."""
+
+    default = (
+        "The appointment has participants or an organizer, so the mail server could send mail to "
+        "them. This connection may not do that. Nothing was changed. Use SOGo for it."
+    )
+
+
+class UnsupportedEvent(MailError):
+    """SOGo could read the appointment differently than the add-on, and see participants."""
+
+    default = (
+        "The appointment has an unusual form that cannot be changed safely here. Nothing was "
+        "changed. Use SOGo for it."
+    )
+
+
+class ForeignCalendar(MailError):
+    """The calendar is not the user's own, and the right for others is missing."""
+
+    default = (
+        "This calendar belongs to somebody else, and this connection may only write to the "
+        "user's own calendars. Nothing was changed."
+    )
+
+
 class Uncertain(TemporaryFailure):
     """The connection was lost before the server confirmed a change."""
 
