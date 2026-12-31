@@ -83,10 +83,12 @@ _EVENT_REJECTED = "The server did not allow this change to the appointment."
 _EVENT_UNCERTAIN = (
     "It is not known whether the appointment was changed. Check in SOGo before trying again."
 )
+_CALENDAR_TYPE = b"urn:ietf:params:xml:ns:caldav|calendar"
 _CALENDARS = (
     b'<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" '
     b'xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:displayname/><D:owner/>'
-    b"<C:supported-calendar-component-set/><D:current-user-privilege-set/></D:prop></D:propfind>"
+    b"<C:supported-calendar-component-set/><D:current-user-privilege-set/><D:resourcetype/>"
+    b"</D:prop></D:propfind>"
 )
 _REPORT = (
     '<?xml version="1.0" encoding="utf-8"?><C:calendar-%s xmlns:D="DAV:" '
@@ -853,6 +855,10 @@ class CalendarSession(_Session):
             return None
         if len(steps) != 5 or steps[:4] != self._steps:
             return Calendar("", "", "shared", False, "It cannot be read here.", False)
+        # SOGo lists the exports of a calendar, such as personal.ics, beside it.
+        types = entry.values.get("types")
+        if types is not None and _CALENDAR_TYPE not in types.split():
+            return None
         components = entry.values.get("components")
         if components is not None and b"VEVENT" not in components.split():
             return None

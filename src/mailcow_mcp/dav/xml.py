@@ -29,6 +29,7 @@ _PROPERTIES = {
 _LISTS = {
     "urn:ietf:params:xml:ns:caldav supported-calendar-component-set": "components",
     "DAV: current-user-privilege-set": "privileges",
+    "DAV: resourcetype": "types",
 }
 _PRIVILEGE = "DAV: privilege"
 
@@ -92,7 +93,7 @@ class BadAnswer(Exception):
 @dataclass(slots=True)
 class Entry:
     path: str = ""  # percent-encoded, as the server wrote it
-    # "name", "owner", "card", "data", "etag", "components", "privileges"; status 200 only
+    # "name", "owner", "card", "data", "etag", "components", "privileges", "types"; status 200
     values: dict[str, bytes] = field(default_factory=dict)
     too_large: bool = False
 
@@ -157,6 +158,8 @@ class _Reader:
             depth == 6 and self._open[4] == _OWNER and name == _HREF and "owner" not in self._values
         ):
             self._collect("owner")
+        elif depth == 6 and _LISTS.get(self._open[4]) == "types":
+            self._add("types", name.replace(" ", "|"))
         elif depth == 6 and _LISTS.get(self._open[4]) == "components":
             self._add("components", attributes.get("name", ""))
         elif (

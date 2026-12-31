@@ -117,6 +117,30 @@ def test_calendars(server: DavServer, session: CalendarSession) -> None:
     assert "Title" not in repr(own) and "personal" not in repr(own)
 
 
+def test_exports_of_sogo_are_no_calendars(server: DavServer, session: CalendarSession) -> None:
+    # As SOGo 5.12.14 lists the home: beside the calendar its exports, which answer no REPORT.
+    def entry(name: str, kinds: str) -> str:
+        return (
+            f"<D:response><D:href>{BASE}{name}</D:href><D:propstat>"
+            "<D:status>HTTP/1.1 200 OK</D:status><D:prop><D:displayname>Personal Calendar"
+            f"</D:displayname>{kinds}</D:prop></D:propstat></D:response>"
+        )
+
+    calendar = (
+        '<D:resourcetype><D:collection/><calendar xmlns="urn:ietf:params:xml:ns:caldav"/>'
+        '<schedule-outbox xmlns="urn:ietf:params:xml:ns:caldav"/></D:resourcetype>'
+    )
+    server.answers[BASE] = (
+        207,
+        multistatus(
+            entry("personal.ics", "<D:resourcetype/>"),
+            entry("personal.xml", "<D:resourcetype/>"),
+            entry("personal/", calendar),
+        ),
+    )
+    assert [each.name for each in session.calendars()] == ["personal"]
+
+
 def test_query(server: DavServer, session: CalendarSession) -> None:
     server.answers[OWN] = (207, multistatus(found("a.ics", event()), found("b.ics", event("B"))))
     plus_one = timezone(timedelta(hours=1))
