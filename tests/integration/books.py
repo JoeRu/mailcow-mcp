@@ -159,6 +159,11 @@ def webmail(mailbox: str, password: str, target: str, host: str = "sogo") -> Any
     return json.loads(_webmail(mailbox, password, target, None, host))
 
 
+def webmail_post(mailbox: str, password: str, target: str, body: object, host: str = "sogo") -> Any:
+    """Ask SOGo what its web interface asks with a body, such as the headers of messages."""
+    return json.loads(_webmail(mailbox, password, target, body, host))
+
+
 def _webmail(mailbox: str, password: str, target: str, body: object, host: str) -> bytes:
     """Ask SOGo itself, and tell it the user like mailcow's nginx does it: nginx allows no
     password there. Without a body it is a GET."""
