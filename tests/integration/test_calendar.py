@@ -732,3 +732,29 @@ def test_measure_what_bob_may_do_with_the_calendar_of_alice(
                 event_ = bob.use(get_event, GetEvent(id=identifier), grant)["event"]
                 seen = event_["untrusted_summary"], event_["visibility"], event_["changeable"]
             measured(f"{what}: get_event of the {kind} event", seen)
+
+
+def test_a_skipped_time_is_not_changed_alone(world: World) -> None:
+    march = date(world.day.year, 3, 31)
+    gap = march - timedelta(days=(march.weekday() + 1) % 7)  # the last Sunday
+    first, last = gap - timedelta(days=2), gap + timedelta(days=2)
+    created = world.create(
+        start=f"{first}T04:30", end=f"{first}T05:00", repeat={"frequency": "daily", "times": 5}
+    )
+    name = name_of(created)
+    _, text = world.alice.get(name)
+    text = text.replace("T043000", "T023000").replace("T050000", "T030000")
+    assert world.alice.put(name, text) in (201, 204)
+    [skipped] = [e for e in world.find(first, last) if e["start"].startswith(gap.isoformat())]
+    occurrence = skipped["occurrence"]
+    change = ChangeEvent(
+        id=created["id"],
+        version=world.read(created["id"], occurrence)["version"],
+        scope="this",
+        occurrence=occurrence,
+        title=f"{world.token} changed",
+    )
+    # SOGo does not replace such a time by a changed one, so the add-on refuses.
+    with pytest.raises(errors.UnsupportedEvent):
+        world.alice.use(change_event, change)
+    assert len(sogo_shows(world, name, first, last)) == 5

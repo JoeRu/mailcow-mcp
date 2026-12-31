@@ -1943,3 +1943,24 @@ def test_delete_says_if_the_rule_is_lost(
 def test_delete_a_series_at_the_last_year(mcp: McpSite, stored: dict[str, str]) -> None:
     text = one("DTSTART:99950105T090000Z", "RRULE:FREQ=DAILY", "CLASS:PRIVATE")
     assert data(delete(mcp, stored, text, scope="all"))["lost"] == ["rule"]
+
+
+SKIPPED = one(
+    f"{BERLIN}20270326T023000",
+    f"{BERLIN.replace('DTSTART', 'DTEND')}20270326T030000",
+    "RRULE:FREQ=DAILY;COUNT=5",
+)
+
+
+def test_a_skipped_time_is_excluded_as_the_rule_says(mcp: McpSite, stored: dict[str, str]) -> None:
+    # Measured in SOGo 5.12.14: an EXDATE an hour later leaves the time where it is.
+    data(delete(mcp, stored, SKIPPED, scope="this", occurrence="2027-03-28T01:30:00Z"))
+    assert "EXDATE;TZID=Europe/Berlin:20270328T023000" in stored["0.ics"]
+
+
+def test_a_skipped_time_is_not_changed_alone(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str]
+) -> None:
+    this = {"scope": "this", "occurrence": "2027-03-28T01:30:00Z"}
+    assert "summer time" in error(change(mcp, stored, SKIPPED, title="Moved", **this))
+    assert methods(dav) == []
