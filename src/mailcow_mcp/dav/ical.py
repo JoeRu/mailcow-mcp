@@ -114,7 +114,7 @@ class Event:
         if self.dtstart is None or not self.all_day:
             return None
         first = self.dtstart.when
-        if self.dtend is not None:
+        if self.dtend is not None and not isinstance(self.dtend.when, datetime):
             end = self.dtend.when
             return end - timedelta(days=1) if end > first else first
         days = self.duration.days if self.duration else 1
@@ -283,6 +283,8 @@ def _reminder(item: _Line | _Component) -> int | None:
     """Return the minutes if this is the alarm that the tools made."""
     if not isinstance(item, _Component) or item.name != "VALARM":
         return None
+    if any(line.odd or _is_person(line.text) for line in _flat(item)):
+        return None  # it must stay in extra_lines, where participants are looked for
     lines = {line.name: line for line in item.items if isinstance(line, _Line)}
     if len(lines) != len(item.items) or not {_MARK, "ACTION", "TRIGGER"} <= lines.keys():
         return None
@@ -517,6 +519,8 @@ def _write(calendar: ICalendar, source: bytes) -> bytes:
             root.items.append(_new(event))
         elif old.master and key and not has_participants(old.master) and not event.rrule:
             component = _component(template)
+            if _may_send(component):
+                raise BadWrite
             _put(component, "RECURRENCE-ID", [_time_line("RECURRENCE-ID", key)])
             _edit(component, replace(old.master, recurrence_id=key), event)
             root.items.append(component)
@@ -557,6 +561,19 @@ def _check(data: bytes, old: ICalendar, wanted: ICalendar) -> None:
         != {event.recurrence_id: fields(event) for event in _events(wanted)}
     ):
         raise BadWrite
+
+
+def _may_send(component: _Component) -> bool:
+    """Whether an alarm in it is not clearly one that only shows or plays something."""
+    if component.name == "VALARM":
+        actions = [
+            line.value.strip().upper()
+            for line in component.items
+            if isinstance(line, _Line) and line.name == "ACTION"
+        ]
+        if actions not in (["DISPLAY"], ["AUDIO"]):
+            return True
+    return any(_may_send(item) for item in component.items if isinstance(item, _Component))
 
 
 def _component(raw: bytes) -> _Component:

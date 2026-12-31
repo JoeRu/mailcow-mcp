@@ -483,3 +483,69 @@ def test_new_names_are_not_read_with_vobject(monkeypatch):
     monkeypatch.setattr(ical.vobject, "readComponents", None)
     base = parse(SERIES)
     write(replace(base, master=replace(_master(base), summary="x")), base)
+
+
+# --- review round 1
+
+
+def test_last_day_ignores_an_end_of_another_kind():
+    lines = ("DTSTART;VALUE=DATE:20260105", "DTEND:20260108T100000Z")
+    calendar = parse(_data(["BEGIN:VEVENT", "UID:a", *lines, "END:VEVENT"]))
+    assert _master(calendar).last_day == date(2026, 1, 5)
+    assert unsupported(calendar)
+
+
+def _add_override(*lines: str) -> bytes:
+    base = parse(_event("RRULE:FREQ=DAILY", *lines))
+    when = Moment(datetime(2026, 1, 7, 10, tzinfo=UTC))
+    one = replace(_master(base), recurrence_id=when, dtstart=when, rrule="", summary="once")
+    return write(replace(base, overrides=(one,)), base)
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        ["ACTION:EMAIL"],
+        ["ACTION:email"],
+        ["ACTION:PROCEDURE"],
+        ["ACTION:X-OTHER"],
+        ["X-NONE:1"],
+        ["ACTION:DISPLAY", "ACTION:EMAIL"],
+        ["ACTION:DISPLAY", "BEGIN:VALARM", "ACTION:EMAIL", "END:VALARM"],
+    ],
+)
+def test_an_alarm_that_may_send_mail_is_not_written_a_second_time(action):
+    with pytest.raises(BadWrite):
+        _add_override("BEGIN:VALARM", *action, "TRIGGER:-PT5M", "END:VALARM")
+
+
+@pytest.mark.parametrize("action", ["DISPLAY", "audio"])
+def test_other_alarms_are_copied_into_a_new_override(action):
+    out = _add_override("BEGIN:VALARM", f"ACTION:{action}", "TRIGGER:-PT5M", "END:VALARM")
+    assert out.count(f"ACTION:{action}\r\n".encode()) == 2
+
+
+def test_attachments_and_links_are_copied_verbatim_into_a_new_override():
+    attach = "ATTACH;FMTTYPE=text/plain:https://example.org/a,b;c\r\n  d"
+    url = "URL;X-A=1:https://example.org/x,y"
+    out = _add_override(attach, url)
+    assert out.count(f"{attach}\r\n{url}\r\n".encode()) == 2
+    assert out.count(b"ATTACH") == out.count(b"URL") == 2
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "ATTENDEE :mailto:a@example.org",
+        "A.ATTENDEE:mailto:a@example.org",
+        "DESCRIPTION:x\x0bATTENDEE:mailto:a@example.org",
+        "ATTENDEE-X:mailto:a@example.org",
+    ],
+)
+def test_participants_are_found_in_the_alarm_of_the_tools(line):
+    alarm = ["BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT5M", "X-MAILCOW-MCP-REMINDER:1"]
+    event = _master(parse(_event(*alarm, "END:VALARM")))
+    assert event.reminder == 5
+    calendar = parse(_event(*alarm, line, "END:VALARM"))
+    assert has_participants(calendar) and has_participants(_master(calendar))
+    assert _master(calendar).reminder is None and _master(calendar).other_alarms == 1
