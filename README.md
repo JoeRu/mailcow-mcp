@@ -439,7 +439,7 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 | `MCP_ALLOW_SHARED_FOLDERS` | `true` | Offer the box **Move mail into and out of shared folders**. Needs **Organise**. `false` also takes it from existing connections |
 | `MCP_ALLOW_CONTACTS` | `false` | Let users allow reading [contacts](#contacts). Needs the gate. `false` also takes it from existing connections. See [Switching contacts on](#switching-contacts-on) |
 | `MCP_ALLOW_CONTACT_WRITE` | `false` | Let users allow [changing contacts](#changing-contacts). Needs `MCP_ALLOW_CONTACTS`. `false` also takes it from existing connections. See [Switching writing on](#switching-writing-on) |
-| `MCP_ALLOW_CALENDAR` | `no` | Let users allow calendars: `no`, `read` or `write`. Needs the gate. Lowering it also takes it from existing connections. There are no calendar tools yet |
+| `MCP_ALLOW_CALENDAR` | `no` | Let users allow calendars: `no`, `read` or `write`. Needs the gate. Lowering it also takes it from existing connections. So far the only calendar tool is `list_calendars`, which lists the calendars; appointments cannot be read or changed yet |
 | `MCP_ALLOW_CALENDAR_SHARED` | `true` | With `write`, offer the box **Write into calendars that belong to others**. `false` also takes the right from existing connections |
 | `MCP_ALLOW_CALENDAR_INVITE` | `true` | With `write`, offer the box **Invite people to appointments**, which also needs **Send**. `false` also takes the right from existing connections |
 | `MCP_BULK_MAX` | `1000` | The most messages in one [selection](#many-messages-at-once), at most 1000. `0` switches selections off |
@@ -974,7 +974,7 @@ The admin allows it with `MCP_ALLOW_CONTACT_WRITE=true`, and the user ticks a bo
 - If the connection breaks while a mail is being sent, the answer is that it may have been sent. Look into **Sent** before you repeat it. The add-on never repeats a send by itself.
 - After `doveadm reload`, the first sign-in with **Send** may fail once.
 - Clients need MCP 2026-07-28 or 2025-11-25. The version 2025-03-26 is not supported.
-- No calendar yet. See the [roadmap](docs/roadmap.md).
+- No reading or changing of appointments yet. See the [roadmap](docs/roadmap.md).
 - There are no distribution lists and no photos, and no bulk changes or merging of duplicates.
 - **Editing a contact that has more than 20 phone numbers or postal addresses can lose the ones beyond 20:** an update replaces the whole list, and the read tools show only the first 20. Edit such a contact in SOGo.
 - A change to an e-mail address beyond the first 20 of a contact may not be visible in the result of the change, although the check for the second box still covers it.

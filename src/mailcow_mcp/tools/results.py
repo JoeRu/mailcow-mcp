@@ -537,6 +537,21 @@ class DeletedContact(Result):
     already_gone: bool = False
 
 
+# --- Calendars
+
+
+class CalendarItem(BaseModel):
+    name: str
+    untrusted_title: str
+    kind: BookKind
+    writable: Annotated[bool, Field(description="This connection may write into it.")]
+    reason: Annotated[str | None, Field(description="Why it is not writable.")] = None
+
+
+class Calendars(Result):
+    calendars: list[CalendarItem]
+
+
 # --- What a tool returns
 
 
