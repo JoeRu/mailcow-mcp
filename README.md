@@ -9,7 +9,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 ## What this does
 
 - **Read:** list folders, search and read mail, show conversations, get attachments
-- **Organise:** mark, label, move, move to the trash, save drafts, manage folders, also [many messages at once](#many-messages-at-once). Moving into and out of shared folders is a [critical right](#critical-rights)
+- **Organise:** mark, label, move, move to the trash, save drafts, manage folders, also [many messages at once](#many-messages-at-once). Moving into and out of folders that others share with you is a [critical right](#critical-rights)
 - **Send:** send, reply and forward. Off unless the user ticks it, and admins can forbid it
 - **Manage filters:** read, create, change and delete the user's mail filters (Sieve). Off unless the user ticks it, and admins can forbid it. [Filters that forward, reject or delete mail are refused](#filters), unless the user ticks a [critical right](#critical-rights) for it. The rules of the webmail can be [taken over](#taking-over-your-webmail-filters)
 - **Read contacts:** find people in the user's address books and in the address list of the domain, and read their details. **Off** until the admin allows it, [see below](#switching-contacts-on)
@@ -1053,6 +1053,7 @@ Off until the admin [switches it on](#switching-calendars-on). The app password 
 - Conversations are searched in one folder, among the messages nearest to the given one: at most 10,000, and fewer if the server takes more than 20 seconds. The answer then has `incomplete`. Messages with only the same subject are not joined.
 - A search for sender, recipient, subject or text goes back in time: 30 days, then periods that double. After 25 seconds it returns what it found, with `reached_back`, without `total`, and with a `next_cursor` to go on.
 - With mailcow's full-text search, which new installations have, sender and subject are found by the beginning of a word: `voice` does not find "Invoice".
+- With full-text search, the first search in the text of a very large folder can end with "took too long", because the mail server is still building its index. Try again after a few minutes. In a test with 100,000 small messages, it worked after about five minutes.
 - About ten slow requests at once over one connection can get "Too many requests for this mailbox are running". Nothing is lost; try again.
 - Drafts do not keep Bcc recipients.
 - If the connection breaks while a mail is being sent, the answer is that it may have been sent. Look into **Sent** before you repeat it. The add-on never repeats a send by itself.
@@ -1081,6 +1082,7 @@ Off until the admin [switches it on](#switching-calendars-on). The app password 
 - creating, changing and deleting contacts on a live server, or with a real AI application. Creating, changing and deleting were tried in the test mailcow with its SOGo, a kept photo and a concurrent change included
 - **calendars through the real gate,** on a live server, or with a real AI application. The tools were tried in the test mailcow with its SOGo. There, creating, changing and deleting sent no mail to two mailboxes of the server; mail to other addresses was not watched
 - the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
+- [labels](#labels) in Thunderbird. In webmail (SOGo), the five standard ones were tried in the test mailcow
 - going back by more than one version
 - IPv6, apart from signing in, single calls of tools, and netfilter's count and ban
 - mailcow's real `update.sh` when there is a newer mailcow. On the separate machine it ran twice with `--force`, from 2026-12a to the same version, once with the old and once with the new hook. The connections survived

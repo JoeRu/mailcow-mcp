@@ -414,20 +414,31 @@ def test_sogo_knows_the_same_keywords(credentials: dict[str, str]) -> None:
 def test_a_label_is_read_by_sogo(
     session: ImapSession, settings: Settings, credentials: dict[str, str]
 ) -> None:
-    word, password = token(), credentials["ALICE_DAV"]
+    # Two tokens: wait_for looks only at the first word of a subject.
+    word, plain, password = token(), token(), credentials["ALICE_DAV"]
+
+    def seen_by_sogo(uid: int) -> set[str]:
+        # The view of one message has no flags; the headers of the list have them.
+        target = "Mail/0/folderINBOX/headers"
+        headers = books.webmail_post(ALICE, password, target, {"uids": [uid]})
+        print(f"\n[measured] the headers in SOGo: {headers}")
+        return {value.lower() for value in values(headers)}
+
     try:
         append(session, "INBOX", simple(f"{word} label"))
+        append(session, "INBOX", simple(f"{plain} label"))
         mid = wait_for(session, f"{word} label").id
+        unlabelled = wait_for(session, f"{plain} label").id
         with addon(ALICE, credentials["ALICE_NARROW"], "organise") as tool:
             label = {"ids": [ids.encode(mid)], "add": list(_LABEL_KEYWORDS)}
             [done] = data(tool("set_labels", label))["results"]
             assert done["status"] == "done"
-        view = books.webmail(ALICE, password, f"Mail/0/folderINBOX/{mid.uid}/view")
-        found = {value.lower() for value in values(view)}
-        print(f"\n[measured] the message in SOGo: {view}")
-        assert {keyword.lower() for keyword in _LABEL_KEYWORDS.values()} <= found
+        keywords = {keyword.lower() for keyword in _LABEL_KEYWORDS.values()}
+        assert keywords <= seen_by_sogo(mid.uid)
+        assert not keywords & seen_by_sogo(unlabelled.uid)
     finally:
         purge(session, "INBOX", word)
+        purge(session, "INBOX", plain)
 
 
 @pytest.mark.sogo
