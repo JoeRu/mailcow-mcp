@@ -76,6 +76,7 @@ class DavServer(ThreadingHTTPServer):
         self.books: dict[str, tuple[str, dict[str, str]]] = {}
         self.answers: dict[str, Answer] = {}
         self.requests: list[tuple[str, str, Message]] = []
+        self.bodies: list[bytes] = []  # of each request
         self.connections = 0
         threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
 
@@ -151,6 +152,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         sent = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.server.requests.append((self.command, self.path, self.headers))
+        self.server.bodies.append(sent)
         login = f"{self.server.mailbox}:{self.server.password}".encode()
         if self.headers.get("Authorization") != f"Basic {base64.b64encode(login).decode()}":
             status, body = 401, b""
@@ -168,7 +170,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if self.command == "GET" and status == 200:
             self.send_header("ETag", etag(body.decode()))
+        if self.command == "PUT" and status in (201, 204):
+            self.send_header("ETag", etag(sent.decode()))
         self.end_headers()
         self.wfile.write(body)
 
-    do_PROPFIND = do_PUT = do_DELETE = do_GET
+    do_PROPFIND = do_REPORT = do_PUT = do_DELETE = do_GET

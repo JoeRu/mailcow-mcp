@@ -1,0 +1,240 @@
+"""The CalDAV client against a server on localhost."""
+
+from collections.abc import Iterator
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from dav_server import MAILBOX, PASSWORD, DavServer, etag, multistatus, response, session_settings
+
+from mailcow_mcp.dav import client
+from mailcow_mcp.dav.client import Calendar, CalendarSession, Incomplete, RawEvent
+from mailcow_mcp.mail.errors import (
+    CalendarNotAllowed,
+    CalendarUnavailable,
+    ChangedMeanwhile,
+    InvalidInput,
+    NotFound,
+    NotWritable,
+    TooLarge,
+    Uncertain,
+    WriteRejected,
+)
+
+BASE = "/SOGo/dav/user@example.org/Calendar/"
+OWN = f"{BASE}personal/"
+FROM, TO = datetime(2027, 1, 1, tzinfo=UTC), datetime(2027, 2, 1, tzinfo=UTC)
+
+
+def event(title: str = "Dentist") -> str:
+    lines = ["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:1", f"SUMMARY:{title}", "END:VEVENT"]
+    return "\r\n".join([*lines, "END:VCALENDAR", ""])
+
+
+def collection(name: str, owner: str, *privileges: str, component: str = "VEVENT") -> str:
+    granted = "".join(f"<D:privilege><D:{each}/></D:privilege>" for each in privileges)
+    return (
+        f"<D:response><D:href>{BASE}{name}/</D:href><D:propstat>"
+        "<D:status>HTTP/1.1 200 OK</D:status><D:prop>"
+        f"<D:displayname>Title {name}</D:displayname>"
+        f"<D:owner><D:href>/SOGo/dav/{owner}/</D:href></D:owner>"
+        '<c:supported-calendar-component-set xmlns:c="urn:ietf:params:xml:ns:caldav">'
+        f'<c:comp name="{component}"/></c:supported-calendar-component-set>'
+        f"<D:current-user-privilege-set>{granted}</D:current-user-privilege-set>"
+        "</D:prop></D:propstat></D:response>"
+    )
+
+
+def found(name: str, text: str) -> str:
+    return (
+        f"<D:response><D:href>{OWN}{name}</D:href><D:propstat>"
+        "<D:status>HTTP/1.1 200 OK</D:status><D:prop>"
+        f"<D:getetag>{etag(text)}</D:getetag>"
+        '<c:calendar-data xmlns:c="urn:ietf:params:xml:ns:caldav">'
+        f"{text.replace(chr(13), '&#13;')}</c:calendar-data>"
+        "</D:prop></D:propstat></D:response>"
+    )
+
+
+@pytest.fixture
+def server(certificate: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[DavServer]:
+    server = DavServer(certificate)
+    server.base = BASE
+    server.books["personal"] = (MAILBOX, {"a.ics": event()})
+    server.answers[BASE] = (
+        207,
+        multistatus(
+            response(BASE, name="Calendar"),
+            collection("team", "boss@example.org", "read"),
+            collection("personal", MAILBOX, "read", "write"),
+            collection("tasks", MAILBOX, "write", component="VTODO"),
+        ),
+    )
+    monkeypatch.setattr(client, "PORT", server.server_address[1])
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def session(server: DavServer) -> Iterator[CalendarSession]:
+    with CalendarSession(session_settings(server), MAILBOX, PASSWORD, 5) as session:
+        yield session
+
+
+def methods(server: DavServer) -> list[str]:
+    return [method for method, _, _ in server.requests]
+
+
+def test_calendars(server: DavServer, session: CalendarSession) -> None:
+    own, team = session.calendars()
+    assert own == Calendar("personal", "Title personal", "own", True, None)
+    assert (team.name, team.kind, team.writable) == ("team", "shared", False)
+    assert team.reason
+    method, path, headers = server.requests[0]
+    assert (method, path, headers["Depth"]) == ("PROPFIND", BASE, "1")
+    assert "Title" not in repr(own) and "personal" not in repr(own)
+
+
+def test_query(server: DavServer, session: CalendarSession) -> None:
+    server.answers[OWN] = (207, multistatus(found("a.ics", event()), found("b.ics", event("B"))))
+    plus_one = timezone(timedelta(hours=1))
+    events = list(session.query("personal", FROM.astimezone(plus_one), TO))
+    assert events == [
+        RawEvent("a.ics", etag(event()), event().encode()),
+        RawEvent("b.ics", etag(event("B")), event("B").encode()),
+    ]
+    assert "Dentist" not in repr(events)
+    method, _, headers = server.requests[0]
+    assert (method, headers["Depth"]) == ("REPORT", "1")
+    assert b'<C:time-range start="20270101T000000Z" end="20270201T000000Z"/>' in server.bodies[0]
+    assert b'<C:comp-filter name="VEVENT">' in server.bodies[0]
+
+
+def test_a_failed_query_is_not_an_empty_one(server: DavServer, session: CalendarSession) -> None:
+    server.answers[OWN] = (500, b"")
+    with pytest.raises(Incomplete):
+        list(session.query("personal", FROM, TO))
+
+
+def test_only_twenty_calendars_in_a_call(server: DavServer, session: CalendarSession) -> None:
+    for number in range(20):
+        server.answers[f"{BASE}c{number}/"] = (207, multistatus())
+        assert list(session.query(f"c{number}", FROM, TO)) == []
+    with pytest.raises(Incomplete):
+        list(session.query("personal", FROM, TO))
+
+
+def test_multiget(server: DavServer, session: CalendarSession) -> None:
+    gone = f"<D:response><D:href>{OWN}x.ics</D:href><D:status>HTTP/1.1 404</D:status></D:response>"
+    server.answers[OWN] = (207, multistatus(found("a.ics", event()), gone))
+    assert [each.name for each in session.multiget("personal", ["a.ics", "x.ics"])] == ["a.ics"]
+    assert b"calendar-multiget" in server.bodies[0]
+    assert f"<D:href>{OWN}a.ics</D:href>".encode() in server.bodies[0]
+
+
+def test_a_quote_never_reaches_sogo(server: DavServer, session: CalendarSession) -> None:
+    server.answers[OWN] = (207, multistatus(found("a'b.ics", event()), found("a.ics", event())))
+    assert session.get("personal", "a'b.ics").name == "a'b.ics"
+    assert [each.name for each in session.multiget("personal", ["a'b.ics"])] == ["a'b.ics"]
+    assert not any(b"a'b" in body for body in server.bodies)
+    assert {path for _, path, _ in server.requests} == {OWN}
+    with pytest.raises(NotFound):
+        session.get("per'sonal", "a.ics")
+
+
+def test_get(server: DavServer, session: CalendarSession) -> None:
+    assert session.get("personal", "a.ics") == RawEvent("a.ics", etag(event()), event().encode())
+    with pytest.raises(NotFound, match="appointment"):
+        session.get("personal", "none.ics")
+
+
+def test_change(server: DavServer, session: CalendarSession) -> None:
+    session.calendars()
+    new = session.put("personal", "a.ics", event("New"), if_match=etag(event()))
+    assert new == etag(event("New"))
+    assert methods(server)[1:] == ["GET", "PUT"]
+    assert server.requests[-1][2]["If-Match"] == etag(event())
+    assert server.requests[-1][2]["Content-Type"].startswith("text/calendar")
+
+
+def test_create(server: DavServer, session: CalendarSession) -> None:
+    session.calendars()
+    assert session.put("personal", "n.ics", event("N"), if_match=None) == etag(event("N"))
+    assert server.requests[-1][2]["If-None-Match"] == "*"
+    assert server.requests[-1][2]["If-Match"] is None
+
+
+def test_a_changed_or_deleted_event_is_not_written(
+    server: DavServer, session: CalendarSession
+) -> None:
+    session.calendars()
+    with pytest.raises(ChangedMeanwhile):
+        session.put("personal", "a.ics", event("N"), if_match='"old"')
+    with pytest.raises(NotFound):
+        session.put("personal", "gone.ics", event("N"), if_match='"old"')
+    with pytest.raises(ChangedMeanwhile):
+        session.delete("personal", "a.ics", if_match='"old"')
+    assert "PUT" not in methods(server) and "DELETE" not in methods(server)
+
+
+@pytest.mark.parametrize(
+    ("status", "error"), [(412, ChangedMeanwhile), (403, WriteRejected), (500, Uncertain)]
+)
+def test_refused_writes(
+    status: int, error: type[Exception], server: DavServer, session: CalendarSession
+) -> None:
+    session.calendars()
+    server.answers[f"{OWN}n.ics"] = (status, b"")
+    with pytest.raises(error, match="appointment") as raised:
+        session.put("personal", "n.ics", event(), if_match=None)
+    assert "contact" not in str(raised.value)
+
+
+def test_delete(server: DavServer, session: CalendarSession) -> None:
+    session.calendars()
+    session.delete("personal", "a.ics", if_match=etag(event()))
+    assert methods(server)[1:] == ["GET", "DELETE"]
+    assert server.requests[-1][2]["If-Match"] == etag(event())
+    assert server.books["personal"][1] == {}
+
+
+def test_what_is_not_written(server: DavServer, session: CalendarSession) -> None:
+    with pytest.raises(NotWritable):  # calendars() was not asked
+        session.put("personal", "n.ics", event(), if_match=None)
+    session.calendars()
+    for calendar, name in [("team", "n.ics"), ("personal", "a'b"), ("personal", "../x")]:
+        with pytest.raises(NotWritable):
+            session.put(calendar, name, event(), if_match=None)
+        with pytest.raises(NotWritable):
+            session.delete(calendar, name, if_match='"e"')
+    with pytest.raises(TooLarge):
+        session.put("personal", "n.ics", "x" * (client.MAX_EVENT_WRITE + 1), if_match=None)
+    with pytest.raises(InvalidInput):
+        session.put("personal", "n.ics", "\ud800", if_match=None)
+    assert methods(server) == ["PROPFIND"]
+
+
+def test_refused_login_and_no_calendar(server: DavServer, session: CalendarSession) -> None:
+    server.password = "other"
+    with pytest.raises(CalendarNotAllowed):
+        session.calendars()
+    server.password = PASSWORD
+    server.answers[BASE] = (404, b"")
+    with pytest.raises(CalendarUnavailable):
+        session.calendars()
+    with pytest.raises(CalendarUnavailable):
+        CalendarSession(replace(session_settings(server), gate=None), MAILBOX, PASSWORD, 5)
+
+
+def test_an_event_too_large_to_read_is_reported(
+    server: DavServer, session: CalendarSession
+) -> None:
+    large = "x" * (client.MAX_EVENT_READ + 1)
+    server.answers[OWN] = (207, multistatus(found("a.ics", large)))
+    (only,) = session.query("personal", FROM, TO)
+    assert (only.name, only.data, only.too_large) == ("a.ics", None, True)
+    server.books["personal"][1]["a.ics"] = large
+    del server.answers[OWN]
+    with pytest.raises(TooLarge, match="appointment"):
+        session.get("personal", "a.ics")

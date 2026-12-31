@@ -49,6 +49,9 @@ Outcome = Literal[
     "sieve_not_allowed",  # by the app password
     "dav_not_allowed",  # by the app password
     "contacts_unavailable",  # this mailbox has none
+    "calendar_not_allowed",  # by the app password
+    "calendar_unavailable",  # this mailbox has none
+    "changed_meanwhile",  # the appointment is not the one that was read
     "not_writable",  # not an own address book
     "address_change_forbidden",
     "conflict",  # changed since it was read, or exists already

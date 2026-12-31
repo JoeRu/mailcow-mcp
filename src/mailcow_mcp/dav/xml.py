@@ -1,4 +1,4 @@
-"""Reads the multistatus answer of a CardDAV server while it arrives."""
+"""Reads the multistatus answer of a CardDAV or CalDAV server while it arrives."""
 
 import codecs
 import re
@@ -22,7 +22,15 @@ _PROPERTIES = {
     "DAV: displayname": "name",
     _OWNER: "owner",
     "urn:ietf:params:xml:ns:carddav address-data": "card",
+    "urn:ietf:params:xml:ns:caldav calendar-data": "data",
+    "DAV: getetag": "etag",
 }
+# Properties whose value is the names of what they hold, separated by spaces
+_LISTS = {
+    "urn:ietf:params:xml:ns:caldav supported-calendar-component-set": "components",
+    "DAV: current-user-privilege-set": "privileges",
+}
+_PRIVILEGE = "DAV: privilege"
 
 # SOGo writes what XML does not allow, as it is or as a reference, and a character beyond U+FFFF
 # as two references, one for each half of its surrogate pair.
@@ -84,7 +92,7 @@ class BadAnswer(Exception):
 @dataclass(slots=True)
 class Entry:
     path: str = ""  # percent-encoded, as the server wrote it
-    # "name", "owner", "card"; status 200 only
+    # "name", "owner", "card", "data", "etag", "components", "privileges"; status 200 only
     values: dict[str, bytes] = field(default_factory=dict)
     too_large: bool = False
 
@@ -141,12 +149,25 @@ class _Reader:
             self._collect("status")
         elif depth < 5 or self._open[3] != _PROP:
             return
-        elif depth == 5 and _PROPERTIES.get(name) in ("name", "card"):
+        elif depth == 5 and name in _LISTS:
+            self._values[_LISTS[name]] = b""
+        elif depth == 5 and _PROPERTIES.get(name) in ("name", "card", "data", "etag"):
             self._collect(_PROPERTIES[name])
         elif (
             depth == 6 and self._open[4] == _OWNER and name == _HREF and "owner" not in self._values
         ):
             self._collect("owner")
+        elif depth == 6 and _LISTS.get(self._open[4]) == "components":
+            self._add("components", attributes.get("name", ""))
+        elif (
+            depth == 7 and _LISTS.get(self._open[4]) == "privileges" and self._open[5] == _PRIVILEGE
+        ):
+            self._add("privileges", name.rpartition(" ")[2])
+
+    def _add(self, key: str, word: str) -> None:
+        value = self._values.get(key, b"")
+        if len(value) + len(word) <= MAX_VALUE:
+            self._values[key] = value + word.encode() + b" "
 
     def _data(self, text: str) -> None:
         if self._text is None:

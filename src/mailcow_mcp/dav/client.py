@@ -1,9 +1,9 @@
-"""Reads and writes the address books of SOGo, through the gate and mailcow's nginx.
+"""Reads and writes the address books and calendars of SOGo, through the gate and mailcow's nginx.
 
 Reading uses only PROPFIND and GET. Writing is PUT and DELETE of one card under a condition on its
 ETag, only in a book that writable() has found to be the user's own. The gate is a blind TLS
-tunnel, so these limits are kept here. Everything stays below the mailbox's Contacts, and no
-redirect is followed.
+tunnel, so these limits are kept here. Everything stays below the mailbox's Contacts or Calendar,
+and no redirect is followed. Calendars are also read with REPORT, and written one event at a time.
 """
 
 import base64
@@ -16,18 +16,24 @@ import time
 from collections.abc import Buffer, Callable, Generator, Iterator
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Literal, Self
 from urllib.parse import quote, unquote_to_bytes, urlsplit
+from xml.sax.saxutils import escape
 
 from mailcow_mcp import __version__
 from mailcow_mcp.config import Settings, is_hostname
 from mailcow_mcp.dav import vcard, xml
 from mailcow_mcp.dav.vcard import Card
 from mailcow_mcp.mail.errors import (
+    CalendarNotAllowed,
+    CalendarUnavailable,
     CertificateInvalid,
+    ChangedMeanwhile,
     Conflict,
     ContactsNotAllowed,
     ContactsUnavailable,
+    InvalidInput,
     MailError,
     NotFound,
     NotWritable,
@@ -42,6 +48,8 @@ from mailcow_mcp.mail.tls import connect, make_context
 PORT = 443
 MAX_BOOK, MAX_CARD, MAX_CARDS = 50 * 1024 * 1024, xml.MAX_VALUE, 20_000
 BookKind = Literal["own", "domain", "shared"]
+MAX_EVENT_READ, MAX_EVENT_WRITE = xml.MAX_VALUE, 256 * 1024
+MAX_ANSWER, MAX_CALENDARS, MAX_EVENTS = 20 * 1024 * 1024, 20, 20_000
 
 _PIECE = 64 * 1024  # bytes of an answer that are read at once, at most
 _KINDS: tuple[BookKind, ...] = ("own", "domain", "shared")
@@ -63,6 +71,29 @@ _CARDS = _PROPFIND % b"<D:getetag/><a:address-data/>"
 # So a card is asked for by name only if that has nothing unusual.
 _PLAIN_CARD = re.compile(r"[A-Za-z0-9_@+~-][A-Za-z0-9._@+~-]*")
 _BAD_BOOK = re.compile(r"""["'\\/%\0-\x1f\x7f]""")
+
+_NO_EVENT = "The appointment does not exist (any more), or it cannot be read here. Search again."
+_EVENT_TOO_LARGE = "The appointment is larger than this server allows."
+_EVENT_UNCHANGEABLE = "This appointment cannot be changed here; change it in SOGo."
+_EVENT_REJECTED = "The server did not allow this change to the appointment."
+_EVENT_UNCERTAIN = (
+    "It is not known whether the appointment was changed. Check in SOGo before trying again."
+)
+_CALENDARS = (
+    b'<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" '
+    b'xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:displayname/><D:owner/>'
+    b"<C:supported-calendar-component-set/><D:current-user-privilege-set/></D:prop></D:propfind>"
+)
+_REPORT = (
+    '<?xml version="1.0" encoding="utf-8"?><C:calendar-%s xmlns:D="DAV:" '
+    'xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop>'
+    "%s</C:calendar-%s>"
+)
+_FILTER = (
+    '<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">%s'
+    "</C:comp-filter></C:comp-filter></C:filter>"
+)
+_WRITE_PRIVILEGES = {b"all", b"write", b"write-content", b"bind"}
 
 
 def is_supported(mailbox: str) -> bool:
@@ -112,6 +143,23 @@ class Book:
     name: str = field(repr=False)  # last step of its path, decoded
     title: str = field(repr=False)
     kind: BookKind
+
+
+@dataclass(frozen=True, slots=True)
+class Calendar:
+    name: str = field(repr=False)  # last step of its path, decoded
+    title: str = field(repr=False)
+    kind: BookKind
+    writable: bool
+    reason: str | None  # why it is not writable
+
+
+@dataclass(frozen=True, slots=True)
+class RawEvent:
+    name: str = field(repr=False)  # of the resource, which need not be the UID
+    etag: str
+    data: bytes | None = field(repr=False)  # None: cannot be read
+    too_large: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,17 +239,24 @@ class _Connection(http.client.HTTPSConnection):
                 socket.socket.shutdown(raw, socket.SHUT_RDWR)
 
 
-class DavSession:
-    """Use as a context manager. Blocks, so it belongs in a thread. One deadline for all."""
+class _Session:
+    """What contacts and calendar share. Use as a context manager. Blocks, so it belongs in a
+    thread. One deadline for all.
+    """
+
+    _root: str
+    _unavailable: type[MailError]
+    _refused: type[MailError]
+    _uncertain: str
 
     def __init__(self, settings: Settings, mailbox: str, password: str, timeout: float) -> None:
         if not is_supported(mailbox) or settings.gate is None:
-            raise ContactsUnavailable
+            raise self._unavailable
         check_credentials(mailbox, password)
         self._mailbox = mailbox
         self._domain = mailbox.partition("@")[2]
-        self._steps = ["SOGo", "dav", mailbox, "Contacts"]
-        self._contacts = f"/SOGo/dav/{_step(mailbox)}/Contacts/"
+        self._steps = ["SOGo", "dav", mailbox, self._root]
+        self._home = f"/SOGo/dav/{_step(mailbox)}/{self._root}/"
         login = base64.b64encode(f"{mailbox}:{password}".encode()).decode()
         self._headers = {
             "Authorization": f"Basic {login}",
@@ -210,7 +265,6 @@ class DavSession:
         }
         self._http = _Connection(settings, settings.gate, timeout)
         self._answer: http.client.HTTPResponse | None = None
-        self._writable: set[str] = set()  # the books that writable() has approved
 
     def __enter__(self) -> Self:
         return self
@@ -221,6 +275,96 @@ class DavSession:
     def interrupt(self) -> None:
         """Cut the connection from another thread. No new one is made after that."""
         self._http.interrupt()
+
+    def _propfind(self, path: str, depth: str, body: bytes) -> http.client.HTTPResponse:
+        headers = {"Depth": depth, "Content-Type": "text/xml; charset=utf-8"}
+        return self._request("PROPFIND", path, headers, body)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        *,
+        change: bool = False,
+    ) -> http.client.HTTPResponse:
+        """Send a request and return the answer, whose body is not read yet.
+
+        A change that was sent and got no answer raises Uncertain.
+        """
+        if self._answer is not None and not self._answer.isclosed():
+            self._discard()  # what was left of it would be in the way
+        failure: MailError = TemporaryFailure()
+        sent = False
+        try:
+            if change:  # connected first, so that it is known whether anything was sent
+                self._http.close()
+                self._http.connect()
+            self._http.prepare()
+            sent = change  # from here on, the server may have all of it
+            self._http.request(method, path, body, self._headers | (headers or {}))
+            answer = self._http.getresponse()
+        except ssl.SSLCertVerificationError:
+            failure = CertificateInvalid()
+        # TemporaryFailure comes from connect()
+        except (TemporaryFailure, OSError, ValueError, http.client.HTTPException):
+            if sent:
+                failure = Uncertain(self._uncertain)
+        else:
+            self._answer = answer
+            if answer.status != 401:
+                return answer
+            self._discard()
+            raise self._refused
+        self._http.close()
+        raise failure  # outside the handler, so that __context__ stays empty
+
+    def _discard(self) -> None:
+        if self._answer is not None:
+            self._answer.close()
+            self._answer = None
+        self._http.close()
+
+    def _body(self, answer: http.client.HTTPResponse, most: int) -> Generator[bytes]:
+        """Yield the body in pieces. Raises Incomplete, after which the connection is closed."""
+        size, reason = 0, None
+        try:
+            # read1() returns what is there, so the deadline is looked at again and again.
+            while True:
+                self._http.left()
+                piece = answer.read1(_PIECE)
+                if not piece:
+                    break
+                size += len(piece)
+                if size > most:
+                    raise Incomplete("too_large")
+                yield piece
+            if self._http.interrupted:  # a shut down socket looks like the end
+                raise TimeoutError
+            if answer.length:  # read1() does not mind a missing rest
+                raise Incomplete("failed")
+        except TimeoutError:
+            reason = Incomplete("time")
+        except (OSError, ValueError, http.client.HTTPException):
+            reason = Incomplete("time" if self._http.expired() else "failed")
+        finally:
+            if not answer.isclosed():
+                answer.close()
+                self._http.close()
+        if reason:
+            raise reason
+
+
+class DavSession(_Session):
+    """The address books."""
+
+    _root, _uncertain = "Contacts", _UNCERTAIN
+    _unavailable, _refused = ContactsUnavailable, ContactsNotAllowed
+
+    def __init__(self, settings: Settings, mailbox: str, password: str, timeout: float) -> None:
+        super().__init__(settings, mailbox, password, timeout)
+        self._writable: set[str] = set()  # the books that writable() has approved
 
     def check(self) -> None:
         """Ask whether the password may read contacts."""
@@ -333,7 +477,7 @@ class DavSession:
             raise NotWritable
         if not _PLAIN_CARD.fullmatch(name):
             raise NotWritable(_UNCHANGEABLE)
-        return f"{self._contacts}{_step(book)}/{_step(name)}"
+        return f"{self._home}{_step(book)}/{_step(name)}"
 
     def _write(
         self,
@@ -360,7 +504,7 @@ class DavSession:
         return status
 
     def _get(self, book: str, name: str) -> Card:
-        answer = self._request("GET", f"{self._contacts}{_step(book)}/{_step(name)}")
+        answer = self._request("GET", f"{self._home}{_step(book)}/{_step(name)}")
         if answer.status != 200:
             self._discard()
             raise NotFound(_NOT_FOUND) if answer.status == 404 else TemporaryFailure()
@@ -386,7 +530,7 @@ class DavSession:
             raise Incomplete("failed")
         reason: Literal["time", "too_large", "failed"]
         try:
-            answer = self._propfind(f"{self._contacts}{_step(book)}/", "1", _CARDS)
+            answer = self._propfind(f"{self._home}{_step(book)}/", "1", _CARDS)
         except CertificateInvalid:
             raise
         except TemporaryFailure:
@@ -439,90 +583,246 @@ class DavSession:
 
     def _collection(self, depth: str, body: bytes) -> http.client.HTTPResponse:
         """Ask about the collection of the books."""
-        answer = self._propfind(self._contacts, depth, body)
+        answer = self._propfind(self._home, depth, body)
         if answer.status != 207:
             self._discard()
             raise ContactsUnavailable if answer.status == 404 else TemporaryFailure
         return answer
 
-    def _propfind(self, path: str, depth: str, body: bytes) -> http.client.HTTPResponse:
-        headers = {"Depth": depth, "Content-Type": "text/xml; charset=utf-8"}
-        return self._request("PROPFIND", path, headers, body)
 
-    def _request(
-        self,
-        method: str,
-        path: str,
-        headers: dict[str, str] | None = None,
-        body: bytes | None = None,
-        *,
-        change: bool = False,
-    ) -> http.client.HTTPResponse:
-        """Send a request and return the answer, whose body is not read yet.
+class CalendarSession(_Session):
+    """The calendars. An event is addressed by the name of its resource.
 
-        A change that was sent and got no answer raises Uncertain.
-        """
-        if self._answer is not None and not self._answer.isclosed():
-            self._discard()  # what was left of it would be in the way
-        failure: MailError = TemporaryFailure()
-        sent = False
-        try:
-            if change:  # connected first, so that it is known whether anything was sent
-                self._http.close()
-                self._http.connect()
-            self._http.prepare()
-            sent = change  # from here on, the server may have all of it
-            self._http.request(method, path, body, self._headers | (headers or {}))
-            answer = self._http.getresponse()
-        except ssl.SSLCertVerificationError:
-            failure = CertificateInvalid()
-        # TemporaryFailure comes from connect()
-        except (TemporaryFailure, OSError, ValueError, http.client.HTTPException):
-            if sent:
-                failure = Uncertain(_UNCERTAIN)
-        else:
-            self._answer = answer
-            if answer.status != 401:
-                return answer
+    SOGo ignores If-Match on DELETE, and a PUT with the old ETag of a deleted event creates it
+    again. So an event is read directly before it is changed or deleted. A gap remains between
+    that and the request.
+    """
+
+    _root, _uncertain = "Calendar", _EVENT_UNCERTAIN
+    _unavailable, _refused = CalendarUnavailable, CalendarNotAllowed
+
+    def __init__(self, settings: Settings, mailbox: str, password: str, timeout: float) -> None:
+        super().__init__(settings, mailbox, password, timeout)
+        self._writable: dict[str, bool] = {}  # calendars() found writable: whether they are own
+        self._asked: set[str] = set()  # the calendars that were read
+
+    def calendars(self) -> list[Calendar]:
+        """Return the own calendars, then the others. The caller limits how many it reads."""
+        answer = self._propfind(self._home, "1", _CALENDARS)
+        if answer.status != 207:
             self._discard()
-            raise ContactsNotAllowed
-        self._http.close()
-        raise failure  # outside the handler, so that __context__ stays empty
-
-    def _discard(self) -> None:
-        if self._answer is not None:
-            self._answer.close()
-            self._answer = None
-        self._http.close()
-
-    def _body(self, answer: http.client.HTTPResponse, most: int) -> Generator[bytes]:
-        """Yield the body in pieces. Raises Incomplete, after which the connection is closed."""
-        size, reason = 0, None
+            raise CalendarUnavailable if answer.status == 404 else TemporaryFailure
         try:
-            # read1() returns what is there, so the deadline is looked at again and again.
-            while True:
-                self._http.left()
-                piece = answer.read1(_PIECE)
-                if not piece:
-                    break
-                size += len(piece)
-                if size > most:
-                    raise Incomplete("too_large")
-                yield piece
-            if self._http.interrupted:  # a shut down socket looks like the end
-                raise TimeoutError
-            if answer.length:  # read1() does not mind a missing rest
+            with closing(self._body(answer, MAX_ANSWER)) as body:
+                found = [each for entry in xml.read(body) if (each := self._calendar(entry))]
+        except (Incomplete, xml.BadAnswer):
+            pass
+        else:
+            if found:
+                self._writable = {c.name: c.kind == "own" for c in found if c.writable}
+                return sorted(found, key=lambda c: _KINDS.index(c.kind))
+        raise TemporaryFailure
+
+    def query(self, calendar: str, start: datetime, end: datetime) -> Iterator[RawEvent]:
+        """Yield the events of a range as they arrive, series unexpanded. Raises Incomplete."""
+        if start.tzinfo is None or end.tzinfo is None:
+            raise InvalidInput
+        first, last = (each.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ") for each in (start, end))
+        span = f'<C:time-range start="{first}" end="{last}"/>'
+        yield from self._report(calendar, "query", _FILTER % span)
+
+    def multiget(self, calendar: str, names: list[str]) -> list[RawEvent]:
+        """Return the events of these names that exist. Raises Incomplete."""
+        plain = [name for name in names if _PLAIN_CARD.fullmatch(name)]
+        events: list[RawEvent] = []
+        if plain and _usable(calendar):
+            base = f"{self._home}{_step(calendar)}/"
+            hrefs = "".join(f"<D:href>{escape(base + _step(name))}</D:href>" for name in plain)
+            events = [
+                each
+                for each in self._report(calendar, "multiget", hrefs)
+                if each.data is not None or each.etag or each.too_large
+            ]
+        # Others are not asked for by name (see card()): picked out of all events.
+        if unusual := set(names) - set(plain):
+            every = self._report(calendar, "query", _FILTER % "")
+            events += [each for each in every if each.name in unusual]
+        return events
+
+    def get(self, calendar: str, name: str) -> RawEvent:
+        """Return an event as it is stored, with the ETag that a change of it needs."""
+        if not _usable(calendar) or not name:
+            raise NotFound(_NO_EVENT)
+        if not _PLAIN_CARD.fullmatch(name):
+            try:
+                events = self.multiget(calendar, [name])
+            except Incomplete:
+                raise TemporaryFailure from None
+            if not events:
+                raise NotFound(_NO_EVENT)
+            if events[0].too_large:
+                raise TooLarge(_EVENT_TOO_LARGE)
+            return events[0]
+        self._count(calendar)
+        answer = self._request("GET", f"{self._home}{_step(calendar)}/{_step(name)}")
+        if answer.status != 200:
+            self._discard()
+            raise NotFound(_NO_EVENT) if answer.status == 404 else TemporaryFailure()
+        etag = answer.getheader("ETag")
+        failure: MailError = TemporaryFailure()
+        try:
+            data = b"".join(self._body(answer, MAX_EVENT_READ))
+        except Incomplete as error:
+            if error.reason == "too_large":
+                failure = TooLarge(_EVENT_TOO_LARGE)
+        else:
+            if etag:
+                return RawEvent(name, etag, data)
+            failure = ChangedMeanwhile()  # never written blind
+        raise failure
+
+    def put(
+        self,
+        calendar: str,
+        name: str,
+        text: str,
+        *,
+        if_match: str | None,
+        allow_invite: bool = False,
+        allow_shared: bool = False,
+    ) -> str:
+        """Create (if_match None) or change an event.
+
+        Returns the new ETag, or "" if the event was written but its ETag could not be read.
+        """
+        path = self._path(calendar, name)
+        try:
+            data = text.encode()
+        except UnicodeEncodeError:
+            data = None
+        if data is None:
+            raise InvalidInput  # outside the handler: the error would hold the text
+        if len(data) > MAX_EVENT_WRITE:
+            raise TooLarge(_EVENT_TOO_LARGE)
+        self._guard(text, allow_invite, allow_shared, self._writable[calendar])
+        if if_match is not None:
+            self._unchanged(calendar, name, if_match)
+        condition = {"If-None-Match": "*"} if if_match is None else {"If-Match": if_match}
+        headers = condition | {"Content-Type": "text/calendar; charset=utf-8"}
+        answer = self._send("PUT", path, headers, data)
+        if etag := answer.getheader("ETag"):
+            return etag
+        try:
+            return self.get(calendar, name).etag
+        except MailError:
+            return ""
+
+    def delete(
+        self,
+        calendar: str,
+        name: str,
+        *,
+        if_match: str,
+        allow_invite: bool = False,
+        allow_shared: bool = False,
+    ) -> None:
+        """Delete an event that had this ETag directly before. SOGo itself does not check it."""
+        path = self._path(calendar, name)
+        data = self._unchanged(calendar, name, if_match)
+        text = data.decode(errors="replace")
+        self._guard(text, allow_invite, allow_shared, self._writable[calendar])
+        self._send("DELETE", path, {"If-Match": if_match})
+
+    def _guard(self, text: str, allow_invite: bool, allow_shared: bool, writable_own: bool) -> None:
+        """The last check before anything is changed. Everything passes so far."""
+
+    def _path(self, calendar: str, name: str) -> str:
+        """Return the path of an event that may be written."""
+        if calendar not in self._writable or not _usable(calendar):
+            raise NotWritable("This calendar cannot be written here.")
+        if not _PLAIN_CARD.fullmatch(name):
+            raise NotWritable(_EVENT_UNCHANGEABLE)
+        return f"{self._home}{_step(calendar)}/{_step(name)}"
+
+    def _unchanged(self, calendar: str, name: str, etag: str) -> bytes:
+        current = self.get(calendar, name)
+        if current.etag != etag or current.data is None:
+            raise ChangedMeanwhile
+        return current.data
+
+    def _send(
+        self, method: str, path: str, headers: dict[str, str], data: bytes | None = None
+    ) -> http.client.HTTPResponse:
+        answer = self._request(method, path, headers, data, change=True)
+        status = answer.status
+        self._discard()  # the body is not needed
+        if status in (200, 201, 204):
+            return answer
+        if status == 412:
+            raise ChangedMeanwhile
+        if status == 403:
+            raise WriteRejected(_EVENT_REJECTED)
+        if status == 404:
+            raise NotFound(_NO_EVENT)
+        if status >= 500:
+            raise Uncertain(_EVENT_UNCERTAIN)
+        raise TemporaryFailure
+
+    def _count(self, calendar: str) -> None:
+        self._asked.add(calendar)
+        if len(self._asked) > MAX_CALENDARS:
+            raise Incomplete("too_large")
+
+    def _report(self, calendar: str, kind: str, inner: str) -> Iterator[RawEvent]:
+        if not _usable(calendar):
+            raise Incomplete("failed")
+        self._count(calendar)
+        headers = {"Depth": "1", "Content-Type": "text/xml; charset=utf-8"}
+        body = (_REPORT % (kind, inner, kind)).encode()
+        reason: Literal["time", "too_large", "failed"] = "failed"
+        try:
+            answer = self._request("REPORT", f"{self._home}{_step(calendar)}/", headers, body)
+        except CertificateInvalid:
+            raise
+        except TemporaryFailure:
+            if self._http.expired():
+                reason = "time"
+        else:
+            if answer.status != 207:
+                self._discard()
                 raise Incomplete("failed")
-        except TimeoutError:
-            reason = Incomplete("time")
-        except (OSError, ValueError, http.client.HTTPException):
-            reason = Incomplete("time" if self._http.expired() else "failed")
-        finally:
-            if not answer.isclosed():
-                answer.close()
-                self._http.close()
-        if reason:
-            raise reason
+            steps, count = [*self._steps, calendar], 0
+            with closing(self._body(answer, MAX_ANSWER)) as pieces:
+                try:
+                    for entry in xml.read(pieces):
+                        count += 1
+                        if count > MAX_EVENTS:
+                            raise Incomplete("too_large")
+                        yield _event(entry, steps)
+                except xml.BadAnswer:
+                    if self._http.expired():
+                        reason = "time"
+                else:
+                    return
+        raise Incomplete(reason)
+
+    def _calendar(self, entry: xml.Entry) -> Calendar | None:
+        """Return the calendar of an entry, or None if it is none for events."""
+        steps = _steps(entry.path)
+        if steps == self._steps:
+            return None
+        if len(steps) != 5 or steps[:4] != self._steps:
+            return Calendar("", "", "shared", False, "It cannot be read here.")
+        components = entry.values.get("components")
+        if components is not None and b"VEVENT" not in components.split():
+            return None
+        name = steps[4]
+        owner = _steps(entry.values.get("owner", b"").decode())
+        kind: BookKind = "own" if owner and owner[-1] == self._mailbox else "shared"
+        writable = bool(_WRITE_PRIVILEGES & set(entry.values.get("privileges", b"").split()))
+        reason = None if writable else "You may only read this calendar."
+        title = entry.values.get("name", b"").decode() or name
+        return Calendar(name, title, kind, writable, reason)
 
 
 def _found(entry: xml.Entry, book: list[str], steps: list[str]) -> Found | None:
@@ -539,3 +839,11 @@ def _found(entry: xml.Entry, book: list[str], steps: list[str]) -> Found | None:
     except vcard.BadCard:
         return Found(name, None)
     return None if card is None else Found(name, card)
+
+
+def _event(entry: xml.Entry, calendar: list[str]) -> RawEvent:
+    steps = _steps(entry.path)
+    if len(steps) != len(calendar) + 1 or steps[:-1] != calendar:
+        return RawEvent("", "", None)  # not skipped: it cannot be read
+    etag = entry.values.get("etag", b"").decode()
+    return RawEvent(steps[-1], etag, entry.values.get("data"), entry.too_large)

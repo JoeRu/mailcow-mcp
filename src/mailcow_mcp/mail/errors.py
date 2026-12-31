@@ -67,6 +67,25 @@ class ContactsUnavailable(MailError):
     default = "This mail server offers no contacts for this mailbox. Mail is not affected."
 
 
+class CalendarNotAllowed(MailError):
+    """The login to DAV was refused, as ContactsNotAllowed."""
+
+    default = "The mail server does not allow this password to read calendars."
+
+
+class CalendarUnavailable(MailError):
+    default = "This mail server offers no calendar for this mailbox. Mail is not affected."
+
+
+class ChangedMeanwhile(MailError):
+    """The appointment is not the one that was read, or there is one of this name already."""
+
+    default = (
+        "The appointment changed since it was read. Nothing was written. Read it again before "
+        "trying again."
+    )
+
+
 class Uncertain(TemporaryFailure):
     """The connection was lost before the server confirmed a change."""
 
