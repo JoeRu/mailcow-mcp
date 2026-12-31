@@ -649,7 +649,7 @@ def test_get_unsupported(mcp: McpSite, dav: DavServer, text: str, why: str) -> N
 
 
 def test_why_not_of_what_is_no_calendar() -> None:
-    assert why_unchangeable(b"nonsense", invite=True) == "unsupported_event"
+    assert why_unchangeable(b"nonsense") == "unsupported_event"
 
 
 def test_get_what_cannot_be_read(mcp: McpSite, dav: DavServer) -> None:
@@ -704,3 +704,24 @@ def test_get_cuts_and_says_so(mcp: McpSite, dav: DavServer) -> None:
     assert len(found["event"]["untrusted_participants"]) == 100
     assert found["event"]["shortened"] == ["description", "participants"]
     assert any("shortened" in note for note in found["notes"])
+
+
+def test_get_participants_with_the_right_to_invite() -> None:
+    grant = Grant(Permission.SEND, calendar="write", calendar_invite=True)
+    own = client.Calendar("personal", "Mine", "own", True, None)
+    text = one("DTSTART:20270105T100000Z", "ATTENDEE:mailto:a@example.org")
+    event = calendar._details(own, grant, client.RawEvent("0.ics", "1", text.encode()), None)
+    assert (event.changeable, event.why_not) == (False, "has_participants")
+
+
+def test_get_at_the_last_day_there_is(mcp: McpSite, dav: DavServer) -> None:
+    text = one("DTSTART;TZID=Asia/Tokyo:99991231T230000", "DTEND:99991231T235900Z")
+    event = data(get(mcp, dav, text))["event"]
+    assert event["start"] == "9999-12-31T23:00:00+09:00" and "end" not in event
+
+
+def test_get_occurrence_of_a_series_without_a_rule(mcp: McpSite, dav: DavServer) -> None:
+    moved = vevent("RECURRENCE-ID:20270112T100000Z", "DTSTART:20270113T100000Z")
+    text = ics(vevent("DTSTART:20270105T100000Z"), moved)
+    event = data(get(mcp, dav, text, "2027-01-05T10:00:00Z"))["event"]
+    assert event["start"] == "2027-01-05T10:00:00+00:00"

@@ -484,7 +484,7 @@ def unsupported(item: ICalendar | Event) -> bool:
 Unchangeable = Literal["has_participants", "unsupported_event"]
 
 
-def why_unchangeable(item: ICalendar | bytes, *, invite: bool) -> Unchangeable | None:
+def why_unchangeable(item: ICalendar | bytes) -> Unchangeable | None:
     """Why this calendar object must not be changed, or None. The only place for this rule."""
     if isinstance(item, bytes):
         try:
@@ -493,7 +493,7 @@ def why_unchangeable(item: ICalendar | bytes, *, invite: bool) -> Unchangeable |
             return "unsupported_event"
     if unsupported(item):
         return "unsupported_event"
-    if not invite and has_participants(item):
+    if has_participants(item):  # also with the right to invite: the organizer is not checked
         return "has_participants"
     return None
 

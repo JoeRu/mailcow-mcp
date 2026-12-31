@@ -6,6 +6,7 @@ What others can write, such as the title of a calendar, is in a field whose name
 
 import heapq
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, NamedTuple
@@ -531,7 +532,12 @@ def _pick(parsed: ICalendar, occurrence: str) -> tuple[Event, datetime | None]:
         if override.recurrence_id and _name(override.recurrence_id) == occurrence:
             return override, None
     master = parsed.master
-    if master and master.dtstart and not master.times_unread and (master.rrule or master.rdates):
+    if (
+        master
+        and master.dtstart
+        and not master.times_unread
+        and (master.rrule or master.rdates or parsed.overrides)
+    ):
         try:
             time = datetime.fromisoformat(occurrence)
             time = time if time.tzinfo else time.replace(tzinfo=UTC)
@@ -581,8 +587,10 @@ def _details(
         fields["start"] = _stored(time, start)
         length = _length(event)
         if length.exact and (end := length.end(time)):
-            shown = end - _DAY if event.all_day else end.astimezone(time.tzinfo)
-            fields["end"] = _stored(shown, start)
+            # In the zone of the start, the end can be after the last day there is.
+            with suppress(OverflowError):
+                shown = end - _DAY if event.all_day else end.astimezone(time.tzinfo)
+                fields["end"] = _stored(shown, start)
         if is_zoned(start):
             fields["time_zone"] = cut(start.tzid or "UTC", _MAX_ZONE, "time_zone")
     elif start:
@@ -603,7 +611,7 @@ def _details(
     rule = parsed.master.rrule if parsed.master else ""
     recurring = bool(parsed.overrides or rule or added)
 
-    why: str | None = ical.why_unchangeable(parsed, invite=grant.calendar_invite)
+    why: str | None = ical.why_unchangeable(parsed)
     if why is None:
         why = _item(calendar, grant).reason
     if why is None and not writable_name(raw.name):
