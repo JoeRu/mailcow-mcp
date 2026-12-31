@@ -1627,10 +1627,11 @@ def _can_repeat(event: Event) -> bool:
     frequency = parts.pop("FREQ", "").lower()
     fields: dict[str, Any] = {"frequency": frequency, "interval": int(parts.pop("INTERVAL", "1"))}
     # What only repeats the start, or has no effect, is not needed.
-    if frequency in ("monthly", "yearly") and parts.get("BYMONTHDAY") == str(start.when.day):
-        del parts["BYMONTHDAY"]
-        if frequency == "yearly" and parts.get("BYMONTH") == str(start.when.month):
-            del parts["BYMONTH"]
+    if "BYDAY" not in parts and parts.get("BYMONTHDAY") == str(start.when.day):
+        if frequency == "monthly":
+            del parts["BYMONTHDAY"]
+        elif frequency == "yearly" and parts.get("BYMONTH") == str(start.when.month):
+            del parts["BYMONTHDAY"], parts["BYMONTH"]
     if frequency != "weekly" or fields["interval"] == 1 or parts.get("WKST") == "MO":
         parts.pop("WKST", None)
     if days := parts.pop("BYDAY", ""):
