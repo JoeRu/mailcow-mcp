@@ -665,6 +665,19 @@ class Exceptions(BaseModel):
 class EventDetails(EventItem):
     """An appointment, or one time of a series. untrusted_rule is here for every series."""
 
+    untrusted_stored_start_zone: Annotated[
+        str | None, Field(description="The time zone of stored_start, as it is stored.")
+    ] = None
+    stored_end: Annotated[
+        str | None,
+        Field(
+            description="Only without end: what is stored, for a series the end of its first "
+            "time. Of whole days the last day, inclusive."
+        ),
+    ] = None
+    untrusted_stored_end_zone: Annotated[
+        str | None, Field(description="The time zone of stored_end, as it is stored.")
+    ] = None
     untrusted_location: str
     untrusted_description: str
     exceptions: Exceptions | None = None

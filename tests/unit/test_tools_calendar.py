@@ -1603,3 +1603,66 @@ def test_change_needs_the_right(mcp: McpSite, dav: DavServer, stored: Any, capsy
     assert outcome(capsys) == ("change_event", 0, "permission_denied") and dav.requests == []
     tool = next(each for each in calendar.TOOLS if each.name == "change_event")
     assert tool.changes and tool.annotations.destructive_hint is True
+
+
+WINDOWS = ";TZID=W. Europe Standard Time:"
+
+
+@pytest.mark.parametrize(
+    "lines, expected",
+    [
+        (
+            (f"DTSTART{WINDOWS}20270105T100000", f"DTEND{WINDOWS}20270105T123000"),
+            {
+                "stored_start": "2027-01-05T10:00:00",
+                "untrusted_stored_start_zone": "W. Europe Standard Time",
+                "stored_end": "2027-01-05T12:30:00",
+                "untrusted_stored_end_zone": "W. Europe Standard Time",
+            },
+        ),
+        (
+            (TIMES[0], f"DTEND{WINDOWS}20270105T123000"),
+            {
+                "start": "2027-01-05T10:00:00+01:00",
+                "stored_end": "2027-01-05T12:30:00",
+                "untrusted_stored_end_zone": "W. Europe Standard Time",
+            },
+        ),
+        (
+            (f"DTSTART{WINDOWS}20270105T100000", "DURATION:PT2H30M"),
+            {
+                "stored_start": "2027-01-05T10:00:00",
+                "stored_end": "2027-01-05T12:30:00",
+                "untrusted_stored_end_zone": "W. Europe Standard Time",
+            },
+        ),
+    ],
+)
+def test_previous_keeps_times_of_an_unknown_zone(
+    mcp: McpSite, stored: dict[str, str], lines: Any, expected: dict[str, str]
+) -> None:
+    times = {**MOVED, "end": "2027-01-05T16:00"}
+    result = data(change(mcp, stored, one(*lines), **times))
+    previous = result["previous"]
+    assert expected.items() <= previous.items() and "end" not in previous
+    assert result["event"]["end"] == "2027-01-05T16:00:00+01:00"
+    assert "stored_end" not in result["event"]
+
+
+def test_new_override_with_both_times_needs_no_old_end(
+    mcp: McpSite, stored: dict[str, str]
+) -> None:
+    text = one(TIMES[0], f"DTEND{WINDOWS}20270105T123000", "RRULE:FREQ=DAILY")
+    times = {"start": "2027-01-06T15:00", "end": "2027-01-06T16:00", "time_zone": "Europe/Berlin"}
+    result = data(change(mcp, stored, text, **times, **THIS))
+    assert result["event"]["end"] == "2027-01-06T16:00:00+01:00"
+    assert result["previous"]["stored_end"] == "2027-01-05T12:30:00"
+    (override,) = parse(stored["0.ics"].encode()).overrides
+    assert override.recurrence_id and override.recurrence_id.when == datetime(2027, 1, 6, 10)
+
+
+def test_moved_start_keeps_the_zone_of_the_end(mcp: McpSite, stored: dict[str, str]) -> None:
+    text = one(TIMES[0], "DTEND;TZID=America/New_York:20270105T063000")
+    event = data(change(mcp, stored, text, **MOVED))["event"]
+    assert "DTEND;TZID=America/New_York:20270105T113000" in stored["0.ics"]
+    assert event["end"] == "2027-01-05T17:30:00+01:00"

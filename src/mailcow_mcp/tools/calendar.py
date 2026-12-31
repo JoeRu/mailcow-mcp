@@ -736,6 +736,25 @@ def _shown(moment: Moment | None) -> str | None:
     return _stored(time, moment) if time and moment else None
 
 
+def _end_as_stored(event: Event) -> Moment | None:
+    """Return the end without calculating with zones. Of whole days, it is the last day."""
+    start = event.dtstart
+    if (last := event.last_day) is not None:
+        return Moment(last)
+    if event.dtend is not None or start is None or event.duration is None:
+        return event.dtend
+    try:
+        return Moment(start.when + event.duration, start.tzid)
+    except OverflowError:
+        return None
+
+
+def _zone_as_stored(moment: Moment) -> str | None:
+    if _is_utc(moment):
+        return "UTC"
+    return results.cut(moment.tzid, _MAX_ZONE) or None
+
+
 def _pick(parsed: ICalendar, occurrence: str) -> tuple[Event, datetime | None]:
     """Return the event of one occurrence, and its start if the series gives it."""
     for override in parsed.overrides:
@@ -803,6 +822,10 @@ def _details(
             fields["time_zone"] = cut(start.tzid or "UTC", _MAX_ZONE, "time_zone")
     elif start:
         fields["stored_start"] = start.when.isoformat()
+        fields["untrusted_stored_start_zone"] = _zone_as_stored(start)
+    if "end" not in fields and (stored_end := _end_as_stored(event)):
+        fields["stored_end"] = stored_end.when.isoformat()
+        fields["untrusted_stored_end_zone"] = _zone_as_stored(stored_end)
     zone = _unknown_zone(iter([event]))
 
     excluded = [_name(each) for each in (parsed.master.exdates if parsed.master else ())]
@@ -1379,6 +1402,10 @@ def _like(time: datetime, moment: Moment) -> Moment:
     return local if local_time(local, UTC) == time else in_utc
 
 
+def _is_utc(moment: Moment) -> bool:
+    return isinstance(moment.when, datetime) and moment.when.tzinfo is not None
+
+
 def _moved(event: Event, start: Moment) -> Event:
     """Give the event another start of the same kind, and keep its length."""
     old, end = event.dtstart, event.dtend
@@ -1390,8 +1417,11 @@ def _moved(event: Event, start: Moment) -> Event:
     first, last, new = (each.astimezone(UTC) for each in times if each)
     if last < first:
         raise InvalidInput(_NEED_BOTH)
+    # An end in a zone of its own stays there.
+    same = (old.tzid, _is_utc(old)) == (end.tzid, _is_utc(end))
     try:
-        return replace(event, dtstart=start, dtend=_like(new + (last - first), start))
+        moved = _like(new + (last - first), start if same else end)
+        return replace(event, dtstart=start, dtend=moved)
     except OverflowError:
         raise InvalidInput(_NEED_BOTH) from None
 
@@ -1443,7 +1473,9 @@ def _changed(opened: _Opened, a: ChangeEvent) -> ICalendar:
     parsed = opened.parsed
     if opened.time is not None and event.dtstart:  # one time of the series, not changed so far
         start = _like(opened.time, event.dtstart)
-        event = replace(_moved(event, start), recurrence_id=start, rrule="", exdates=(), rdates=())
+        if a.start is None or a.end is None:  # else the old end is not needed
+            event = _moved(event, start)
+        event = replace(event, dtstart=start, recurrence_id=start, rrule="", exdates=(), rdates=())
     event = _with_times(event, a)
     texts = {"summary": a.title, "location": a.location, "description": a.description}
     fields: dict[str, Any] = {name: text for name, text in texts.items() if text is not None}
