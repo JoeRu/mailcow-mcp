@@ -173,6 +173,12 @@ def require(tool: "Tool[Any]", granted: Grant | None, maximum: Grant) -> Grant:
         raise _denied("Manage filters", maximum.filters, "MCP_ALLOW_FILTERS")
     if tool.calendar and (maximum.calendar == "no" or granted.calendar == "no"):
         raise _denied("Read calendars", maximum.calendar != "no", "MCP_ALLOW_CALENDAR")
+    if tool.calendar_write and granted.calendar != "write":
+        raise _denied(
+            "Create, change and delete appointments",
+            maximum.calendar == "write",
+            "MCP_ALLOW_CALENDAR",
+        )
     if tool.contacts and not maximum.contacts:  # then allowing to write would not help
         raise _denied("Read contacts", False, "MCP_ALLOW_CONTACTS")
     if tool.contacts_write and not granted.write:
@@ -809,7 +815,7 @@ class Call:
         )
 
     def begin(self, answer: Answer) -> None:
-        """To be called in a thread right before a change of a filter or contact is sent.
+        """To be called in a thread right before a change of a filter, contact or event is sent.
 
         answer is for the case that its result remains unknown. Raises if the access has ended
         or the call was given up. Then nothing may be sent.
@@ -858,18 +864,22 @@ class Tool[A: Arguments]:
     """Whether it needs the permission to delete a contact, too."""
     calendar: bool = False
     """Whether it needs the permission to read calendars, too."""
+    calendar_write: bool = False
+    """Whether it needs the permission to write calendars, too."""
     selects: bool = False
     """Whether it makes selections, which the administrator can switch off."""
     changes: bool = False
-    """Whether it changes something. Always so for writing contacts, and above READ unless the
-    annotations say that it only reads."""
+    """Whether it changes something. Always so for writing contacts or calendars, and above
+    READ unless the annotations say that it only reads."""
 
     def __post_init__(self) -> None:
         nested = self.contacts_write_address or self.contacts_write_delete
         assert self.contacts_write or not nested
         assert self.contacts or not self.contacts_write
+        assert self.calendar or not self.calendar_write
+        writes = self.contacts_write or self.calendar_write
         above_read = self.permission is not Permission.READ
-        if (above_read and not self.annotations.read_only_hint) or self.contacts_write:
+        if (above_read and not self.annotations.read_only_hint) or writes:
             object.__setattr__(self, "changes", True)
 
     def allowed(self, grant: Grant) -> bool:
@@ -883,6 +893,7 @@ class Tool[A: Arguments]:
             and filters
             and contacts
             and (grant.calendar != "no" or not self.calendar)
+            and (grant.calendar == "write" or not self.calendar_write)
             and write
             and write_address
             and write_delete

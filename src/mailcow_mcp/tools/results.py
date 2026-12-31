@@ -682,6 +682,17 @@ class Event(Result):
     event: EventDetails
 
 
+class CreatedEvent(Result):
+    status: Annotated[
+        Literal["created", "uncertain"],
+        Field(description="uncertain: it may or may not have been created."),
+    ]
+    id: Annotated[str, Field(description="For get_event, also if status is uncertain.")]
+    event: Annotated[
+        EventDetails | None, Field(description="Missing if it could not be read again.")
+    ] = None
+
+
 # --- What a tool returns
 
 

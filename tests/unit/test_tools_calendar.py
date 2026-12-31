@@ -13,13 +13,14 @@ from dav_server import MAILBOX, DavServer, etag, multistatus, response
 from mcp_site import MODES, McpSite, data, error, issue_tokens, make_settings
 from oauth_server import PASSWORD, events
 from test_dav_calendar import BASE, collection, found
+from test_tools_contacts import new_call
 
 from mailcow_mcp.config import CalendarLevel, Grant, Permission
 from mailcow_mcp.dav import client
 from mailcow_mcp.dav.ical import parse, why_unchangeable
 from mailcow_mcp.mail import errors
 from mailcow_mcp.mail.ids import EventId, decode_event, encode_event
-from mailcow_mcp.tools import access, calendar
+from mailcow_mcp.tools import access, calendar, results
 
 
 @pytest.fixture
@@ -1003,3 +1004,273 @@ def test_refused_free_time(mcp: McpSite, dav: DavServer, wrong: dict[str, Any]) 
     del arguments["time_zone"]
     assert error(mcp.call(token(mcp), "find_free_time", arguments))
     assert dav.requests == []
+
+
+# --- create_event
+
+TIMED = {
+    "title": "Dentist",
+    "start": "2027-01-05T10:00",
+    "end": "2027-01-05T10:30",
+    "time_zone": "Europe/Berlin",
+}
+WHOLE = {"title": "Holiday", "start": "2027-01-05", "all_day": True}
+
+
+def create(mcp: McpSite, access: str | None = None, **more: Any) -> Any:
+    arguments = {key: value for key, value in (TIMED | more).items() if value is not None}
+    return mcp.call(access or token(mcp, "write"), "create_event", arguments)
+
+
+def whole(mcp: McpSite, **more: Any) -> Any:
+    return mcp.call(token(mcp, "write"), "create_event", WHOLE | more)
+
+
+@pytest.fixture
+def stored(dav: DavServer) -> dict[str, str]:
+    """What is in the calendar "personal"; "team" can be written, too."""
+    for name, owner in (("personal", MAILBOX), ("team", "boss@example.org")):
+        dav.books[name] = (owner, {})
+    return dav.books["personal"][1]
+
+
+def sent(dav: DavServer) -> list[str]:
+    return [path for method, path, _ in dav.requests if method not in ("PROPFIND", "GET")]
+
+
+def test_create(mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any) -> None:
+    more = {"location": "Main street", "description": "Bring; the, card\nand me"}
+    result = data(create(mcp, reminder_minutes=15, **more))
+    event = result["event"]
+    ((name, text),) = stored.items()
+    assert result["status"] == "created" and result["id"] == event["id"]
+    assert decode_event(event["id"]) == EventId("personal", name)
+    assert (event["start"], event["end"]) == (
+        "2027-01-05T10:00:00+01:00",
+        "2027-01-05T10:30:00+01:00",
+    )
+    assert event["untrusted_summary"] == "Dentist" and event["untrusted_location"] == "Main street"
+    assert event["untrusted_description"] == more["description"]
+    assert (event["visibility"], event["reminder_minutes"]) == ("private", 15)
+    assert event["changeable"] and event["version"] == etag(text)
+    assert "CLASS:PRIVATE" in text and "ATTENDEE" not in text and "ORGANIZER" not in text
+    assert any("private" in note for note in result["notes"])
+    put = next(headers for method, _, headers in dav.requests if method == "PUT")
+    assert put["If-None-Match"] == "*"
+    assert len(name) == 36 and name.removesuffix(".ics") in text
+    output = capsys.readouterr().out
+    assert "Dentist" not in output and "Main street" not in output and "Bring" not in output
+    assert '"outcome": "ok"' in output or '"outcome":"ok"' in output
+
+
+def test_create_whole_days(mcp: McpSite, stored: dict[str, str]) -> None:
+    event = data(whole(mcp, end="2027-01-07"))["event"]
+    assert (event["start"], event["end"], event["all_day"]) == ("2027-01-05", "2027-01-07", True)
+    assert "DTEND;VALUE=DATE:20270108" in next(iter(stored.values()))
+    assert data(whole(mcp))["event"]["end"] == "2027-01-05"
+
+
+def test_create_at_a_time_that_occurs_twice(mcp: McpSite, stored: dict[str, str]) -> None:
+    event = data(create(mcp, start="2027-10-31T02:30", end="2027-10-31T03:30"))["event"]
+    assert event["start"] == "2027-10-31T02:30:00+02:00"
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"time_zone": None},
+        {"time_zone": "Nowhere/City"},
+        {"time_zone": "localtime"},
+        {"end": None},
+        {"end": "2027-01-05T10:00"},
+        {"start": "2027-01-05T10:00+01:00"},
+        {"start": "2027-01-05"},
+        {"start": "2027-02-30T10:00"},
+        {"start": "2027-03-28T02:30", "end": "2027-03-28T04:00"},  # summer time skips it
+        {"start": "2027-03-28T01:00", "end": "2027-03-28T02:30"},
+        {"start": "1027-01-05T10:00"},
+        {"all_day": True},
+        {"all_day": True, "start": "2027-01-05", "end": "2027-01-04", "time_zone": None},
+        {"all_day": True, "start": "2027-01-05", "end": "2027-01-06"},
+        {"title": " "},
+        {"title": "x" * 501},
+        {"title": "a\x01b"},
+        {"location": "x" * 501},
+        {"description": "x" * 10_001},
+        {"reminder_minutes": -1},
+        {"attendees": ["a@example.org"]},
+        {"organizer": "a@example.org"},
+        {"uid": "1"},
+        {"name": "1.ics"},
+        {"ical": "BEGIN:VCALENDAR"},
+        {"repeat": {"frequency": "daily", "rule": "FREQ=DAILY"}},
+        {"repeat": {"frequency": "hourly"}},
+        {"repeat": {"frequency": "daily", "interval": 0}},
+        {"repeat": {"frequency": "daily", "times": 731}},
+        {"repeat": {"frequency": "daily", "times": 0}},
+        {"repeat": {"frequency": "daily", "until": "2037-01-06"}},
+        {"repeat": {"frequency": "daily", "until": "2027-01-04"}},
+        {"repeat": {"frequency": "daily", "until": "2027-02-04", "times": 3}},
+        {"repeat": {"frequency": "daily", "weekdays": ["MO"]}},
+        {"repeat": {"frequency": "weekly", "weekdays": ["WE"]}},  # the start is a Tuesday
+        {"repeat": {"frequency": "weekly", "weekdays": ["TU"], "week_of_month": 1}},
+        {"repeat": {"frequency": "monthly", "weekdays": ["TU"]}},
+        {"repeat": {"frequency": "monthly", "week_of_month": 1}},
+        {"repeat": {"frequency": "yearly", "interval": 100, "times": 730}},  # after the last year
+        {"repeat": {"frequency": "monthly", "times": 730}},  # more steps than we calculate
+    ],
+)
+def test_create_refuses(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any, wrong: dict[str, Any]
+) -> None:
+    assert error(create(mcp, **wrong))
+    assert outcome(capsys) == ("create_event", 0, "invalid_input")
+    assert dav.requests == [] and not stored
+
+
+@pytest.mark.parametrize(
+    "repeat, rule",
+    [
+        ({"frequency": "daily"}, "FREQ=DAILY"),
+        ({"frequency": "daily", "times": 730}, "FREQ=DAILY;COUNT=730"),
+        (
+            {"frequency": "daily", "until": "2037-01-05"},
+            "FREQ=DAILY;UNTIL=20370105T225959Z",
+        ),
+        (
+            {"frequency": "weekly", "interval": 2, "weekdays": ["TU", "TH"]},
+            "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH",
+        ),
+        (
+            {"frequency": "monthly", "weekdays": ["TU"], "week_of_month": 1, "times": 5},
+            "FREQ=MONTHLY;BYDAY=1TU;COUNT=5",
+        ),
+        ({"frequency": "yearly"}, "FREQ=YEARLY"),
+    ],
+)
+def test_create_series(
+    mcp: McpSite, stored: dict[str, str], repeat: dict[str, Any], rule: str
+) -> None:
+    event = data(create(mcp, repeat=repeat))["event"]
+    assert event["recurring"] and not event["not_expanded"]
+    assert event["untrusted_rule"] == rule
+
+
+def test_create_series_of_whole_days(mcp: McpSite, stored: dict[str, str]) -> None:
+    event = data(whole(mcp, repeat={"frequency": "weekly", "until": "2027-02-02"}))["event"]
+    assert event["untrusted_rule"] == "FREQ=WEEKLY;UNTIL=20270202" and not event["not_expanded"]
+
+
+def test_create_in_calendars_of_others(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any
+) -> None:
+    team = dav.books["team"][1]
+    assert "user's own calendars" in error(create(mcp, calendar="team"))
+    assert outcome(capsys) == ("create_event", 0, "foreign_calendar")
+    shared = token(mcp, "write", shared=True)
+    assert "only read this calendar" in error(create(mcp, shared, calendar="holidays"))
+    assert outcome(capsys) == ("create_event", 0, "not_writable")
+    assert "no such calendar" in error(create(mcp, shared, calendar="other"))
+    assert outcome(capsys) == ("create_event", 0, "not_found")
+    assert sent(dav) == []
+    assert data(create(mcp, shared, calendar="team"))["event"]["calendar_kind"] == "shared"
+    assert len(team) == 1 and not stored
+
+
+def test_create_allows_only_what_is_needed(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], monkeypatch: Any
+) -> None:
+    seen = []
+    put = client.CalendarSession.put
+
+    def spy(*args: Any, **more: Any) -> str:
+        seen.append(more)
+        return put(*args, **more)
+
+    monkeypatch.setattr(client.CalendarSession, "put", spy)
+    shared = token(mcp, "write", shared=True)
+    data(create(mcp, shared))
+    data(create(mcp, shared, calendar="team"))
+    assert seen == [
+        {"if_match": None, "allow_shared": False},
+        {"if_match": None, "allow_shared": True},
+    ]
+
+
+def test_create_needs_the_right(mcp: McpSite, dav: DavServer, capsys: Any) -> None:
+    access = token(mcp)
+    assert "create_event" not in listed(mcp, access)
+    assert "'Create, change and delete appointments'" in error(create(mcp, access))
+    assert outcome(capsys) == ("create_event", 0, "permission_denied") and dav.requests == []
+    assert "create_event" in listed(mcp, token(mcp, "write"))
+    tool = next(each for each in calendar.TOOLS if each.name == "create_event")
+    assert tool.changes and tool.annotations.read_only_hint is False
+    assert tool.annotations.destructive_hint is False
+
+
+def on_request(dav: DavServer, monkeypatch: Any, act: Any) -> None:
+    """Let act(method, status) choose the status of each answer about an event."""
+    write, answer = dav.write, dav.answer
+
+    def writes(method: str, path: str, headers: Any, body: bytes) -> int:
+        status = write(method, path, headers, body)
+        return act(method, status)
+
+    def answers(method: str, path: str, depth: str) -> tuple[int, bytes]:
+        status, body = answer(method, path, depth)
+        return (act(method, status), body) if path.endswith(".ics") else (status, body)
+
+    monkeypatch.setattr(dav, "write", writes)
+    monkeypatch.setattr(dav, "answer", answers)
+
+
+def test_create_with_a_connection_that_breaks(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], monkeypatch: Any, capsys: Any
+) -> None:
+    def act(method: str, status: int) -> int:
+        if method == "PUT":
+            raise ConnectionError
+        return status
+
+    on_request(dav, monkeypatch, act)
+    result = data(create(mcp))
+    assert result["status"] == "uncertain" and "event" not in result
+    assert decode_event(result["id"]) == EventId("personal", next(iter(stored)))
+    (note,) = result["notes"]
+    assert "get_event" in note and "twice" in note
+    assert outcome(capsys) == ("create_event", 0, "uncertain") and len(sent(dav)) == 1
+
+
+def test_create_without_reading_it_again(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], monkeypatch: Any, capsys: Any
+) -> None:
+    on_request(dav, monkeypatch, lambda method, status: 500 if status == 200 else status)
+    result = data(create(mcp))
+    assert result["status"] == "created" and "event" not in result
+    assert decode_event(result["id"]) == EventId("personal", next(iter(stored)))
+    assert any("was created" in note for note in result["notes"])
+    assert outcome(capsys) == ("create_event", 1, "ok")
+
+
+def test_create_with_a_connection_that_ends_afterwards(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], monkeypatch: Any
+) -> None:
+    access = token(mcp, "write")
+    connection = mcp.connection(access)
+
+    def act(_: str, status: int) -> int:
+        if status == 200:  # it is read again
+            mcp.provider.drop_connection(connection)
+        return status
+
+    on_request(dav, monkeypatch, act)
+
+    async def run() -> results.Answer:  # a room is made only in an event loop
+        grant = Grant(Permission.READ, calendar="write")
+        call = replace(new_call(mcp, access), grant=grant)
+        return await calendar.create_event(call, calendar.CreateEvent(**TIMED))
+
+    answer = asyncio.run(run())
+    assert len(stored) == 1 and (answer.count, answer.outcome) == (1, "ok")
+    assert isinstance(answer.result, results.CreatedEvent)
+    assert answer.result.status == "created" and answer.result.event is None
