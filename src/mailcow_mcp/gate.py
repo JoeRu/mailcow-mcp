@@ -109,7 +109,10 @@ def routes(env: Mapping[str, str]) -> tuple[Route, ...]:
         return ROUTES
     port = env.get("HTTPS_PORT") or "443"
     if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
-        print("mailcow-mcp-gate: HTTPS_PORT is no port, so contacts do not work", file=sys.stderr)
+        print(
+            "mailcow-mcp-gate: HTTPS_PORT is no port, so contacts and calendars do not work",
+            file=sys.stderr,
+        )
         return ROUTES
     return (*ROUTES, Route(CONTACTS_PORT, "inner", "nginx", "nginx", int(port)))
 

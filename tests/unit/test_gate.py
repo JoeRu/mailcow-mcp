@@ -141,7 +141,7 @@ def test_way_to_nginx(capsys: pytest.CaptureFixture[str]) -> None:
     assert capsys.readouterr() == ("", "")
     for bad in ("0", "65536", "70000", "x", "127.0.0.1:443", "８４４３", "443\n"):
         assert gate.routes(env | {"HTTPS_PORT": bad}) == gate.ROUTES
-        line = "mailcow-mcp-gate: HTTPS_PORT is no port, so contacts do not work\n"
+        line = "mailcow-mcp-gate: HTTPS_PORT is no port, so contacts and calendars do not work\n"
         assert capsys.readouterr() == ("", line)
 
 

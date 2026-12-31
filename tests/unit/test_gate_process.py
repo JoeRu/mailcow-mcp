@@ -132,7 +132,7 @@ def test_wrong_https_port(processes: list[subprocess.Popen[str]]) -> None:
     process.terminate()
     _, err = process.communicate(timeout=30)
     assert process.returncode == 0
-    assert err == "mailcow-mcp-gate: HTTPS_PORT is no port, so contacts do not work\n"
+    assert err == "mailcow-mcp-gate: HTTPS_PORT is no port, so contacts and calendars do not work\n"
 
 
 @pytest.mark.parametrize("address", [None, "", "mail", "fd00::1", "192.0.2.1"])

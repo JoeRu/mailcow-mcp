@@ -79,7 +79,7 @@ All connections are gone, and everybody has to sign in again in their AI applica
 
 | Problem | Likely cause and solution |
 |---|---|
-| A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION`, `MCP_ALLOW_FILTERS`, `MCP_ALLOW_CONTACTS` or `MCP_ALLOW_CONTACT_WRITE` forbids it. Disconnect and connect again. For contacts, see [Contacts](#contacts) |
+| A tool is missing | The permission was not ticked, or `MCP_MAX_PERMISSION`, `MCP_ALLOW_FILTERS`, `MCP_ALLOW_CONTACTS`, `MCP_ALLOW_CONTACT_WRITE` or `MCP_ALLOW_CALENDAR` forbids it. Disconnect and connect again. See also [Contacts](#contacts) and [Calendars](#calendars) |
 | The AI does not find a new tool after an update | The application can keep the list of tools that it loaded before. First try to refresh the list in the application, or disconnect and connect again. If that does not help, delete the connector in the application and create it again. ChatGPT needed this after the update to 0.2.0, claude.ai did not. The tools for filters always need a new sign-in with **Manage filters** ticked |
 | The client has to sign in again | The app password was deleted, the connection was unused for 90 days, or a refresh token was used twice (`refresh_reused`) |
 | "Too many requests for this mailbox are running" | About ten slow requests at once. Try again |
@@ -129,6 +129,30 @@ docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tai
 | Writing a contact answers "try again" or is `uncertain` | As for reading, see above. With `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf` it is persistent: contacts are not supported there. After `uncertain`, look in SOGo before trying again |
 | Phone numbers or postal addresses disappeared after a change | The contact had more than 20 of a kind. An update replaces the whole list, and the read tools show only the first 20. Edit such contacts in SOGo |
 | The address list of the domain is missing (`domain_list` is `not_available`) | It is switched off for the domain: **Global Address List** in the domain's settings in mailcow. A change takes effect when SOGo is started again. Or the mailbox has no list. `failed` means that it is there but could not be read completely |
+
+## Calendars
+
+**Is it on?** The line `started` must show `"allow_calendar":"read"` or `"write"`:
+
+```bash
+docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tail -n 1
+```
+
+| Problem | Likely cause and solution |
+|---|---|
+| No box **Read calendars** on the sign-in page | `allow_calendar` is `no` in `started`: `MCP_ALLOW_CALENDAR` is missing in `mailcow.conf`, or the Compose file does not pass it on, see [Switching calendars on](../README.md#switching-calendars-on). If the log has `calendar_inactive` with `no_gate`, there is no gate: [switch to it](../README.md#switching-to-the-gate) |
+| No box **Create, change and delete appointments** | `MCP_ALLOW_CALENDAR` is `read`. It must be `write` |
+| Sign-in with calendars, or a tool, answers "try again" | The add-on could not reach SOGo. Look for `gate_unreachable` with `nginx` in the gate's log. **If the gate's log has nothing,** its image may be older than the add-on's, or its lines `MCP_ALLOW_CALENDAR` and `HTTPS_PORT` are missing. With a wrong `HTTPS_PORT`, the gate says `HTTPS_PORT is no port`. Calendars are not supported with `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf` |
+| "This app password does not allow DAV" at sign-in, or `calendar_not_allowed` later | Allow DAV for the app password in mailcow. For a connection that exists, wait 10 minutes, or connect again |
+| "No calendars or contacts for this mailbox" at sign-in, or `calendar_unavailable` later | SOGo offers none, for example because it is switched off (`SKIP_SOGO=y`), or the address has one of `'`, `#`, `/`, `?` or `~` |
+| `permission_denied` | The box for it was not ticked: connect again. If the text names `MCP_ALLOW_CALENDAR`, the administrator does not allow it |
+| `has_participants` | The appointment has participants or an organizer. It can only be read here. Change it in SOGo |
+| `foreign_calendar` | The calendar belongs to somebody else. It needs the box **Write into calendars that belong to others**, a [critical right](../README.md#critical-rights) |
+| `changed_meanwhile` | The appointment changed after the AI had read it. Nothing was written. The AI should read it again |
+| `change_limit` | 30 changes per hour or 100 per day were reached for this mailbox. Wait |
+| The result is `uncertain` | The change may have been made. Look in SOGo before trying again |
+
+The other outcomes are in [logs.md](logs.md#all-events), the limits in the [README](../README.md#calendar).
 
 ### A filter that nobody wants any more
 
