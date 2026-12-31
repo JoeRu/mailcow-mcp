@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from dateutil.rrule import rrulestr
 
-from mailcow_mcp.dav.ical import Event, ICalendar, Moment
+from mailcow_mcp.dav.ical import Event, ICalendar, Moment, parse
 from mailcow_mcp.dav.recurrence import Expansion, occurrences
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -132,8 +132,46 @@ def test_local_time_stays_across_summer_time() -> None:
 
 
 def test_a_time_that_does_not_exist_is_moved_not_lost() -> None:
-    times = expand(event("FREQ=DAILY;COUNT=3", datetime(2026, 3, 28, 2, 30))).times
-    assert [(time.day, time.hour) for time in times] == [(28, 2), (29, 3), (30, 2)]
+    start = datetime(2026, 3, 28, 2, 30)
+    moved = [(28, 2), (29, 3), (30, 2)]
+    for rule, uncertain in (
+        # Not everybody counts the moved time, so the series may end later.
+        ("FREQ=DAILY;COUNT=3", True),
+        ("FREQ=DAILY;UNTIL=20260330T003000Z", False),
+    ):
+        times, not_expanded = expand(event(rule, start))
+        assert [(time.day, time.hour) for time in times] == moved
+        assert not_expanded is uncertain
+    assert not expand(event("FREQ=DAILY;COUNT=1", start)).not_expanded
+    # It also counts before the window.
+    later = datetime(2026, 3, 30, tzinfo=BERLIN)
+    assert expand(event("FREQ=DAILY;COUNT=3", start), later).not_expanded
+    # A time that comes twice exists.
+    assert not expand(event("FREQ=DAILY;COUNT=3", datetime(2026, 10, 24, 2, 30))).not_expanded
+    # A day is a day, also where its midnight is skipped.
+    beirut = datetime(2026, 1, 1, tzinfo=ZoneInfo("Asia/Beirut"))
+    days = event("FREQ=DAILY;COUNT=3", date(2026, 3, 28), "")
+    assert not expand(days, beirut).not_expanded
+
+
+def test_an_ambiguous_object_is_reported() -> None:
+    def read(*events: str) -> ICalendar:
+        body = "".join(f"BEGIN:VEVENT\r\nUID:one\r\n{lines}END:VEVENT\r\n" for lines in events)
+        text = f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{body}END:VCALENDAR\r\n"
+        return parse(text.encode())
+
+    begin, end = datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 3, 1, tzinfo=UTC)
+    fifth = "DTSTART:20260105T100000Z\r\n"
+    sixth = "DTSTART:20260106T100000Z\r\n"
+    found = [datetime(2026, 1, 5, 10, tzinfo=UTC)]
+    assert expand(read(fifth), begin, end) == (found, False)
+    assert expand(read(fifth, sixth), begin, end) == (found, True)
+    twice = read("DTSTART:20250105T100000Z\r\n" + sixth)
+    assert expand(twice, begin, end) == ([], True)
+    assert twice.master is not None
+    assert expand(twice.master, begin, end) == ([], True)
+    alone = replace(read(fifth), master=None, strange=True)
+    assert expand(alone, begin, end) == ([], True)
 
 
 def test_single_event_and_window_borders() -> None:

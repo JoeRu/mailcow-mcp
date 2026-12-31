@@ -14,7 +14,7 @@ from functools import cache
 from typing import NamedTuple
 from zoneinfo import ZoneInfo, available_timezones
 
-from .ical import Event, ICalendar, Moment
+from .ical import Event, ICalendar, Moment, unsupported
 
 _DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 _BY_DAY = re.compile(r"([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)", re.ASCII)
@@ -68,10 +68,14 @@ def occurrences(
         raise ValueError("the window needs a time zone")
     overrides = event.overrides if isinstance(event, ICalendar) else ()
     master = event.master if isinstance(event, ICalendar) else event
+    unclear = unsupported(event)  # for example a second event or start, which is not read
     if master is None:
-        return Expansion([], False)
+        return Expansion([], unclear)
     try:
-        return _expand(master, overrides, window_start, window_end, max_steps, max_occurrences)
+        times, not_expanded = _expand(
+            master, overrides, window_start, window_end, max_steps, max_occurrences
+        )
+        return Expansion(times, not_expanded or unclear)
     except (_Unsupported, OverflowError):  # OverflowError: at the first or last day there is
         return Expansion([], True)
 
@@ -155,6 +159,8 @@ def _series(
             if time >= end or (rule.until and time > rule.until) or counted == rule.count:
                 return found, odd
             counted += 1
+            if rule.count and _is_moved(time, start, local):
+                odd = True  # the standard does not count it, so the series would end later
             if time >= begin and time not in removed:
                 found.add(time)
                 if len(found) > max_occurrences:
@@ -352,6 +358,13 @@ def _instant(moment: Moment, local: tzinfo) -> datetime:
     if not isinstance(when, datetime):
         when = datetime(when.year, when.month, when.day)
     return when.replace(tzinfo=_zone(moment, local)).astimezone(UTC)
+
+
+def _is_moved(time: datetime, start: Moment, local: tzinfo) -> bool:
+    """Whether summer time skips the local time that `time` was made from."""
+    if not isinstance(start.when, datetime):
+        return False
+    return time.astimezone(_zone(start, local)).time() != start.when.time()
 
 
 def _on(start: Moment, ordinal: int) -> Moment:
