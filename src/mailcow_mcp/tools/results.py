@@ -724,6 +724,31 @@ class ChangedEvent(Result):
     ] = False
 
 
+class DeletedEvent(Result):
+    status: Annotated[
+        Literal["deleted", "uncertain"],
+        Field(description="uncertain: it may or may not have been deleted."),
+    ]
+    id: str
+    previous: Annotated[
+        EventDetails, Field(description="What was deleted. Its version is no longer valid.")
+    ]
+    lost: Annotated[
+        list[Literal["other_alarms", "properties", "changed_occurrences"]],
+        Field(
+            description="What the tools cannot create again. changed_occurrences: previous has "
+            "only the start and title of times of the series that were changed."
+        ),
+    ]
+    untrusted_lost_properties: Annotated[
+        list[str], Field(description="Names of the properties that are lost.")
+    ]
+    differs: Annotated[
+        bool,
+        Field(description="What is stored now of the series is not exactly what was written."),
+    ] = False
+
+
 # --- What a tool returns
 
 

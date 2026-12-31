@@ -1666,3 +1666,204 @@ def test_moved_start_keeps_the_zone_of_the_end(mcp: McpSite, stored: dict[str, s
     event = data(change(mcp, stored, text, **MOVED))["event"]
     assert "DTEND;TZID=America/New_York:20270105T113000" in stored["0.ics"]
     assert event["end"] == "2027-01-05T17:30:00+01:00"
+
+
+# --- delete_event
+
+
+def delete(mcp: McpSite, stored: dict[str, str], text: str = "", **more: Any) -> Any:
+    calendar = more.pop("calendar", "personal")
+    access = more.pop("access", None) or token(mcp, "write")
+    if text:
+        stored["0.ics"] = text
+    event_id = encode_event(EventId(calendar, "0.ics"))
+    arguments = {"id": event_id, "version": etag(stored.get("0.ics", "")), **more}
+    return mcp.call(access, "delete_event", arguments)
+
+
+def methods(dav: DavServer) -> list[str]:
+    return [method for method, _, _ in dav.requests if method in ("PUT", "DELETE")]
+
+
+def test_delete(mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any) -> None:
+    text = one(*TIMES, "LOCATION:Main street", "X-ODD:1", "DTSTAMP:20270101T000000Z", *MAIL_ALARM)
+    result = data(delete(mcp, stored, text))
+    assert stored == {} and methods(dav) == ["DELETE"]
+    assert result["status"] == "deleted"
+    previous = result["previous"]
+    assert (previous["untrusted_summary"], previous["untrusted_location"]) == (
+        "Dentist",
+        "Main street",
+    )
+    assert previous["start"] == "2027-01-05T10:00:00+01:00" and previous["other_alarms"] == 1
+    assert result["lost"] == ["other_alarms", "properties"]
+    assert result["untrusted_lost_properties"] == ["X-ODD"]
+    output = capsys.readouterr().out
+    assert "Dentist" not in output and "X-ODD" not in output and '"outcome":"ok"' in output
+
+
+def test_delete_a_whole_series(mcp: McpSite, dav: DavServer, stored: dict[str, str]) -> None:
+    result = data(delete(mcp, stored, ics(vevent(*SERIES), OVERRIDE), scope="all"))
+    assert stored == {} and methods(dav) == ["DELETE"]
+    assert result["lost"] == ["changed_occurrences"]
+    (changed,) = result["previous"]["exceptions"]["changed"]
+    assert changed["untrusted_summary"] == "Later"
+
+
+@pytest.mark.parametrize(
+    "lines, occurrence, exdate",
+    [
+        (SERIES, SECOND, f"EXDATE{ZONE}20270106T100000"),
+        (
+            ("DTSTART:20270105T090000Z", "RRULE:FREQ=DAILY"),
+            SECOND,
+            "EXDATE:20270106T090000Z",
+        ),
+        (
+            ("DTSTART:20270105T090000", "RRULE:FREQ=DAILY"),
+            "2027-01-06T09:00:00",
+            "EXDATE:20270106T090000",
+        ),
+        (
+            ("DTSTART;VALUE=DATE:20270105", "RRULE:FREQ=DAILY"),
+            "2027-01-06",
+            "EXDATE;VALUE=DATE:20270106",
+        ),
+    ],
+)
+def test_delete_one_time(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], lines: Any, occurrence: str, exdate: str
+) -> None:
+    text = one(*lines, "X-ODD:1")
+    result = data(delete(mcp, stored, text, scope="this", occurrence=occurrence))
+    assert methods(dav) == ["PUT"] and stored["0.ics"].replace(f"{exdate}\r\n", "") == text
+    assert exdate in stored["0.ics"] and not result["differs"]
+    assert result["previous"]["occurrence"] == occurrence
+    assert error(delete(mcp, stored, scope="this", occurrence=occurrence))
+
+
+@pytest.mark.parametrize(
+    "name", [f"RECURRENCE-ID{ZONE}20270106T100000", "RECURRENCE-ID:20270106T090000Z"]
+)
+def test_delete_an_override(mcp: McpSite, stored: dict[str, str], name: str) -> None:
+    override = vevent(name, f"DTSTART{ZONE}20270106T120000", "X-OWN:1", title="Later")
+    other = vevent(
+        f"RECURRENCE-ID{ZONE}20270107T100000", f"DTSTART{ZONE}20270107T120000", title="Stays"
+    )
+    result = data(delete(mcp, stored, ics(vevent(*SERIES), override, other), **THIS))
+    parsed = parse(stored["0.ics"].encode())
+    assert [each.summary for each in parsed.overrides] == ["Stays"]
+    assert f"EXDATE{ZONE}20270106T100000" in stored["0.ics"]
+    assert result["previous"]["untrusted_summary"] == "Later"
+    assert result["previous"]["start"] == "2027-01-06T12:00:00+01:00"
+    assert result["untrusted_lost_properties"] == ["X-OWN"]
+
+
+def test_delete_an_added_time(mcp: McpSite, stored: dict[str, str]) -> None:
+    text = one(*TIMES, "RDATE:20270106T090000Z,20270109T090000Z")
+    data(delete(mcp, stored, text, **THIS))
+    master = parse(stored["0.ics"].encode()).master
+    assert master and len(master.rdates) == len(master.exdates) == 1
+    assert "RDATE:20270109T090000Z" in stored["0.ics"]
+
+
+ALONE = {"scope": "this", "occurrence": "2027-01-05T09:00:00Z"}
+ENDED = one(*TIMES, "RRULE:FREQ=DAILY;COUNT=2", f"EXDATE{ZONE}20270106T100000")
+
+
+def test_delete_the_last_time_only_with_all(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str]
+) -> None:
+    for text, this in ((ENDED, ALONE), (ics(OVERRIDE), THIS)):
+        assert "'all'" in error(delete(mcp, stored, text, **this))
+        assert stored["0.ics"] == text and methods(dav) == []
+        data(delete(mcp, stored, scope="all"))
+        assert stored == {}
+        dav.requests.clear()
+
+
+@pytest.mark.parametrize(
+    "text, more, expected",
+    [
+        (one(*TIMES), {"version": '"old"'}, "changed_meanwhile"),
+        (one(*TIMES, "ATTENDEE:mailto:a@example.org"), {}, "has_participants"),
+        (one(*TIMES, "no name"), {}, "unsupported_event"),
+        (one(*SERIES), {}, "scope_needed"),
+        (one(*SERIES), {"scope": "this"}, "invalid_input"),
+        (one(*SERIES), {**THIS, "occurrence": "2027-01-06T10:00:00Z"}, "not_found"),
+        (one(*TIMES), THIS, "invalid_input"),
+        # Whether anything is left is not known.
+        (ics(vevent(*TIMES, "RRULE:FREQ=HOURLY"), OVERRIDE), THIS, "unsupported_event"),
+        # Is the added day the same occurrence?
+        (
+            ics(vevent(*SERIES, "RDATE;VALUE=DATE:20270106"), OVERRIDE),
+            THIS,
+            "unsupported_event",
+        ),
+    ],
+)
+def test_delete_does_nothing(
+    mcp: McpSite,
+    dav: DavServer,
+    stored: dict[str, str],
+    capsys: Any,
+    text: str,
+    more: Any,
+    expected: str,
+) -> None:
+    assert error(delete(mcp, stored, text, **more))
+    assert outcome(capsys) == ("delete_event", 0, expected)
+    assert methods(dav) == [] and stored["0.ics"] == text
+
+
+def test_delete_in_calendars_of_others(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any
+) -> None:
+    team = dav.books["team"][1]
+    assert error(delete(mcp, team, one(*TIMES), calendar="team"))
+    assert outcome(capsys) == ("delete_event", 0, "foreign_calendar") and methods(dav) == []
+    data(delete(mcp, team, calendar="team", access=token(mcp, "write", shared=True)))
+    assert team == {}
+
+
+def test_delete_of_what_changes_meanwhile(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], monkeypatch: Any, capsys: Any
+) -> None:
+    def act(_: str, status: int) -> int:  # after the first time it was read
+        stored["0.ics"] = one(*TIMES, "ATTENDEE:mailto:a@example.org")
+        return status
+
+    on_request(dav, monkeypatch, act)
+    assert error(delete(mcp, stored, one(*TIMES)))
+    assert outcome(capsys)[2] == "changed_meanwhile" and methods(dav) == []
+
+
+@pytest.mark.parametrize("text, more", [(one(*TIMES), {}), (one(*SERIES), THIS)])
+def test_delete_with_a_connection_that_breaks(
+    mcp: McpSite,
+    dav: DavServer,
+    stored: dict[str, str],
+    monkeypatch: Any,
+    capsys: Any,
+    text: str,
+    more: Any,
+) -> None:
+    def act(method: str, status: int) -> int:
+        if method in ("PUT", "DELETE"):
+            raise ConnectionError
+        return status
+
+    on_request(dav, monkeypatch, act)
+    result = data(delete(mcp, stored, text, **more))
+    assert result["status"] == "uncertain"
+    assert result["previous"]["untrusted_summary"] == "Dentist"
+    assert outcome(capsys) == ("delete_event", 0, "uncertain") and len(methods(dav)) == 1
+
+
+def test_delete_needs_the_right(mcp: McpSite, dav: DavServer, stored: Any, capsys: Any) -> None:
+    access = token(mcp)
+    assert "delete_event" not in listed(mcp, access)
+    assert error(delete(mcp, stored, one(*TIMES), access=access))
+    assert outcome(capsys) == ("delete_event", 0, "permission_denied") and dav.requests == []
+    tool = next(each for each in calendar.TOOLS if each.name == "delete_event")
+    assert tool.changes and tool.annotations.destructive_hint is True

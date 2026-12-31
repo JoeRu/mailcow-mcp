@@ -9,7 +9,7 @@ marked as unsupported: SOGo could read it differently, and send mail to particip
 
 import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Set
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal
@@ -533,6 +533,21 @@ def participants(event: Event) -> list[Participant]:
     return found
 
 
+def other_properties(event: Event) -> list[str]:
+    """Names of the properties and components that are in no field, except alarms."""
+    names = dict[str, None]()
+    depth = 0
+    for line in map(_property, event.extra_lines):
+        if line.name == "END":
+            depth -= 1
+            continue
+        name = line.value.strip().upper() if line.name == "BEGIN" else line.name
+        if depth == 0 and name not in ("VALARM", "DTSTAMP", "CREATED", "LAST-MODIFIED"):
+            names[name] = None
+        depth += line.name == "BEGIN"
+    return list(names)
+
+
 def links(event: Event) -> list[str]:
     """Addresses in the event. They are never opened."""
     return [
@@ -545,25 +560,26 @@ def links(event: Event) -> list[str]:
 # --- writing
 
 
-def write(calendar: ICalendar, base: ICalendar | None) -> bytes:
+def write(calendar: ICalendar, base: ICalendar | None, *, drop: Set[Moment] = frozenset()) -> bytes:
     """Return the text of `calendar`, changing only the lines of fields that differ from `base`.
 
     Without `base`, a calendar that was read is compared with what was read, and any other is new.
     An exception that `base` does not have gets the other lines of the series. Everything that
-    would lose an unknown line or an exception, or add a participant, raises BadWrite.
+    would lose an unknown line or an exception, or add a participant, raises BadWrite. Only the
+    exceptions in `drop`, named by their recurrence_id, are removed, and they must be missing.
     """
     source = (base or calendar).data
     if base is not None and not source:
         raise BadWrite
     try:
-        return _write(calendar, source)
+        return _write(calendar, source, drop)
     except BadWrite:
         raise
     except Exception as error:  # vobject raises several unrelated types
         raise BadWrite from error
 
 
-def _write(calendar: ICalendar, source: bytes) -> bytes:
+def _write(calendar: ICalendar, source: bytes, drop: Set[Moment]) -> bytes:
     calendar = replace(
         calendar,
         master=_normal(calendar.master) if calendar.master else None,
@@ -584,10 +600,12 @@ def _write(calendar: ICalendar, source: bytes) -> bytes:
     stored = {_event(component).recurrence_id: component for component in components}
     before = {event.recurrence_id: event for event in _events(old)}
     after = {event.recurrence_id: event for event in _events(calendar)}
-    if len(after) != len(_events(calendar)) or not before.keys() <= after.keys():
+    if len(after) != len(_events(calendar)) or before.keys() - after.keys() != drop:
         raise BadWrite
     if calendar.master and calendar.master.recurrence_id:
         raise BadWrite
+    dropped = [stored[key] for key in drop]
+    root.items = [item for item in root.items if not any(item is each for each in dropped)]
     template = _raw([stored[None]]) if None in stored else b""
     for key, event in after.items():
         if key in stored:

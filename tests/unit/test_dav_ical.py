@@ -557,3 +557,23 @@ def test_participants_are_found_in_the_alarm_of_the_tools(line):
     calendar = parse(_event(*alarm, line, "END:VALARM"))
     assert has_participants(calendar) and has_participants(_master(calendar))
     assert _master(calendar).reminder is None and _master(calendar).other_alarms == 1
+
+
+def test_only_a_named_exception_is_dropped() -> None:
+    def event(*lines: str) -> str:
+        return "\r\n".join(("BEGIN:VEVENT", "UID:1", *lines, "END:VEVENT", ""))
+
+    series = event("DTSTART:20270105T090000Z", "RRULE:FREQ=DAILY")
+    first, second = (
+        event(f"RECURRENCE-ID:2027010{day}T090000Z", f"DTSTART:2027010{day}T100000Z")
+        for day in (6, 7)
+    )
+    head, tail = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n", "END:VCALENDAR\r\n"
+    old = ical.parse((head + series + first + second + tail).encode())
+    one, two = (each.recurrence_id for each in old.overrides)
+    assert one and two
+    without = replace(old, overrides=old.overrides[1:])
+    assert ical.write(without, old, drop={one}) == (head + series + second + tail).encode()
+    for wanted, drop in ((without, set()), (without, {two}), (without, {one, two}), (old, {one})):
+        with pytest.raises(ical.BadWrite):
+            ical.write(wanted, old, drop=drop)

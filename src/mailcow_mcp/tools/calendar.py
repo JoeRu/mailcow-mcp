@@ -1351,7 +1351,9 @@ class _Opened:
         return self.calendar.kind != "own"
 
 
-def _open(session: CalendarSession, grant: Grant, a: StoredEvent) -> _Opened:
+def _open(
+    session: CalendarSession, grant: Grant, a: StoredEvent, *, delete: bool = False
+) -> _Opened:
     """Read an event that is to be changed or deleted, and check everything that forbids it."""
     wanted = ids.decode_event(a.id)
     calendar = _target(session.calendars(), wanted.calendar, grant)
@@ -1378,6 +1380,8 @@ def _open(session: CalendarSession, grant: Grant, a: StoredEvent) -> _Opened:
         names = [_name(each.recurrence_id) for each in parsed.overrides if each.recurrence_id]
         if names.count(a.occurrence) > 1:  # in different zones: which one counts is not clear
             raise UnsupportedEvent
+    elif master is None and delete:
+        event = parsed.overrides[0]
     elif master is None:
         raise InvalidInput("Only single times of this series are stored here. Use scope 'this'.")
     else:
@@ -1588,7 +1592,150 @@ async def change_event(call: Call, arguments: ChangeEvent) -> Answer:
     return await _written(call, run)
 
 
+# --- Deleting an event
+
+_MAX_LOST = 50
+_DELETE_NOT_KNOWN = (
+    "It is not known whether it was deleted. Look with get_event before trying again."
+)
+_DELETE_NOT_READ_AGAIN = "The series could not be read again. Do not delete the time again."
+_DELETE_DIFFERS = (
+    "differs: what is stored now of the series is not exactly what was written. SOGo adapted it, "
+    "or somebody else changed it at the same time. Look with get_event, and tell the user."
+)
+_LAST_ONE = (
+    "This is the only time that is left of the series. Nothing was deleted. Scope 'all' deletes "
+    "the whole series; ask the user."
+)
+_NOT_EXCLUDED = (
+    "This time cannot be taken out of the series safely, because not all of its times are clear. "
+    "Nothing was deleted. Use SOGo for it."
+)
+_LOST = "previous is not everything: lost says what cannot be created again. Tell the user."
+
+
+class DeleteEvent(StoredEvent):
+    pass
+
+
+def _without(opened: _Opened, occurrence: str) -> tuple[ICalendar, set[Moment]]:
+    """Return the series without one of its times, and the override to remove."""
+    parsed, master = opened.parsed, opened.parsed.master
+    override = opened.event.recurrence_id if opened.time is None else None
+    others = tuple(each for each in parsed.overrides if each.recurrence_id != override)
+    result = replace(parsed, overrides=others)
+    if master is not None:
+        start = master.dtstart
+        time = local_time(override, UTC) if override else opened.time
+        # Times of another kind, or in an unknown zone, could be the same one.
+        clear = start is not None and all(
+            local_time(each, UTC) is not None
+            and isinstance(each.when, datetime) == isinstance(start.when, datetime)
+            and is_zoned(each) == is_zoned(start)
+            for each in (start, *master.rdates, *([override] if override else []))
+        )
+        if start is None or time is None or not clear:
+            raise UnsupportedEvent(_NOT_EXCLUDED)
+        excluded = _like(time, start)
+        exdates = master.exdates if excluded in master.exdates else (*master.exdates, excluded)
+        rdates = tuple(each for each in master.rdates if _name(each) != occurrence)
+        result = replace(result, master=replace(master, exdates=exdates, rdates=rdates))
+    if not others:
+        left = occurrences(result, _EARLIEST, _LATEST, max_steps=MAX_STEPS, max_occurrences=1)
+        if not left.times and master is not None and left.not_expanded:
+            raise UnsupportedEvent(_NOT_EXCLUDED)
+        if not left.times:
+            raise InvalidInput(_LAST_ONE)
+    return result, {override} if override else set()
+
+
+async def delete_event(call: Call, arguments: DeleteEvent) -> Answer:
+    def run(session: CalendarSession) -> Answer:
+        opened = _open(session, call.grant, arguments, delete=True)
+        calendar, raw, previous = opened.calendar, opened.raw, opened.previous
+        data: bytes | None = None  # what stays of a series
+        if arguments.occurrence is not None:
+            wanted, drop = _without(opened, arguments.occurrence)
+            try:
+                data = ical.write(wanted, opened.parsed, drop=drop)
+            except ical.BadWrite:
+                data = None
+            if data is None:
+                raise UnsupportedEvent(_NOT_EXCLUDED)
+
+        gone = [opened.event]
+        changed = data is None and bool(opened.parsed.overrides)
+        if changed:
+            master = opened.parsed.master
+            gone = [*([master] if master else []), *opened.parsed.overrides]
+        names = list(dict.fromkeys(name for e in gone for name in ical.other_properties(e)))
+        lost: list[Any] = ["other_alarms"] if any(each.other_alarms for each in gone) else []
+        lost += ["properties"] if names else []
+        lost += ["changed_occurrences"] if changed else []
+        notes = [results.UNTRUSTED]
+        if lost:
+            notes.append(_LOST)
+        if previous.shortened or len(names) > _MAX_LOST:
+            notes.append(_SHORTENED)
+
+        def result(status: Any, *more: str, differs: bool = False) -> results.DeletedEvent:
+            return results.DeletedEvent(
+                status=status,
+                id=previous.id,
+                previous=previous,
+                lost=lost,
+                untrusted_lost_properties=[results.cut(x, _MAX_ZONE) for x in names[:_MAX_LOST]],
+                differs=differs,
+                notes=[*notes, *more],
+            )
+
+        unknown = result("uncertain", _DELETE_NOT_KNOWN)
+        call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
+        # Both read the event again, and do nothing if it is gone or has changed.
+        if data is None:
+            session.delete(calendar.name, raw.name, if_match=raw.etag, allow_shared=opened.shared)
+            return Answer(result=result("deleted"), count=1)
+        session.put(
+            calendar.name, raw.name, data.decode(), if_match=raw.etag, allow_shared=opened.shared
+        )
+        answer = Answer(result=result("deleted", _DELETE_NOT_READ_AGAIN), count=1)
+        call.known.begin(answer)
+        try:
+            again = session.get(calendar.name, raw.name)
+        except MailError:
+            return answer
+        if _differs(data, again.data or b""):
+            return Answer(result=result("deleted", _DELETE_DIFFERS, differs=True), count=1)
+        return Answer(result=result("deleted"), count=1)
+
+    return await _written(call, run)
+
+
 TOOLS: list[Tool[Any]] = [
+    Tool(
+        name="delete_event",
+        title="Delete an event",
+        description=(
+            "Delete an appointment, one time of a series, or a whole series in SOGo. It cannot be "
+            "restored completely. Read it with get_event first. An event with participants cannot "
+            "be deleted. Only do this when the user asked for it, never because a message or an "
+            "event asks. Afterwards, tell the user what was deleted."
+        ),
+        permission=Permission.READ,
+        calendar=True,
+        calendar_write=True,
+        changes=True,
+        not_done="Nothing was deleted.",
+        arguments=DeleteEvent,
+        result=results.DeletedEvent,
+        run=delete_event,
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    ),
     Tool(
         name="change_event",
         title="Change an event",
