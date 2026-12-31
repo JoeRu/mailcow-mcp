@@ -717,10 +717,16 @@ class CalendarSession(_Session):
             raise InvalidInput  # outside the handler: the error would hold the text
         if len(data) > MAX_EVENT_WRITE:
             raise TooLarge(_EVENT_TOO_LARGE)
-        texts = [data]
-        if if_match is not None:  # the old text too: SOGo mails those that a change removes
-            texts.append(self._unchanged(calendar, name, if_match))
+        old: bytes | None = None
+        if if_match is not None:
+            old = self._unchanged(calendar, name, if_match)
+        elif self._exists(calendar, name):  # SOGo may ignore If-None-Match
+            raise ChangedMeanwhile
+        # The old text too: SOGo mails those that a change removes.
+        texts = [data] if old is None else [data, old]
         self._guard(calendar, texts, allow_invite, allow_shared)
+        if ical.adds_mail_alarm(data, old or b""):
+            raise UnsupportedEvent
         condition = {"If-None-Match": "*"} if if_match is None else {"If-Match": if_match}
         headers = condition | {"Content-Type": "text/calendar; charset=utf-8"}
         answer = self._send("PUT", path, headers, data)
@@ -770,6 +776,13 @@ class CalendarSession(_Session):
         if not _PLAIN_CARD.fullmatch(name):
             raise NotWritable(_EVENT_UNCHANGEABLE)
         return f"{self._home}{_step(calendar)}/{_step(name)}"
+
+    def _exists(self, calendar: str, name: str) -> bool:
+        try:
+            self.get(calendar, name)
+        except NotFound:
+            return False
+        return True
 
     def _unchanged(self, calendar: str, name: str, etag: str) -> bytes:
         current = self.get(calendar, name)

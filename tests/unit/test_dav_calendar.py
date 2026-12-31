@@ -1,8 +1,10 @@
 """The CalDAV client against a server on localhost."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
+from email.message import Message
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,7 @@ from mailcow_mcp.mail.errors import (
     InvalidInput,
     NotFound,
     NotWritable,
+    TemporaryFailure,
     TooLarge,
     Uncertain,
     UnsupportedEvent,
@@ -87,6 +90,17 @@ def server(certificate: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[DavSe
 def session(server: DavServer) -> Iterator[CalendarSession]:
     with CalendarSession(session_settings(server), MAILBOX, PASSWORD, 5) as session:
         yield session
+
+
+def only_put(status: int) -> Callable[[BaseHTTPRequestHandler], None]:
+    """Answer a PUT with this status, without an ETag, and anything else with 404."""
+
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(status if handler.command == "PUT" else 404)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    return answer
 
 
 def methods(server: DavServer) -> list[str]:
@@ -192,7 +206,7 @@ def test_refused_writes(
     status: int, error: type[Exception], server: DavServer, session: CalendarSession
 ) -> None:
     session.calendars()
-    server.answers[f"{OWN}n.ics"] = (status, b"")
+    server.answers[f"{OWN}n.ics"] = only_put(status)
     with pytest.raises(error, match="appointment") as raised:
         session.put("personal", "n.ics", event(), if_match=None)
     assert "contact" not in str(raised.value)
@@ -253,14 +267,42 @@ def read_twenty_others(server: DavServer, session: CalendarSession) -> None:
         list(session.query(f"c{number}", FROM, TO))
 
 
-def test_a_create_without_etag_succeeds_past_the_calendar_limit(
-    server: DavServer, session: CalendarSession
-) -> None:
+def test_a_create_without_etag_succeeds(server: DavServer, session: CalendarSession) -> None:
     session.calendars()
-    read_twenty_others(server, session)
-    server.answers[f"{OWN}n.ics"] = (200, b"")  # without an ETag
+    server.answers[f"{OWN}n.ics"] = only_put(200)
     assert session.put("personal", "n.ics", event(), if_match=None) == ""
-    assert methods(server)[-1] == "PUT"
+    assert methods(server)[1:] == ["GET", "PUT", "GET"]
+
+
+def test_a_create_never_overwrites(server: DavServer, session: CalendarSession) -> None:
+    """SOGo may ignore If-None-Match, and would cancel the event for its participants."""
+    session.calendars()
+    old = calendar_text(ATTENDEE)
+    server.books["personal"][1]["a.ics"] = old
+    write = server.write
+
+    def careless(method: str, path: str, headers: Message, body: bytes) -> int:
+        del headers["If-None-Match"]
+        return write(method, path, headers, body)
+
+    server.write = careless  # type: ignore[method-assign]
+    with pytest.raises(ChangedMeanwhile) as raised:
+        session.put("personal", "a.ics", event(), if_match=None, allow_invite=True)
+    assert raised.value.__context__ is None
+    assert "PUT" not in methods(server) and server.books["personal"][1]["a.ics"] == old
+
+
+def test_a_create_stops_if_it_cannot_look(server: DavServer, session: CalendarSession) -> None:
+    session.calendars()
+    server.answers[f"{OWN}n.ics"] = (500, b"")
+    with pytest.raises(TemporaryFailure):
+        session.put("personal", "n.ics", event(), if_match=None)
+    del server.answers[f"{OWN}n.ics"]
+    session._asked.clear()
+    read_twenty_others(server, session)
+    with pytest.raises(TooLarge):
+        session.put("personal", "n.ics", event(), if_match=None)
+    assert "PUT" not in methods(server)
 
 
 @pytest.mark.parametrize("name", ["a.ics", "a'b.ics"])
@@ -405,4 +447,48 @@ def test_the_calendar_of_another_person(server: DavServer, session: CalendarSess
     with pytest.raises(HasParticipants):
         session.put("team", "n.ics", calendar_text(ATTENDEE), if_match=None, allow_shared=True)
     session.delete("team", "a.ics", if_match=old, allow_shared=True)
+    assert methods(server)[-1] == "DELETE"
+
+
+def alarm(*lines: str) -> str:
+    return "\r\n".join(["BEGIN:VALARM", "TRIGGER:-PT5M", *lines, "END:VALARM"])
+
+
+MAIL = alarm("ACTION:EMAIL", "SUMMARY:x")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        MAIL,
+        alarm("action:email"),
+        alarm("ACTION:PROCEDURE"),
+        alarm(),
+        alarm("ACTION:DISPLAY", "ACTION:EMAIL"),
+        alarm("ACTION:DISPLAY", "BEGIN:X-A", "ACTION:EMAIL", "END:X-A"),
+        alarm("ACTION:DISPLAY", MAIL),
+        f"BEGIN:X-A\r\n{MAIL}\r\nEND:X-A",
+        f"END:VEVENT\r\n{MAIL}\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20270106T100000Z"
+        "\r\nRECURRENCE-ID:20270106T100000Z",
+    ],
+)
+def test_an_alarm_by_mail_is_never_added(
+    text: str, server: DavServer, session: CalendarSession
+) -> None:
+    new = calendar_text(text)
+    refused(server, session, UnsupportedEvent, event(), new, allow_invite=True, allow_shared=True)
+
+
+def test_an_alarm_by_mail_that_was_there_may_stay(
+    server: DavServer, session: CalendarSession
+) -> None:
+    old = calendar_text(MAIL)
+    for new in (calendar_text(MAIL, MAIL), calendar_text(MAIL.replace("PT5M", "PT6M"))):
+        server.books["personal"][1]["a.ics"] = old
+        session.calendars()
+        with pytest.raises(UnsupportedEvent):
+            session.put("personal", "a.ics", new, if_match=etag(old))
+    changed = calendar_text("SUMMARY:New", MAIL, alarm("ACTION:DISPLAY"), alarm("ACTION:audio"))
+    session.put("personal", "a.ics", changed, if_match=etag(old))
+    session.delete("personal", "a.ics", if_match=etag(changed))
     assert methods(server)[-1] == "DELETE"

@@ -640,17 +640,29 @@ def _check(data: bytes, old: ICalendar, wanted: ICalendar) -> None:
         raise BadWrite
 
 
-def _may_send(component: _Component) -> bool:
-    """Whether an alarm in it is not clearly one that only shows or plays something."""
+def _mail_alarms(component: _Component) -> Iterator[_Component]:
+    """Yield the alarms in it, at any depth, that do not clearly only show or play something."""
     if component.name == "VALARM":
-        actions = [
-            line.value.strip().upper()
-            for line in component.items
-            if isinstance(line, _Line) and line.name == "ACTION"
-        ]
+        actions = [line.value.strip().upper() for line in _flat(component) if line.name == "ACTION"]
         if actions not in (["DISPLAY"], ["AUDIO"]):
-            return True
-    return any(_may_send(item) for item in component.items if isinstance(item, _Component))
+            yield component
+    for item in component.items:
+        if isinstance(item, _Component):
+            yield from _mail_alarms(item)
+
+
+def _may_send(component: _Component) -> bool:
+    return any(True for _ in _mail_alarms(component))
+
+
+def adds_mail_alarm(new: bytes, old: bytes) -> bool:
+    """Whether `new` has an alarm that may send mail and is not in `old`, byte for byte."""
+
+    def alarms(data: bytes) -> Counter[bytes]:
+        top = [item for item in _tree(data)[0] if isinstance(item, _Component)]
+        return Counter(_raw([alarm]) for item in top for alarm in _mail_alarms(item))
+
+    return not alarms(new) <= alarms(old)
 
 
 def _component(raw: bytes) -> _Component:
