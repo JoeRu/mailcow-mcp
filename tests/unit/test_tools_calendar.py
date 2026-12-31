@@ -9,16 +9,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from dav_server import MAILBOX, DavServer, multistatus, response
+from dav_server import MAILBOX, DavServer, etag, multistatus, response
 from mcp_site import MODES, McpSite, data, error, issue_tokens, make_settings
 from oauth_server import PASSWORD, events
 from test_dav_calendar import BASE, collection, found
 
 from mailcow_mcp.config import CalendarLevel, Grant, Permission
 from mailcow_mcp.dav import client
-from mailcow_mcp.dav.ical import parse
+from mailcow_mcp.dav.ical import parse, why_unchangeable
 from mailcow_mcp.mail import errors
-from mailcow_mcp.mail.ids import EventId, decode_event
+from mailcow_mcp.mail.ids import EventId, decode_event, encode_event
 from mailcow_mcp.tools import access, calendar
 
 
@@ -574,3 +574,133 @@ def test_covered_events_that_began_long_ago_are_mentioned(mcp: McpSite, fill: An
     result = find(mcp)
     assert len(result["events"]) == 1
     assert not any("overlap" in note for note in result["notes"])
+
+
+# --- get_event
+
+
+def get(
+    mcp: McpSite,
+    dav: DavServer,
+    text: str,
+    occurrence: str | None = None,
+    calendar: str = "personal",
+    access: str | None = None,
+) -> Any:
+    dav.answers[f"{BASE}{calendar}/0.ics"] = (200, text.encode())
+    arguments = {"id": encode_event(EventId(calendar, "0.ics"))}
+    if occurrence:
+        arguments["occurrence"] = occurrence
+    return mcp.call(access or token(mcp, "write"), "get_event", arguments)
+
+
+def test_get_all_fields(mcp: McpSite, dav: DavServer, capsys: Any) -> None:
+    text = one(
+        f"{BERLIN}20270105T100000",
+        "DTEND;TZID=Europe/Berlin:20270105T103000",
+        "LOCATION:Main street",
+        "DESCRIPTION:Bring the card",
+        "CLASS:PRIVATE",
+        "URL:https://example.org/a",
+        "ATTACH:https://example.org/b",
+    )
+    event = data(get(mcp, dav, text))["event"]
+    assert decode_event(event["id"]) == EventId("personal", "0.ics")
+    assert event["start"] == "2027-01-05T10:00:00+01:00"
+    assert event["end"] == "2027-01-05T10:30:00+01:00"
+    assert event["untrusted_location"] == "Main street"
+    assert event["untrusted_description"] == "Bring the card"
+    assert event["untrusted_links"] == ["https://example.org/a", "https://example.org/b"]
+    assert (event["visibility"], event["cancelled"]) == ("private", False)
+    assert event["version"] == etag(text)
+    assert event["changeable"] is True and "why_not" not in event
+    assert outcome(capsys) == ("get_event", 1, "ok")
+
+
+def test_get_participants(mcp: McpSite, dav: DavServer, capsys: Any) -> None:
+    text = one(
+        "DTSTART:20270105T100000Z",
+        'ORGANIZER;CN="The boss":mailto:boss@example.org',
+        "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.org",
+    )
+    event = data(get(mcp, dav, text))["event"]
+    assert (event["changeable"], event["why_not"]) == (False, "has_participants")
+    assert event["untrusted_participants"] == [
+        {
+            "role": "organizer",
+            "untrusted_email": "boss@example.org",
+            "untrusted_name": "The boss",
+        },
+        {"role": "attendee", "untrusted_email": "me@example.org", "untrusted_status": "ACCEPTED"},
+    ]
+    assert "boss" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "text, why",
+    [
+        (one("DTSTART:20270105T100000Z", "X-A:\x01"), "unsupported_event"),
+        (one("DTSTART:20270105T100000Z", "no name"), "unsupported_event"),
+    ],
+)
+def test_get_unsupported(mcp: McpSite, dav: DavServer, text: str, why: str) -> None:
+    event = data(get(mcp, dav, text))["event"]
+    assert (event["changeable"], event["why_not"]) == (False, why)
+
+
+def test_why_not_of_what_is_no_calendar() -> None:
+    assert why_unchangeable(b"nonsense", invite=True) == "unsupported_event"
+
+
+def test_get_what_cannot_be_read(mcp: McpSite, dav: DavServer) -> None:
+    assert "cannot be read" in error(get(mcp, dav, "nonsense"))
+
+
+def test_get_in_a_calendar_that_is_not_writable(mcp: McpSite, dav: DavServer) -> None:
+    text = one("DTSTART:20270105T100000Z")
+    event = data(get(mcp, dav, text, calendar="holidays"))["event"]
+    assert (event["changeable"], event["why_not"]) == (False, "You may only read this calendar.")
+    event = data(get(mcp, dav, text, access=token(mcp)))["event"]
+    assert event["changeable"] is False and "only read calendars" in event["why_not"]
+
+
+def test_get_series(mcp: McpSite, dav: DavServer) -> None:
+    master = vevent(
+        f"{BERLIN}20270105T100000",
+        "DURATION:PT1H",
+        "RRULE:FREQ=WEEKLY;COUNT=4",
+        "EXDATE;TZID=Europe/Berlin:20270112T100000",
+    )
+    moved = vevent(
+        "RECURRENCE-ID;TZID=Europe/Berlin:20270119T100000",
+        f"{BERLIN}20270120T100000",
+        title="Moved",
+    )
+    text = ics(master, moved)
+    series = data(get(mcp, dav, text))["event"]
+    assert series["untrusted_rule"] == "FREQ=WEEKLY;COUNT=4"
+    assert series["exceptions"]["excluded"] == ["2027-01-12T09:00:00Z"]
+    (changed,) = series["exceptions"]["changed"]
+    assert (changed["occurrence"], changed["untrusted_summary"]) == (
+        "2027-01-19T09:00:00Z",
+        "Moved",
+    )
+    third = data(get(mcp, dav, text, "2027-01-26T09:00:00Z"))["event"]
+    assert (third["start"], third["end"]) == (
+        "2027-01-26T10:00:00+01:00",
+        "2027-01-26T11:00:00+01:00",
+    )
+    assert (
+        data(get(mcp, dav, text, "2027-01-19T09:00:00Z"))["event"]["untrusted_summary"] == "Moved"
+    )
+    for wrong in ("2027-01-12T09:00:00Z", "2027-01-27T09:00:00Z", "tomorrow"):
+        assert "no such occurrence" in error(get(mcp, dav, text, wrong))
+
+
+def test_get_cuts_and_says_so(mcp: McpSite, dav: DavServer) -> None:
+    people = [f"ATTENDEE:mailto:{i}@example.org" for i in range(101)]
+    text = one("DTSTART:20270105T100000Z", f"DESCRIPTION:{'a' * 10001}", *people)
+    found = data(get(mcp, dav, text))
+    assert len(found["event"]["untrusted_participants"]) == 100
+    assert found["event"]["shortened"] == ["description", "participants"]
+    assert any("shortened" in note for note in found["notes"])

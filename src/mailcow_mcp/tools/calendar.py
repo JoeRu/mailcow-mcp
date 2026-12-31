@@ -16,7 +16,14 @@ from pydantic import Field
 
 from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.dav import ical
-from mailcow_mcp.dav.client import MAX_CALENDARS, Calendar, CalendarSession, Incomplete, RawEvent
+from mailcow_mcp.dav.client import (
+    MAX_CALENDARS,
+    Calendar,
+    CalendarSession,
+    Incomplete,
+    RawEvent,
+    writable_name,
+)
 from mailcow_mcp.dav.ical import Event, ICalendar, Moment
 from mailcow_mcp.dav.recurrence import Used, is_zoned, local_time, occurrences
 from mailcow_mcp.mail import ids
@@ -490,7 +497,199 @@ async def find_events(call: Call, arguments: FindEvents) -> Answer:
     return Answer(result=result, count=len(result.events))
 
 
+# --- One event
+
+_MAX_DESCRIPTION, _MAX_LINK = 10_000, 2_000
+_MAX_PARTICIPANTS, _MAX_LINKS, _MAX_EXCEPTIONS = 100, 20, 100
+_NO_OCCURRENCE = "There is no such occurrence. Use one from find_events, or leave it out."
+_SHORTENED = "shortened: not everything is shown, see shortened."
+
+
+class GetEvent(Arguments):
+    id: Annotated[str, Field(min_length=1, max_length=5500, description="From find_events.")]
+    occurrence: Annotated[
+        str | None,
+        Field(min_length=1, max_length=40, description="Of a series, as find_events returned it."),
+    ] = None
+
+
+def _name(moment: Moment) -> str:
+    """Name an occurrence by its stored time, also if the zone is unknown."""
+    time = local_time(moment, UTC)
+    return _occurrence(time, moment) if time else moment.when.isoformat()
+
+
+def _shown(moment: Moment | None) -> str | None:
+    """Return a stored time as results show it, or None if its zone is unknown."""
+    time = local_time(moment, UTC) if moment else None
+    return _stored(time, moment) if time and moment else None
+
+
+def _pick(parsed: ICalendar, occurrence: str) -> tuple[Event, datetime | None]:
+    """Return the event of one occurrence, and its start if the series gives it."""
+    for override in parsed.overrides:
+        if override.recurrence_id and _name(override.recurrence_id) == occurrence:
+            return override, None
+    master = parsed.master
+    if master and master.dtstart and not master.times_unread and (master.rrule or master.rdates):
+        try:
+            time = datetime.fromisoformat(occurrence)
+            time = time if time.tzinfo else time.replace(tzinfo=UTC)
+            found = occurrences(
+                parsed,
+                time,
+                time + timedelta(seconds=1),
+                max_steps=MAX_STEPS,
+                max_occurrences=MAX_STEPS,
+            )
+        except (ValueError, OverflowError):
+            found = None
+        for each in found.times if found else ():
+            if _occurrence(each, master.dtstart) == occurrence:
+                return master, each
+    raise NotFound(_NO_OCCURRENCE)
+
+
+def _details(
+    calendar: Calendar, grant: Grant, raw: RawEvent, occurrence: str | None
+) -> results.EventDetails:
+    try:
+        parsed = ical.parse(raw.data or b"")
+    except ical.BadCalendar:
+        parsed = ICalendar(None)
+    events = [*([parsed.master] if parsed.master else []), *parsed.overrides]
+    if not events:
+        raise InvalidInput("This event cannot be read.")
+    event, time = _pick(parsed, occurrence) if occurrence else (events[0], None)
+    shortened = dict[str, None]()
+
+    def cut(text: str, limit: int, what: str) -> str:
+        if len(text) > limit:
+            shortened[what] = None
+        return results.cut(text, limit)
+
+    def some[T](items: list[T], limit: int, what: str) -> list[T]:
+        if len(items) > limit:
+            shortened[what] = None
+        return items[:limit]
+
+    start = event.dtstart
+    if time is None and start:
+        time = local_time(start, UTC)
+    fields: dict[str, Any] = {}
+    if start and time:
+        fields["start"] = _stored(time, start)
+        length = _length(event)
+        if length.exact and (end := length.end(time)):
+            shown = end - _DAY if event.all_day else end.astimezone(time.tzinfo)
+            fields["end"] = _stored(shown, start)
+        if is_zoned(start):
+            fields["time_zone"] = cut(start.tzid or "UTC", _MAX_ZONE, "time_zone")
+    elif start:
+        fields["stored_start"] = start.when.isoformat()
+    zone = _unknown_zone(iter([event]))
+
+    excluded = [_name(each) for each in (parsed.master.exdates if parsed.master else ())]
+    added = [_name(each) for each in (parsed.master.rdates if parsed.master else ())]
+    changed = [
+        results.ChangedOccurrence(
+            occurrence=_name(each.recurrence_id) if each.recurrence_id else None,
+            start=_shown(each.dtstart),
+            cancelled=each.cancelled,
+            untrusted_summary=cut(each.summary, _MAX_TITLE, "exceptions"),
+        )
+        for each in some(list(parsed.overrides), _MAX_EXCEPTIONS, "exceptions")
+    ]
+    rule = parsed.master.rrule if parsed.master else ""
+    recurring = bool(parsed.overrides or rule or added)
+
+    why: str | None = ical.why_unchangeable(parsed, invite=grant.calendar_invite)
+    if why is None:
+        why = _item(calendar, grant).reason
+    if why is None and not writable_name(raw.name):
+        why = "unsupported_event"
+
+    return results.EventDetails(
+        id=ids.encode_event(ids.EventId(calendar.name, raw.name)),
+        occurrence=occurrence,
+        all_day=event.all_day,
+        untrusted_unknown_time_zone=zone,
+        untrusted_summary=cut(event.summary, _MAX_TITLE, "title"),
+        untrusted_calendar=results.cut(calendar.title, _MAX_TITLE),
+        calendar_kind=calendar.kind,
+        recurring=recurring,
+        visibility=event.visibility,
+        has_participants=ical.has_participants(parsed),
+        cancelled=event.cancelled or bool(parsed.master and parsed.master.cancelled),
+        not_expanded=ical.unsupported(parsed) or event.times_unread or "start" not in fields,
+        untrusted_rule=cut(rule, _MAX_TITLE, "rule") or None,
+        untrusted_location=cut(event.location, _MAX_TITLE, "location"),
+        untrusted_description=cut(event.description, _MAX_DESCRIPTION, "description"),
+        exceptions=results.Exceptions(
+            excluded=some(excluded, _MAX_EXCEPTIONS, "exceptions"),
+            added=some(added, _MAX_EXCEPTIONS, "exceptions"),
+            changed=changed,
+        )
+        if recurring
+        else None,
+        untrusted_participants=[
+            results.Participant(
+                role=each.role,
+                untrusted_email=cut(each.email, results.MAX_ADDRESS, "participants"),
+                untrusted_name=cut(each.name, results.MAX_NAME, "participants") or None,
+                untrusted_status=cut(each.status, results.MAX_NAME, "participants") or None,
+            )
+            for each in some(ical.participants(event), _MAX_PARTICIPANTS, "participants")
+        ],
+        untrusted_links=[
+            cut(each, _MAX_LINK, "links") for each in some(ical.links(event), _MAX_LINKS, "links")
+        ],
+        reminder_minutes=event.reminder,
+        other_alarms=event.other_alarms,
+        version=raw.etag,
+        changeable=why is None,
+        why_not=why,
+        shortened=list(shortened),
+        **fields,
+    )
+
+
+async def get_event(call: Call, arguments: GetEvent) -> Answer:
+    wanted = ids.decode_event(arguments.id)
+
+    def read(session: CalendarSession) -> results.Event:
+        calendar = next((c for c in session.calendars() if c.name == wanted.calendar), None)
+        if calendar is None:
+            raise NotFound("There is no such event.")
+        raw = session.get(wanted.calendar, wanted.event)
+        event = _details(calendar, call.grant, raw, arguments.occurrence)
+        notes = [results.UNTRUSTED]
+        if event.not_expanded:
+            notes.append("not_expanded: the times of this event are not certain. Tell the user.")
+        if event.untrusted_unknown_time_zone:
+            notes.append(_UNKNOWN_ZONE)
+        if event.shortened:
+            notes.append(_SHORTENED)
+        return results.Event(event=event, notes=notes)
+
+    return Answer(result=await call.calendar(read), count=1)
+
+
 TOOLS: list[Tool[Any]] = [
+    Tool(
+        name="get_event",
+        title="Read an event",
+        description=(
+            "Read one appointment or one time of a series: everything, its version, and whether "
+            "it can be changed or why not."
+        ),
+        permission=Permission.READ,
+        calendar=True,
+        arguments=GetEvent,
+        result=results.Event,
+        run=get_event,
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+    ),
     Tool(
         name="list_calendars",
         title="List calendars",

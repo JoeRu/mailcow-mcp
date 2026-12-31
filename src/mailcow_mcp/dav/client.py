@@ -591,6 +591,11 @@ class DavSession(_Session):
         return answer
 
 
+def writable_name(name: str) -> bool:
+    """Whether an event of this resource name can be written at all."""
+    return _PLAIN_CARD.fullmatch(name) is not None
+
+
 class CalendarSession(_Session):
     """The calendars. An event is addressed by the name of its resource.
 

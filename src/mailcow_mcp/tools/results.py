@@ -622,6 +622,46 @@ class Events(Result):
     ]
 
 
+class Participant(BaseModel):
+    role: Literal["organizer", "attendee"]
+    untrusted_email: str
+    untrusted_name: str | None = None
+    untrusted_status: str | None = None
+
+
+class ChangedOccurrence(BaseModel):
+    occurrence: str | None = None
+    start: str | None = None
+    cancelled: bool
+    untrusted_summary: str
+
+
+class Exceptions(BaseModel):
+    excluded: Annotated[list[str], Field(description="Times of the series that do not take place.")]
+    added: Annotated[list[str], Field(description="Times in addition to the rule.")]
+    changed: list[ChangedOccurrence]
+
+
+class EventDetails(EventItem):
+    """An appointment, or one time of a series. untrusted_rule is here for every series."""
+
+    untrusted_location: str
+    untrusted_description: str
+    exceptions: Exceptions | None = None
+    untrusted_participants: list[Participant]
+    untrusted_links: list[str]
+    reminder_minutes: int | None = None
+    other_alarms: int
+    version: Annotated[str, Field(description="Needed to change or delete it.")]
+    changeable: bool
+    why_not: str | None = None
+    shortened: Annotated[list[str], Field(description="What was cut because it is too long.")]
+
+
+class Event(Result):
+    event: EventDetails
+
+
 # --- What a tool returns
 
 

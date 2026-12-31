@@ -481,6 +481,58 @@ def unsupported(item: ICalendar | Event) -> bool:
     return item.strange or any(event.strange for event in _events(item))
 
 
+Unchangeable = Literal["has_participants", "unsupported_event"]
+
+
+def why_unchangeable(item: ICalendar | bytes, *, invite: bool) -> Unchangeable | None:
+    """Why this calendar object must not be changed, or None. The only place for this rule."""
+    if isinstance(item, bytes):
+        try:
+            item = parse(item)
+        except BadCalendar:
+            return "unsupported_event"
+    if unsupported(item):
+        return "unsupported_event"
+    if not invite and has_participants(item):
+        return "has_participants"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class Participant:
+    role: Literal["organizer", "attendee"]
+    email: str
+    name: str
+    status: str
+
+
+def _property(text: str) -> _Line:
+    return _line(text.encode(), text.encode(), False)
+
+
+def participants(event: Event) -> list[Participant]:
+    """The participants as far as they can be read. has_participants() is the check."""
+    found = []
+    for line in map(_property, event.extra_lines):
+        if line.name in _PEOPLE:
+            address = line.value[7:] if line.value.lower().startswith("mailto:") else line.value
+            role: Literal["organizer", "attendee"] = (
+                "organizer" if line.name == "ORGANIZER" else "attendee"
+            )
+            name, status = line.parameters.get("CN", ""), line.parameters.get("PARTSTAT", "")
+            found.append(Participant(role, address, name, status))
+    return found
+
+
+def links(event: Event) -> list[str]:
+    """Addresses in the event. They are never opened."""
+    return [
+        line.value
+        for line in map(_property, event.extra_lines)
+        if line.name in ("URL", "CONFERENCE", "ATTACH") and "ENCODING" not in line.parameters
+    ]
+
+
 # --- writing
 
 
