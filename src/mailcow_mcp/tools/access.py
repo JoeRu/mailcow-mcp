@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.dav.client import CalendarSession, DavSession
-from mailcow_mcp.limits import Limits
+from mailcow_mcp.limits import ChangeQuota, Limits
 from mailcow_mcp.logging import Outcome, log_event, log_internal_error
 from mailcow_mcp.mail import errors
 from mailcow_mcp.mail.imap import ImapPool, ImapSession, NeedsRoom
@@ -97,6 +97,7 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.Busy, "busy"),
     (errors.Uncertain, "uncertain"),
     (errors.TooMany, "too_many_this_hour"),
+    (errors.ChangeLimit, "change_limit"),
     (errors.TemporaryFailure, "temporary"),
     (errors.SharedFolder, "shared_folder_refused"),
     (errors.FolderExists, "folder_exists"),
@@ -383,6 +384,7 @@ class Mailboxes:
         """Running ManageSieve and DAV sessions by connection. The pool does the same for IMAP."""
         self._filtering_lock = threading.Lock()
         self.selections = selections
+        self.changes = ChangeQuota()
 
     def _check_connected(self, credentials: Credentials) -> None:
         if not self._provider.is_connected(credentials.connection_id):

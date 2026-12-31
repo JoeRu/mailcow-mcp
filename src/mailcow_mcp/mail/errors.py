@@ -153,6 +153,10 @@ class TooMany(TemporaryFailure):
     )
 
 
+class ChangeLimit(TemporaryFailure):
+    """The quota of calendar changes is used up. Nothing was done."""
+
+
 class CertificateInvalid(TemporaryFailure):
     """The server could not prove that it is our mail server. Nothing was sent to it."""
 

@@ -1,6 +1,7 @@
 """The tools for calendars, over HTTP with the SDK's client, and a CalDAV server behind them."""
 
 import asyncio
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -10,11 +11,12 @@ from typing import Any
 
 import pytest
 from dav_server import MAILBOX, DavServer, etag, multistatus, response
-from mcp_site import MODES, McpSite, data, error, issue_tokens, make_settings
+from mcp_site import MODES, McpSite, data, error, issue_tokens, make_settings, wait_until
 from oauth_server import PASSWORD, events
 from test_dav_calendar import BASE, collection, found
 from test_tools_contacts import new_call
 
+from mailcow_mcp import limits
 from mailcow_mcp.config import CalendarLevel, Grant, Permission
 from mailcow_mcp.dav import client
 from mailcow_mcp.dav.ical import parse, why_unchangeable
@@ -1964,3 +1966,137 @@ def test_a_skipped_time_is_not_changed_alone(
     this = {"scope": "this", "occurrence": "2027-03-28T01:30:00Z"}
     assert "summer time" in error(change(mcp, stored, SKIPPED, title="Moved", **this))
     assert methods(dav) == []
+
+
+# --- Limits
+
+
+def test_change_limit(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(limits, "CHANGES_PER_HOUR", 3)
+    data(create(mcp))
+    stored.clear()
+    data(change(mcp, stored, one(*TIMES), title="Surgeon"))
+    data(delete(mcp, stored))
+    capsys.readouterr()
+    dav.requests.clear()
+    for name, call in (
+        ("create_event", lambda: create(mcp)),
+        ("change_event", lambda: change(mcp, stored, one(*TIMES), title="Surgeon")),
+        ("delete_event", lambda: delete(mcp, stored, one(*TIMES))),
+    ):
+        text = error(call())
+        assert "3 changes per hour" in text and "Nothing was done" in text
+        assert outcome(capsys) == (name, 0, "change_limit")
+    assert dav.requests == []
+    data(mcp.call(token(mcp), "list_calendars", {}))  # reading goes on
+
+
+def test_only_what_was_sent_counts(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(limits, "CHANGES_PER_HOUR", 1)
+    stored["0.ics"] = one(*TIMES)
+    assert error(change(mcp, stored, title="Surgeon", version='"old"'))
+    assert outcome(capsys)[2] == "changed_meanwhile"
+    assert error(create(mcp, calendar="holidays"))
+    assert data(change(mcp, stored, title="Dentist"))["status"] == "unchanged"
+    assert methods(dav) == []
+
+    dav.answers[f"{BASE}personal/0.ics"] = (500, b"")  # the look before the change fails
+    assert error(change(mcp, stored, title="Surgeon"))
+    del dav.answers[f"{BASE}personal/0.ics"]
+    data(create(mcp))
+    assert "changes per hour" in error(create(mcp))
+
+
+def test_an_uncertain_change_counts(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(limits, "CHANGES_PER_HOUR", 1)
+    monkeypatch.setattr(calendar, "new_uid", lambda: "n")
+    path = f"{BASE}personal/n.ics"
+
+    def fail_put(handler: Any) -> None:
+        status = 500 if handler.command == "PUT" else 404
+        handler.send_response(status)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    dav.answers[path] = fail_put
+    assert data(create(mcp))["status"] == "uncertain"
+    assert "changes per hour" in error(create(mcp))
+
+
+def test_calendars_and_contacts_share_the_requests(
+    tmp_path: Path,
+    certificate: Path,
+    mailbox: Any,
+    dav: DavServer,
+    capsys: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = threading.Event()
+    started: list[str] = []
+
+    class Held:
+        def __init__(self, _: object, mailbox: str, *__: object) -> None:
+            self.mailbox = mailbox
+
+        def __enter__(self) -> "Held":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def interrupt(self) -> None:
+            pass
+
+        def books(self) -> list[Any]:
+            started.append(self.mailbox)
+            gate.wait(30)
+            return []
+
+    monkeypatch.setattr(access, "DavSession", Held)
+    env = {
+        "MCP_ALLOW_CALENDAR": "read",
+        "MCP_ALLOW_CONTACTS": "true",
+        "MCP_TLS_CA_FILE": str(certificate),
+    }
+    settings = replace(make_settings(tmp_path, **env), gate="127.0.0.1")
+    site = McpSite(settings, mailbox)
+
+    def calendar_token(box: str) -> str:
+        grant = Grant(Permission.READ, calendar="read")
+        issued = asyncio.run(issue_tokens(site.provider, Permission.READ, mailbox=box, grant=grant))
+        return str(issued["access_token"])
+
+    boxes = [f"u{number}@example.org" for number in range(access.CONTACTS_AT_ONCE + 1)]
+    with site.serve():
+        contacts = [site.token(Permission.READ, mailbox=box, contacts=True) for box in boxes[:-1]]
+        same, other = calendar_token(boxes[0]), calendar_token(boxes[-1])
+
+        def search(token: str) -> threading.Thread:
+            arguments = {"query": "weber"}
+            thread = threading.Thread(target=site.call, args=(token, "find_contacts", arguments))
+            thread.start()
+            return thread
+
+        threads = [search(contacts[0])]
+        try:
+            wait_until(lambda: len(started) == 1)
+            monkeypatch.setattr(access, "CONTACT_SECONDS", 1.5)
+            monkeypatch.setattr(access, "SESSION_SECONDS", 0.3)
+            assert "Too many requests" in error(site.call(same, "list_calendars", {}))
+            assert dav.requests == []  # one for each mailbox
+            monkeypatch.setattr(access, "CONTACT_SECONDS", 30.0)
+            threads += [search(token) for token in contacts[1:]]
+            wait_until(lambda: len(started) == access.CONTACTS_AT_ONCE == 4)
+            monkeypatch.setattr(access, "CONTACT_SECONDS", 0.5)
+            assert "Too many requests" in error(site.call(other, "list_calendars", {}))
+            assert dav.requests == [] and outcome(capsys)[2] == "busy"  # four for the server
+        finally:
+            gate.set()
+            for thread in threads:
+                thread.join(30)

@@ -8,6 +8,7 @@ import heapq
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Annotated, Any, Literal, NamedTuple
@@ -16,6 +17,7 @@ from unicodedata import normalize
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
+from mailcow_mcp import limits
 from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.dav import ical
 from mailcow_mcp.dav.client import (
@@ -32,6 +34,7 @@ from mailcow_mcp.dav.vcard_write import new_uid
 from mailcow_mcp.mail import ids
 from mailcow_mcp.mail.errors import (
     ChangedMeanwhile,
+    ChangeLimit,
     ForeignCalendar,
     HasParticipants,
     InvalidInput,
@@ -1187,8 +1190,36 @@ def _target(calendars: list[Calendar], name: str | None, grant: Grant) -> Calend
     return calendar
 
 
+@contextmanager
+def _within_quota() -> Iterator[None]:
+    try:
+        yield
+    except limits.Limited as limited:
+        raise ChangeLimit(
+            f"This server allows {limits.CHANGES_PER_HOUR} changes per hour and "
+            f"{limits.CHANGES_PER_DAY} per day in the calendars of a mailbox: creating, changing "
+            f"and deleting together. Nothing was done. Try again in about "
+            f"{-(-limited.retry_after // 60)} minutes."
+        ) from None
+
+
+@contextmanager
+def _counted(call: Call, session: CalendarSession) -> Iterator[None]:
+    """Count the one change of a call, unless nothing of it was sent."""
+    quota, mailbox = call.services.mailboxes.changes, call.credentials.mailbox
+    with _within_quota():  # also here, so that parallel calls cannot pass the limit
+        when = quota.take(mailbox)
+    try:
+        yield
+    finally:
+        if not session.sent:
+            quota.give_back(mailbox, when)
+
+
 async def _written(call: Call, run: Callable[[CalendarSession], Answer]) -> Answer:
     """Call run, which sends a change. If its result is not known, return what is known."""
+    with _within_quota():  # before anything is read
+        call.services.mailboxes.changes.check(call.credentials.mailbox)
     try:
         return await call.calendar(run)
     except Uncertain:
@@ -1206,9 +1237,10 @@ async def create_event(call: Call, arguments: CreateEvent) -> Answer:
         calendar = _target(session.calendars(), arguments.calendar, call.grant)
         event_id = ids.encode_event(ids.EventId(calendar.name, name))
         unknown = results.CreatedEvent(status="uncertain", id=event_id, notes=[_NOT_KNOWN])
-        call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
         shared = calendar.kind != "own" and call.grant.calendar_shared
-        session.put(calendar.name, name, text, if_match=None, allow_shared=shared)
+        with _counted(call, session):
+            call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
+            session.put(calendar.name, name, text, if_match=None, allow_shared=shared)
         # From here on it exists, also if this call is cut off while it is read again.
         created = results.CreatedEvent(status="created", id=event_id, notes=[_NOT_READ_AGAIN])
         answer = Answer(result=created, count=1)
@@ -1589,11 +1621,16 @@ async def change_event(call: Call, arguments: ChangeEvent) -> Answer:
             same = result("unchanged", results.UNTRUSTED, event=previous)
             return Answer(result=same, count=0)
         unknown = result("uncertain", results.UNTRUSTED, _CHANGE_NOT_KNOWN)
-        call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
-        # It reads the event again, and writes nothing if that is gone or has changed.
-        session.put(
-            calendar.name, raw.name, data.decode(), if_match=raw.etag, allow_shared=opened.shared
-        )
+        with _counted(call, session):
+            call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
+            # It reads the event again, and writes nothing if that is gone or has changed.
+            session.put(
+                calendar.name,
+                raw.name,
+                data.decode(),
+                if_match=raw.etag,
+                allow_shared=opened.shared,
+            )
         readers = _READERS[previous.visibility]
         written = result("changed", results.UNTRUSTED, _CHANGE_NOT_READ_AGAIN, readers)
         answer = Answer(result=written, count=1)
@@ -1768,14 +1805,23 @@ async def delete_event(call: Call, arguments: DeleteEvent) -> Answer:
             )
 
         unknown = result("uncertain", _DELETE_NOT_KNOWN)
-        call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
-        # Both read the event again, and do nothing if it is gone or has changed.
+        with _counted(call, session):
+            call.begin(Answer(result=unknown, count=0, outcome="uncertain"))
+            # Both read the event again, and do nothing if it is gone or has changed.
+            if data is None:
+                session.delete(
+                    calendar.name, raw.name, if_match=raw.etag, allow_shared=opened.shared
+                )
+            else:
+                session.put(
+                    calendar.name,
+                    raw.name,
+                    data.decode(),
+                    if_match=raw.etag,
+                    allow_shared=opened.shared,
+                )
         if data is None:
-            session.delete(calendar.name, raw.name, if_match=raw.etag, allow_shared=opened.shared)
             return Answer(result=result("deleted"), count=1)
-        session.put(
-            calendar.name, raw.name, data.decode(), if_match=raw.etag, allow_shared=opened.shared
-        )
         answer = Answer(result=result("deleted", _DELETE_NOT_READ_AGAIN), count=1)
         call.known.begin(answer)
         try:

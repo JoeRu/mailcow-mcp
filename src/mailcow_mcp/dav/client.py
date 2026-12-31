@@ -271,6 +271,8 @@ class _Session:
             "Accept-Encoding": "identity",
         }
         self._http = _Connection(settings, settings.gate, timeout)
+        self.sent = False
+        """Whether a change may have reached the server."""
         self._answer: http.client.HTTPResponse | None = None
 
     def __enter__(self) -> Self:
@@ -310,6 +312,7 @@ class _Session:
                 self._http.connect()
             self._http.prepare()
             sent = change  # from here on, the server may have all of it
+            self.sent = self.sent or sent
             self._http.request(method, path, body, self._headers | (headers or {}))
             answer = self._http.getresponse()
         except ssl.SSLCertVerificationError:

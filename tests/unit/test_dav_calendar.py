@@ -516,3 +516,17 @@ def test_an_alarm_by_mail_that_was_there_may_stay(
     session.put("personal", "a.ics", changed, if_match=etag(old))
     session.delete("personal", "a.ics", if_match=etag(changed))
     assert methods(server)[-1] == "DELETE"
+
+
+def test_an_answer_too_large(
+    server: DavServer, session: CalendarSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert client.MAX_ANSWER == 20 * 1024 * 1024
+    session.calendars()
+    server.answers[OWN] = (207, multistatus(found("a.ics", event())))
+    monkeypatch.setattr(client, "MAX_ANSWER", 100)
+    with pytest.raises(Incomplete) as incomplete:
+        list(session.query("personal", FROM, TO))
+    assert incomplete.value.reason == "too_large"
+    with pytest.raises(TemporaryFailure):  # never "no calendars"
+        session.calendars()
