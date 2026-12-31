@@ -30,7 +30,7 @@ def test_hostname_alone_gives_every_default() -> None:
         allow_contact_write=False,
         allow_calendar="no",
         allow_calendar_shared=True,
-        allow_calendar_invite=True,
+        allow_calendar_invite=False,
         send_limit_per_hour=20,
         max_recipients=20,
         bulk_max=1000,
@@ -73,7 +73,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         MCP_ALLOW_CONTACT_WRITE="true",
         MCP_ALLOW_CALENDAR="write",
         MCP_ALLOW_CALENDAR_SHARED="false",
-        MCP_ALLOW_CALENDAR_INVITE="false",
+        MCP_ALLOW_CALENDAR_INVITE="true",
         MCP_SEND_LIMIT_PER_HOUR="7",
         MCP_MAX_RECIPIENTS="8",
         MCP_BULK_MAX="12",
@@ -100,7 +100,7 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         allow_contact_write=True,
         allow_calendar="write",
         allow_calendar_shared=False,
-        allow_calendar_invite=False,
+        allow_calendar_invite=True,
         send_limit_per_hour=7,
         max_recipients=8,
         bulk_max=12,
@@ -732,7 +732,10 @@ def test_calendar_setting(value: str, level: str) -> None:
     assert settings.calendar_active is (level != "no")
     maximum = settings.max_grant
     assert maximum.calendar == level
-    assert maximum.calendar_shared is maximum.calendar_invite is (level == "write")
+    assert maximum.calendar_shared is (level == "write")
+    assert not maximum.calendar_invite  # no tool invites yet
+    switched = load(MCP_ALLOW_CALENDAR=value, MCP_GATE="gate", MCP_ALLOW_CALENDAR_INVITE="true")
+    assert switched.max_grant.calendar_invite is (level == "write")
 
 
 @pytest.mark.parametrize("value", ["true", "yes", "Read", "all"])

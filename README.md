@@ -444,7 +444,7 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 | `MCP_ALLOW_CONTACT_WRITE` | `false` | Let users allow [changing contacts](#changing-contacts). Needs `MCP_ALLOW_CONTACTS`. `false` also takes it from existing connections. See [Switching writing on](#switching-writing-on) |
 | `MCP_ALLOW_CALENDAR` | `no` | Let users allow calendars: `no`, `read` or `write`. Needs the gate. Lowering it also takes it from existing connections. `write` includes reading. See [Switching calendars on](#switching-calendars-on) |
 | `MCP_ALLOW_CALENDAR_SHARED` | `true` | With `write`, offer the box **Write into calendars that belong to others**, a [critical right](#critical-rights). `false` also takes the right from existing connections |
-| `MCP_ALLOW_CALENDAR_INVITE` | `true` | With `write`, offer the box **Invite people to appointments**, which also needs **Send**. **No tool uses this right yet,** see [Calendar](#calendar). `false` also takes the right from existing connections |
+| `MCP_ALLOW_CALENDAR_INVITE` | `false` | With `write`, offer the box **Invite people to appointments**, which also needs **Send**. **No tool uses this right yet,** so leave it at `false`, see [Calendar](#calendar). `false` also takes the right from existing connections |
 | `MCP_BULK_MAX` | `1000` | The most messages in one [selection](#many-messages-at-once), at most 1000. `0` switches selections off |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
@@ -614,7 +614,7 @@ Under `environment:` of `mailcow-mcp`, add these three:
 ```yaml
         MCP_ALLOW_CALENDAR: ${MCP_ALLOW_CALENDAR:-no}
         MCP_ALLOW_CALENDAR_SHARED: ${MCP_ALLOW_CALENDAR_SHARED:-true}
-        MCP_ALLOW_CALENDAR_INVITE: ${MCP_ALLOW_CALENDAR_INVITE:-true}
+        MCP_ALLOW_CALENDAR_INVITE: ${MCP_ALLOW_CALENDAR_INVITE:-false}
 ```
 
 It also lacks the line for [selections](#many-messages-at-once). Without it, the default of 1000 applies. You need the line only to change that:
@@ -1015,7 +1015,7 @@ Off until the admin [switches it on](#switching-calendars-on). The app password 
 | **Create, change and delete appointments** | **Read calendars** | `create_event`, `change_event` and `delete_event` in the user's own calendars |
 | **Write into calendars that belong to others** | the box above | The same in calendars that others share with the user, if SOGo allows it, too. A [critical right](#critical-rights) |
 
-**The sign-in page also offers "Invite people to appointments". No tool uses this right yet:** nobody can be invited. Set `MCP_ALLOW_CALENDAR_INVITE=false` to remove the box. Otherwise, a connection with the tick could get the ability with a later update.
+**The box "Invite people to appointments" is not offered,** because no tool uses this right yet: nobody can be invited. Do not set `MCP_ALLOW_CALENDAR_INVITE=true`: a connection with the tick could get the ability with a later update.
 
 - **SOGo sends mail by itself** when an appointment with participants is stored, changed or deleted. So the add-on writes no participants and no organizer, and **an appointment that has any can be read, but not changed or deleted.** Use SOGo for it.
 - **New appointments are private.** By mailcow's defaults, everybody in the domain can read the normal ones of the others, and sees only the time of private ones. A changed appointment stays as it was, and the answer says who may read it.

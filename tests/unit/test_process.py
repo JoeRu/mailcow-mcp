@@ -86,7 +86,7 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         "allow_contact_write": False,
         "allow_calendar": "no",
         "allow_calendar_shared": True,
-        "allow_calendar_invite": True,
+        "allow_calendar_invite": False,
         "allow_forward": True,
         "allow_delete": True,
         "allow_shared": True,

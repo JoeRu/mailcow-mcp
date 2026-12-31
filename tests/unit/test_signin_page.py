@@ -955,7 +955,7 @@ def test_forged_calendar_ticks_need_the_maximum(
 
 
 def test_calendar_can_be_allowed_and_keeps_its_state(tmp_path: Path) -> None:
-    site = Site(tmp_path, allow_calendar="write", gate="gate")
+    site = Site(tmp_path, allow_calendar="write", allow_calendar_invite=True, gate="gate")
     with site.http:
         path, token, verifier = site.open()
         assert 'id="calendar_invite"' in site.http.get(path).text

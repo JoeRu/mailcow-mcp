@@ -334,7 +334,7 @@ def test_calendar_settings(level: str, tmp_path: Path) -> None:
     assert addon["environment"]["MCP_ALLOW_CALENDAR"] == level
     assert gate["environment"]["MCP_ALLOW_CALENDAR"] == level
     assert addon["environment"]["MCP_ALLOW_CALENDAR_SHARED"] == "true"
-    assert addon["environment"]["MCP_ALLOW_CALENDAR_INVITE"] == "true"
+    assert addon["environment"]["MCP_ALLOW_CALENDAR_INVITE"] == "false"
 
 
 def split(config: dict[str, Any]) -> tuple[dict[str, str], str]:

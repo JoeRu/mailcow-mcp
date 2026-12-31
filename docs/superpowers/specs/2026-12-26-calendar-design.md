@@ -60,7 +60,7 @@
 
 None is ticked by default. The app password needs DAV; the sign-in checks it as for contacts.
 
-**For administrators:** `MCP_ALLOW_CALENDAR` = `no` (default), `read` or `write`, needs the gate. `MCP_ALLOW_CALENDAR_SHARED` and `MCP_ALLOW_CALENDAR_INVITE`, `true` by default, only show the boxes.
+**For administrators:** `MCP_ALLOW_CALENDAR` = `no` (default), `read` or `write`, needs the gate. `MCP_ALLOW_CALENDAR_SHARED` (`true` by default) and `MCP_ALLOW_CALENDAR_INVITE` (`false` until a tool can invite, then `true`) only show the boxes.
 
 **With the right to invite:**
 

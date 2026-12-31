@@ -409,7 +409,7 @@ class Settings:
             allow_contact_write=_boolean(env, "MCP_ALLOW_CONTACT_WRITE", False),
             allow_calendar=_calendar(env, "MCP_ALLOW_CALENDAR"),
             allow_calendar_shared=_boolean(env, "MCP_ALLOW_CALENDAR_SHARED", True),
-            allow_calendar_invite=_boolean(env, "MCP_ALLOW_CALENDAR_INVITE", True),
+            allow_calendar_invite=_boolean(env, "MCP_ALLOW_CALENDAR_INVITE", False),
             send_limit_per_hour=_number(env, "MCP_SEND_LIMIT_PER_HOUR", 20, minimum=0),
             max_recipients=_number(env, "MCP_MAX_RECIPIENTS", 20),
             bulk_max=_number(env, "MCP_BULK_MAX", 1000, minimum=0, maximum=1000),
