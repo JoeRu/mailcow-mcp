@@ -49,10 +49,10 @@ A normal day:
 **2. New connections.** Do you know all of them?
 
 ```bash
-mcplog | jq -c 'select(.event == "connection_created") | {time, mailbox, permission, filters, contacts, contacts_write, contacts_write_address, contacts_write_delete, client, connection}'
+mcplog | jq -c 'select(.event == "connection_created") | {time, mailbox, permission, filters, contacts, contacts_write, contacts_write_address, contacts_write_delete, calendar, calendar_shared, calendar_invite, client, connection}'
 ```
 
-`client` is the host that published the application's description, or `unverified` if the application registered itself. Neither proves who it is. `filters` says whether the application may manage filters, `contacts` whether it may read contacts. `contacts_write`, `contacts_write_address` and `contacts_write_delete` are `true` or `false`: whether it may write contacts, change or remove an existing e-mail address, and delete a contact. They never say which contacts.
+`client` is the host that published the application's description, or `unverified` if the application registered itself. Neither proves who it is. `filters` says whether the application may manage filters, `contacts` whether it may read contacts. `contacts_write`, `contacts_write_address` and `contacts_write_delete` are `true` or `false`: whether it may write contacts, change or remove an existing e-mail address, and delete a contact. They never say which contacts. `calendar` is `no`, `read` or `write`; `calendar_shared` and `calendar_invite` are `true` or `false`: whether it may write into calendars of others, and invite people.
 
 **3. Failed sign-ins,** by address and reason:
 
@@ -182,8 +182,9 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 
 | Event | Meaning | What to do |
 |---|---|---|
-| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate, `allow_contacts` whether users can allow reading contacts, `allow_contact_write` whether they can allow changing them. Both are `false` without a gate. `allow_forward`, `allow_delete` and `allow_shared` show the settings `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` and `MCP_ALLOW_SHARED_FOLDERS`: whether the box for that [critical right](../README.md#critical-rights) may be offered | |
-| `signin_ok`, `connection_created` | A user connected an application. `filters`, `contacts` and the three `contacts_write...` fields say what it may do besides its level | Check that you know it |
+| `started`, `stopped` | The add-on started, with its settings, or stopped in good order. `gate` says whether it has a gate, `allow_contacts` whether users can allow reading contacts, `allow_contact_write` whether they can allow changing them. Both are `false` without a gate. `allow_forward`, `allow_delete` and `allow_shared` show the settings `MCP_ALLOW_FILTER_FORWARD`, `MCP_ALLOW_FILTER_DELETE` and `MCP_ALLOW_SHARED_FOLDERS`: whether the box for that [critical right](../README.md#critical-rights) may be offered. `allow_calendar` is `no`, `read` or `write`, and `no` without a gate; `allow_calendar_shared` and `allow_calendar_invite` show their settings | |
+| `signin_ok`, `connection_created` | A user connected an application. `filters`, `contacts`, the three `contacts_write...` fields and the three `calendar...` fields say what it may do besides its level | Check that you know it |
+| `calendar_inactive` | `MCP_ALLOW_CALENDAR` is set, but calendars stay off, at the start. `no_gate`: there is no gate | [Switch to the gate](../README.md#switching-to-the-gate), or remove the setting |
 | `contacts_inactive` | Contacts, or writing them, are allowed by a setting but stay off, at the start. `no_gate`: there is no gate. `write_without_contacts`: `MCP_ALLOW_CONTACT_WRITE` is set, but contacts are not active | [Switch to the gate](../README.md#switching-to-the-gate) or [contacts on](../README.md#switching-contacts-on), or remove the setting |
 | `connection_refreshed` | An application renewed its access, about once an hour in use | |
 | `connection_ended` | A connection was deleted. `credentials_rejected`: the app password was deleted. `revoked`: disconnected in the application. `expired`: not used for long. `refresh_reused`, `code_reused`: a token was used twice | For the last two, ask the user |

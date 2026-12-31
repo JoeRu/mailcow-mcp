@@ -1,6 +1,7 @@
 import dataclasses
 import itertools
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import AnyHttpUrl
@@ -27,6 +28,9 @@ def test_hostname_alone_gives_every_default() -> None:
         allow_delete=True,
         allow_shared=True,
         allow_contact_write=False,
+        allow_calendar="no",
+        allow_calendar_shared=True,
+        allow_calendar_invite=True,
         send_limit_per_hour=20,
         max_recipients=20,
         bulk_max=1000,
@@ -67,6 +71,9 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         MCP_ALLOW_FILTER_DELETE="false",
         MCP_ALLOW_SHARED_FOLDERS="false",
         MCP_ALLOW_CONTACT_WRITE="true",
+        MCP_ALLOW_CALENDAR="write",
+        MCP_ALLOW_CALENDAR_SHARED="false",
+        MCP_ALLOW_CALENDAR_INVITE="false",
         MCP_SEND_LIMIT_PER_HOUR="7",
         MCP_MAX_RECIPIENTS="8",
         MCP_BULK_MAX="12",
@@ -91,6 +98,9 @@ def test_every_variable_is_read(tmp_path: Path) -> None:
         allow_delete=False,
         allow_shared=False,
         allow_contact_write=True,
+        allow_calendar="write",
+        allow_calendar_shared=False,
+        allow_calendar_invite=False,
         send_limit_per_hour=7,
         max_recipients=8,
         bulk_max=12,
@@ -121,6 +131,9 @@ def test_empty_strings_count_as_unset() -> None:
         "MCP_ALLOW_FILTER_DELETE",
         "MCP_ALLOW_SHARED_FOLDERS",
         "MCP_ALLOW_CONTACT_WRITE",
+        "MCP_ALLOW_CALENDAR",
+        "MCP_ALLOW_CALENDAR_SHARED",
+        "MCP_ALLOW_CALENDAR_INVITE",
         "MCP_SEND_LIMIT_PER_HOUR",
         "MCP_MAX_RECIPIENTS",
         "MCP_BULK_MAX",
@@ -246,6 +259,7 @@ def test_other_numbers_must_be_positive(name: str) -> None:
 
 BOOLEANS = ["MCP_REQUIRE_APP_PASSWORD", "MCP_ALLOW_DCR", "MCP_ALLOW_FILTERS"]
 BOOLEANS += ["MCP_ALLOW_CONTACTS"]
+BOOLEANS += ["MCP_ALLOW_CALENDAR_SHARED", "MCP_ALLOW_CALENDAR_INVITE"]
 BOOLEANS += ["MCP_ALLOW_FILTER_FORWARD", "MCP_ALLOW_FILTER_DELETE", "MCP_ALLOW_SHARED_FOLDERS"]
 BOOLEANS += ["MCP_ALLOW_CONTACT_WRITE"]
 
@@ -660,3 +674,79 @@ def test_write_rights_need_the_flag_and_contacts(
         MCP_ALLOW_CONTACT_WRITE=write, MCP_ALLOW_CONTACTS=contacts, MCP_GATE=gate
     ).max_grant
     assert [getattr(maximum, right) for right in WRITE_RIGHTS] == [offered] * 3
+
+
+@pytest.mark.parametrize("level", ["read", "write"])
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("invite", [False, True])
+def test_calendar_scopes_round_trip(level: Any, shared: bool, invite: bool) -> None:
+    write = level == "write"
+    grant = Grant(
+        Permission.SEND,
+        calendar=level,
+        calendar_shared=shared and write,
+        calendar_invite=invite and write,
+    )
+    assert Grant.from_scopes(reversed(grant.scopes)) == grant
+    assert "calendar:read" in grant.scopes
+    assert ("calendar:write" in grant.scopes) == write
+    assert ("calendar:shared" in grant.scopes) == (shared and write)
+    assert ("calendar:invite" in grant.scopes) == (invite and write)
+
+
+def test_calendar_rights_need_what_is_above_them() -> None:
+    criticals = ["calendar:shared", "calendar:invite"]
+    send = Permission.SEND.scopes
+    assert Grant.from_scopes(["calendar:read"]) is None
+    assert Grant.from_scopes(send) == Grant(Permission.SEND)
+    assert Grant.from_scopes([*send, *criticals]) == Grant(Permission.SEND)
+    read = Grant.from_scopes([*send, "calendar:read", *criticals])
+    assert read == Grant(Permission.SEND, calendar="read")
+    assert Grant.from_scopes([*send, "calendar:write"]) == Grant(Permission.SEND, calendar="write")
+    organise = [*Permission.ORGANISE.scopes, "calendar:write", *criticals]
+    assert Grant.from_scopes(organise) == Grant(
+        Permission.ORGANISE, calendar="write", calendar_shared=True
+    )
+
+
+def test_the_maximum_limits_the_calendar_rights() -> None:
+    full = Grant(Permission.SEND, calendar="write", calendar_shared=True, calendar_invite=True)
+    assert full.limited(full) == full
+    assert full.limited(Grant(Permission.SEND)) == Grant(Permission.SEND)
+    read = Grant(Permission.SEND, calendar="read")
+    assert full.limited(read) == read
+    assert read.limited(full) == read
+    for right in ("calendar_shared", "calendar_invite"):
+        less = dataclasses.replace(full, **{right: False})
+        assert full.limited(less) == less
+    lower = full.limited(dataclasses.replace(full, permission=Permission.ORGANISE))
+    assert not lower.calendar_invite and lower.calendar_shared
+
+
+@pytest.mark.parametrize(
+    ("value", "level"), [("", "no"), ("no", "no"), ("read", "read"), ("write", "write")]
+)
+def test_calendar_setting(value: str, level: str) -> None:
+    settings = load(MCP_ALLOW_CALENDAR=value, MCP_GATE="gate")
+    assert settings.allow_calendar == level
+    assert settings.calendar_active is (level != "no")
+    maximum = settings.max_grant
+    assert maximum.calendar == level
+    assert maximum.calendar_shared is maximum.calendar_invite is (level == "write")
+
+
+@pytest.mark.parametrize("value", ["true", "yes", "Read", "all"])
+def test_wrong_calendar_setting(value: str) -> None:
+    with pytest.raises(ConfigError, match="MCP_ALLOW_CALENDAR must be no, read or write"):
+        load(MCP_ALLOW_CALENDAR=value)
+
+
+def test_calendar_needs_the_gate_and_the_switches_cap() -> None:
+    without = load(MCP_ALLOW_CALENDAR="write")
+    assert not without.calendar_active and without.max_grant.calendar == "no"
+    assert not without.max_grant.calendar_shared and not without.max_grant.calendar_invite
+    env = {"MCP_ALLOW_CALENDAR": "write", "MCP_GATE": "gate"}
+    assert not load(**env, MCP_ALLOW_CALENDAR_SHARED="false").max_grant.calendar_shared
+    assert not load(**env, MCP_ALLOW_CALENDAR_INVITE="false").max_grant.calendar_invite
+    organise = load(**env, MCP_MAX_PERMISSION="organise").max_grant
+    assert organise.calendar_shared and not organise.calendar_invite

@@ -84,6 +84,9 @@ def test_process(number: signal.Signals, tmp_path: Path) -> None:
         "allow_filters": True,
         "allow_contacts": False,
         "allow_contact_write": False,
+        "allow_calendar": "no",
+        "allow_calendar_shared": True,
+        "allow_calendar_invite": True,
         "allow_forward": True,
         "allow_delete": True,
         "allow_shared": True,
@@ -252,3 +255,16 @@ def test_stopped_during_a_send(
 def test_times_of_the_shutdown_fit_together() -> None:
     answered = app.FINISH_SECONDS + access.ABORT_SECONDS
     assert answered < app.GRACE_SECONDS < __main__.STOP_SECONDS < 40
+
+
+@pytest.mark.parametrize(("gate", "level"), [("gate", "write"), ("", "no")])
+def test_calendar_at_the_start(gate: str, level: str, tmp_path: Path) -> None:
+    env = environment(tmp_path, free_port(), MCP_ALLOW_CALENDAR="write", MCP_GATE=gate)
+    with running(env) as process:
+        assert process.stdout
+        started = json.loads(process.stdout.readline())
+        inactive = None if gate else json.loads(process.stdout.readline())
+    assert started["allow_calendar"] == level
+    if inactive:
+        del inactive["time"]
+        assert inactive == {"event": "calendar_inactive", "reason": "no_gate"}

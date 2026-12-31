@@ -69,6 +69,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "the application may send mail, and Sieve if you tick “Manage filters”.",
         # A sentence at the end, instead of twice as many texts for the password.
         "password_help_contacts": "For “Read contacts”, also select DAV.",
+        "password_help_calendar": "For “Read calendars”, also select DAV.",
+        "calendar_unused": " This add-on does not use it.",
         "password_link": "Open app passwords in mailcow (new tab)",
         "permissions": "What the application may do",
         "read": "Read",
@@ -119,6 +121,18 @@ TEXTS: dict[Language, dict[str, str]] = {
         "can still be added.",
         "write_delete": "Delete a contact",
         "write_delete_help": "<strong>A deleted contact may be lost for good.</strong>",
+        "calendar": "Read calendars",
+        "calendar_help": "The application can read your calendars and those shared with you. "
+        "What it reads goes to its provider. This needs an app password that also allows DAV.",
+        "calendar_write": "Create, change and delete appointments",
+        "calendar_write_help": "The application can create, change and delete appointments in "
+        "your own calendars.",
+        "calendar_shared": "Write into calendars that belong to others",
+        "calendar_shared_help": "<strong>Others see what is written there, and what is changed "
+        "or deleted there is changed for them.</strong>",
+        "calendar_invite": "Invite people to appointments",
+        "calendar_invite_help": "<strong>The server sends mail to the people invited, in your "
+        "name.</strong> Needs “Send”.",
         "lasting": "The access lasts until it is ended. This server keeps the app password "
         "stored encrypted. To end the access, delete the app password in mailcow.",
         "allow": "Allow access",
@@ -132,6 +146,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_write": ", write contacts",
         "may_write_address": ", change or remove an existing e-mail address",
         "may_write_delete": ", delete contacts",
+        "may_calendar": ", read calendars",
+        "may_calendar_write": ", create, change and delete appointments",
+        "may_calendar_shared": ", write into calendars of others",
+        "may_calendar_invite": ", invite people",
         "may_shared": ", use shared folders",
         "may_forward": ", forward mail by filters",
         "may_delete": ", delete mail by filters",
@@ -198,6 +216,14 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Nothing was stored. Remove the tick at “Read contacts” and sign in again. Mail works "
         "without it.",
         "contacts_unavailable_link": "Go to “Read contacts”",
+        "dav_not_allowed_help_calendar": "“Read contacts” and “Read calendars” need it. Nothing "
+        "was stored. In mailcow, select DAV under “Allowed protocols” of the app password, or "
+        "remove the ticks at these boxes.",
+        "contacts_unavailable_calendar": "No calendars or contacts for this mailbox",
+        "contacts_unavailable_help_calendar": "This mail server offers no calendars or contacts "
+        "for your mailbox. Nothing was stored. Remove the ticks at “Read calendars” and “Read "
+        "contacts” and sign in again. Mail works without them.",
+        "contacts_unavailable_link_calendar": "Go to “Read calendars”",
         "forward_target": "A destination address is missing or not valid",
         "forward_target_help": "“Filters may forward mail to others” needs at least one address, "
         "and each one must be a plain address like name@example.org, without a name, spaces, "
@@ -264,6 +290,8 @@ TEXTS: dict[Language, dict[str, str]] = {
         "nur IMAP und zusätzlich SMTP, wenn die Anwendung E-Mails senden darf, und Sieve, wenn "
         "Sie „Filter verwalten“ ankreuzen.",
         "password_help_contacts": "Für „Kontakte lesen“ wählen Sie auch DAV.",
+        "password_help_calendar": "Für „Kalender lesen“ wählen Sie auch DAV.",
+        "calendar_unused": " Dieses Add-on nutzt ihn nicht.",
         "password_link": "App-Passwörter in mailcow öffnen (neuer Tab)",
         "permissions": "Was die Anwendung darf",
         "read": "Lesen",
@@ -319,6 +347,18 @@ TEXTS: dict[Language, dict[str, str]] = {
         "write_delete": "Einen Kontakt löschen",
         "write_delete_help": "<strong>Ein gelöschter Kontakt kann endgültig verloren "
         "sein.</strong>",
+        "calendar": "Kalender lesen",
+        "calendar_help": "Die Anwendung kann Ihre Kalender und die mit Ihnen geteilten lesen. "
+        "Was sie liest, geht an ihren Anbieter. Dafür muss das App-Passwort auch DAV erlauben.",
+        "calendar_write": "Termine anlegen, ändern und löschen",
+        "calendar_write_help": "Die Anwendung kann in Ihren eigenen Kalendern Termine anlegen, "
+        "ändern und löschen.",
+        "calendar_shared": "In Kalender schreiben, die anderen gehören",
+        "calendar_shared_help": "<strong>Andere sehen, was dort eingetragen wird, und was dort "
+        "geändert oder gelöscht wird, ist auch für sie geändert.</strong>",
+        "calendar_invite": "Personen zu Terminen einladen",
+        "calendar_invite_help": "<strong>Der Server sendet in Ihrem Namen E-Mails an die "
+        "Eingeladenen.</strong> Benötigt „Senden“.",
         "lasting": "Der Zugriff gilt, bis er beendet wird. Das App-Passwort wird auf diesem "
         "Server verschlüsselt gespeichert. Um den Zugriff zu beenden, müssen Sie das "
         "App-Passwort in mailcow löschen.",
@@ -333,6 +373,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "may_write": ", Kontakte anlegen und ändern",
         "may_write_address": ", eine vorhandene E-Mail-Adresse ändern oder entfernen",
         "may_write_delete": ", Kontakte löschen",
+        "may_calendar": ", Kalender lesen",
+        "may_calendar_write": ", Termine anlegen, ändern und löschen",
+        "may_calendar_shared": ", in Kalender anderer schreiben",
+        "may_calendar_invite": ", Personen einladen",
         "may_shared": ", geteilte Ordner nutzen",
         "may_forward": ", E-Mails per Filter weiterleiten",
         "may_delete": ", E-Mails per Filter löschen",
@@ -401,6 +445,15 @@ TEXTS: dict[Language, dict[str, str]] = {
         "Es wurde nichts gespeichert. Entfernen Sie das Häkchen bei „Kontakte lesen“ und melden "
         "Sie sich erneut an. E-Mail funktioniert ohne.",
         "contacts_unavailable_link": "Zu „Kontakte lesen“",
+        "dav_not_allowed_help_calendar": "„Kontakte lesen“ und „Kalender lesen“ benötigen es. Es "
+        "wurde nichts gespeichert. Wählen Sie in mailcow unter „Zugelassene Protokolle“ des "
+        "App-Passworts DAV, oder entfernen Sie die Häkchen bei diesen Feldern.",
+        "contacts_unavailable_calendar": "Keine Kalender oder Kontakte für dieses Postfach",
+        "contacts_unavailable_help_calendar": "Dieser Mailserver bietet für Ihr Postfach keine "
+        "Kalender oder Kontakte. Es wurde nichts gespeichert. Entfernen Sie die Häkchen bei "
+        "„Kalender lesen“ und „Kontakte lesen“ und melden Sie sich erneut an. E-Mail "
+        "funktioniert ohne.",
+        "contacts_unavailable_link_calendar": "Zu „Kalender lesen“",
         "forward_target": "Eine Zieladresse fehlt oder ist ungültig",
         "forward_target_help": "„Filter dürfen E-Mails an andere weiterleiten“ benötigt "
         "mindestens eine Adresse, und jede muss eine einfache Adresse wie name@example.org sein, "
@@ -575,6 +628,40 @@ parent.addEventListener("change",()=>{if(!parent.checked)child.checked=false});
     )
 
 
+def _with_calendar(script: str, offered: tuple[str, ...]) -> str:
+    """Let the script follow the boxes for calendars. A tick also ticks what it needs, which for
+    inviting includes "Send"."""
+    names = {
+        "calendar": "k",
+        "calendar_write": "kw",
+        "calendar_shared": "ks",
+        "calendar_invite": "ki",
+    }
+    declare = "".join(
+        f'const {names[name]}=document.getElementById("{name}");\n' for name in offered
+    )
+    needs = {
+        "calendar_write": ("k",),
+        "calendar_shared": ("kw", "k"),
+        "calendar_invite": ("kw", "k", "s", "o"),
+    }
+    pairs = ",".join(
+        f"[{names[child]},{parent}]" for child in offered for parent in needs.get(child, ())
+    )
+    listeners = f"""for(const [child,parent] of [{pairs}])if(child&&parent){{
+child.addEventListener("change",()=>{{if(child.checked)parent.checked=true}});
+parent.addEventListener("change",()=>{{if(!parent.checked)child.checked=false}});
+}}
+for(const x of [{",".join(names[name] for name in offered)}])x.addEventListener("change",name);
+"""
+    ticked = "".join(f'\n+({names[name]}.checked?b.dataset.{name}:"")' for name in offered)
+    return (
+        script.replace("const name=()", f"{declare}const name=()")
+        .replace('")};\nif(s){', f'"){ticked}}};\nif(s){{')
+        .replace("let timer;", f"{listeners}let timer;")
+    )
+
+
 def _hash(text: str) -> str:
     return f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
 
@@ -685,6 +772,14 @@ def _may(text: dict[str, str], grant: Grant) -> str:
         may += text["may_write_address"]
     if grant.write_delete:
         may += text["may_write_delete"]
+    if grant.calendar != "no":
+        may += text["may_calendar"]
+    if grant.calendar == "write":
+        may += text["may_calendar_write"]
+    if grant.calendar_shared:
+        may += text["may_calendar_shared"]
+    if grant.calendar_invite:
+        may += text["may_calendar_invite"]
     return may
 
 
@@ -750,6 +845,15 @@ class SignInPage:
     write_address: bool = False
     allow_write_delete: bool = False
     write_delete: bool = False
+    allow_calendar: bool = False
+    calendar: bool = False
+    """Whether the box for calendars is ticked."""
+    allow_calendar_write: bool = False
+    calendar_write: bool = False
+    allow_calendar_shared: bool = False
+    calendar_shared: bool = False
+    allow_calendar_invite: bool = False
+    calendar_invite: bool = False
     allow_forward: bool = False
     forward: bool = False
     forward_to: str = field(default="", repr=False)
@@ -778,6 +882,21 @@ class SignInPage:
         )
         return ("write", *(name for name, is_offered in below if is_offered))
 
+    def _offered_calendar(self) -> tuple[str, ...]:
+        """Return the boxes for calendars that the page has."""
+        if not self.allow_calendar:
+            return ()
+        if not self.allow_calendar_write:
+            return ("calendar",)
+        below = (
+            ("calendar_shared", self.allow_calendar_shared),
+            (
+                "calendar_invite",
+                self.allow_calendar_invite and self.max_permission >= Permission.SEND,
+            ),
+        )
+        return ("calendar", "calendar_write", *(name for name, offered in below if offered))
+
     def response(self, request: Request) -> Response:
         if self.reason == "certificate":  # the user cannot do anything about it
             return replace(self, reason="temporary").response(request)
@@ -797,12 +916,16 @@ class SignInPage:
         labels += "".join(f' data-{name}="{text[f"may_{name}"]}"' for name in writes)
         critical = self._offered()
         labels += "".join(f' data-{name}="{text[f"may_{name}"]}"' for name in critical)
+        calendar = self._offered_calendar()
+        labels += "".join(f' data-{name}="{text[f"may_{name}"]}"' for name in calendar)
         script = _CONTACTS_SCRIPT if self.allow_contacts else _SCRIPT
         if critical:
             script = _with_critical(script)
         if writes:
             script = _with_write(script)
-        indented = bool(critical) or len(writes) > 1
+        if calendar:
+            script = _with_calendar(script, calendar)
+        indented = bool(critical) or len(writes) > 1 or len(calendar) > 2
         body = "".join(
             [
                 f"<h1>{title}</h1>\n",
@@ -837,8 +960,11 @@ class SignInPage:
         """Return the box to change, if the error is one of a tick, not of the app password."""
         if self.reason == "sieve_not_ticked" and self.allow_filters:
             return "filters"
-        if self.reason == "contacts_unavailable" and self.allow_contacts:
-            return "contacts"
+        if self.reason == "contacts_unavailable":
+            if self.calendar and self.allow_calendar:
+                return "calendar"
+            if self.allow_contacts:
+                return "contacts"
         if self.reason == "forward_target" and "forward" in self._offered():
             return "forward"
         return None
@@ -856,6 +982,12 @@ class SignInPage:
                 link_key += "_off"
         elif self.filters and self.reason in ("smtp_not_allowed", "main_password"):
             help_key += "_filters"
+        title_key: str = self.reason
+        # Both boxes use DAV, so these texts must name the one for calendars, too.
+        if self.calendar and self.reason in ("dav_not_allowed", "contacts_unavailable"):
+            help_key += "_calendar"
+            if self.reason == "contacts_unavailable":
+                title_key, link_key = f"{title_key}_calendar", f"{link_key}_calendar"
         help_text = text[help_key]
         # These say what an app password must allow.
         if self.contacts and self.reason in (
@@ -866,6 +998,14 @@ class SignInPage:
             "sieve_not_allowed",
         ):
             help_text += f" {text['password_help_contacts']}"
+        if self.calendar and self.reason in (
+            "smtp_not_allowed",
+            "main_password",
+            "pop3_main_password",
+            "sieve_not_ticked",
+            "sieve_not_allowed",
+        ):
+            help_text += f" {text['password_help_calendar']}"
         link = ""
         if self.reason not in _NOT_ABOUT_FIELDS:
             field = "mailbox" if self.reason == "bad_credentials" else "password"
@@ -873,7 +1013,7 @@ class SignInPage:
             link = f'<p><a href="#{field}">{text[link_key]}</a></p>\n'
         return (
             '<div class="error" id="error" role="alert" tabindex="-1" autofocus>\n'
-            f"<h2>{text[self.reason]}</h2>\n<p>{help_text}</p>\n{link}</div>\n"
+            f"<h2>{text[title_key]}</h2>\n<p>{help_text}</p>\n{link}</div>\n"
         )
 
     def _client(self, text: dict[str, str]) -> str:
@@ -915,6 +1055,8 @@ class SignInPage:
         help_text = f"{text['main_password_note']} {text[password_help]}"
         if self.allow_contacts:
             help_text += f" {text['password_help_contacts']}"
+        if self.allow_calendar:
+            help_text += f" {text['password_help_calendar']}"
         return (
             f'<div class="field">\n<label for="mailbox">{text["mailbox"]}</label>\n'
             '<input type="email" id="mailbox" name="mailbox" required maxlength="254" '
@@ -959,6 +1101,7 @@ class SignInPage:
                 choices += self._critical(text, "delete", self.delete)
             if name == "contacts":
                 choices += self._writes(text)
+        choices += self._calendars(text)
         return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"
 
     def _critical(self, text: dict[str, str], name: str, ticked: bool) -> str:
@@ -984,6 +1127,23 @@ class SignInPage:
             state = f' name="permission" value="{name}"' + (" checked" if ticked[name] else "")
             kind = "choice" if name == "write" else "choice sub"
             choices += self._choice(text, name, state, kind=kind)
+        return choices
+
+    def _calendars(self, text: dict[str, str]) -> str:
+        ticked = {
+            "calendar": self.calendar,
+            "calendar_write": self.calendar_write,
+            "calendar_shared": self.calendar_shared,
+            "calendar_invite": self.calendar_invite,
+        }
+        choices = ""
+        for name in self._offered_calendar():
+            state = f' name="permission" value="{name}"' + (" checked" if ticked[name] else "")
+            error = ""
+            if self._box_is_wrong() == name:
+                state, error = f'{state} aria-invalid="true"', "error "
+            kind = "choice sub" if name in ("calendar_shared", "calendar_invite") else "choice"
+            choices += self._choice(text, name, state, error, kind=kind)
         return choices
 
     def _targets(self, text: dict[str, str], wrong: bool) -> str:
@@ -1013,6 +1173,8 @@ class SignInPage:
             help_text = help_text.replace(text["filters_never"], text["filters_unless"])
         if name == "filters":
             help_text += " " + text["filters_webmail"]
+        if name == "contacts" and self._offered_calendar():
+            help_text = help_text.replace(text["calendar_unused"], "")
         return (
             f'<div class="{kind}">\n<input type="checkbox" id="{name}"{state} '
             f'aria-describedby="{error}{name}-help">\n'

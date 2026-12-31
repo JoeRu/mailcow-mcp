@@ -33,6 +33,7 @@ ForwardingReason = Literal["not_trusted", "certificate", "check_failed"]
 GateReason = Literal["address_refused", "request_malformed", "wrong_side", "busy"]
 GateTarget = Literal["addon", "dovecot", "postfix", "nginx", "internet"]
 ContactsReason = Literal["no_gate", "write_without_contacts"]
+CalendarReason = Literal["no_gate"]
 Outcome = Literal[
     "ok",
     "partial",  # some messages could not be changed
@@ -94,6 +95,9 @@ _FIELDS = frozenset(
         "contacts_write",
         "contacts_write_address",
         "contacts_write_delete",
+        "calendar",
+        "calendar_shared",
+        "calendar_invite",
         "client",
         "size",
         "recipient_count",
@@ -107,6 +111,9 @@ _FIELDS = frozenset(
         "allow_filters",
         "allow_contacts",
         "allow_contact_write",
+        "allow_calendar",
+        "allow_calendar_shared",
+        "allow_calendar_invite",
         "allow_forward",
         "allow_delete",
         "allow_shared",

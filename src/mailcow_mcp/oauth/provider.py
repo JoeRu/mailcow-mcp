@@ -356,6 +356,9 @@ class Provider:
                 contacts_write=grant.write,
                 contacts_write_address=grant.write_address,
                 contacts_write_delete=grant.write_delete,
+                calendar=grant.calendar,
+                calendar_shared=grant.calendar_shared,
+                calendar_invite=grant.calendar_invite,
                 client=client_url_host(client_id) if verified else "unverified",
                 **({} if verified else {"client_id": client_id}),  # as in client_registered
             )

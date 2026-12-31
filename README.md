@@ -113,7 +113,7 @@ mailcow's nginx (contacts, if on) <──HTTPS──── └──────
 └────────────── mailcow's network ────────────────┘  └── its own network ──┘
 ```
 
-**Why there is a gate.** mailcow's containers trust each other: in their network, one can send mail as anybody or control other containers, without a password. That is mailcow's design, and fine for its own parts. But this add-on is not part of mailcow, and it talks to AI providers on the internet. So it does not get that trust. It is in a network of its own, and the gate, a second small container from the same image, passes on only what is needed: IMAP, Sieve and POP3 to Dovecot, sending to Postfix with a password, and HTTPS to public addresses. Only if you allow contacts, it also passes HTTPS on to mailcow's nginx, which serves mailcow's public website and SOGo's address books. If somebody takes over the add-on, it does not reach mailcow's internal services. [Some risks remain](#security-notes).
+**Why there is a gate.** mailcow's containers trust each other: in their network, one can send mail as anybody or control other containers, without a password. That is mailcow's design, and fine for its own parts. But this add-on is not part of mailcow, and it talks to AI providers on the internet. So it does not get that trust. It is in a network of its own, and the gate, a second small container from the same image, passes on only what is needed: IMAP, Sieve and POP3 to Dovecot, sending to Postfix with a password, and HTTPS to public addresses. Only if you allow contacts or calendars, it also passes HTTPS on to mailcow's nginx, which serves mailcow's public website and SOGo's address books. If somebody takes over the add-on, it does not reach mailcow's internal services. [Some risks remain](#security-notes).
 
 Neither container has root rights, access to Docker or a published port. The add-on keeps its connections in one volume and the secret for them in another. The gate stores nothing.
 
@@ -385,7 +385,7 @@ With Docker 28 or later, you can [switch to the gate](#switching-to-the-gate) at
 For each user:
 
 1. Sign in to mailcow with the mailbox and open **App passwords**.
-2. Create one, for example with the name `Claude`. Under **Allowed protocols**, choose only **IMAP**, plus **SMTP** if the AI may send, plus **Sieve** if it may manage filters, plus **DAV** (CardDAV/CalDAV) if it may read or write contacts. **DAV also opens the calendar.** mailcow has one switch for both.
+2. Create one, for example with the name `Claude`. Under **Allowed protocols**, choose only **IMAP**, plus **SMTP** if the AI may send, plus **Sieve** if it may manage filters, plus **DAV** (CardDAV/CalDAV) if it may read or write contacts, or use calendars. **DAV also opens the calendar.** mailcow has one switch for both.
 3. Copy the password. mailcow shows it only once.
 
 Do not add other protocols. mailcow ticks some for you, so look at all of them. An app password with Sieve is refused if **Manage filters** is not ticked on the sign-in page, and one with POP3 always. One with DAV is accepted without a tick at **Read contacts**, but then it opens more than the add-on needs.
@@ -439,6 +439,9 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 | `MCP_ALLOW_SHARED_FOLDERS` | `true` | Offer the box **Move mail into and out of shared folders**. Needs **Organise**. `false` also takes it from existing connections |
 | `MCP_ALLOW_CONTACTS` | `false` | Let users allow reading [contacts](#contacts). Needs the gate. `false` also takes it from existing connections. See [Switching contacts on](#switching-contacts-on) |
 | `MCP_ALLOW_CONTACT_WRITE` | `false` | Let users allow [changing contacts](#changing-contacts). Needs `MCP_ALLOW_CONTACTS`. `false` also takes it from existing connections. See [Switching writing on](#switching-writing-on) |
+| `MCP_ALLOW_CALENDAR` | `no` | Let users allow calendars: `no`, `read` or `write`. Needs the gate. Lowering it also takes it from existing connections. There are no calendar tools yet |
+| `MCP_ALLOW_CALENDAR_SHARED` | `true` | With `write`, offer the box **Write into calendars that belong to others**. `false` also takes the right from existing connections |
+| `MCP_ALLOW_CALENDAR_INVITE` | `true` | With `write`, offer the box **Invite people to appointments**, which also needs **Send**. `false` also takes the right from existing connections |
 | `MCP_BULK_MAX` | `1000` | The most messages in one [selection](#many-messages-at-once), at most 1000. `0` switches selections off |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
@@ -595,6 +598,14 @@ A Compose file from before 0.6 also lacks the three lines for the [critical righ
 ```
 
 A Compose file from before 0.6 lacks the line for [writing contacts](#switching-writing-on), too. Without it, writing stays off.
+
+It lacks the lines for calendars as well. Without them, calendars stay off. They need the gate. Put the first under `environment:` of `mailcow-mcp-gate`, and all three under that of `mailcow-mcp`:
+
+```yaml
+        MCP_ALLOW_CALENDAR: ${MCP_ALLOW_CALENDAR:-no}
+        MCP_ALLOW_CALENDAR_SHARED: ${MCP_ALLOW_CALENDAR_SHARED:-true}
+        MCP_ALLOW_CALENDAR_INVITE: ${MCP_ALLOW_CALENDAR_INVITE:-true}
+```
 
 It also lacks the line for [selections](#many-messages-at-once). Without it, the default of 1000 applies. You need the line only to change that:
 
@@ -785,7 +796,7 @@ If you are in a new shell, start `bash`, go to the mailcow directory and set the
 
    ```bash
    rm -f docker-compose.mailcow-mcp.yml my-changes.yml
-   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|ALLOW_CONTACTS|ALLOW_CONTACT_WRITE|ALLOW_FILTER_FORWARD|ALLOW_FILTER_DELETE|ALLOW_SHARED_FOLDERS|BULK_MAX|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
+   sed -i -E '/^MCP_(MAX_PERMISSION|ALLOW_FILTERS|ALLOW_CONTACTS|ALLOW_CONTACT_WRITE|ALLOW_CALENDAR|ALLOW_CALENDAR_SHARED|ALLOW_CALENDAR_INVITE|ALLOW_FILTER_FORWARD|ALLOW_FILTER_DELETE|ALLOW_SHARED_FOLDERS|BULK_MAX|SEND_LIMIT_PER_HOUR|MAX_RECIPIENTS|ATTACHMENT_MAX_MB|FORWARD_MAX_MB|REFRESH_TOKEN_DAYS|REQUIRE_APP_PASSWORD|ALLOW_DCR|IPV4_ADDRESS|INNER_NETWORK|PUBLIC_URL|TLS_CA_FILE)=/d' mailcow.conf
    docker compose config -q
    ```
 

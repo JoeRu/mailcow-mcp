@@ -96,13 +96,16 @@ ROUTES = (
 )
 
 CONTACTS_PORT = 443
-"""Only with MCP_ALLOW_CONTACTS."""
+"""Only with MCP_ALLOW_CONTACTS or MCP_ALLOW_CALENDAR."""
 _TRUE = frozenset(["true", "1", "yes", "y"])  # as in config.py, which loads libraries
 
 
 def routes(env: Mapping[str, str]) -> tuple[Route, ...]:
-    """Return the ports to open. A wrong setting for contacts must not take away mail."""
-    if env.get("MCP_ALLOW_CONTACTS", "").lower() not in _TRUE:
+    """Return the ports to open. A wrong setting for contacts or calendars must not take away
+    mail."""
+    contacts = env.get("MCP_ALLOW_CONTACTS", "").lower() in _TRUE
+    calendar = env.get("MCP_ALLOW_CALENDAR") in ("read", "write")  # as in config.py
+    if not contacts and not calendar:
         return ROUTES
     port = env.get("HTTPS_PORT") or "443"
     if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:

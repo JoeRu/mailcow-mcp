@@ -12,6 +12,7 @@ from mailcow_mcp.config import Grant, Permission
 from mailcow_mcp.signin import templates
 from mailcow_mcp.signin.method import Reason
 from mailcow_mcp.signin.templates import (
+    TEXTS,
     Problem,
     SignInPage,
     choose_language,
@@ -1109,3 +1110,79 @@ def test_page_after_the_signin_names_each_right_to_write(
     assert f"{named}</p>" in html
     for name in ("write_address", "write_delete"):
         assert (text[f"may_{name}"] in html) == (name in nested)
+
+
+CALENDAR_BOXES = ["calendar", "calendar_write", "calendar_shared", "calendar_invite"]
+ALL_CALENDAR: dict[str, Any] = {
+    "allow_calendar": True,
+    "allow_calendar_write": True,
+    "allow_calendar_shared": True,
+    "allow_calendar_invite": True,
+}
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_boxes_for_calendars(language: str) -> None:
+    text = TEXTS[language]  # type: ignore[index]
+    html, response = render(language, **ALL_CALENDAR)
+    outline = Outline(html)
+    ids = [box["id"] for box in outline.find("input", type="checkbox")]
+    assert ids[-4:] == CALENDAR_BOXES
+    [button] = outline.find("button", id="allow")
+    for name in CALENDAR_BOXES:
+        [box] = outline.find("input", id=name)
+        assert (box["name"], box["value"]) == ("permission", name)
+        assert "checked" not in box
+        assert button[f"data-{name}"] == text[f"may_{name}"]
+        assert f'id="{name}-help">{text[f"{name}_help"]}</p>' in html
+    assert html.count('class="choice sub"') == 2 and ".choice.sub{" in html
+    [script] = re.findall("<script>(.*?)</script>", html, re.S)
+    assert "[[kw,k],[ks,kw],[ks,k],[ki,kw],[ki,k],[ki,s],[ki,o]]" in script
+    [digest], [style] = hashes(html, "script"), hashes(html, "style")
+    policy = response.headers["content-security-policy"]
+    assert f"script-src 'sha256-{digest}'" in policy and f"style-src 'sha256-{style}'" in policy
+    assert text["password_help_calendar"] in html
+
+
+@pytest.mark.parametrize(
+    ("changes", "offered"),
+    [
+        ({"allow_calendar": False}, []),
+        ({"allow_calendar_write": False}, ["calendar"]),
+        ({"allow_calendar_shared": False}, ["calendar", "calendar_write", "calendar_invite"]),
+        ({"allow_calendar_invite": False}, CALENDAR_BOXES[:3]),
+        ({"max_permission": Permission.ORGANISE}, CALENDAR_BOXES[:3]),
+    ],
+)
+def test_calendar_boxes_that_are_not_offered(changes: dict[str, Any], offered: list[str]) -> None:
+    html, _ = render(**(ALL_CALENDAR | changes))
+    boxes = Outline(html).find("input", type="checkbox")
+    assert [box["id"] for box in boxes if str(box["id"]).startswith("calendar")] == offered
+    for name in set(CALENDAR_BOXES) - set(offered):
+        assert f"data-{name}=" not in html and f'getElementById("{name}")' not in html
+
+
+def test_calendar_ticks_are_kept_and_named_after_the_signin() -> None:
+    ticks: dict[str, Any] = dict.fromkeys(CALENDAR_BOXES, True)
+    html, _ = render(**ALL_CALENDAR, **ticks)
+    boxes = Outline(html).find("input", type="checkbox")
+    assert {box["id"] for box in boxes if "checked" in box} >= set(CALENDAR_BOXES)
+    grant = Grant(Permission.SEND, calendar="write", calendar_shared=True, calendar_invite=True)
+    response = return_page(request(), "https://x.example/cb", "x.example", False, grant)
+    body = bytes(response.body).decode()
+    for name in CALENDAR_BOXES:
+        assert TEXTS["en"][f"may_{name}"] in body
+
+
+def test_contacts_help_no_longer_denies_the_calendar() -> None:
+    unused = "This add-on does not use it."
+    assert unused in render(allow_contacts=True)[0]
+    assert unused not in render(allow_contacts=True, **ALL_CALENDAR)[0]
+
+
+@pytest.mark.parametrize("reason", ["dav_not_allowed", "contacts_unavailable"])
+def test_refusals_name_the_box_for_calendars(reason: Reason) -> None:
+    html, _ = render(reason=reason, calendar=True, **ALL_CALENDAR)
+    assert "Read calendars" in html.partition("</div>")[0]
+    if reason == "contacts_unavailable":
+        assert 'href="#calendar"' in html

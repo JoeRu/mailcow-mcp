@@ -1436,3 +1436,10 @@ def test_reach_from_the_command_line() -> None:
         lambda: gate.main(["--reach-listen", port]),
         lambda: gate.main(["--reach", "127.0.0.1", port]),
     )
+
+
+@pytest.mark.parametrize(
+    ("value", "opened"), [("", False), ("no", False), ("read", True), ("write", True), ("x", False)]
+)
+def test_calendar_opens_the_way_to_nginx(value: str, opened: bool) -> None:
+    assert (len(gate.routes({"MCP_ALLOW_CALENDAR": value})) > len(gate.ROUTES)) is opened

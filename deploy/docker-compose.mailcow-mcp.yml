@@ -53,6 +53,8 @@ services:
         MCP_GATE_ADDRESS: ${MCP_IPV4_ADDRESS:-${IPV4_NETWORK:-172.22.1}.211}
         # Contacts: opens the way to mailcow's own website, for SOGo's address books.
         MCP_ALLOW_CONTACTS: ${MCP_ALLOW_CONTACTS:-false}
+        # Calendars: the same way, to SOGo's calendars. "no", "read" or "write".
+        MCP_ALLOW_CALENDAR: ${MCP_ALLOW_CALENDAR:-no}
         HTTPS_PORT: ${HTTPS_PORT:-443}
       # No ports: only mailcow's nginx and the add-on talk to the gate.
       networks:
@@ -121,6 +123,10 @@ services:
         MCP_ALLOW_CONTACTS: ${MCP_ALLOW_CONTACTS:-false}
         # Let users allow changing contacts in their own address books. Needs MCP_ALLOW_CONTACTS.
         MCP_ALLOW_CONTACT_WRITE: ${MCP_ALLOW_CONTACT_WRITE:-false}
+        # Let users allow calendars: no, read or write. The two below only offer boxes.
+        MCP_ALLOW_CALENDAR: ${MCP_ALLOW_CALENDAR:-no}
+        MCP_ALLOW_CALENDAR_SHARED: ${MCP_ALLOW_CALENDAR_SHARED:-true}
+        MCP_ALLOW_CALENDAR_INVITE: ${MCP_ALLOW_CALENDAR_INVITE:-true}
         # Refuse main passwords and app passwords that allow too much
         MCP_REQUIRE_APP_PASSWORD: ${MCP_REQUIRE_APP_PASSWORD:-true}
         # Let clients register themselves (DCR). Some need it, newer ones do not.

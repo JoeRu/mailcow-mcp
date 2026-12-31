@@ -5,13 +5,17 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import AnyHttpUrl
 
 # What fits into the memory budget (memory.py)
 MAX_ATTACHMENT_MB = 20
 MAX_FORWARD_MB = 50
+
+
+type CalendarLevel = Literal["no", "read", "write"]
+_CALENDAR_LEVELS: tuple[CalendarLevel, ...] = ("no", "read", "write")  # from least to most
 
 
 class ConfigError(Exception):
@@ -45,6 +49,10 @@ _DELETE_SCOPE = "mail:filters:delete"
 _SHARED_SCOPE = "mail:shared"
 _WRITE_ADDRESS_SCOPE = "contacts:write:address"
 _WRITE_DELETE_SCOPE = "contacts:write:delete"
+_CALENDAR_SCOPE = "calendar:read"
+_CALENDAR_WRITE_SCOPE = "calendar:write"
+_CALENDAR_SHARED_SCOPE = "calendar:shared"
+_CALENDAR_INVITE_SCOPE = "calendar:invite"
 _FORWARD_TO = "forward-to:"  # before each allowed target
 
 
@@ -69,6 +77,12 @@ class Grant:
     """Addresses in an existing contact may be changed or removed. Needs write."""
     write_delete: bool = False
     """Contacts may be deleted. Needs write."""
+    calendar: CalendarLevel = "no"
+    """Calendars, apart from the levels, too. "write" includes "read"."""
+    calendar_shared: bool = False
+    """Write into calendars of others. Needs calendar "write"."""
+    calendar_invite: bool = False
+    """Invite people, which sends mail. Needs calendar "write" and send."""
     forward_to: tuple[str, ...] = field(default=(), repr=False)
     """The addresses to which mail may be forwarded, lower-case and each once."""
 
@@ -89,7 +103,14 @@ class Grant:
         address = (_WRITE_ADDRESS_SCOPE,) if self.write_address else ()
         removal = (_WRITE_DELETE_SCOPE,) if self.write_delete else ()
         writing = write + address + removal
-        return self.permission.scopes + filters + contacts + writing + critical
+        held = (
+            (_CALENDAR_SCOPE, self.calendar != "no"),
+            (_CALENDAR_WRITE_SCOPE, self.calendar == "write"),
+            (_CALENDAR_SHARED_SCOPE, self.calendar_shared),
+            (_CALENDAR_INVITE_SCOPE, self.calendar_invite),
+        )
+        calendar = tuple(scope for scope, is_held in held if is_held)
+        return self.permission.scopes + filters + contacts + writing + calendar + critical
 
     @classmethod
     def from_scopes(cls, scopes: Iterable[str]) -> Self | None:
@@ -111,10 +132,23 @@ class Grant:
             if scope.startswith(_FORWARD_TO) and scope != _FORWARD_TO
         )
         forward = filters and _FORWARD_SCOPE in found and bool(targets)
+        calendar: CalendarLevel = "no"
+        if _CALENDAR_WRITE_SCOPE in found:
+            calendar = "write"
+        elif _CALENDAR_SCOPE in found:
+            calendar = "read"
+        writes_calendar = calendar == "write"
         return cls(
             permission,
             filters,
             contacts,
+            calendar=calendar,
+            calendar_shared=writes_calendar and _CALENDAR_SHARED_SCOPE in found,
+            calendar_invite=(
+                writes_calendar
+                and permission >= Permission.SEND
+                and _CALENDAR_INVITE_SCOPE in found
+            ),
             forward=forward,
             delete=filters and _DELETE_SCOPE in found,
             shared=permission >= Permission.ORGANISE and _SHARED_SCOPE in found,
@@ -127,8 +161,11 @@ class Grant:
     def limited(self, maximum: "Grant") -> "Grant":
         """Return what is left of this grant. The targets are the user's choice: the
         maximum only says whether forwarding is offered at all."""
+        calendar = min(self.calendar, maximum.calendar, key=_CALENDAR_LEVELS.index)
+        permission = min(self.permission, maximum.permission)
+        writes_calendar = calendar == "write"
         return Grant(
-            min(self.permission, maximum.permission),
+            permission,
             self.filters and maximum.filters,
             self.contacts and maximum.contacts,
             forward=self.forward and maximum.forward,
@@ -138,6 +175,14 @@ class Grant:
             write=self.write and maximum.write,
             write_address=self.write_address and maximum.write_address,
             write_delete=self.write_delete and maximum.write_delete,
+            calendar=calendar,
+            calendar_shared=writes_calendar and self.calendar_shared and maximum.calendar_shared,
+            calendar_invite=(
+                writes_calendar
+                and permission >= Permission.SEND
+                and self.calendar_invite
+                and maximum.calendar_invite
+            ),
         )
 
 
@@ -179,6 +224,16 @@ def _number(
 
 def _megabytes(env: Mapping[str, str], name: str, default: int, maximum: int) -> int:
     return _number(env, name, default, maximum=maximum) * 1024 * 1024
+
+
+def _calendar(env: Mapping[str, str], name: str) -> CalendarLevel:
+    value = env.get(name)
+    if not value:
+        return "no"
+    for level in _CALENDAR_LEVELS:
+        if value == level:
+            return level
+    raise ConfigError(f"{name} must be no, read or write")
 
 
 def _permission(env: Mapping[str, str], name: str) -> Permission:
@@ -276,6 +331,9 @@ class Settings:
     allow_delete: bool
     allow_shared: bool
     allow_contact_write: bool
+    allow_calendar: CalendarLevel
+    allow_calendar_shared: bool
+    allow_calendar_invite: bool
     send_limit_per_hour: int
     max_recipients: int
     bulk_max: int
@@ -300,9 +358,16 @@ class Settings:
         return self.allow_contacts and self.gate is not None
 
     @property
+    def calendar_active(self) -> bool:
+        """Calendars need the gate, as contacts do."""
+        return self.allow_calendar != "no" and self.gate is not None
+
+    @property
     def max_grant(self) -> Grant:
         """The most that users can allow."""
         write = self.allow_contact_write and self.contacts_active
+        calendar: CalendarLevel = self.allow_calendar if self.calendar_active else "no"
+        writes_calendar = calendar == "write"
         return Grant(
             self.max_permission,
             self.allow_filters,
@@ -313,6 +378,13 @@ class Settings:
             write=write,
             write_address=write,
             write_delete=write,
+            calendar=calendar,
+            calendar_shared=self.allow_calendar_shared and writes_calendar,
+            calendar_invite=(
+                self.allow_calendar_invite
+                and writes_calendar
+                and self.max_permission >= Permission.SEND
+            ),
         )
 
     @classmethod
@@ -335,6 +407,9 @@ class Settings:
             allow_delete=_boolean(env, "MCP_ALLOW_FILTER_DELETE", True),
             allow_shared=_boolean(env, "MCP_ALLOW_SHARED_FOLDERS", True),
             allow_contact_write=_boolean(env, "MCP_ALLOW_CONTACT_WRITE", False),
+            allow_calendar=_calendar(env, "MCP_ALLOW_CALENDAR"),
+            allow_calendar_shared=_boolean(env, "MCP_ALLOW_CALENDAR_SHARED", True),
+            allow_calendar_invite=_boolean(env, "MCP_ALLOW_CALENDAR_INVITE", True),
             send_limit_per_hour=_number(env, "MCP_SEND_LIMIT_PER_HOUR", 20, minimum=0),
             max_recipients=_number(env, "MCP_MAX_RECIPIENTS", 20),
             bulk_max=_number(env, "MCP_BULK_MAX", 1000, minimum=0, maximum=1000),

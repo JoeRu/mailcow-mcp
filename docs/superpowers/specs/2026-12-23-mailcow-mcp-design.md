@@ -281,6 +281,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `forwarding_inactive` | See above | none |
 | `forwarding_added` | The AI added one or more forwardings to a script (on put, activate or take-over). Fields: `connection`, `mailbox`, `count` | none |
 | `contacts_inactive` | Contacts are allowed by the setting but stay off, at startup. Field: `reason` | none |
+| `calendar_inactive` | Calendars are allowed by the setting but stay off, at startup. Field: `reason` | none |
 | `purge_incomplete` | Expired data could not be removed completely; tried again after a minute. Field `reason` | none |
 | `internal_error` | Something unexpected happened. Field `detail`: kind and place of the error, or the library that reported one, never its text | none |
 
@@ -301,6 +302,8 @@ Reasons of `connection_ended`: `credentials_rejected`, `revoked`, `code_reused`,
 Reasons of `forwarding_inactive`: `not_trusted`, `certificate`, `check_failed`.
 
 Reasons of `contacts_inactive`: `no_gate`, `write_without_contacts`.
+
+Reasons of `calendar_inactive`: `no_gate`.
 
 Reasons of `storage_limit_reached`: `registrations`, `signins`.
 

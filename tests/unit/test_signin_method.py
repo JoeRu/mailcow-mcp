@@ -743,3 +743,16 @@ def test_sign_in_against_both_servers(
     credentials = base64.b64encode(f"\0{MAILBOX}\0{PASSWORD}".encode()).decode()
     assert f'AUTHENTICATE "PLAIN" "{credentials}"' in managesieve.commands
     assert post.commands[-1] == credentials
+
+
+@pytest.mark.parametrize("level", ["read", "write"])
+def test_calendar_is_checked_as_contacts_are(
+    level: Any, mailcow: Mailcow, settings: Settings
+) -> None:
+    form = SignInForm(MAILBOX, PASSWORD, Grant(Permission.READ, calendar=level))
+    method_ = method.AppPasswordMethod(settings)
+    mailcow.dav = ContactsNotAllowed()
+    with pytest.raises(SignInFailed) as failed:
+        asyncio.run(method_.verify(form, "192.0.2.1"))
+    assert failed.value.reason == "dav_not_allowed"
+    assert mailcow.calls[-1] == ("dav", MAILBOX, PASSWORD)

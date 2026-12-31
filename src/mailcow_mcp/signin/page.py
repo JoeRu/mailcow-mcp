@@ -39,6 +39,7 @@ _MAX_PASSWORD_BYTES = 500
 _TICKS = {level.name.lower(): level for level in Permission}
 _CRITICAL = ("forward", "delete", "shared")
 _WRITES = ("write", "write_address", "write_delete")
+_CALENDAR = ("calendar_write", "calendar_shared", "calendar_invite")  # below "calendar"
 
 
 class _Refused(Exception):
@@ -94,13 +95,14 @@ def _targets(entered: str) -> tuple[str, ...]:
 
 
 def _grant(form: Parameters, maximum: Grant) -> Grant:
-    """Return what was ticked. The highest level includes the others; filters and contacts are
-    apart from the levels. Raises _Refused.
+    """Return what was ticked. The highest level includes the others; filters, contacts and
+    calendars are apart from the levels. Raises _Refused.
 
-    A critical right or a right to write contacts is dropped if the box it needs is not ticked
-    or the maximum does not have it, and forwarding also without valid addresses.
+    A critical right or a right to write contacts or calendars is dropped if the box it needs
+    is not ticked or the maximum does not have it, and forwarding also without valid addresses.
     """
     permission, filters, contacts = Permission.READ, False, False
+    calendar = False
     below = set[str]()
     for value in form.get_all("permission"):
         level = _TICKS.get(value)
@@ -108,7 +110,9 @@ def _grant(form: Parameters, maximum: Grant) -> Grant:
             filters = True
         elif value == "contacts" and maximum.contacts:
             contacts = True
-        elif value in _CRITICAL or value in _WRITES:
+        elif value == "calendar" and maximum.calendar != "no":
+            calendar = True
+        elif value in _CRITICAL or value in _WRITES or value in _CALENDAR:
             below.add(value)
         elif level is not None and level <= maximum.permission:
             permission = max(permission, level)
@@ -118,10 +122,21 @@ def _grant(form: Parameters, maximum: Grant) -> Grant:
     if "forward" in below and filters and maximum.forward:
         targets = _targets(form.get("forward_to") or "")
     write = "write" in below and contacts and maximum.write
+    writes_calendar = "calendar_write" in below and calendar and maximum.calendar == "write"
     return Grant(
         permission,
         filters,
         contacts,
+        calendar="write" if writes_calendar else "read" if calendar else "no",
+        calendar_shared=(
+            "calendar_shared" in below and writes_calendar and maximum.calendar_shared
+        ),
+        calendar_invite=(
+            "calendar_invite" in below
+            and writes_calendar
+            and permission >= Permission.SEND
+            and maximum.calendar_invite
+        ),
         forward=bool(targets),
         delete="delete" in below and filters and maximum.delete,
         shared="shared" in below and permission >= Permission.ORGANISE and maximum.shared,
@@ -181,6 +196,10 @@ def signin_routes(
             allow_write=settings.max_grant.write,
             allow_write_address=settings.max_grant.write_address,
             allow_write_delete=settings.max_grant.write_delete,
+            allow_calendar=settings.max_grant.calendar != "no",
+            allow_calendar_write=settings.max_grant.calendar == "write",
+            allow_calendar_shared=settings.max_grant.calendar_shared,
+            allow_calendar_invite=settings.max_grant.calendar_invite,
             allow_forward=settings.max_grant.forward,
             allow_delete=settings.max_grant.delete,
             allow_shared=settings.max_grant.shared,
@@ -239,6 +258,10 @@ def signin_routes(
             write=grant.write,
             write_address=grant.write_address,
             write_delete=grant.write_delete,
+            calendar=grant.calendar != "no",
+            calendar_write=grant.calendar == "write",
+            calendar_shared=grant.calendar_shared,
+            calendar_invite=grant.calendar_invite,
             forward=grant.forward,
             delete=grant.delete,
             shared=grant.shared,

@@ -914,3 +914,73 @@ def test_write_boxes_that_are_not_offered_are_dropped(tmp_path: Path) -> None:
         tokens = site.redeem(query(returned(answer))["code"], verifier).json()
         assert tokens["scope"] == " ".join(Grant(Permission.READ, contacts=True).scopes)
     site.store.close()
+
+
+CALENDAR_TICKS = ["calendar", "calendar_write", "calendar_shared", "calendar_invite"]
+CAN_CALENDAR = Grant(Permission.SEND, calendar="write", calendar_shared=True, calendar_invite=True)
+
+
+def rights(grant: Grant) -> tuple[str, bool, bool]:
+    return grant.calendar, grant.calendar_shared, grant.calendar_invite
+
+
+@pytest.mark.parametrize(
+    ("ticks", "expected"),
+    [
+        (["send", *CALENDAR_TICKS], ("write", True, True)),
+        (["organise", *CALENDAR_TICKS], ("write", True, False)),
+        (["send", *CALENDAR_TICKS[1:]], ("no", False, False)),
+        (["send", "calendar", "calendar_shared", "calendar_invite"], ("read", False, False)),
+        (["send", "calendar"], ("read", False, False)),
+    ],
+)
+def test_grant_reads_calendar_boxes(ticks: list[str], expected: tuple[str, bool, bool]) -> None:
+    assert rights(_grant(form(ticks), CAN_CALENDAR)) == expected
+
+
+@pytest.mark.parametrize(
+    ("maximum", "expected"),
+    [
+        (Grant(Permission.SEND, calendar="read"), ("read", False, False)),
+        (Grant(Permission.SEND, calendar="write"), ("write", False, False)),
+        # A maximum that contradicts itself grants nothing below reading.
+        (Grant(Permission.SEND, calendar_shared=True, calendar_invite=True), None),
+    ],
+)
+def test_forged_calendar_ticks_need_the_maximum(
+    maximum: Grant, expected: tuple[str, bool, bool] | None
+) -> None:
+    ticks = ["send", *(CALENDAR_TICKS if expected else CALENDAR_TICKS[1:])]
+    assert rights(_grant(form(ticks), maximum)) == (expected or ("no", False, False))
+
+
+def test_calendar_can_be_allowed_and_keeps_its_state(tmp_path: Path) -> None:
+    site = Site(tmp_path, allow_calendar="write", gate="gate")
+    with site.http:
+        path, token, verifier = site.open()
+        assert 'id="calendar_invite"' in site.http.get(path).text
+        site.method.reason = "dav_not_allowed"
+        answer = site.submit(path, token, permission=["send", *CALENDAR_TICKS])
+        assert ticked(answer.text) == {"organise", "send", *CALENDAR_TICKS}
+        site.method.reason = None
+        answer = site.submit(path, token, permission=["send", *CALENDAR_TICKS])
+        tokens = site.redeem(query(returned(answer))["code"], verifier).json()
+        expected = Grant(
+            Permission.SEND, calendar="write", calendar_shared=True, calendar_invite=True
+        )
+        assert tokens["scope"] == " ".join(expected.scopes)
+    site.store.close()
+
+
+@pytest.mark.parametrize(
+    "changes", [{}, {"allow_calendar": "write"}, {"gate": "gate"}], ids=["off", "no gate", "gate"]
+)
+def test_calendar_that_is_not_active(changes: dict[str, Any], tmp_path: Path) -> None:
+    site = Site(tmp_path, **changes)
+    with site.http:
+        path, token, _ = site.open()
+        assert 'id="calendar' not in site.http.get(path).text
+        answer = site.submit(path, token, permission=["calendar"])
+        assert answer.status_code == 400
+        assert site.method.calls == [] and site.rows("connections") == 0
+    site.store.close()
