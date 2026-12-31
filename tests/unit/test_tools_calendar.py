@@ -900,14 +900,44 @@ def test_more_events_than_find_events_lists(mcp: McpSite, fill: Any) -> None:
         one(f"{BERLIN}20270105T100000", "DTEND;TZID=Nowhere:20270105T110000"),
         one(f"{BERLIN}20270105T100000", "DTEND:nonsense"),
         one("DTSTART:19000101T080000Z", "RRULE:FREQ=DAILY;COUNT=999999999"),
+        # They began the day before, and their end is wrong.
+        busy("20270104T220000", "20270104T060000"),
+        one(f"{BERLIN}20270104T220000", "DURATION:-PT9H"),
+        one("DTSTART;VALUE=DATE:20270104", "DTEND;VALUE=DATE:20270103"),
+        one("DTSTART;VALUE=DATE:20270104", "DURATION:PT36H"),
+        one("DTSTART;VALUE=DATE:20270101", "DURATION:P4DT12H"),
+        busy("20260104T220000", "20260104T060000", "RRULE:FREQ=DAILY"),
     ],
 )
 def test_gaps_that_are_not_certain(mcp: McpSite, fill: Any, text: str) -> None:
     fill(text)
-    result = free(mcp)
+    result = free(mcp, hours_from=0, hours_to=24)
     assert not result["certain"]
     assert result["incomplete"] or result["unclear_events"] == 1
     assert any("not certain" in note for note in result["notes"])
+
+
+def test_an_old_event_with_a_wrong_end_is_over(mcp: McpSite, fill: Any) -> None:
+    fill(
+        busy("20270101T220000", "20270101T060000"),
+        one("DTSTART;VALUE=DATE:20270101", "DTEND;VALUE=DATE:20261231"),
+    )
+    result = free(mcp)
+    assert gaps(result) == ["05T08:00-18:00"] and result["certain"]
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (f"{BERLIN}20271002T200000", "DTEND;TZID=Europe/Paris:20271003T050000"),
+        (f"{BERLIN}20271002T200000", "DTEND:20271003T030000Z"),
+        ("DTSTART:20271002T180000Z", "DTEND;TZID=Europe/Paris:20271003T050000"),
+    ],
+)
+def test_series_with_two_zones(mcp: McpSite, fill: Any, start: str, end: str) -> None:
+    fill(one(start, end, "RRULE:FREQ=WEEKLY"))
+    result = free(mcp, "2027-10-31", hours_from=0, hours_to=6)
+    assert gaps(result) == ["31T05:00-06:00"]
 
 
 def test_free_time_reaches_the_limit_of_occurrences(

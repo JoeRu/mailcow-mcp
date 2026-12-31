@@ -6,7 +6,7 @@ What others can write, such as the title of a calendar, is in a field whose name
 
 import heapq
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Annotated, Any, NamedTuple
 from unicodedata import normalize
@@ -174,7 +174,8 @@ class _Length:
     most: timedelta | None  # None: not known at all
     exact: bool
     days: int = 0  # how much of it is whole days in local time
-    by_clock: timedelta | None = None  # from the time on the clock at the start to that at the end
+    # For a series: from the clock at the start to the clock at the end, in the zone of each.
+    by_clock: tuple[tuple[timedelta, tzinfo | None], ...] = ()
 
     def end(self, start: datetime) -> datetime | None:
         """Return the latest end in UTC, or None if it is not known."""
@@ -195,11 +196,13 @@ class _Length:
         In a series over a change of the clock, the two differ.
         """
         end = self.end(start)
-        if end is None or self.by_clock is None:
-            return end
+        if end is None:
+            return None
         try:
-            local = start.replace(tzinfo=None) + self.by_clock
-            return max(end, local.replace(tzinfo=start.tzinfo).astimezone(UTC))
+            local = start.replace(tzinfo=None)
+            for length, zone in self.by_clock:
+                end = max(end, (local + length).replace(tzinfo=zone).astimezone(UTC))
+            return end
         except OverflowError:
             return None
 
@@ -212,7 +215,12 @@ def _length(event: Event, zone: tzinfo = UTC) -> _Length:
         return _Length(None, False)
     if (last := event.last_day) is not None:
         whole = last - date(start.when.year, start.when.month, start.when.day) + _DAY
-        return _Length(whole, True, whole.days)
+        if event.dtend is not None:
+            exact = event.dtend.when >= start.when
+        else:
+            length = event.duration or timedelta(0)
+            exact = length >= timedelta(0) and not length % _DAY
+        return _Length(whole, exact, whole.days)
     if event.dtend is None:
         length = event.duration or timedelta(0)
         if length < timedelta(0):
@@ -222,11 +230,12 @@ def _length(event: Event, zone: tzinfo = UTC) -> _Length:
     if begin and end and is_zoned(start) == is_zoned(event.dtend):
         # In UTC: within one zone, Python subtracts the times on the clock.
         length = end.astimezone(UTC) - begin.astimezone(UTC)
-        by_clock = end.replace(tzinfo=None) - begin.replace(tzinfo=None)
-        same = begin.tzinfo == end.tzinfo and bool(event.rrule or event.rdates)
-        return _Length(
-            max(length, timedelta(0)), length >= timedelta(0), by_clock=by_clock if same else None
+        by_clock = tuple(
+            (end.astimezone(each).replace(tzinfo=None) - begin.replace(tzinfo=None), each)
+            for each in (begin.tzinfo, end.tzinfo)
+            if event.rrule or event.rdates
         )
+        return _Length(max(length, timedelta(0)), length >= timedelta(0), by_clock=by_clock)
     # A zone is unknown: as long as it can be with any offset.
     first, final = start.when, event.dtend.when
     assert isinstance(first, datetime) and isinstance(final, datetime)
@@ -321,6 +330,13 @@ class _Search:
             return self.begin - timedelta(hours=14), self.stop + timedelta(hours=12)
         return self.begin, self.stop
 
+    def _length(self, event: Event) -> _Length:
+        """Return the length. For free time, a wrong end is within about two days of the start."""
+        length = _length(event, self.zone)
+        if self.busy and not length.exact and length.most is not None:
+            length = replace(length, most=max(length.most + _DAY, 2 * _DAY))
+        return length
+
     def _fits(self, event: Event) -> bool:
         if self.busy and event.free:
             return False
@@ -367,7 +383,7 @@ class _Search:
             start = event.dtstart
             assert start is not None
             begin, stop = self._window(start)
-            length = _length(event, self.zone)
+            length = self._length(event)
             if not length.exact:
                 more["untrusted_unknown_time_zone"] = _unknown_zone(iter([event]))
             found = []
@@ -400,7 +416,7 @@ class _Search:
                 # Whatever the zone is, it is less than a day away from UTC.
                 stored = start.when.replace(tzinfo=UTC)
                 begin, stop = self._window(start)
-                most = _length(event, self.zone).most
+                most = self._length(event).most
                 if stored - _DAY >= stop or (most is not None and stored < begin - _DAY - most):
                     return []
             zone = _unknown_zone(iter([event]))
@@ -432,7 +448,7 @@ class _Search:
         if master.dtstart is None or master.times_unread:
             return [], True
         begin, stop = self._window(master.dtstart)
-        length = _length(master, self.zone)
+        length = self._length(master)
         most = length.most or timedelta(0)
         if length.days or length.by_clock:
             most += _DAY  # for changes of the clock
