@@ -23,6 +23,13 @@
 - To switch writing on with an older Compose file, one new line is needed for `mailcow-mcp` in `docker-compose.mailcow-mcp.yml`, see "Switching writing on" in the README. The gate does not change
 - **Limits:** editing a contact with more than 20 phone numbers or postal addresses can lose those beyond 20, so edit it in SOGo. A change to an e-mail address beyond the first 20 may not show in the result
 - New in the log: `contacts_write`, `contacts_write_address`, `contacts_write_delete` in `connection_created`, `allow_contact_write` in `started`, the reason `write_without_contacts` of `contacts_inactive`, and the outcomes `not_writable`, `address_change_forbidden`, `conflict` and `rejected`. nginx's log gets the writes, too
+- **Calendars.** Seven new tools: `list_calendars`, `find_events`, `get_event` and `find_free_time` read, and `create_event`, `change_event` and `delete_event` write into the user's own calendars in SOGo. New appointments are private
+- **Off by default.** It needs the new setting `MCP_ALLOW_CALENDAR` (`no`, `read` or `write`), the gate, new ticks on the sign-in page and an app password with DAV. Writing into calendars that belong to others is a critical right with a box of its own; `MCP_ALLOW_CALENDAR_SHARED=false` removes it. Existing connections get none of this
+- **Nobody can be invited.** SOGo sends mail to participants by itself, so an appointment with participants or an organizer can be read, but not changed or deleted. The sign-in page offers the box **Invite people to appointments** with `write`, but no tool uses this right yet. Set `MCP_ALLOW_CALENDAR_INVITE=false` to remove the box
+- To switch calendars on with an older Compose file, new lines are needed, for the gate, too: `MCP_ALLOW_CALENDAR` and `HTTPS_PORT`. See "New settings" and "Switching calendars on" in the README
+- **Limits:** 30 changes per hour and 100 per day for each mailbox, counted again from zero after a restart. A monthly series of more than 656 times is refused; use an end date instead
+- **Known limitations:** calendars have not been tried through the real gate yet. A time that the change to summer time skips is shown differently by SOGo. A private appointment of somebody else may be reported as public, and a calendar with the role "create only" is listed as writable
+- New in the log: `calendar`, `calendar_shared` and `calendar_invite` in `connection_created`, `allow_calendar`, `allow_calendar_shared` and `allow_calendar_invite` in `started`, the event `calendar_inactive`, and the outcomes `calendar_not_allowed`, `calendar_unavailable`, `changed_meanwhile`, `scope_needed`, `series_has_exceptions`, `has_participants`, `unsupported_event`, `foreign_calendar` and `change_limit`
 
 ## 0.5.0 - 2026-12-28
 

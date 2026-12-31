@@ -4,7 +4,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 
 > **Early version 0.5, not production ready.** Test it with a separate mailbox first, and read [what has not been tested](#not-tested-yet).
 
-> **What the AI reads leaves your server.** The text and attachments of every mail that an AI client opens go to the provider of that AI, and so do the contacts that it finds, if you allow contacts. Tell your users.
+> **What the AI reads leaves your server.** The text and attachments of every mail that an AI client opens go to the provider of that AI, and so do the contacts and appointments that it finds, if you allow these. Tell your users.
 
 ## What this does
 
@@ -14,6 +14,7 @@ Lets the users of a [mailcow: dockerized](https://github.com/mailcow/mailcow-doc
 - **Manage filters:** read, create, change and delete the user's mail filters (Sieve). Off unless the user ticks it, and admins can forbid it. [Filters that forward, reject or delete mail are refused](#filters), unless the user ticks a [critical right](#critical-rights) for it. The rules of the webmail can be [taken over](#taking-over-your-webmail-filters)
 - **Read contacts:** find people in the user's address books and in the address list of the domain, and read their details. **Off** until the admin allows it, [see below](#switching-contacts-on)
 - **Write contacts:** create, change and delete contacts in the user's own address books. **Off** until the admin allows it too, and the user ticks it; [changing an existing e-mail address and deleting need boxes of their own](#changing-contacts)
+- **Calendar:** list calendars, find and read appointments, find free time, and, if allowed, create, change and delete appointments. Nobody can be invited. **Off** until the admin allows it, [see below](#switching-calendars-on)
 - **App passwords only:** users sign in on a page of your own server with an [app password](#create-an-app-password). Main passwords are refused
 - **No new open port, no DNS record, no API key:** everything goes through mailcow's nginx, at `https://<your mailcow>/mcp`
 - **Kept apart from mailcow:** the add-on is in a network of its own. [A gate](#architecture) passes on only what it needs
@@ -108,12 +109,12 @@ Your browser ──HTTPS────> (signs in once,      │      │      │
 Dovecot (IMAP, Sieve, POP3) <───────TLS─────── │      │ <─── │             │
 Postfix (SMTP, with a password) <───TLS─────── │      │      └─────────────┘
 Public web servers <───────────────HTTPS────── │      │
-mailcow's nginx (contacts, if on) <──HTTPS──── └──────┘
+mailcow's nginx (contacts, calendars) <─HTTPS─ └──────┘
 
 └────────────── mailcow's network ────────────────┘  └── its own network ──┘
 ```
 
-**Why there is a gate.** mailcow's containers trust each other: in their network, one can send mail as anybody or control other containers, without a password. That is mailcow's design, and fine for its own parts. But this add-on is not part of mailcow, and it talks to AI providers on the internet. So it does not get that trust. It is in a network of its own, and the gate, a second small container from the same image, passes on only what is needed: IMAP, Sieve and POP3 to Dovecot, sending to Postfix with a password, and HTTPS to public addresses. Only if you allow contacts or calendars, it also passes HTTPS on to mailcow's nginx, which serves mailcow's public website and SOGo's address books. If somebody takes over the add-on, it does not reach mailcow's internal services. [Some risks remain](#security-notes).
+**Why there is a gate.** mailcow's containers trust each other: in their network, one can send mail as anybody or control other containers, without a password. That is mailcow's design, and fine for its own parts. But this add-on is not part of mailcow, and it talks to AI providers on the internet. So it does not get that trust. It is in a network of its own, and the gate, a second small container from the same image, passes on only what is needed: IMAP, Sieve and POP3 to Dovecot, sending to Postfix with a password, and HTTPS to public addresses. Only if you allow contacts or calendars, it also passes HTTPS on to mailcow's nginx, which serves mailcow's public website and SOGo's address books and calendars. If somebody takes over the add-on, it does not reach mailcow's internal services. [Some risks remain](#security-notes).
 
 Neither container has root rights, access to Docker or a published port. The add-on keeps its connections in one volume and the secret for them in another. The gate stores nothing.
 
@@ -385,10 +386,10 @@ With Docker 28 or later, you can [switch to the gate](#switching-to-the-gate) at
 For each user:
 
 1. Sign in to mailcow with the mailbox and open **App passwords**.
-2. Create one, for example with the name `Claude`. Under **Allowed protocols**, choose only **IMAP**, plus **SMTP** if the AI may send, plus **Sieve** if it may manage filters, plus **DAV** (CardDAV/CalDAV) if it may read or write contacts, or use calendars. **DAV also opens the calendar.** mailcow has one switch for both.
+2. Create one, for example with the name `Claude`. Under **Allowed protocols**, choose only **IMAP**, plus **SMTP** if the AI may send, plus **Sieve** if it may manage filters, plus **DAV** (CardDAV/CalDAV) if it may read or write contacts, or use calendars. **DAV always opens both, contacts and calendars.** mailcow has one switch for them.
 3. Copy the password. mailcow shows it only once.
 
-Do not add other protocols. mailcow ticks some for you, so look at all of them. An app password with Sieve is refused if **Manage filters** is not ticked on the sign-in page, and one with POP3 always. One with DAV is accepted without a tick at **Read contacts**, but then it opens more than the add-on needs.
+Do not add other protocols. mailcow ticks some for you, so look at all of them. An app password with Sieve is refused if **Manage filters** is not ticked on the sign-in page, and one with POP3 always. One with DAV is accepted without a tick at **Read contacts** or **Read calendars**, but then it opens more than the add-on needs.
 
 ## Connect an AI client
 
@@ -419,8 +420,10 @@ Then enter `/mcp` in Claude Code and sign in.
 | Send | send, reply, forward. Includes Organise | **off** |
 | Manage filters | read, create, change and delete mail filters. Can be combined with each of the others. **[Filters stay when the access ends](#filters)** | **off** |
 | Read contacts | [find people and read their details](#contacts). Can be combined with each of the others. Shown only if the admin [has switched contacts on](#switching-contacts-on). Needs an app password with DAV, **which also opens the calendar** | **off** |
+| Read calendars | [list calendars, find and read appointments, find free time](#calendar). Can be combined with each of the others. Shown only if the admin [has switched calendars on](#switching-calendars-on). Needs an app password with DAV, **which also opens the contacts** | **off** |
+| Create, change and delete appointments | [changes in the user's own calendars](#calendar). Needs **Read calendars**. Shown only if the admin allows `write` | **off** |
 
-Below **Organise** and **Manage filters** there are boxes for [critical rights](#critical-rights). Below **Read contacts**, if the admin has switched writing on, there is **Write contacts**, with its own two boxes, see [changing contacts](#changing-contacts). None of them is ticked.
+Below **Organise** and **Manage filters** there are boxes for [critical rights](#critical-rights). Below **Read contacts**, if the admin has switched writing on, there is **Write contacts**, with its own two boxes, see [changing contacts](#changing-contacts). Below the boxes for calendars there is another critical right, and one that [has no use yet](#calendar). None of them is ticked.
 
 The check takes 3 to 5 seconds, longer during an attack. The page is valid for 10 minutes and only in the browser that opened it. To change the permission later, disconnect and connect again.
 
@@ -439,9 +442,9 @@ Add them to `mailcow.conf`, then run `docker compose up -d mailcow-mcp`. Missing
 | `MCP_ALLOW_SHARED_FOLDERS` | `true` | Offer the box **Move mail into and out of shared folders**. Needs **Organise**. `false` also takes it from existing connections |
 | `MCP_ALLOW_CONTACTS` | `false` | Let users allow reading [contacts](#contacts). Needs the gate. `false` also takes it from existing connections. See [Switching contacts on](#switching-contacts-on) |
 | `MCP_ALLOW_CONTACT_WRITE` | `false` | Let users allow [changing contacts](#changing-contacts). Needs `MCP_ALLOW_CONTACTS`. `false` also takes it from existing connections. See [Switching writing on](#switching-writing-on) |
-| `MCP_ALLOW_CALENDAR` | `no` | Let users allow calendars: `no`, `read` or `write`. Needs the gate. Lowering it also takes it from existing connections. So far, `list_calendars` lists the calendars, `find_events` finds appointments, `find_free_time` finds gaps between them, `create_event` creates one, `change_event` changes one and `delete_event` deletes one (these three with `write`) |
-| `MCP_ALLOW_CALENDAR_SHARED` | `true` | With `write`, offer the box **Write into calendars that belong to others**. `false` also takes the right from existing connections |
-| `MCP_ALLOW_CALENDAR_INVITE` | `true` | With `write`, offer the box **Invite people to appointments**, which also needs **Send**. `false` also takes the right from existing connections |
+| `MCP_ALLOW_CALENDAR` | `no` | Let users allow calendars: `no`, `read` or `write`. Needs the gate. Lowering it also takes it from existing connections. `write` includes reading. See [Switching calendars on](#switching-calendars-on) |
+| `MCP_ALLOW_CALENDAR_SHARED` | `true` | With `write`, offer the box **Write into calendars that belong to others**, a [critical right](#critical-rights). `false` also takes the right from existing connections |
+| `MCP_ALLOW_CALENDAR_INVITE` | `true` | With `write`, offer the box **Invite people to appointments**, which also needs **Send**. **No tool uses this right yet,** see [Calendar](#calendar). `false` also takes the right from existing connections |
 | `MCP_BULK_MAX` | `1000` | The most messages in one [selection](#many-messages-at-once), at most 1000. `0` switches selections off |
 | `MCP_SEND_LIMIT_PER_HOUR` | `20` | Messages per mailbox. `0`: only mailcow's own limits |
 | `MCP_MAX_RECIPIENTS` | `20` | Recipients per message |
@@ -599,7 +602,14 @@ A Compose file from before 0.6 also lacks the three lines for the [critical righ
 
 A Compose file from before 0.6 lacks the line for [writing contacts](#switching-writing-on), too. Without it, writing stays off.
 
-It lacks the lines for calendars as well. Without them, calendars stay off. They need the gate. Put the first under `environment:` of `mailcow-mcp-gate`, and all three under that of `mailcow-mcp`:
+It lacks the lines for calendars as well. Without them, calendars stay off. They need [the gate](#switching-calendars-on). Under `environment:` of `mailcow-mcp-gate`, add these two. The second is there already if you have added the lines for contacts. It is mailcow's own setting, and the gate needs it if your mailcow does not use port 443 for HTTPS:
+
+```yaml
+        MCP_ALLOW_CALENDAR: ${MCP_ALLOW_CALENDAR:-no}
+        HTTPS_PORT: ${HTTPS_PORT:-443}
+```
+
+Under `environment:` of `mailcow-mcp`, add these three:
 
 ```yaml
         MCP_ALLOW_CALENDAR: ${MCP_ALLOW_CALENDAR:-no}
@@ -766,6 +776,40 @@ To switch it off again, set `MCP_ALLOW_CONTACT_WRITE=false` and run `docker comp
 
 Set `MCP_ALLOW_CONTACTS=false` in `mailcow.conf`, then `docker compose up -d mailcow-mcp`. All connections lose the permission at once. Mail stays. Users can then take DAV away from their app passwords again. Going back to the version before is possible, too: older versions ignore permissions that they do not know. This was read in the code, and tried only with filters.
 
+## Switching calendars on
+
+Calendars are off. **An update alone changes nothing:** no new box, no new tool, and connections that exist already get nothing. [What the AI can do with them](#calendar) is described below.
+
+**Before you switch them on:**
+
+- **What is read goes to the provider of the AI,** also from calendars that colleagues share with the user. Tell your users.
+- Users need an app password with DAV, **which also opens their contacts.**
+- Calendars have been tried only in a test mailcow with its SOGo, **not yet through the real gate,** on a live server or with a real AI application.
+- Read the [security notes](#security-notes).
+
+1. **You need the gate.** If you do not have it, [switch to the gate](#switching-to-the-gate) first. Without it, calendars stay off, and the log has `calendar_inactive`.
+2. **Update the add-on**, see [Updating](#updating). Both containers need the new image.
+3. **Older Compose file?** Copy it again, or add the lines by hand, see [New settings](#new-settings). **The gate needs two of them,** `MCP_ALLOW_CALENDAR` and `HTTPS_PORT`.
+4. **Allow calendars** in `mailcow.conf`, with `read` or `write`. `write` includes reading. The third line removes a box that [has no use yet](#calendar):
+
+   ```
+   MCP_ALLOW_CALENDAR=write
+   MCP_ALLOW_CALENDAR_SHARED=false
+   MCP_ALLOW_CALENDAR_INVITE=false
+   ```
+
+   Leave out the second line if users may let the AI write into calendars of others, a [critical right](#critical-rights). Then start:
+
+   ```bash
+   docker compose config -q && docker compose up -d mailcow-mcp
+   docker compose logs --no-log-prefix mailcow-mcp | grep '"event":"started"' | tail -n 1
+   ```
+
+   The line must show `"allow_calendar":"write"`, or `"read"`.
+5. **Each user** creates an app password with DAV, or adds DAV to the present one. Then they disconnect, connect again and tick **Read calendars**, and, if wanted, the boxes below it.
+
+**To switch them off again,** set `MCP_ALLOW_CALENDAR=no`, or `read` to forbid only changes, and run `docker compose up -d mailcow-mcp`. All connections lose the rights at once. Appointments that were created stay.
+
 ## Uninstalling
 
 If you are in a new shell, start `bash`, go to the mailcow directory and set the variables of [step 1](#1-get-the-files-and-note-your-values) again. If you chose another address, set `ADDRESS` to it.
@@ -901,13 +945,14 @@ The AI can add and remove labels with `set_labels`, show them, and search and se
 
 ### Critical rights
 
-Three things are refused unless the user ticks a box of their own on the sign-in page. **No box is ticked by default,** and a connection that exists already gets none by an update: disconnect and connect again. An administrator can [remove each box](#settings).
+Four things are refused unless the user ticks a box of their own on the sign-in page. **No box is ticked by default,** and a connection that exists already gets none by an update: disconnect and connect again. An administrator can [remove each box](#settings).
 
 | Box | Needs | What it allows, and the risk |
 |---|---|---|
 | **Filters may forward mail to others** | **Manage filters** | `redirect`, **only to the addresses that you list below the box**, one per line or separated by commas. Without a valid address the sign-in page does not go on. A script may have at most 10 forwardings that you do not have already. **A new address needs a new sign-in.** Forwarded mail leaves your mailbox, also after the access has ended. A hostile mail may try to make the AI set up a forwarding, and only the list limits where it can go |
 | **Filters may delete or reject mail** | **Manage filters** | `discard`, `reject` and `ereject`. **Such mail may be lost for good,** also after the access has ended. `reject` and `ereject` also make the mail server **send a bounce** to the sender's address, which can be forged (backscatter). So this right can cause outgoing mail even without **Send** |
 | **Move mail into and out of shared folders** | **Organise** | Moving messages into folders of **another person** that are shared with you, and out of them. Others can read what is moved there, and what is moved out is gone for them. Into such a folder, only messages given by ID go (at most 50, never a selection), and only if you may add and read messages there. A Trash folder of another person is refused as the target, and `trash_messages` still refuses messages in shared folders. **Known limitation:** folders of your own that you share with others are not covered. The AI can move messages there as into any folder of yours, also with a selection, and filters can file mail there, without this right and without a warning |
+| **Write into calendars that belong to others** | **Create, change and delete appointments** | [Creating, changing and deleting appointments](#calendar) in calendars that others share with you, if SOGo allows it, too. **Others see what is written there, and what is changed or deleted is changed for them.** Offered only if the admin has [switched calendars on](#switching-calendars-on) with `write` |
 
 The listed addresses are never written to the log. The log has a line [`forwarding_added`](docs/logs.md#all-events) with the number of new forwardings. Variables, `include`, `notify` and the flag `\Deleted` stay refused with every box.
 
@@ -960,6 +1005,45 @@ The admin allows it with `MCP_ALLOW_CONTACT_WRITE=true`, and the user ticks a bo
 - A **change** is written only if the contact did not change while the add-on was writing it; otherwise nothing happens and the answer says to read it again. A **deletion** is not guarded this way: SOGo carries out a delete even if the contact changed meanwhile, so a delete can discard a change made in SOGo in between. **In either case, a change made in SOGo between an earlier read by the AI and the write is not detected.** So the AI should read the contact again just before it changes a list, because the whole list is replaced: a phone number added in SOGo meanwhile would be lost without notice.
 - A list given to `update_contact` replaces the whole list of that kind. See the [limits](#limits) for contacts with more than 20 values.
 
+### Calendar
+
+Off until the admin [switches it on](#switching-calendars-on). The app password needs DAV. **No box is ticked by default:**
+
+| Box | Needs | What it allows |
+|---|---|---|
+| **Read calendars** | | `list_calendars`; `find_events`, for at most 92 days; `get_event`, everything about one appointment; `find_free_time`, gaps in the user's own calendars, for at most 31 days |
+| **Create, change and delete appointments** | **Read calendars** | `create_event`, `change_event` and `delete_event` in the user's own calendars |
+| **Write into calendars that belong to others** | the box above | The same in calendars that others share with the user, if SOGo allows it, too. A [critical right](#critical-rights) |
+
+**The sign-in page also offers "Invite people to appointments". No tool uses this right yet:** nobody can be invited. Set `MCP_ALLOW_CALENDAR_INVITE=false` to remove the box. Otherwise, a connection with the tick could get the ability with a later update.
+
+- **SOGo sends mail by itself** when an appointment with participants is stored, changed or deleted. So the add-on writes no participants and no organizer, and **an appointment that has any can be read, but not changed or deleted.** Use SOGo for it.
+- **New appointments are private.** By mailcow's defaults, everybody in the domain can read the normal ones of the others, and sees only the time of private ones. A changed appointment stays as it was, and the answer says who may read it.
+- **A series** can be changed or deleted as a whole, or one time of it; "this and all following" is not possible. The AI has to say which. The times of a whole series cannot be changed if it has exceptions.
+- **A change is written only if the appointment is still as the AI read it.** Parts that the add-on does not know are kept. Afterwards it is read again, and the answer says if something differs.
+- **SOGo does not check this when deleting.** The add-on reads the appointment directly before. What somebody changes within that moment is lost, and if they add participants, SOGo may send these a cancellation. In the same way, an appointment that somebody deletes directly before a change can come back.
+- **A deleted appointment cannot be restored completely.** The answer has what the tools can create again, and names what is lost, such as other alarms.
+- **What could not be read is reported,** never shown as "no appointments" or as free time. This also holds for rules of series that the add-on cannot calculate.
+- The add-on does not know the user's time zone. The AI has to give one, or ask.
+
+| Limit | Value |
+|---|---|
+| Changes | 30 per hour and 100 per day for each mailbox: creating, changing and deleting together. What was sent to SOGo counts, also if SOGo refused it. **Kept in memory only: a restart of the add-on begins again at zero** |
+| Events in a result of `find_events`; gaps in one of `find_free_time` | 50; 20. More are reported |
+| Calendars in a call; answer of one calendar | 20; 20 MB |
+| One appointment when reading; when writing | 1 MB; 256 KB |
+| Title and place; description | 500 characters each; 10,000 |
+| A new series | At most 730 times, or an end within 10 years, or no end. **With a number of times, a monthly series of more than 656 is refused,** and a yearly one of more than 644: the add-on could not calculate all of them. It is fewer for days that not every month has, such as the 31st. Use an end date, or none |
+| Requests to SOGo at a time | 1 for each mailbox, 4 for the server, together with contacts. A call takes at most 30 seconds |
+
+**Known limitations:**
+
+- **A series at a time that the change to summer time skips,** such as 02:30: the add-on and SOGo show that one day differently, for example 03:30 and 01:30. The AI can delete this one time, but not change it alone.
+- **A private appointment of somebody else may be reported as public.** SOGo shows the user only "(Private event)", without saying that it is private. No more than that is passed on.
+- **A calendar shared with the role "create only" is listed as writable,** although nothing in it can be read.
+- For a few time zones with irregular summer time, such as Asia/Jerusalem or America/Santiago, the description of the zone that is stored with an appointment is wrong for some years. Another program that relies on it may show a wrong time.
+- Not included: tasks, answering invitations, new calendars, sharing, free time of other people, alarms by mail, attachments and links. Links in an appointment are shown to the AI, but the add-on never opens them.
+
 ### Limits
 
 - Moving mail works only within a user's own folders, unless the connection has the right for [shared folders](#critical-rights). Without it, messages in shared folders can be read and marked, but not moved out of them (since 0.4.0): they would be gone for everybody who uses the folder. Moving to the trash never works from a shared folder.
@@ -974,13 +1058,13 @@ The admin allows it with `MCP_ALLOW_CONTACT_WRITE=true`, and the user ticks a bo
 - If the connection breaks while a mail is being sent, the answer is that it may have been sent. Look into **Sent** before you repeat it. The add-on never repeats a send by itself.
 - After `doveadm reload`, the first sign-in with **Send** may fail once.
 - Clients need MCP 2026-07-28 or 2025-11-25. The version 2025-03-26 is not supported.
-- No reading or changing of appointments yet. See the [roadmap](docs/roadmap.md).
+- Nobody can be invited to appointments. The [calendar](#calendar) has its own limits. See also the [roadmap](docs/roadmap.md).
 - There are no distribution lists and no photos, and no bulk changes or merging of duplicates.
 - **Editing a contact that has more than 20 phone numbers or postal addresses can lose the ones beyond 20:** an update replaces the whole list, and the read tools show only the first 20. Edit such a contact in SOGo.
 - A change to an e-mail address beyond the first 20 of a contact may not be visible in the result of the change, although the check for the second box still covers it.
 - A search looks only at the first 20 e-mail addresses of a contact. "Mueller" does not find "Müller".
-- Contacts are not supported with `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf`. This was not tried.
-- Mailboxes with `'`, `#`, `/`, `?` or `~` in their address have no contacts, because SOGo cannot handle them. Mail works.
+- Contacts and calendars are not supported with `NGINX_USE_PROXY_PROTOCOL=y` in `mailcow.conf`. This was not tried.
+- Mailboxes with `'`, `#`, `/`, `?` or `~` in their address have no contacts and no calendars, because SOGo cannot handle them. Mail works.
 
 ### Not tested yet
 
@@ -995,6 +1079,7 @@ The admin allows it with `MCP_ALLOW_CONTACT_WRITE=true`, and the user ticks a bo
 - the critical rights and the take-over of webmail filters with the add-on as installed, on a live server, or with a real AI application. The take-over was tried in the test mailcow with its SOGo: a filter, a forwarding and an automatic reply, with mail before and after
 - a search for contacts, or reading one, with the finished add-on on a live server, or with a real AI application. Searching and reading were tried in the test mailcow with its SOGo. Also not tried: an international domain
 - creating, changing and deleting contacts on a live server, or with a real AI application. Creating, changing and deleting were tried in the test mailcow with its SOGo, a kept photo and a concurrent change included
+- **calendars through the real gate,** on a live server, or with a real AI application. The tools were tried in the test mailcow with its SOGo. There, creating, changing and deleting sent no mail to two mailboxes of the server; mail to other addresses was not watched
 - the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
 - going back by more than one version
 - IPv6, apart from signing in, single calls of tools, and netfilter's count and ban
@@ -1006,13 +1091,15 @@ The admin allows it with `MCP_ALLOW_CONTACT_WRITE=true`, and the user ticks a bo
 - **A mail can contain instructions for the AI.** The add-on marks mail content as untrusted and removes much hidden text, but the AI decides. With **Send**, a hostile mail could make it forward mail to strangers. Use `MCP_MAX_PERMISSION=organise` where nobody needs to send, and let the AI application ask before each change.
 - **With Read contacts, a hostile mail can make the AI read out contacts bit by bit,** and send them away, for example with **Send**. The permission makes that slower: it is off, a search returns at most 25 people, and no tool lists a book. **It does not prevent it.** Look [at the log](docs/logs.md#every-day) for many searches, and keep `MCP_ALLOW_CONTACTS=false` where nobody needs it.
 - **With Write contacts, a hostile mail can make the AI create or change contacts,** and with the two boxes below it redirect later mail by changing an address, or delete contacts. The boxes are off by default. Keep `MCP_ALLOW_CONTACT_WRITE=false` where nobody needs it.
+- **With Read calendars, a hostile mail can make the AI read out appointments,** and send them away, for example with **Send**. With the right to change them, it can also create, change or delete some, at most 30 per hour, and with the critical right in calendars of others, too. Keep `MCP_ALLOW_CALENDAR=no` where nobody needs it, or `read`.
+- **An appointment can contain instructions, too,** for example an invitation from a stranger. The add-on marks its text as untrusted.
 - **Text in a contact can contain instructions, too.** Others write into shared books and into the address list. The add-on marks all of it as untrusted.
 - **With Manage filters, a hostile mail could make the AI create a filter.** Without a [critical right](#critical-rights) it cannot write a new rule that forwards, rejects or deletes mail, but it can hide it, for example in the trash or in a folder that nobody reads, and with **Send** answer automatically. Look [at the log](docs/logs.md#every-day) for changes, and set `MCP_ALLOW_FILTERS=false` where nobody needs it.
 - **With a critical right, a hostile mail can do more:** forward future mail to a listed address, delete or reject mail, or move mail where others read it. Tell users to tick a box only if they need it, or remove the boxes with [the settings](#settings).
-- **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. But the add-on does not reach mailcow's internal services: the gate leads to none of them, and Postfix asks for a password. **With contacts, the gate also leads to mailcow's public website,** through nginx, but never to SOGo itself. So nobody can control mailcow's containers or send mail as anybody from there. What remains:
+- **If somebody takes over the add-on,** they get the app passwords that are used meanwhile, and the mail behind them. But the add-on does not reach mailcow's internal services: the gate leads to none of them, and Postfix asks for a password. **With contacts or calendars, the gate also leads to mailcow's public website,** through nginx, but never to SOGo itself. So nobody can control mailcow's containers or send mail as anybody from there. What remains:
   - **The add-on's pages are on mailcow's own web address.** A taken-over add-on could show a page that acts with the mailcow session of whoever opens it, or asks for the main password. If that is an admin, all of mailcow is open. **So do not open the add-on's pages in a browser that is signed in to mailcow as admin.** Use a private window.
-  - **It can guess passwords and give any client address.** A ban then hits others, not the attacker. With contacts, this works through nginx, too.
-  - **With contacts, the app passwords that are used meanwhile open DAV.** DAV can also change contacts and calendar, even where the add-on itself only reads.
+  - **It can guess passwords and give any client address.** A ban then hits others, not the attacker. With contacts or calendars, this works through nginx, too.
+  - **With contacts or calendars, the app passwords that are used meanwhile open DAV.** DAV can also change contacts and calendar, even where the add-on itself only reads.
   - **It reaches the server's own public web address,** like anybody on the internet. But mailcow's nginx may believe a client address that the add-on sends there. This was read in mailcow's template, not tried.
   - **It can send data to the internet.** Nobody can change [the gate's log](docs/logs.md#every-day) from the add-on, so look there. It names only hosts that were really connected. Names that do not resolve or are not public are only counted, and data can leave inside such names.
   - Whoever takes over the gate as well can do as much as without it.

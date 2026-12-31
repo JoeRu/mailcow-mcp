@@ -2075,6 +2075,33 @@ def test_an_uncertain_change_counts(
     assert "changes per hour" in error(create(mcp))
 
 
+def test_a_change_that_the_server_forbids_counts(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], capsys: Any, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(limits, "CHANGES_PER_HOUR", 1)
+    monkeypatch.setattr(calendar, "new_uid", lambda: "n")
+
+    def forbid_put(handler: Any) -> None:
+        handler.send_response(403 if handler.command == "PUT" else 404)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    dav.answers[f"{BASE}personal/n.ics"] = forbid_put
+    assert "did not allow this change" in error(create(mcp))
+    assert outcome(capsys) == ("create_event", 0, "rejected")
+    assert "changes per hour" in error(create(mcp))
+    assert outcome(capsys) == ("create_event", 0, "change_limit")
+
+
+@pytest.mark.parametrize(
+    ("seconds", "text"), [(1, "1 minute."), (60, "1 minute."), (61, "2 minutes.")]
+)
+def test_the_limit_says_how_long_to_wait(seconds: int, text: str) -> None:
+    with pytest.raises(errors.ChangeLimit) as raised, calendar._within_quota():
+        raise limits.Limited(seconds)
+    assert str(raised.value).endswith(f"in about {text}")
+
+
 def test_calendars_and_contacts_share_the_requests(
     tmp_path: Path,
     certificate: Path,

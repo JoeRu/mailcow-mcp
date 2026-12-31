@@ -1195,11 +1195,12 @@ def _within_quota() -> Iterator[None]:
     try:
         yield
     except limits.Limited as limited:
+        minutes = -(-limited.retry_after // 60)
         raise ChangeLimit(
             f"This server allows {limits.CHANGES_PER_HOUR} changes per hour and "
             f"{limits.CHANGES_PER_DAY} per day in the calendars of a mailbox: creating, changing "
             f"and deleting together. Nothing was done. Try again in about "
-            f"{-(-limited.retry_after // 60)} minutes."
+            f"{minutes} minute{'' if minutes == 1 else 's'}."
         ) from None
 
 

@@ -1,6 +1,6 @@
 # Reading the logs
 
-The add-on writes one line of JSON for each event. Passwords, tokens, subjects, folder names, search terms, recipients, mail text and the names and texts of filters are never logged. Nor are the names, addresses and IDs of contacts, or the names of address books. **Mailbox and IP addresses are:** they are personal data, so remove them before you post a log in public.
+The add-on writes one line of JSON for each event. Passwords, tokens, subjects, folder names, search terms, recipients, mail text and the names and texts of filters are never logged. Nor are the names, addresses and IDs of contacts, or the names of address books, or anything about appointments and calendars. **Mailbox and IP addresses are:** they are personal data, so remove them before you post a log in public.
 
 ```json
 {"event":"signin_failed","ip":"203.0.113.7","mailbox":"user@example.org","reason":"bad_credentials","time":"2026-12-24T10:15:02.113Z"}
@@ -102,7 +102,15 @@ mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(create|u
 
 `ok` is a call that succeeded, `uncertain` one that may have changed something. Not every `ok` changed something: deleting a contact that is already gone, or an update that changes nothing, is `ok`, too. `address_change_forbidden` is an attempt to change an address without the right: **if it repeats, ask the user,** a mail may have told the AI to redirect mail. No names, addresses or IDs of contacts are logged.
 
-**9. Changes to many messages.** A `count` above 50 can only come from a [selection](../README.md#many-messages-at-once). Check that the user wanted it: a mail may have told the AI to move or delete mail.
+**9. Changes to appointments.** Many by one connection can mean that an AI fills or empties a calendar under a hostile instruction. Ask the user.
+
+```bash
+mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(create|change|delete)_event$"))) | {time, mailbox, tool, outcome, count, connection}'
+```
+
+`ok` with `count` 1 is a change, with 0 nothing had to be changed. `uncertain` may have changed something. `change_limit` means that the limit of 30 changes per hour or 100 per day was reached. **If it repeats, ask the user.** This limit is kept in memory only, so a restart of the add-on begins again at zero. The log does not say which appointment it was, nor whether the calendar belongs to somebody else.
+
+**10. Changes to many messages.** A `count` above 50 can only come from a [selection](../README.md#many-messages-at-once). Check that the user wanted it: a mail may have told the AI to move or delete mail.
 
 ```bash
 mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(set_flags|set_labels|move_messages|trash_messages)$")) and .count > 50) | {time, mailbox, tool, outcome, count, connection}'
@@ -110,7 +118,7 @@ mcplog | jq -c 'select(.event == "tool_call" and (.tool // "" | test("^(set_flag
 
 The line has the number of changed messages, never their IDs, addresses, subjects or folders. There is no event of its own for it. `too_many_this_hour` means that the limit of 5,000 changed messages per mailbox and hour stopped a call: **if it repeats, ask the user.**
 
-**10. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
+**11. Hosts on the internet,** only with the gate. The add-on reaches the internet only to fetch the descriptions of AI applications, and the gate writes down each host that it has connected to:
 
 ```bash
 gatelog | jq -r 'select(.event == "gate_connected") | .client' | sort | uniq -c | sort -rn
@@ -143,7 +151,7 @@ done)
 
 A stopped add-on comes back with `docker compose up -d`, also through an update of mailcow. If the suspicion stays, take it out of the Compose files, as in [Uninstalling](../README.md#uninstalling), but keep its volumes until you have looked into it.
 
-**11. Memory and restarts:**
+**12. Memory and restarts:**
 
 ```bash
 for ID in $(docker compose ps -aq mailcow-mcp "$WAY"); do
@@ -189,7 +197,7 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 | `connection_refreshed` | An application renewed its access, about once an hour in use | |
 | `connection_ended` | A connection was deleted. `credentials_rejected`: the app password was deleted. `revoked`: disconnected in the application. `expired`: not used for long. `refresh_reused`, `code_reused`: a token was used twice | For the last two, ask the user |
 | `signin_failed` | A sign-in was refused | See above |
-| `tool_call` | The AI used a tool, see `outcome`. `count` is a number, for a change the number of messages changed, for `select_messages` the number selected | |
+| `tool_call` | The AI used a tool, see `outcome`. `count` is a number, for a change the number of messages changed, for `select_messages` the number selected, for `find_events` the events found, for a change to an appointment 1 or 0 | |
 | `forwarding_added` | A change added forwardings to a script (put, activate or take over). `count` is their number, **never an address**. It counts additions to a script, not forwardings that run: an inactive script is logged when stored, and again when activated, unless the script that was active until then already forwards to the same address. Activating `sogo` is never logged. **If the result of storing or activating is `uncertain`, there is no such line,** only the `tool_call` | Ask the user whether they wanted it |
 | `client_registered`, `client_document_fetched` | An application introduced itself | |
 | `client_document_refused`, `oauth_rejected` | An application made a mistake, or somebody tries things out | Watch if there are many |
@@ -207,10 +215,25 @@ mcplog | jq -r 'select(.event == "request_rejected" or .event == "oauth_rejected
 | `gate_started`, `gate_stopped` | The gate started, or stopped in good order | |
 | `gate_connected` | It connected the add-on with a host on the internet, see `client` | See [Every day](#every-day) |
 | `gate_refused` | It refused a connection. `address_refused`: the host is not public. `request_malformed`: the add-on asked in a wrong way. `wrong_side`: a container used a port that is not for it. `busy`: too many at once | The first two can come from anybody who starts a sign-in with an invented address. **Many `address_refused` are an alarm,** see [every day](#every-day). **`wrong_side` is never normal:** find out which container it is |
-| `gate_unreachable` | A target did not answer, see `target`: `addon`, `dovecot`, `postfix`, `nginx` (only for contacts) or `internet` | Normal during a restart. `internet` can also be a wrong host in somebody's sign-in. **Many of these are an alarm,** see [every day](#every-day) |
+| `gate_unreachable` | A target did not answer, see `target`: `addon`, `dovecot`, `postfix`, `nginx` (only for contacts and calendars) or `internet` | Normal during a restart. `internet` can also be a wrong host in somebody's sign-in. **Many of these are an alarm,** see [every day](#every-day) |
 | `internal_error` | A fault of the gate | Please report it with this line |
 
-The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `too_many_this_hour` means that the hourly limit for changes through selections was reached, and nothing was done. `change_limit` means that the limit of 30 changes per hour or 100 per day in the calendars of a mailbox was reached, and nothing was done. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox. `dav_not_allowed` means the same for DAV and contacts, and `contacts_unavailable` that the server offers no contacts for this mailbox. Writing contacts has four outcomes of its own: `not_writable`, the contact is in no address book of the user's own, or this card cannot be changed here because of its unusual file name; `address_change_forbidden`, an existing e-mail address would have changed without the right, so nothing was written; `conflict`, the contact changed while the add-on was writing it or exists already, so nothing was written; `rejected`, SOGo forbade the write.
+The outcomes of `tool_call` and all reasons are listed in section 6 of the [design](superpowers/specs/2026-12-23-mailcow-mcp-design.md). Most explain themselves. `uncertain` means that a mail may have been sent, or a change made. `too_many_this_hour` means that the hourly limit for changes through selections was reached, and nothing was done. `change_limit` means that the limit of 30 changes per hour or 100 per day in the calendars of a mailbox was reached, and nothing was done; a restart of the add-on begins again at zero. `permission_denied` means that an AI tried something that the user had not allowed. `filter_refused` means that a filter contained something that is not allowed, `script_exists` that a filter with this name was there already, and `sieve_not_allowed` that Sieve was taken from the app password or the mailbox. `dav_not_allowed` means the same for DAV and contacts, and `contacts_unavailable` that the server offers no contacts for this mailbox. Writing contacts has four outcomes of its own: `not_writable`, the contact is in no address book of the user's own, or this card cannot be changed here because of its unusual file name; `address_change_forbidden`, an existing e-mail address would have changed without the right, so nothing was written; `conflict`, the contact changed while the add-on was writing it or exists already, so nothing was written; `rejected`, SOGo forbade the write.
+
+**Tools for calendars** have these outcomes of their own:
+
+| Outcome | Meaning |
+|---|---|
+| `calendar_not_allowed` | DAV was taken from the app password or the mailbox |
+| `calendar_unavailable` | The server offers no calendar for this mailbox |
+| `changed_meanwhile` | The appointment is not as the AI had read it. Nothing was written |
+| `scope_needed` | The AI did not say whether it means one time of a series or all. Nothing was written |
+| `series_has_exceptions` | The times of the whole series cannot be changed because it has exceptions. Nothing was written |
+| `has_participants` | The appointment has participants or an organizer, so SOGo could send mail. Nothing was written. **If it repeats, ask the user** |
+| `unsupported_event` | The appointment, or the change, has a form that cannot be written safely. Nothing was written |
+| `foreign_calendar` | The calendar belongs to somebody else, and the connection lacks the right for that. Nothing was written |
+
+`not_writable` and `rejected` occur for calendars, too: the user may only read the calendar, or SOGo forbade the change. At a sign-in with **Read calendars**, the reasons are the same as for contacts, `dav_not_allowed` and `contacts_unavailable`.
 
 ## Compare with mailcow's own logs
 
@@ -264,7 +287,7 @@ docker compose logs --no-log-prefix --since 24h nginx-mailcow | grep -E '"(GET|P
 
 This shows how often each address got which status. 401 is normal at the start of each connection.
 
-**With contacts, nginx's own log names people.** The add-on reads and writes SOGo through nginx, so nginx logs the path of each request, also of each write (`PUT` and `DELETE`). **The path has the mailbox, and for one contact also the name of the card. In the address list of the domain, that name is the address of a person.** mailcow logs the same for every phone that syncs contacts. So remove these lines, too, before you post a log in public.
+**With contacts or calendars, nginx's own log names people.** The add-on reads and writes SOGo through nginx, so nginx logs the path of each request, also of each write (`PUT` and `DELETE`). **The path has the mailbox, and for one contact also the name of the card. In the address list of the domain, that name is the address of a person.** For calendars, the path has the mailbox, the name of the calendar and, for one appointment, the name of its file, but no title. mailcow logs the same for every phone that syncs contacts or calendars. So remove these lines, too, before you post a log in public.
 
 The add-on names itself in each request. This shows its requests. It has not yet been run against a live mailcow:
 
