@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from email import message_from_bytes
 from email.header import decode_header, make_header
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote, unquote
 from xml.etree import ElementTree
@@ -32,6 +33,7 @@ from helpers import ALICE, BOB
 
 from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.dav.client import CalendarSession
+from mailcow_mcp.limits import ChangeQuota
 from mailcow_mcp.mail import errors, ids
 from mailcow_mcp.mail.imap import ImapSession
 from mailcow_mcp.tools.access import Known
@@ -135,6 +137,9 @@ class Direct:
 
     def __init__(self, user: User, grant: Grant) -> None:
         self._user, self.grant, self.known = user, grant, Known()
+        self.credentials = SimpleNamespace(mailbox=user.mailbox)
+        mailboxes = SimpleNamespace(changes=ChangeQuota())
+        self.services = SimpleNamespace(mailboxes=mailboxes)
 
     def begin(self, answer: Answer) -> None:
         self.known.begin(answer)
