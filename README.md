@@ -784,7 +784,7 @@ Calendars are off. **An update alone changes nothing:** no new box, no new tool,
 
 - **What is read goes to the provider of the AI,** also from calendars that colleagues share with the user. Tell your users.
 - Users need an app password with DAV, **which also opens their contacts.**
-- Calendars have been tried only in a test mailcow with its SOGo, **not yet through the real gate,** on a live server or with a real AI application.
+- Calendars have been tried only in a test mailcow with its SOGo, **not yet** on a live server or with a real AI application.
 - Read the [security notes](#security-notes).
 
 1. **You need the gate.** If you do not have it, [switch to the gate](#switching-to-the-gate) first. Without it, calendars stay off, and the log has `calendar_inactive`.
@@ -1080,7 +1080,7 @@ Off until the admin [switches it on](#switching-calendars-on). The app password 
 - the critical rights and the take-over of webmail filters with the add-on as installed, on a live server, or with a real AI application. The take-over was tried in the test mailcow with its SOGo: a filter, a forwarding and an automatic reply, with mail before and after
 - a search for contacts, or reading one, with the finished add-on on a live server, or with a real AI application. Searching and reading were tried in the test mailcow with its SOGo. Also not tried: an international domain
 - creating, changing and deleting contacts on a live server, or with a real AI application. Creating, changing and deleting were tried in the test mailcow with its SOGo, a kept photo and a concurrent change included
-- **calendars through the real gate,** on a live server, or with a real AI application. The tools were tried in the test mailcow with its SOGo. There, creating, changing and deleting sent no mail to two mailboxes of the server; mail to other addresses was not watched
+- **calendars** on a live server, or with a real AI application. The tools were tried in the test mailcow with its SOGo, also through the real gate. There, creating, changing and deleting sent no mail to two mailboxes of the server; mail to other addresses was not watched
 - the new box **Manage filters** on the sign-in page on an iPhone. The page of version 0.2.0 worked there
 - [labels](#labels) in Thunderbird. In webmail (SOGo), the five standard ones were tried in the test mailcow
 - going back by more than one version

@@ -302,6 +302,8 @@ def test_a_connection_that_breaks(
     untouched = [r.id for r in results if r.untouched]
     unknown = {names[r.id.uid] for r in results if r.success is None and not r.untouched}
     print(f"\n[measured] {len(done)} done, {len(untouched)} not begun, {len(unknown)} unknown")
+    # A new login: on a test server, the connection of the fixture was broken by now.
+    session = ImapSession.login(settings, ALICE, password)
     there, left = set(state(session, target, word)), set(state(session, source, word))
     assert not there & left and there | left == set(names.values())
     assert done <= there and {names[mid.uid] for mid in untouched} <= left

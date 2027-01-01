@@ -28,7 +28,7 @@
 - **Nobody can be invited.** SOGo sends mail to participants by itself, so an appointment with participants or an organizer can be read, but not changed or deleted. The right to invite exists, but no tool uses it yet, so the sign-in page does not offer it (`MCP_ALLOW_CALENDAR_INVITE`, default `false`)
 - To switch calendars on with an older Compose file, new lines are needed, for the gate, too: `MCP_ALLOW_CALENDAR` and `HTTPS_PORT`. See "New settings" and "Switching calendars on" in the README
 - **Limits:** 30 changes per hour and 100 per day for each mailbox, counted again from zero after a restart. A monthly series of more than 656 times is refused; use an end date instead
-- **Known limitations:** calendars have not been tried through the real gate yet. A time that the change to summer time skips is shown differently by SOGo. A private appointment of somebody else may be reported as public, and a calendar with the role "create only" is listed as writable
+- **Known limitations:** calendars have been tried only in a test mailcow, not on a live server or with a real AI application. A time that the change to summer time skips is shown differently by SOGo. A private appointment of somebody else may be reported as public, and a calendar with the role "create only" is listed as writable
 - New in the log: `calendar`, `calendar_shared` and `calendar_invite` in `connection_created`, `allow_calendar`, `allow_calendar_shared` and `allow_calendar_invite` in `started`, the event `calendar_inactive`, and the outcomes `calendar_not_allowed`, `calendar_unavailable`, `changed_meanwhile`, `scope_needed`, `series_has_exceptions`, `has_participants`, `unsupported_event`, `foreign_calendar` and `change_limit`
 
 ## 0.5.0 - 2026-12-28
