@@ -5,7 +5,7 @@ unset DOCKER_HOST DOCKER_CONTEXT
 
 PROJECT=mcptest
 MAILCOW_REPO=https://github.com/mailcow/mailcow-dockerized
-MAILCOW_COMMIT=2dbcac6c142f57ee4f2e1ebb7f8fade0b1900be4 # release 2026-12a
+MAILCOW_COMMIT=0219af297fcdc09f691b25137fda90aa7f881285 # release 2026-12c
 MAIL_HOST=mail.mcptest.example
 MAIL_DOMAIN=mcptest.example
 NET=10.249.77
@@ -297,7 +297,7 @@ CONF
 
   cat >"$CHECKOUT/data/web/inc/app_info.inc.php" <<PHP
 <?php
-  \$MAILCOW_GIT_VERSION="2026-12a";
+  \$MAILCOW_GIT_VERSION="2026-12c";
   \$MAILCOW_LAST_GIT_VERSION="";
   \$MAILCOW_GIT_OWNER="mailcow";
   \$MAILCOW_GIT_REPO="mailcow-dockerized";
