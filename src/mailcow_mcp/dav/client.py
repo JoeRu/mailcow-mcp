@@ -46,7 +46,7 @@ from mailcow_mcp.mail.errors import (
     WriteRejected,
 )
 from mailcow_mcp.mail.imap import check_credentials
-from mailcow_mcp.mail.tls import connect, make_context
+from mailcow_mcp.mail.tls import TlsSocket, connect, make_context
 
 PORT = 443
 MAX_BOOK, MAX_CARD, MAX_CARDS = 50 * 1024 * 1024, xml.MAX_VALUE, 20_000
@@ -176,7 +176,7 @@ class Found:
     too_large: bool = False
 
 
-class _Socket(ssl.SSLSocket):
+class _Socket(TlsSocket):
     """Looks at the deadline before each read, also inside http.client."""
 
     left: Callable[[], float]

@@ -12,12 +12,6 @@ Plans, not promises. There are no dates.
 
 - Inviting people to appointments, as a critical right, if tests show that it can be kept safe: SOGo sends mail to participants by itself
 - Contacts and calendars with `NGINX_USE_PROXY_PROTOCOL=y`
-- Harden the TLS connection and worker-thread boundary: when the server drops a
-  connection and a write to it fails, the OpenSSL error state is thread-local, so
-  the next read on another, already-open pooled connection handled by the same
-  reused worker thread can fail once with that error. It self-heals on a retry
-  (a fresh connection is unaffected) and never loses or duplicates mail, but a
-  dropped connection should not make an unrelated request fail at all
 
 ## Version 2: organising mail
 

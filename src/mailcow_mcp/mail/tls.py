@@ -4,19 +4,56 @@ import asyncio
 import socket
 import ssl
 import time
-from collections.abc import Callable
+from collections.abc import Buffer, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 from mailcow_mcp.config import ConfigError, Settings
 from mailcow_mcp.mail.errors import CertificateInvalid, MailError, TemporaryFailure
+
+
+def _clear_error_queue() -> None:
+    """Empty the queue of errors that OpenSSL keeps for this thread.
+
+    Python has no call for this, but empties the queue when loading a certificate fails.
+    """
+    with suppress(ssl.SSLError):
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata="no certificate")
+
+
+class TlsSocket(ssl.SSLSocket):
+    """Cleans up after a failed write or read.
+
+    Python can leave the error in OpenSSL's queue of the thread: after a write, and after a read
+    that another thread has cut, as OpenSSL then tries to send an alert. The next read that has
+    to wait, on whatever connection, would report it and fail. A thread serves one user after
+    another, so one user's cut connection would break a parked session of somebody else.
+    """
+
+    def send(self, data: Buffer, flags: int = 0) -> int:  # sendall() uses this, too
+        try:
+            return super().send(data, flags)
+        except BaseException:
+            _clear_error_queue()
+            raise
+
+    def read(self, len: int = 1024, buffer: Any = None) -> Any:  # recv() and recv_into() use this
+        try:
+            return super().read(len, buffer)
+        except ssl.SSLWantReadError:  # nothing there yet, and nothing queued
+            raise
+        except BaseException:
+            _clear_error_queue()
+            raise
 
 
 def make_context(ca_file: Path | None) -> ssl.SSLContext:
     """Return a verifying client context. ca_file is added to the system's CAs."""
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.sslsocket_class = TlsSocket
     if ca_file is not None:
         try:
             context.load_verify_locations(cafile=ca_file)
