@@ -1004,6 +1004,9 @@ class TestLargeMail:
         arguments = {"to": [RECIPIENT], "text": FORWARD_TEXT, "forward_id": big}
         sending = Background(lambda: sender.raw("send_message", arguments))
         time.sleep(delay)
+        if not sending.running:
+            assert '"sent"' in text_of(sending.result())
+            pytest.skip(f"on this server the forward ends before {delay} s: no reader would call")
         statuses, refused = Counter[int](), Counter[str]()
 
         def read(client: Connected, mid: str) -> None:
