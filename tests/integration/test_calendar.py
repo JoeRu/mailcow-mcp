@@ -297,23 +297,25 @@ class Watch:
         self._entries = world.bob.entries()
         self._alice, self._bob = world.alice_mail.uids(), world.bob_mail.uids()
         self._log, self._mails = self._quiet()
+        # A mail of the test before can get into the log only now: its time tells.
+        self._start = int(time.time())
 
     def _quiet(self) -> tuple[set[tuple[str, str]], set[str]]:
         """Wait until Postfix takes no more messages, such as those of the test before."""
         settings = self._world.alice.settings
-        before = postfix_mails(settings)
+        lines, before = postfix_mails(settings)
         for _ in range(20):
             time.sleep(2)
-            now = postfix_mails(settings)
-            if now[1] <= before[1]:
-                return now
+            lines, now = postfix_mails(settings)
+            if now.keys() <= before.keys():
+                return lines, set(now)
             before = now
         pytest.fail("Postfix takes messages all the time: does something else send mail?")
 
     def _new_mails(self) -> set[str]:
         lines, mails = postfix_mails(self._world.alice.settings)
         assert lines & self._log, "Postfix's log has no line from before, so some can be missing"
-        return mails - self._mails
+        return {each for each, at in mails.items() if at >= self._start} - self._mails
 
     def _unexpected(self, subject: str, sentinel: str) -> bool:
         # Cancellations from the cleanup of the test before can still arrive.
@@ -330,8 +332,13 @@ class Watch:
         sentinel = f"{world.token}-invited-last"
         world.invite(sentinel, ORGANIZER, ATTENDEE)
         world.wait_for_mail(sentinel, self._bob)
-        time.sleep(2)
-        assert self._new_mails(), "SOGo's mail is not in Postfix's log, so the check means nothing"
+        # The log keeps the order, so with the invitation in it, everything before it is, too.
+        for _ in range(15):
+            time.sleep(2)
+            if new := self._new_mails():
+                break
+        assert new, "SOGo's mail is not in Postfix's log, so the check means nothing"
+        assert len(new) == 1, f"Postfix took more than the invitation: {sorted(new)}"
         for mail, before in ((world.bob_mail, self._bob), (world.alice_mail, self._alice)):
             found = [s for s in mail.subjects(before) if self._unexpected(s, sentinel)]
             assert not found, f"SOGo sent mail: {found}"
