@@ -515,7 +515,7 @@ Read the [changelog](CHANGELOG.md) first. It says what changes for your users. T
 
    After a few seconds, both must be `healthy`.
 
-The start replaces both containers. In the test mailcow that took 5 to 23 seconds, in which `/mcp` answered with 503. No other container is restarted, and the AI applications stay connected.
+The start replaces both containers. In the test mailcow that took 5 to 23 seconds, in which `/mcp` answered with 503. No other container is restarted, and the AI applications stay connected. If the gate is still 0.5.0 while the add-on is newer, calendars without contacts answer "try again later" until the gate is updated, too; mail works.
 
 **To restart the add-on,** `docker compose restart mailcow-mcp` is enough. To restart the gate as well, stop both and start them again, which took 8 seconds:
 
