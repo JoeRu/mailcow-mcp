@@ -121,7 +121,8 @@ def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None
     )
     contacts, deployed, calendar, compared = calls[on + 1 : off]
     assert contacts.startswith("run.sh ") and contacts.endswith(
-        "tests/integration/test_dav.py tests/integration/test_contacts.py"
+        "tests/integration/test_dav.py tests/integration/test_contacts.py "
+        "tests/integration/test_calendar.py"
     )
     assert "kind=gate forwarding=1 " in deployed and "test_contacts_deploy.py" in deployed
     assert "kind=gate forwarding=1 " in calendar and "test_calendar_deploy.py" in calendar
