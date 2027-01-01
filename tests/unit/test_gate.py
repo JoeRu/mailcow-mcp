@@ -141,7 +141,7 @@ def test_way_to_nginx(capsys: pytest.CaptureFixture[str]) -> None:
     assert capsys.readouterr() == ("", "")
     for bad in ("0", "65536", "70000", "x", "127.0.0.1:443", "８４４３", "443\n"):
         assert gate.routes(env | {"HTTPS_PORT": bad}) == gate.ROUTES
-        line = "mailcow-mcp-gate: HTTPS_PORT is no port, so contacts do not work\n"
+        line = "mailcow-mcp-gate: HTTPS_PORT is no port, so contacts and calendars do not work\n"
         assert capsys.readouterr() == ("", line)
 
 
@@ -1436,3 +1436,10 @@ def test_reach_from_the_command_line() -> None:
         lambda: gate.main(["--reach-listen", port]),
         lambda: gate.main(["--reach", "127.0.0.1", port]),
     )
+
+
+@pytest.mark.parametrize(
+    ("value", "opened"), [("", False), ("no", False), ("read", True), ("write", True), ("x", False)]
+)
+def test_calendar_opens_the_way_to_nginx(value: str, opened: bool) -> None:
+    assert (len(gate.routes({"MCP_ALLOW_CALENDAR": value})) > len(gate.ROUTES)) is opened

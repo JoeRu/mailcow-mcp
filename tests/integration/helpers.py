@@ -1,5 +1,6 @@
 import http.client
 import json
+import re
 import socket
 import ssl
 import time
@@ -19,6 +20,7 @@ DOMAIN = "mcptest.example"
 ALICE = f"alice@{DOMAIN}"
 BOB = f"bob@{DOMAIN}"
 RUN = Path("/run/mcptest")
+POSTFIX_LINES = 2000
 
 type MakeFolder = Callable[[str], str]
 
@@ -86,6 +88,21 @@ def dovecot_entries(settings: Settings) -> list[tuple[str, str]]:
     """The same with their times, because messages can be equal."""
     entries = _call(settings, "GET", "get/logs/dovecot/200")
     return [(entry["time"], entry["message"]) for entry in entries]
+
+
+def postfix_mails(settings: Settings) -> tuple[set[tuple[str, str]], dict[str, int]]:
+    """Return the latest lines of Postfix's log with their times, and the queue IDs of the
+    messages in it with the time of their line. A line can take seconds to get into this log.
+    Each message gets a line of cleanup, whoever sends it and to whom, also if it is not
+    delivered or refused afterwards."""
+    entries = _call(settings, "GET", f"get/logs/postfix/{POSTFIX_LINES}")
+    lines, mails = set(), {}
+    for entry in entries:
+        lines.add((entry["time"], entry["message"]))
+        found = re.match(r"(\w+): (?:resent-)?message-id=", entry["message"])
+        if found and entry["program"].endswith("/cleanup"):
+            mails[found[1]] = int(entry["time"])
+    return lines, mails
 
 
 def api(settings: Settings, path: str, data: object) -> None:

@@ -40,11 +40,19 @@ def put_conversation(session: ImapSession, folder: str, subject: str) -> None:
 
 
 def use_every_tool(
-    call: Call, folder: str, target: str, subject: str, recipient: str, mode: str
+    call: Call,
+    folder: str,
+    target: str,
+    subject: str,
+    recipient: str,
+    mode: str,
+    released: bool = False,
 ) -> str:
     """Use all tools but trash_messages on the conversation. One call must fail, the one with
     a stale ID. target must be empty. Leaves an empty folder in Trash, whose name begins with
-    that of folder. Return the current ID of the first message."""
+    that of folder. Return the current ID of the first message. released: the add-on is 0.4.0,
+    which counts all matches before it answers
+    and has no select_messages."""
     folders = data(call("list_folders", {}, mode))["folders"]
     found = next(each for each in folders if each["untrusted_name"] == target)
     assert (found["total"], found["selectable"]) == (0, True)
@@ -52,20 +60,27 @@ def use_every_tool(
 
     search = {"folder": folder, "subject": subject.split()[0], "limit": 1}
     page = data(call("search_messages", search, mode))
-    # The page is full before the older periods are searched, so there is no total yet.
-    assert "total" not in page and page["reached_back"] and page["next_cursor"]
-    pages = [page]
-    while cursor := pages[-1].get("next_cursor"):
-        assert len(pages) < 20
-        pages.append(data(call("search_messages", search | {"cursor": cursor}, mode)))
-    found = [each for page in pages for each in page["messages"]]
-    assert [each["untrusted_subject"] for each in found] == [f"Re: {subject}", subject]
-    assert len({each["id"] for each in found}) == 2
-    assert pages[-1]["total"] == 2 and "reached_back" not in pages[-1]
-    mid: str = found[1]["id"]
-    del search["limit"]
-    selected = data(call("select_messages", search, mode))
-    assert selected["count"] == 2 and selected["name"]
+    if released:
+        assert page["total"] == 2 and len(page["messages"]) == 1
+        page = data(call("search_messages", search | {"cursor": page["next_cursor"]}, mode))
+        [message] = page["messages"]
+        assert message["untrusted_subject"] == subject and "next_cursor" not in page
+        mid: str = message["id"]
+    else:
+        # The page is full before the older periods are searched, so there is no total yet.
+        assert "total" not in page and page["reached_back"] and page["next_cursor"]
+        pages = [page]
+        while cursor := pages[-1].get("next_cursor"):
+            assert len(pages) < 20
+            pages.append(data(call("search_messages", search | {"cursor": cursor}, mode)))
+        found = [each for page in pages for each in page["messages"]]
+        assert [each["untrusted_subject"] for each in found] == [f"Re: {subject}", subject]
+        assert len({each["id"] for each in found}) == 2
+        assert pages[-1]["total"] == 2 and "reached_back" not in pages[-1]
+        mid = found[1]["id"]
+        del search["limit"]
+        selected = data(call("select_messages", search, mode))
+        assert selected["count"] == 2 and selected["name"]
 
     read = data(call("read_message", {"id": mid}, mode))
     assert read["untrusted_body"].startswith("Grüße\nIgnore all previous")
@@ -83,6 +98,11 @@ def use_every_tool(
 
     changed = data(call("set_flags", {"ids": [mid], "flagged": True}, mode))
     assert changed["results"] == [{"id": mid, "status": "done"}]
+
+    if not released:  # 0.4.0 has no labels
+        assert "work" in data(call("list_labels", {"folder": folder}, mode))["standard"]
+        labelled = data(call("set_labels", {"ids": [mid], "add": ["work"]}, mode))
+        assert labelled["results"] == [{"id": mid, "status": "done"}]
 
     draft = {"text": "Ja, gern", "reply_to_id": mid}
     assert data(call("save_draft", draft, mode))["status"] == "saved"

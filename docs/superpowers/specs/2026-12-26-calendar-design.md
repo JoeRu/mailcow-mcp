@@ -60,7 +60,7 @@
 
 None is ticked by default. The app password needs DAV; the sign-in checks it as for contacts.
 
-**For administrators:** `MCP_ALLOW_CALENDAR` = `no` (default), `read` or `write`, needs the gate. `MCP_ALLOW_CALENDAR_SHARED` and `MCP_ALLOW_CALENDAR_INVITE`, `true` by default, only show the boxes.
+**For administrators:** `MCP_ALLOW_CALENDAR` = `no` (default), `read` or `write`, needs the gate. `MCP_ALLOW_CALENDAR_SHARED` (`true` by default) and `MCP_ALLOW_CALENDAR_INVITE` (`false` until a tool can invite, then `true`) only show the boxes.
 
 **With the right to invite:**
 
@@ -85,7 +85,7 @@ None is ticked by default. The app password needs DAV; the sign-in checks it as 
 
 All texts from a calendar are labelled as untrusted. `change_event` and `delete_event` are marked as destructive.
 
-**One occurrence or the series:** for a series, `scope` must be `this` or `all`. If it is missing, the answer is `scope_needed`, and nothing changes. The time of a whole series cannot be changed if it has exceptions (`series_has_exceptions`).
+**One occurrence or the series:** for a series, `scope` must be `this` or `all`. If it is missing, the answer is `scope_needed`, and nothing changes. The time of a whole series cannot be changed if it has exceptions (`series_has_exceptions`). A new start for the whole series at or after its second time is refused, also with a new rule: the times before would be lost.
 
 **Time:** local time plus the name of a time zone. The default is the user's zone in SOGo. All-day events include their last day. An unknown zone in an event is reported, never guessed.
 
@@ -134,18 +134,20 @@ A `tool_call` as with the other tools, without texts or addresses. New outcomes:
 
 ## 9. Tests with a real SOGo, before building
 
-**State on 2026-12-30.** Tests that need the add-on run when it exists; those for inviting and sharing before these rights are built.
+**State on 2027-01-01.** Tests that need the add-on run when it exists; those for inviting and sharing before these rights are built.
 
 | Tests | State |
 |---|---|
 | 2, 10, 17 | Measured |
 | 1 | Invitation, change and cancellation seen. Inside and outside the server: not recorded |
 | 3 | No organizer: measured. Foreign organizer: open |
-| 6, 7 | SOGo's side measured (no participants, no mail; `If-Match`). Through the add-on: open |
+| 5, 6 | Through the add-on: no mail in the two test mailboxes and no entry in the other calendar. Mail to other addresses: not yet watched. `Watch` now also reads Postfix's log for any new message, but that has not run yet |
+| 7 | SOGo's side measured (`If-Match`). Through the add-on: open |
 | 11 | Stale `PUT` and `PUT` after deleting: measured. Existing name or `UID`: open |
 | 12 | An unknown `X-` property survives. Other unknown parts: open |
 | 15 | An app password with DAV works; a main password of a mailbox made by the API got 403 (cause unknown). Without DAV and unusual characters in names: open |
-| 4, 5, 8, 9, 13, 14, 16 | Open |
+| 4, 8, 9, 13, 14, 16 | Open |
+| Runs on the test server, 2027-01-01 | Calendar through the real gate 5/5, `test_calendar.py` 19/19 |
 
 Two users of one domain, one of another, a trap for outgoing mail. **First, a normal invitation must arrive in the trap,** so that the tests can see the danger.
 

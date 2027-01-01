@@ -6,17 +6,12 @@ Plans, not promises. There are no dates.
 
 1. **0.4.0:** the gate, a second container between the add-on and mailcow ([design](superpowers/specs/2026-12-26-gate-design.md)). Done.
 2. **0.5.0:** contacts, read only ([design](superpowers/specs/2026-12-26-contacts-design.md)). Done.
-3. **0.6.0:** critical rights that the user can switch on, among them moving into and out of shared folders, and taking over the filters of the webmail (SOGo) ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)). Built, not released yet. Writing contacts in the user's own address books, with boxes of its own for existing e-mail addresses and deleting ([design](superpowers/specs/2026-12-29-contacts-write-design.md)). Also built. Organising many mails, listed under "Version 2" below ([design](superpowers/specs/2026-12-26-mail-organisation-design.md)). Also built. Also planned: the calendar, reading and writing ([draft](superpowers/specs/2026-12-26-calendar-design.md)).
+3. **0.6.0:** critical rights that the user can switch on, among them moving into and out of shared folders, and taking over the filters of the webmail (SOGo) ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)). Built, not released yet. Writing contacts in the user's own address books, with boxes of its own for existing e-mail addresses and deleting ([design](superpowers/specs/2026-12-29-contacts-write-design.md)). Also built. Organising many mails, listed under "Version 2" below ([design](superpowers/specs/2026-12-26-mail-organisation-design.md)). Also built. The calendar, reading and writing ([design](superpowers/specs/2026-12-26-calendar-design.md)). Also built. Inviting people to appointments is not built, and comes after 0.6.0.
 
 ## Later
 
-- Contacts with `NGINX_USE_PROXY_PROTOCOL=y`
-- Harden the TLS connection and worker-thread boundary: when the server drops a
-  connection and a write to it fails, the OpenSSL error state is thread-local, so
-  the next read on another, already-open pooled connection handled by the same
-  reused worker thread can fail once with that error. It self-heals on a retry
-  (a fresh connection is unaffected) and never loses or duplicates mail, but a
-  dropped connection should not make an unrelated request fail at all
+- Inviting people to appointments, as a critical right, if tests show that it can be kept safe: SOGo sends mail to participants by itself
+- Contacts and calendars with `NGINX_USE_PROXY_PROTOCOL=y`
 
 ## Version 2: organising mail
 

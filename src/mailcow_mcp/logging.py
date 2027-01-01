@@ -33,6 +33,7 @@ ForwardingReason = Literal["not_trusted", "certificate", "check_failed"]
 GateReason = Literal["address_refused", "request_malformed", "wrong_side", "busy"]
 GateTarget = Literal["addon", "dovecot", "postfix", "nginx", "internet"]
 ContactsReason = Literal["no_gate", "write_without_contacts"]
+CalendarReason = Literal["no_gate"]
 Outcome = Literal[
     "ok",
     "partial",  # some messages could not be changed
@@ -49,6 +50,14 @@ Outcome = Literal[
     "sieve_not_allowed",  # by the app password
     "dav_not_allowed",  # by the app password
     "contacts_unavailable",  # this mailbox has none
+    "calendar_not_allowed",  # by the app password
+    "calendar_unavailable",  # this mailbox has none
+    "changed_meanwhile",  # the appointment is not the one that was read
+    "scope_needed",  # one time of a series, or all of it?
+    "series_has_exceptions",  # so its times cannot be changed as a whole
+    "has_participants",  # SOGo could send mail to them
+    "unsupported_event",  # an unusual form of an appointment
+    "foreign_calendar",  # not an own calendar, without the right for others
     "not_writable",  # not an own address book
     "address_change_forbidden",
     "conflict",  # changed since it was read, or exists already
@@ -66,6 +75,7 @@ Outcome = Literal[
     "temporary",
     "busy",  # no room in this server at the moment
     "too_many_this_hour",  # the quota of changes through selections
+    "change_limit",  # the quota of calendar changes, per hour or day
     "certificate",
     "storage_unavailable",
     "internal_error",
@@ -91,6 +101,9 @@ _FIELDS = frozenset(
         "contacts_write",
         "contacts_write_address",
         "contacts_write_delete",
+        "calendar",
+        "calendar_shared",
+        "calendar_invite",
         "client",
         "size",
         "recipient_count",
@@ -104,6 +117,9 @@ _FIELDS = frozenset(
         "allow_filters",
         "allow_contacts",
         "allow_contact_write",
+        "allow_calendar",
+        "allow_calendar_shared",
+        "allow_calendar_invite",
         "allow_forward",
         "allow_delete",
         "allow_shared",

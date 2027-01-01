@@ -6,7 +6,7 @@ from threading import Barrier
 import pytest
 
 from mailcow_mcp.config import Settings
-from mailcow_mcp.limits import Limited, Limits
+from mailcow_mcp.limits import ChangeQuota, Limited, Limits
 from mailcow_mcp.store import Store
 
 NOW = 1_800_000_000.0
@@ -155,3 +155,48 @@ def test_parallel_sends_never_exceed_the_limit(path: Path, clock: Clock, count: 
         assert sum(pool.map(send, range(50))) == 20
     for store in stores:
         store.close()
+
+
+def test_changes_per_hour_and_per_day() -> None:
+    clock = Clock()
+    quota = ChangeQuota(clock)
+    for _ in range(30):
+        quota.take(BOX)
+    with pytest.raises(Limited) as limited:
+        quota.check(BOX.upper())
+    assert limited.value.retry_after == 3600
+    with pytest.raises(Limited):
+        quota.take(BOX)
+    quota.take("other@example.org")
+    clock.now += 3600
+    for hour in range(1, 4):
+        for _ in range(30 if hour < 3 else 10):
+            quota.take(BOX)
+        clock.now += 3600
+    with pytest.raises(Limited) as limited:  # 100 within the day
+        quota.take(BOX)
+    assert limited.value.retry_after == 86400 - 4 * 3600
+    clock.now = NOW + 86400
+    quota.take(BOX)
+
+
+def test_a_change_that_is_given_back_does_not_count() -> None:
+    quota = ChangeQuota(Clock())
+    for _ in range(100):
+        quota.give_back(BOX, quota.take(BOX))
+    quota.check(BOX)
+
+
+def test_parallel_changes_do_not_pass_the_limit() -> None:
+    quota, start = ChangeQuota(), Barrier(50)
+
+    def take(_: int) -> bool:
+        start.wait()
+        try:
+            quota.take(BOX)
+        except Limited:
+            return False
+        return True
+
+    with ThreadPoolExecutor(50) as pool:
+        assert sum(pool.map(take, range(50))) == 30

@@ -5,14 +5,14 @@ grants nothing: the mailbox comes from the connection. The checksum only catches
 client shortened or changed by mistake.
 
 A contact ID begins with four zero bytes, where a message ID has its UIDVALIDITY, which is never
-0. So neither is taken for the other.
+0. So neither is taken for the other. An event ID has a byte after them with which no name of an
+address book begins.
 """
 
 import base64
 import hashlib
 import re
 import struct
-from contextlib import suppress
 from dataclasses import dataclass, field
 
 from mailcow_mcp.mail.errors import InvalidInput
@@ -22,9 +22,11 @@ _CHECKSUM = 8
 _MAX_FOLDER = 4096  # bytes; Dovecot's limit
 _MAX_TEXT = (_CHECKSUM + _NUMBERS.size + _MAX_FOLDER) * 4 // 3 + 1
 _CONTACT = bytes(4)
+_EVENT = _CONTACT + b"\1"
 _MAX_CONTACT = 2000  # bytes of book and card
 _UNFIT = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 _BAD_CONTACT = "The contact ID is not valid. Use an ID exactly as it was returned."
+_BAD_EVENT = "The event ID is not valid. Use an ID exactly as it was returned."
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,12 @@ class MessageId:
 class ContactId:
     book: str = field(repr=False)
     card: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class EventId:
+    calendar: str = field(repr=False)
+    event: str = field(repr=False)  # of the resource, which need not be the UID
 
 
 def to_text(data: bytes) -> str:
@@ -82,22 +90,44 @@ def decode(s: str) -> MessageId:
     raise InvalidInput("The message ID is not valid. Use an ID exactly as it was returned.")
 
 
-def encode_contact(c: ContactId) -> str:
-    """Both names are used as one step of a path each. A quotation mark is left to DavSession."""
-    if all(step not in ("", ".", "..") and not _UNFIT.search(step) for step in (c.book, c.card)):
-        data = f"{c.book}\0{c.card}".encode()
+def _encode_steps(prefix: bytes, steps: tuple[str, str]) -> str | None:
+    """Both names are used as one step of a path each. A quotation mark is left to the session."""
+    if all(step not in ("", ".", "..") and not _UNFIT.search(step) for step in steps):
+        data = "\0".join(steps).encode()
         if len(data) <= _MAX_CONTACT:
-            return to_text(_CONTACT + data)
+            return to_text(prefix + data)
+    return None
+
+
+def _decode_steps(prefix: bytes, s: str) -> tuple[str, str] | None:
+    data = from_text(s)
+    if data is not None and data.startswith(prefix):
+        first, _, second = data[len(prefix) :].decode("utf-8", "replace").partition("\0")
+        # Encoding again applies every rule above, including valid UTF-8.
+        if _encode_steps(prefix, (first, second)) == s:
+            return first, second
+    return None
+
+
+def encode_contact(c: ContactId) -> str:
+    if text := _encode_steps(_CONTACT, (c.book, c.card)):
+        return text
     raise InvalidInput(_BAD_CONTACT)
 
 
 def decode_contact(s: str) -> ContactId:
-    data = from_text(s)
-    if data is not None and data.startswith(_CONTACT):
-        book, _, card = data[len(_CONTACT) :].decode("utf-8", "replace").partition("\0")
-        found = ContactId(book, card)
-        # Encoding again applies every rule above, including valid UTF-8.
-        with suppress(InvalidInput):
-            if encode_contact(found) == s:
-                return found
+    if steps := _decode_steps(_CONTACT, s):
+        return ContactId(*steps)
     raise InvalidInput(_BAD_CONTACT)
+
+
+def encode_event(e: EventId) -> str:
+    if text := _encode_steps(_EVENT, (e.calendar, e.event)):
+        return text
+    raise InvalidInput(_BAD_EVENT)
+
+
+def decode_event(s: str) -> EventId:
+    if steps := _decode_steps(_EVENT, s):
+        return EventId(*steps)
+    raise InvalidInput(_BAD_EVENT)

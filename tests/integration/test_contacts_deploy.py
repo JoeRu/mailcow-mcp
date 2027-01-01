@@ -1087,7 +1087,7 @@ def test_new_gate_with_the_released_addon(accounts: Accounts, tmp_path: Path) ->
             return client.call(name, arguments, mode)
 
         mode = "2026-07-28"
-        mid = use_every_tool(call, folder, target, subject, recipient.mailbox, mode)
+        mid = use_every_tool(call, folder, target, subject, recipient.mailbox, mode, released=True)
         [trashed] = data(call("trash_messages", {"ids": [mid]}, mode))["results"]
         assert trashed["status"] == "done"
         use_every_filter_tool(call, target, f"e2e-{secrets.token_hex(4)}", mode)

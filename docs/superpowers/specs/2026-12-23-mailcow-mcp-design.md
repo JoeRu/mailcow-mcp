@@ -281,6 +281,7 @@ If forwarding is not accepted, netfilter cannot ban attackers and Dovecot delays
 | `forwarding_inactive` | See above | none |
 | `forwarding_added` | The AI added one or more forwardings to a script (on put, activate or take-over). Fields: `connection`, `mailbox`, `count` | none |
 | `contacts_inactive` | Contacts are allowed by the setting but stay off, at startup. Field: `reason` | none |
+| `calendar_inactive` | Calendars are allowed by the setting but stay off, at startup. Field: `reason` | none |
 | `purge_incomplete` | Expired data could not be removed completely; tried again after a minute. Field `reason` | none |
 | `internal_error` | Something unexpected happened. Field `detail`: kind and place of the error, or the library that reported one, never its text | none |
 
@@ -302,11 +303,13 @@ Reasons of `forwarding_inactive`: `not_trusted`, `certificate`, `check_failed`.
 
 Reasons of `contacts_inactive`: `no_gate`, `write_without_contacts`.
 
+Reasons of `calendar_inactive`: `no_gate`.
+
 Reasons of `storage_limit_reached`: `registrations`, `signins`.
 
 Reasons of `purge_incomplete`: `blocked`, `failed`.
 
-Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `shared_folder_refused`, `folder_exists`, `filter_refused`, `script_exists`, `sieve_not_allowed`, `dav_not_allowed`, `contacts_unavailable`, `not_writable`, `address_change_forbidden`, `conflict`, `rejected`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `too_many_this_hour`, `certificate`, `storage_unavailable`, `internal_error`.
+Outcomes of `tool_call`: `ok`, `partial`, `sent_copy_failed`, `uncertain`, `cancelled`, `unknown_tool`, `permission_denied`, `invalid_input`, `shared_folder_refused`, `folder_exists`, `filter_refused`, `script_exists`, `sieve_not_allowed`, `dav_not_allowed`, `contacts_unavailable`, `calendar_not_allowed`, `calendar_unavailable`, `changed_meanwhile`, `scope_needed`, `series_has_exceptions`, `has_participants`, `unsupported_event`, `foreign_calendar`, `not_writable`, `address_change_forbidden`, `conflict`, `rejected`, `signed_out`, `not_found`, `stale_id`, `too_large`, `over_quota`, `send_limit`, `rate_limited`, `sender_refused`, `recipient_refused`, `refused`, `temporary`, `busy`, `too_many_this_hour`, `change_limit`, `certificate`, `storage_unavailable`, `internal_error`.
 
 Events that may carry an AI provider's address must not lead to bans by default; the README says so.
 

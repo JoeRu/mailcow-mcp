@@ -14,8 +14,8 @@ from mcp_types import CallToolResult, ToolAnnotations
 from starlette.concurrency import run_in_threadpool
 
 from mailcow_mcp.config import Grant, Permission, Settings
-from mailcow_mcp.dav.client import DavSession
-from mailcow_mcp.limits import Limits
+from mailcow_mcp.dav.client import CalendarSession, DavSession
+from mailcow_mcp.limits import ChangeQuota, Limits
 from mailcow_mcp.logging import Outcome, log_event, log_internal_error
 from mailcow_mcp.mail import errors
 from mailcow_mcp.mail.imap import ImapPool, ImapSession, NeedsRoom
@@ -46,9 +46,9 @@ towards a ban of this server's address."""
 FILTER_SECONDS = 30.0
 """How long a whole call of a filter tool may take, with all waiting."""
 CONTACTS_AT_ONCE = 4
-"""Calls of contact tools for the whole server: SOGo has few processes for all users."""
+"""Calls of contact and calendar tools for the whole server: SOGo has few processes."""
 CONTACT_SECONDS = 30.0
-"""Like FILTER_SECONDS, for contact tools."""
+"""Like FILTER_SECONDS, for contact and calendar tools."""
 ANSWER_SECONDS = 1.0
 """Kept from the time of a contact call, for returning what was found."""
 MAX_CALLS = 10
@@ -77,6 +77,12 @@ _DAV_REFUSED = (
     "server again in the AI application, with 'Read contacts'. Without a new connection, this "
     "server tries again only after 10 minutes."
 )
+_CALENDAR_REFUSED = (
+    "The app password of this connection does not allow reading calendars (any more). The user "
+    "has to allow DAV (CardDAV/CalDAV) for an app password in mailcow and then connect this "
+    "server again in the AI application, with 'Read calendars'. Without a new connection, this "
+    "server tries again only after 10 minutes."
+)
 _STORAGE = "This server's storage is not available at the moment. Try again later."
 _INTERNAL = "An internal error occurred. The administrator can find it in the log."
 _PERMISSIONS = {
@@ -91,6 +97,7 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.Busy, "busy"),
     (errors.Uncertain, "uncertain"),
     (errors.TooMany, "too_many_this_hour"),
+    (errors.ChangeLimit, "change_limit"),
     (errors.TemporaryFailure, "temporary"),
     (errors.SharedFolder, "shared_folder_refused"),
     (errors.FolderExists, "folder_exists"),
@@ -101,6 +108,14 @@ _OUTCOMES: list[tuple[type[errors.MailError], Outcome]] = [
     (errors.SieveNotAllowed, "sieve_not_allowed"),
     (errors.ContactsNotAllowed, "dav_not_allowed"),
     (errors.ContactsUnavailable, "contacts_unavailable"),
+    (errors.CalendarNotAllowed, "calendar_not_allowed"),
+    (errors.CalendarUnavailable, "calendar_unavailable"),
+    (errors.ChangedMeanwhile, "changed_meanwhile"),
+    (errors.ScopeNeeded, "scope_needed"),
+    (errors.SeriesHasExceptions, "series_has_exceptions"),
+    (errors.HasParticipants, "has_participants"),
+    (errors.UnsupportedEvent, "unsupported_event"),
+    (errors.ForeignCalendar, "foreign_calendar"),
     (errors.CredentialsRejected, "signed_out"),
     (errors.StaleId, "stale_id"),
     (errors.NotFound, "not_found"),
@@ -159,6 +174,14 @@ def require(tool: "Tool[Any]", granted: Grant | None, maximum: Grant) -> Grant:
         raise _denied(_PERMISSIONS[level], level <= maximum.permission, "MCP_MAX_PERMISSION")
     if tool.filters and not granted.filters:
         raise _denied("Manage filters", maximum.filters, "MCP_ALLOW_FILTERS")
+    if tool.calendar and (maximum.calendar == "no" or granted.calendar == "no"):
+        raise _denied("Read calendars", maximum.calendar != "no", "MCP_ALLOW_CALENDAR")
+    if tool.calendar_write and granted.calendar != "write":
+        raise _denied(
+            "Create, change and delete appointments",
+            maximum.calendar == "write",
+            "MCP_ALLOW_CALENDAR",
+        )
     if tool.contacts and not maximum.contacts:  # then allowing to write would not help
         raise _denied("Read contacts", False, "MCP_ALLOW_CONTACTS")
     if tool.contacts_write and not granted.write:
@@ -268,19 +291,21 @@ class _Lent:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._session: ImapSession | ScriptSession | DavSession | None = None
+        self._session: ImapSession | ScriptSession | DavSession | CalendarSession | None = None
         self._abandoned = False
         self.begun = False
         """Whether a thread works on it. Before that, the call only waits."""
 
-    def use(self, session: ImapSession | ScriptSession | DavSession | None) -> None:
+    def use(
+        self, session: ImapSession | ScriptSession | DavSession | CalendarSession | None
+    ) -> None:
         with self._lock:
             self.begun = True
             self._session = session
             if self._abandoned:
                 raise _Abandoned
 
-    def lend[S: (ImapSession, ScriptSession, DavSession), T](
+    def lend[S: (ImapSession, ScriptSession, DavSession, CalendarSession), T](
         self, session: S, use: Callable[[S], T]
     ) -> T:
         """Call use with a session that abandon() can cut meanwhile."""
@@ -359,6 +384,7 @@ class Mailboxes:
         """Running ManageSieve and DAV sessions by connection. The pool does the same for IMAP."""
         self._filtering_lock = threading.Lock()
         self.selections = selections
+        self.changes = ChangeQuota()
 
     def _check_connected(self, credentials: Credentials) -> None:
         if not self._provider.is_connected(credentials.connection_id):
@@ -483,15 +509,17 @@ class Mailboxes:
             await self._look_at_password(credentials, refusal, room, deadline)
         raise errors.SieveNotAllowed(_SIEVE_REFUSED)
 
-    async def run_dav[T](
+    async def run_dav[S: (DavSession, CalendarSession), T](
         self,
         credentials: Credentials,
-        use: Callable[[DavSession], T],
+        session_type: type[S],
+        use: Callable[[S], T],
         room: Room,
         known: "Known",
         deadline: float,
     ) -> T:
-        """Call use with a new DAV session, whose own deadline is ANSWER_SECONDS earlier.
+        """Call use with a new session of session_type, for contacts or calendars, whose own
+        deadline is ANSWER_SECONDS earlier.
         use calls known.begin() before a change.
 
         If this is cancelled, the deadline passes or the connection ends, the session is cut and
@@ -499,9 +527,16 @@ class Mailboxes:
         or ConnectionEnded.
 
         Like run_sieve(), it asks IMAP after DAV has refused the password, and raises
-        ContactsNotAllowed if IMAP accepts it, for some time without another login.
+        ContactsNotAllowed, or CalendarNotAllowed for calendars, if IMAP accepts it, for some
+        time without another login.
         """
+        not_allowed, explanation = (
+            (errors.CalendarNotAllowed, _CALENDAR_REFUSED)
+            if session_type is CalendarSession
+            else (errors.ContactsNotAllowed, _DAV_REFUSED)
+        )
         connection_id = credentials.connection_id
+        lent = _Lent()
 
         def work() -> T:
             lent.use(None)
@@ -510,12 +545,12 @@ class Mailboxes:
             if left <= 0:
                 raise errors.TemporaryFailure
             try:
-                with DavSession(
+                with session_type(
                     self._settings, credentials.mailbox, credentials.password, left
                 ) as session:
                     self._check_connected(credentials)
                     return lent.lend(session, use)
-            except errors.ContactsNotAllowed:  # not known before the first request
+            except not_allowed:  # not known before the first request
                 self.dav_refused[connection_id] = _Refusal(self._clock())
                 self._forget_if_ended(connection_id)
                 raise
@@ -525,10 +560,9 @@ class Mailboxes:
                 async with self._soon(self._dav_turns, credentials.mailbox):
                     refusal = self.dav_refused.get(connection_id)
                     if refusal and 0 <= self._clock() - refusal.when < SIEVE_REFUSED_SECONDS:
-                        raise errors.ContactsNotAllowed
+                        raise not_allowed
                     return await to_thread.run_sync(work, limiter=self._dav_threads)
 
-        lent = _Lent()
         self._count(credentials.mailbox, room)
         with self._filtered(connection_id, lent):
             try:
@@ -537,12 +571,12 @@ class Mailboxes:
                 if known.give_up():
                     raise ConnectionEnded from None
                 raise errors.Uncertain from None
-            except errors.ContactsNotAllowed:
+            except not_allowed:
                 pass
         refusal = self.dav_refused.get(connection_id)  # None if the connection has ended
         if refusal and not refusal.confirmed:
             await self._look_at_password(credentials, refusal, room, deadline)
-        raise errors.ContactsNotAllowed(_DAV_REFUSED)
+        raise not_allowed(explanation)
 
     @contextmanager
     def _filtered(self, connection_id: str, lent: _Lent) -> Iterator[None]:
@@ -754,7 +788,7 @@ class Call:
     """What the connection may do now, limited by the administrator's maximum."""
     known: Known = field(default_factory=Known, repr=False)
     deadline: float | None = None
-    """Of time.monotonic(). Only filter and contact tools have one."""
+    """Of time.monotonic(). Only filter, contact and calendar tools have one."""
 
     @property
     def settings(self) -> Settings:
@@ -774,11 +808,18 @@ class Call:
         """Call use with a new DAV session."""
         assert self.deadline is not None
         return await self.services.mailboxes.run_dav(
-            self.credentials, use, self.room, self.known, self.deadline
+            self.credentials, DavSession, use, self.room, self.known, self.deadline
+        )
+
+    async def calendar[T](self, use: Callable[[CalendarSession], T]) -> T:
+        """Call use with a new CalDAV session."""
+        assert self.deadline is not None
+        return await self.services.mailboxes.run_dav(
+            self.credentials, CalendarSession, use, self.room, self.known, self.deadline
         )
 
     def begin(self, answer: Answer) -> None:
-        """To be called in a thread right before a change of a filter or contact is sent.
+        """To be called in a thread right before a change of a filter, contact or event is sent.
 
         answer is for the case that its result remains unknown. Raises if the access has ended
         or the call was given up. Then nothing may be sent.
@@ -825,18 +866,24 @@ class Tool[A: Arguments]:
     """Whether it needs the permission to change an existing e-mail address, too."""
     contacts_write_delete: bool = False
     """Whether it needs the permission to delete a contact, too."""
+    calendar: bool = False
+    """Whether it needs the permission to read calendars, too."""
+    calendar_write: bool = False
+    """Whether it needs the permission to write calendars, too."""
     selects: bool = False
     """Whether it makes selections, which the administrator can switch off."""
     changes: bool = False
-    """Whether it changes something. Always so for writing contacts, and above READ unless the
-    annotations say that it only reads."""
+    """Whether it changes something. Always so for writing contacts or calendars, and above
+    READ unless the annotations say that it only reads."""
 
     def __post_init__(self) -> None:
         nested = self.contacts_write_address or self.contacts_write_delete
         assert self.contacts_write or not nested
         assert self.contacts or not self.contacts_write
+        assert self.calendar or not self.calendar_write
+        writes = self.contacts_write or self.calendar_write
         above_read = self.permission is not Permission.READ
-        if (above_read and not self.annotations.read_only_hint) or self.contacts_write:
+        if (above_read and not self.annotations.read_only_hint) or writes:
             object.__setattr__(self, "changes", True)
 
     def allowed(self, grant: Grant) -> bool:
@@ -849,6 +896,8 @@ class Tool[A: Arguments]:
             self.permission <= grant.permission
             and filters
             and contacts
+            and (grant.calendar != "no" or not self.calendar)
+            and (grant.calendar == "write" or not self.calendar_write)
             and write
             and write_address
             and write_delete
@@ -911,7 +960,7 @@ async def call_tool(
     connection: str | None = None
     known = Known()
     deadline = None
-    if tool and (tool.filters or tool.contacts):
+    if tool and (tool.filters or tool.contacts or tool.calendar):
         deadline = started + (FILTER_SECONDS if tool.filters else CONTACT_SECONDS)
 
     async def run() -> Answer:
@@ -933,10 +982,15 @@ async def call_tool(
         except errors.CredentialsRejected:
             outcome, text = await services.end(credentials)
             raise ToolError(outcome, f"{text} {tool.not_done}".strip()) from None
-        except (errors.TemporaryFailure, errors.SieveNotAllowed, errors.ContactsNotAllowed):
+        except (
+            errors.TemporaryFailure,
+            errors.SieveNotAllowed,
+            errors.ContactsNotAllowed,
+            errors.CalendarNotAllowed,
+        ):
             # The end of the connection cuts its sessions, which looks like a failure.
             is_connected = services.provider.is_connected
-            cut = tool.filters or tool.contacts
+            cut = tool.filters or tool.contacts or tool.calendar
             if cut and not await run_in_threadpool(is_connected, connection):
                 raise ConnectionEnded from None
             raise

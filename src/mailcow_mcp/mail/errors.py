@@ -67,6 +67,71 @@ class ContactsUnavailable(MailError):
     default = "This mail server offers no contacts for this mailbox. Mail is not affected."
 
 
+class CalendarNotAllowed(MailError):
+    """The login to DAV was refused, as ContactsNotAllowed."""
+
+    default = "The mail server does not allow this password to read calendars."
+
+
+class CalendarUnavailable(MailError):
+    default = "This mail server offers no calendar for this mailbox. Mail is not affected."
+
+
+class ChangedMeanwhile(MailError):
+    """The appointment is not the one that was read, or there is one of this name already."""
+
+    default = (
+        "The appointment changed since it was read. Nothing was written. Read it again before "
+        "trying again."
+    )
+
+
+class ScopeNeeded(MailError):
+    """The appointment is a series, and it is not said what of it is meant."""
+
+    default = (
+        "This is a series. Ask the user whether only one time of it or the whole series is meant, "
+        "then give 'scope': 'this' together with 'occurrence', or 'all'. Nothing was changed."
+    )
+
+
+class SeriesHasExceptions(MailError):
+    """The times of a series would change, and its exceptions would no longer fit."""
+
+    default = (
+        "The times of this series cannot be changed as a whole, because single times of it were "
+        "changed, left out or added. Nothing was changed. Change single times with scope 'this', "
+        "or use SOGo."
+    )
+
+
+class HasParticipants(MailError):
+    """The appointment has a participant or an organizer: SOGo could send them mail."""
+
+    default = (
+        "The appointment has participants or an organizer, so the mail server could send mail to "
+        "them. This connection may not do that. Nothing was changed. Use SOGo for it."
+    )
+
+
+class UnsupportedEvent(MailError):
+    """SOGo could read the appointment differently than the add-on, and see participants."""
+
+    default = (
+        "The appointment has an unusual form that cannot be changed safely here. Nothing was "
+        "changed. Use SOGo for it."
+    )
+
+
+class ForeignCalendar(MailError):
+    """The calendar is not the user's own, and the right for others is missing."""
+
+    default = (
+        "This calendar belongs to somebody else, and this connection may only write to the "
+        "user's own calendars. Nothing was changed."
+    )
+
+
 class Uncertain(TemporaryFailure):
     """The connection was lost before the server confirmed a change."""
 
@@ -86,6 +151,10 @@ class TooMany(TemporaryFailure):
         "Too many messages of this mailbox were changed through selections within an hour. "
         "Nothing was done. Try again later."
     )
+
+
+class ChangeLimit(TemporaryFailure):
+    """The quota of calendar changes is used up. Nothing was done."""
 
 
 class CertificateInvalid(TemporaryFailure):

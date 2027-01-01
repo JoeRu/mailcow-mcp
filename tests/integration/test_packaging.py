@@ -255,6 +255,7 @@ def test_gate(tmp_path: Path) -> None:
     assert gate["environment"] == {
         "MCP_GATE_ADDRESS": "172.22.1.211",
         "MCP_ALLOW_CONTACTS": "false",
+        "MCP_ALLOW_CALENDAR": "no",
         "HTTPS_PORT": "443",
     }
     assert gate["dns"] == ["172.22.1.254"] and "dns" not in addon
@@ -325,6 +326,17 @@ def test_contacts_settings(conf: str, allowed: str, port: str, tmp_path: Path) -
     assert gate["environment"]["HTTPS_PORT"] == port
 
 
+@pytest.mark.parametrize("level", ["no", "read", "write"])
+def test_calendar_settings(level: str, tmp_path: Path) -> None:
+    conf = CONF + ("" if level == "no" else f"MCP_ALLOW_CALENDAR={level}\n")
+    services = merged(tmp_path, OVERRIDE.read_text(), conf)["services"]
+    gate, addon = services["mailcow-mcp-gate"], services["mailcow-mcp"]
+    assert addon["environment"]["MCP_ALLOW_CALENDAR"] == level
+    assert gate["environment"]["MCP_ALLOW_CALENDAR"] == level
+    assert addon["environment"]["MCP_ALLOW_CALENDAR_SHARED"] == "true"
+    assert addon["environment"]["MCP_ALLOW_CALENDAR_INVITE"] == "false"
+
+
 def split(config: dict[str, Any]) -> tuple[dict[str, str], str]:
     """Return the settings of the add-on and the address in mailcow's network."""
     services = config["services"]
@@ -335,13 +347,18 @@ def split(config: dict[str, Any]) -> tuple[dict[str, str], str]:
         # Only with the gate. test_contacts_settings looks at the values.
         contacts = settings.pop("MCP_ALLOW_CONTACTS")
         settings.pop("MCP_ALLOW_CONTACT_WRITE")  # add-on only, needs the gate; default seen there
+        calendar = settings.pop("MCP_ALLOW_CALENDAR")
+        for name in ("MCP_ALLOW_CALENDAR_SHARED", "MCP_ALLOW_CALENDAR_INVITE"):
+            settings.pop(name)
         assert gate["environment"].keys() == {
             "MCP_GATE_ADDRESS",
             "MCP_ALLOW_CONTACTS",
+            "MCP_ALLOW_CALENDAR",
             "HTTPS_PORT",
         }
         assert gate["environment"]["MCP_GATE_ADDRESS"] == address
         assert gate["environment"]["MCP_ALLOW_CONTACTS"] == contacts
+        assert gate["environment"]["MCP_ALLOW_CALENDAR"] == calendar
         return settings, address
     return settings, services["mailcow-mcp"]["networks"]["mailcow-network"]["ipv4_address"]
 

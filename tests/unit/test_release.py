@@ -98,9 +98,9 @@ def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None
     """Whatever the caller has set. Otherwise a part would be missing, but reported as ok."""
     process = release(MCPTEST_KIND="0.3.0", MCPTEST_FORWARDING="1", PYTEST_ADDOPTS="-k nothing")
     output, _ = process.communicate(timeout=30)
-    assert process.returncode == 0 and output.count("ok      ") == 21 and "FAILED" not in output
+    assert process.returncode == 0 and output.count("ok      ") == 22 and "FAILED" not in output
     calls = lines(tmp_path / "calls")
-    assert len(calls) == 21 and all(" more= " in call for call in calls)
+    assert len(calls) == 22 and all(" more= " in call for call in calls)
     assert [call.partition(" more=")[0] for call in calls if call.startswith("run.sh")] == [
         "run.sh kind= forwarding=",
         "run.sh kind= forwarding=1",
@@ -119,11 +119,13 @@ def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None
         next(i for i, c in enumerate(calls) if c.endswith(f" sogo {state}"))
         for state in ("on", "off")
     )
-    contacts, deployed, compared = calls[on + 1 : off]
+    contacts, deployed, calendar, compared = calls[on + 1 : off]
     assert contacts.startswith("run.sh ") and contacts.endswith(
-        "tests/integration/test_dav.py tests/integration/test_contacts.py"
+        "tests/integration/test_dav.py tests/integration/test_contacts.py "
+        "tests/integration/test_calendar.py"
     )
     assert "kind=gate forwarding=1 " in deployed and "test_contacts_deploy.py" in deployed
+    assert "kind=gate forwarding=1 " in calendar and "test_calendar_deploy.py" in calendar
     assert "deploy and sogo" in compared and "test_sieve_compare.py" in compared
     assert off < next(i for i, c in enumerate(calls) if "test_e2e.py" in c)
 
@@ -133,7 +135,7 @@ def test_released_image_is_pulled_if_missing(release: Start, tmp_path: Path, reg
     """Exactly the two images, and before anything else."""
     process = release(REGISTRY=registry)
     process.communicate(timeout=30)
-    assert process.returncode == 0 and len(lines(tmp_path / "calls")) == 21
+    assert process.returncode == 0 and len(lines(tmp_path / "calls")) == 22
     calls = lines(tmp_path / "docker")
     expected = ["image", "pull"][: 1 + (registry == "works")]
     assert [call.split()[0] for call in calls] == 2 * expected

@@ -537,6 +537,230 @@ class DeletedContact(Result):
     already_gone: bool = False
 
 
+# --- Calendars
+
+
+class CalendarItem(BaseModel):
+    name: str
+    untrusted_title: str
+    kind: BookKind
+    writable: Annotated[bool, Field(description="This connection may write into it.")]
+    reason: Annotated[str | None, Field(description="Why it is not writable.")] = None
+
+
+class Calendars(Result):
+    calendars: list[CalendarItem]
+
+
+class EventItem(BaseModel):
+    """One time of an appointment."""
+
+    id: str
+    occurrence: Annotated[
+        str | None, Field(description="Which one of a series. Together with id.")
+    ] = None
+    start: Annotated[
+        str | None,
+        Field(
+            description="With the offset of time_zone. Without an offset, it is local time "
+            "wherever the user is. Missing if it could not be calculated."
+        ),
+    ] = None
+    end: Annotated[
+        str | None,
+        Field(description="Of whole days the last day, inclusive. Missing if it is not known."),
+    ] = None
+    all_day: bool
+    time_zone: str | None = None
+    untrusted_unknown_time_zone: Annotated[
+        str | None,
+        Field(description="A time zone in the event that this server does not know."),
+    ] = None
+    stored_start: Annotated[
+        str | None,
+        Field(description="Only without start: what is stored, for a series its first time."),
+    ] = None
+    untrusted_summary: str
+    untrusted_calendar: str
+    calendar_kind: BookKind
+    recurring: bool
+    visibility: Literal["public", "private", "confidential"]
+    has_participants: bool
+    cancelled: Annotated[
+        bool, Field(description="It is marked as cancelled: it does not take place.")
+    ]
+    not_expanded: Annotated[
+        bool,
+        Field(description="It may take place at more or other times than listed here."),
+    ] = False
+    untrusted_rule: Annotated[
+        str | None, Field(description="The rule of the series, only if not_expanded.")
+    ] = None
+
+
+class IncompleteCalendar(BaseModel):
+    untrusted_calendar: str
+    reason: Literal[
+        "time",
+        "too_large",
+        "failed",
+        "event_too_large",
+        "unreadable_events",
+        "text_too_long",
+        "too_many_calendars",
+    ]
+
+
+class Events(Result):
+    events: list[EventItem]
+    truncated: Annotated[bool, Field(description="There are more events than listed.")]
+    reached_limit: Annotated[
+        bool, Field(description="A limit of this server was reached, so events may be missing.")
+    ]
+    incomplete: Annotated[
+        list[IncompleteCalendar], Field(description="Calendars that were not read completely.")
+    ]
+
+
+class Gap(BaseModel):
+    start: str
+    end: str
+
+
+class FreeTime(Result):
+    gaps: Annotated[list[Gap], Field(description="In the time zone asked for, by start.")]
+    certain: Annotated[
+        bool,
+        Field(description="False: there may be appointments in the gaps. Never call them free."),
+    ]
+    truncated: Annotated[bool, Field(description="There are more gaps than listed.")]
+    unclear_events: Annotated[
+        int, Field(description="Events whose times are not certain. find_events shows them.")
+    ]
+    incomplete: Annotated[
+        list[IncompleteCalendar], Field(description="Calendars that were not read completely.")
+    ]
+
+
+class Participant(BaseModel):
+    role: Literal["organizer", "attendee"]
+    untrusted_email: str
+    untrusted_name: str | None = None
+    untrusted_status: str | None = None
+
+
+class ChangedOccurrence(BaseModel):
+    occurrence: str | None = None
+    start: str | None = None
+    cancelled: bool
+    untrusted_summary: str
+
+
+class Exceptions(BaseModel):
+    excluded: Annotated[list[str], Field(description="Times of the series that do not take place.")]
+    added: Annotated[list[str], Field(description="Times in addition to the rule.")]
+    changed: list[ChangedOccurrence]
+
+
+class EventDetails(EventItem):
+    """An appointment, or one time of a series. untrusted_rule is here for every series."""
+
+    untrusted_stored_start_zone: Annotated[
+        str | None, Field(description="The time zone of stored_start, as it is stored.")
+    ] = None
+    stored_end: Annotated[
+        str | None,
+        Field(
+            description="Only without end: what is stored, for a series the end of its first "
+            "time. Of whole days the last day, inclusive."
+        ),
+    ] = None
+    untrusted_stored_end_zone: Annotated[
+        str | None, Field(description="The time zone of stored_end, as it is stored.")
+    ] = None
+    untrusted_location: str
+    untrusted_description: str
+    exceptions: Exceptions | None = None
+    untrusted_participants: list[Participant]
+    untrusted_links: list[str]
+    reminder_minutes: int | None = None
+    other_alarms: int
+    version: Annotated[str, Field(description="Needed to change or delete it.")]
+    changeable: bool
+    why_not: str | None = None
+    shortened: Annotated[list[str], Field(description="What was cut because it is too long.")]
+
+
+class Event(Result):
+    event: EventDetails
+
+
+class CreatedEvent(Result):
+    status: Annotated[
+        Literal["created", "uncertain"],
+        Field(description="uncertain: it may or may not have been created."),
+    ]
+    id: Annotated[str, Field(description="For get_event, also if status is uncertain.")]
+    event: Annotated[
+        EventDetails | None, Field(description="Missing if it could not be read again.")
+    ] = None
+
+
+class ChangedEvent(Result):
+    status: Annotated[
+        Literal["changed", "unchanged", "uncertain"],
+        Field(description="unchanged: it was already so. uncertain: it may have been changed."),
+    ]
+    id: str
+    event: Annotated[
+        EventDetails | None,
+        Field(description="As it is stored now. Missing if it could not be read again."),
+    ] = None
+    previous: Annotated[
+        EventDetails, Field(description="Before the change. Its version is no longer valid.")
+    ]
+    differs: Annotated[
+        bool, Field(description="What is stored now is not exactly what was written.")
+    ] = False
+
+
+class DeletedEvent(Result):
+    status: Annotated[
+        Literal["deleted", "uncertain"],
+        Field(description="uncertain: it may or may not have been deleted."),
+    ]
+    id: str
+    previous: Annotated[
+        EventDetails, Field(description="What was deleted. Its version is no longer valid.")
+    ]
+    lost: Annotated[
+        list[
+            Literal[
+                "other_alarms",
+                "properties",
+                "changed_occurrences",
+                "rule",
+                "added_times",
+                "visibility",
+                "shortened",
+            ]
+        ],
+        Field(
+            description="What the tools cannot create again. changed_occurrences: previous has "
+            "only the start and title of times of the series that were changed. rule: repeat "
+            "cannot express it. added_times: outside the rule. visibility: a new event is always "
+            "private. shortened: previous does not have the whole text."
+        ),
+    ]
+    untrusted_lost_properties: Annotated[
+        list[str], Field(description="Names of the properties that are lost.")
+    ]
+    differs: Annotated[
+        bool,
+        Field(description="What is stored now of the series is not exactly what was written."),
+    ] = False
+
+
 # --- What a tool returns
 
 

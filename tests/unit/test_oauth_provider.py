@@ -391,6 +391,9 @@ def test_log_says_which_write_rights_a_connection_got(
         "contacts_write",
         "contacts_write_address",
         "contacts_write_delete",
+        "calendar",
+        "calendar_shared",
+        "calendar_invite",
         "client",
     }
     assert [name for name, value in created.items() if "@" in str(value)] == ["mailbox"]

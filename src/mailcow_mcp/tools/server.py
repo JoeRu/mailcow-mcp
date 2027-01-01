@@ -20,7 +20,7 @@ from mcp_types import Tool as ToolDescription
 from mailcow_mcp import __version__
 from mailcow_mcp.config import Grant
 from mailcow_mcp.memory import ROOM, Room
-from mailcow_mcp.tools import contacts, filters, organise, read, selections, send
+from mailcow_mcp.tools import calendar, contacts, filters, organise, read, selections, send
 from mailcow_mcp.tools.access import Services, Tool, call_tool
 from mailcow_mcp.tools.results import schema
 
@@ -33,6 +33,7 @@ TOOLS: dict[str, Tool[Any]] = {
         *send.TOOLS,
         *filters.TOOLS,
         *contacts.TOOLS,
+        *calendar.TOOLS,
     ]
 }
 

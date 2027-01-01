@@ -95,7 +95,14 @@ LEVELS: dict[str, tuple[str, ...]] = {
     "organise": ("organise",),
     "send": ("organise", "send"),
 }
-READ = ["list_folders", "search_messages", "read_message", "read_thread", "get_attachment"]
+READ = [
+    "list_folders",
+    "search_messages",
+    "read_message",
+    "read_thread",
+    "get_attachment",
+    "list_labels",
+]
 FOLDERS = [
     "create_folder",
     "rename_folder",
@@ -103,7 +110,7 @@ FOLDERS = [
     "subscribe_folder",
     "unsubscribe_folder",
 ]
-ORGANISE = ["set_flags", "move_messages", "trash_messages", "save_draft", *FOLDERS]
+ORGANISE = ["set_flags", "set_labels", "move_messages", "trash_messages", "save_draft", *FOLDERS]
 ORGANISE += ["select_messages"]
 TOOLS = {"read": READ, "organise": READ + ORGANISE, "send": [*READ, *ORGANISE, "send_message"]}
 
@@ -216,6 +223,7 @@ class TestFlow:
         assert resource["resource"] == deploy.URL
         assert resource["authorization_servers"] == [deploy.URL]
         scopes = ["mail:read", "mail:organise", "mail:send", "mail:filters"]
+        scopes += ["mail:filters:forward", "mail:filters:delete", "mail:shared"]
         assert resource["scopes_supported"] == scopes
         server = web("GET", "/.well-known/oauth-authorization-server/mcp").json
         assert server["issuer"] == deploy.URL
@@ -411,6 +419,7 @@ ARGUMENTS: dict[str, Callable[[str], dict[str, Any]]] = {
     "subscribe_folder": lambda _: {"folder": "Archive"},
     "unsubscribe_folder": lambda _: {"folder": "Archive"},
     "select_messages": lambda _: {"folder": "INBOX"},
+    "set_labels": lambda mid: {"ids": [mid], "add": ["work"]},
 }
 
 
@@ -995,6 +1004,9 @@ class TestLargeMail:
         arguments = {"to": [RECIPIENT], "text": FORWARD_TEXT, "forward_id": big}
         sending = Background(lambda: sender.raw("send_message", arguments))
         time.sleep(delay)
+        if not sending.running:
+            assert '"sent"' in text_of(sending.result())
+            pytest.skip(f"on this server the forward ends before {delay} s: no reader would call")
         statuses, refused = Counter[int](), Counter[str]()
 
         def read(client: Connected, mid: str) -> None:

@@ -94,8 +94,9 @@ class AppPasswordMethod:
         deadline = loop.time() + TOTAL_SECONDS
         send = form.grant.permission >= Permission.SEND
         filters = form.grant.filters
-        contacts = form.grant.contacts
-        if contacts and not is_supported(form.mailbox):
+        # Calendars are reached as contacts are, so one question to SOGo serves both.
+        dav = form.grant.contacts or form.grant.calendar != "no"
+        if dav and not is_supported(form.mailbox):
             raise SignInFailed("contacts_unavailable")
         need_app_password = self._settings.require_app_password
         # ManageSieve and POP3 tell main passwords apart, and filters need ManageSieve.
@@ -103,9 +104,9 @@ class AppPasswordMethod:
         ask_pop3 = need_app_password
         # IMAP always has its time: a delayed wrong password must still count as one, or
         # nobody gets banned. Every check after it has to answer, so they share the rest.
-        later = send + ask_sieve + ask_pop3 + contacts
+        later = send + ask_sieve + ask_pop3 + dav
         share = max(0.0, min(LATER_SECONDS, (TOTAL_SECONDS - IMAP_SECONDS) / (later or 1)))
-        dav_reserve = share * contacts
+        dav_reserve = share * dav
         pop3_reserve = share * ask_pop3 + dav_reserve
 
         imap_deadline = loop.time() + IMAP_SECONDS
@@ -141,7 +142,7 @@ class AppPasswordMethod:
                     refusal = await self._ask_pop3(
                         form, client_ip, accepted, deadline - dav_reserve - loop.time()
                     )
-            if contacts and not refusal:
+            if dav and not refusal:
                 await self._ask_sogo(form, deadline - loop.time())
         except (CredentialsRejected, InvalidInput):
             raise SignInFailed(rejected) from None
@@ -158,7 +159,7 @@ class AppPasswordMethod:
         return VerifiedMailbox(form.mailbox, form.password)
 
     async def _ask_sogo(self, form: SignInForm, timeout: float) -> None:
-        """Ask whether the password may read contacts. Raises MailError."""
+        """Ask whether the password may use DAV. Raises MailError."""
 
         def check(timeout: float) -> None:
             with DavSession(self._settings, form.mailbox, form.password, timeout) as session:

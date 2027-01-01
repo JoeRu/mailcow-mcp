@@ -10,7 +10,7 @@ from typing import Any
 from mailcow_mcp import __version__
 from mailcow_mcp.app import HttpServer, create_app
 from mailcow_mcp.config import ConfigError, Settings
-from mailcow_mcp.logging import ContactsReason, log_event, replace_library_logs
+from mailcow_mcp.logging import CalendarReason, ContactsReason, log_event, replace_library_logs
 from mailcow_mcp.tools.access import Stopping
 
 STOP_SECONDS = 38.0
@@ -81,6 +81,9 @@ def main() -> int:
         allow_filters=settings.allow_filters,
         allow_contacts=settings.contacts_active,
         allow_contact_write=settings.allow_contact_write and settings.contacts_active,
+        allow_calendar=settings.max_grant.calendar,
+        allow_calendar_shared=settings.allow_calendar_shared,
+        allow_calendar_invite=settings.allow_calendar_invite,
         allow_forward=settings.allow_forward,
         allow_delete=settings.allow_delete,
         allow_shared=settings.allow_shared,
@@ -97,6 +100,9 @@ def main() -> int:
     if settings.allow_contact_write and not settings.contacts_active:
         why: ContactsReason = "write_without_contacts"
         log_event("contacts_inactive", reason=why)
+    if settings.allow_calendar != "no" and not settings.calendar_active:
+        calendar_reason: CalendarReason = "no_gate"
+        log_event("calendar_inactive", reason=calendar_reason)
     try:
         server.run([sock])
     finally:  # uvicorn repeats the signal, which ends the process

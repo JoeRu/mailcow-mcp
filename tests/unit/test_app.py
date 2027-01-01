@@ -580,6 +580,7 @@ def test_libraries_cannot_write_to_the_log(library_logs: None, capsys: Capture) 
         ("connection_ended", get_args(event_log.EndReason)),
         ("forwarding_inactive", get_args(event_log.ForwardingReason)),
         ("contacts_inactive", get_args(event_log.ContactsReason)),
+        ("calendar_inactive", get_args(event_log.CalendarReason)),
         ("purge_incomplete", get_args(event_log.PurgeReason)),
         ("storage_limit_reached", get_args(event_log.StorageReason)),
         ("tool_call", get_args(event_log.Outcome)),
