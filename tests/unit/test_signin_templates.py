@@ -777,7 +777,8 @@ def test_without_contacts_the_page_is_that_of_0_4_0_plus_two_hints() -> None:
     """Byte for byte, headers included. The baseline: v0.4.0 plus these two hints.
 
     The hint changes the pages with the box for filters, and the note about main passwords all
-    sign-in pages, so the digest was made again for each.
+    sign-in pages, so the digest was made again for each, and again for the headings that group
+    the boxes since 0.6.0.
     """
     digest = hashlib.sha256()
 
@@ -806,7 +807,7 @@ def test_without_contacts_the_page_is_that_of_0_4_0_plus_two_hints() -> None:
                 url, host = "https://app.example.com/cb", "app.example.com"
                 grant = Grant(permission, filters)
                 add(return_page(request(language), url, host, False, grant))
-    assert digest.hexdigest() == "7ea3f2ec90db74be2796b0d0fc42f978f3868ee31dd675ce7e242317dbd66142"
+    assert digest.hexdigest() == "5b468bafe26496cbcdd8501dbd449504ccc646b35edb149a535c03185ba4fd7e"
 
 
 # --- the critical rights
@@ -1186,3 +1187,48 @@ def test_refusals_name_the_box_for_calendars(reason: Reason) -> None:
     assert "Read calendars" in html.partition("</div>")[0]
     if reason == "contacts_unavailable":
         assert 'href="#calendar"' in html
+
+
+def groups(html: str) -> dict[str, list[str]]:
+    """Return the boxes under each heading of the permissions, by the heading."""
+    fieldset = html.split("<fieldset>")[1].split("</fieldset>")[0]
+    found = {}
+    for part in fieldset.split('<div class="group" role="group"')[1:]:
+        [heading] = re.findall(r'<h3 id="group-\w+">([^<]+)</h3>', part)
+        found[heading] = re.findall(r'type="checkbox" id="(\w+)"', part)
+    return found
+
+
+@pytest.mark.parametrize(
+    ("language", "headings"),
+    [
+        ("en", ("Mail", "Filters", "Contacts", "Calendar")),
+        ("de", ("E-Mail", "Filter", "Kontakte", "Kalender")),
+    ],
+)
+def test_boxes_are_grouped_by_what_they_are_about(language: str, headings: tuple[str, ...]) -> None:
+    html, _ = render(
+        language,
+        allow_filters=True,
+        allow_forward=True,
+        allow_delete=True,
+        allow_shared=True,
+        allow_contacts=True,
+        allow_write=True,
+        allow_write_address=True,
+        allow_write_delete=True,
+        allow_calendar=True,
+        allow_calendar_write=True,
+        allow_calendar_shared=True,
+    )
+    mail, filters, contacts, calendar = headings
+    assert groups(html) == {
+        mail: ["read", "organise", "shared", "send"],
+        filters: ["filters", "forward", "delete"],
+        contacts: ["contacts", "write", "write_address", "write_delete"],
+        calendar: ["calendar", "calendar_write", "calendar_shared"],
+    }
+
+
+def test_no_heading_without_a_box() -> None:
+    assert list(groups(render()[0])) == ["Mail"]

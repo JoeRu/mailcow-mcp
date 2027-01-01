@@ -73,6 +73,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "calendar_unused": " This add-on does not use it.",
         "password_link": "Open app passwords in mailcow (new tab)",
         "permissions": "What the application may do",
+        "group_mail": "Mail",
+        "group_filters": "Filters",
+        "group_contacts": "Contacts",
+        "group_calendar": "Calendar",
         "read": "Read",
         "read_help": "See folders, messages and attachments, and search your mail. Always "
         "included.",
@@ -294,6 +298,10 @@ TEXTS: dict[Language, dict[str, str]] = {
         "calendar_unused": " Dieses Add-on nutzt ihn nicht.",
         "password_link": "App-Passwörter in mailcow öffnen (neuer Tab)",
         "permissions": "Was die Anwendung darf",
+        "group_mail": "E-Mail",
+        "group_filters": "Filter",
+        "group_contacts": "Kontakte",
+        "group_calendar": "Kalender",
         "read": "Lesen",
         "read_help": "Ordner, Nachrichten und Anhänge ansehen und Ihre E-Mails durchsuchen. "
         "Immer enthalten.",
@@ -512,6 +520,8 @@ dt{color:var(--muted)}
 dd{margin:0 0 .5rem}
 dd strong{font-size:1.15rem}
 fieldset{margin:1.25rem 0;padding:0;border:0;min-width:0}
+.group h3{margin:1.25rem 0 0;padding-bottom:.25rem;border-bottom:1px solid var(--line);
+font-size:1rem}
 .error,.warning{margin:1rem 0;padding:.75rem 1rem;border-left:.3rem solid}
 .error{border-color:var(--error);background:var(--errorbg)}
 .warning{border-color:var(--warn);background:var(--warnbg)}
@@ -1072,6 +1082,22 @@ class SignInPage:
         )
 
     def _permissions(self, text: dict[str, str]) -> str:
+        """Return the boxes, grouped by what they are about."""
+        groups = (
+            ("mail", self._mail(text)),
+            ("filters", self._filters(text)),
+            ("contacts", self._contacts(text)),
+            ("calendar", self._calendars(text)),
+        )
+        choices = "".join(
+            f'<div class="group" role="group" aria-labelledby="group-{name}">\n'
+            f'<h3 id="group-{name}">{text[f"group_{name}"]}</h3>\n{boxes}</div>\n'
+            for name, boxes in groups
+            if boxes
+        )
+        return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"
+
+    def _mail(self, text: dict[str, str]) -> str:
         choices = ""
         for level in Permission:
             if level > self.max_permission:
@@ -1085,24 +1111,28 @@ class SignInPage:
             choices += self._choice(text, name, state)
             if level is Permission.ORGANISE:
                 choices += self._critical(text, "shared", self.shared)
-        for name, offered, ticked in (
-            ("filters", self.allow_filters, self.filters),
-            ("contacts", self.allow_contacts, self.contacts),
-        ):
-            if not offered:
-                continue
-            state = f' name="permission" value="{name}"' + (" checked" if ticked else "")
-            if self._box_is_wrong() == name:
-                choices += self._choice(text, name, f'{state} aria-invalid="true"', "error ")
-            else:
-                choices += self._choice(text, name, state)
-            if name == "filters":
-                choices += self._critical(text, "forward", self.forward)
-                choices += self._critical(text, "delete", self.delete)
-            if name == "contacts":
-                choices += self._writes(text)
-        choices += self._calendars(text)
-        return f"<fieldset>\n<legend>{text['permissions']}</legend>\n{choices}</fieldset>\n"
+        return choices
+
+    def _filters(self, text: dict[str, str]) -> str:
+        if not self.allow_filters:
+            return ""
+        return (
+            self._opening(text, "filters", self.filters)
+            + self._critical(text, "forward", self.forward)
+            + self._critical(text, "delete", self.delete)
+        )
+
+    def _contacts(self, text: dict[str, str]) -> str:
+        if not self.allow_contacts:
+            return ""
+        return self._opening(text, "contacts", self.contacts) + self._writes(text)
+
+    def _opening(self, text: dict[str, str], name: str, ticked: bool) -> str:
+        """Return the box of a right that the sign-in may find the app password not to allow."""
+        state = f' name="permission" value="{name}"' + (" checked" if ticked else "")
+        if self._box_is_wrong() == name:
+            return self._choice(text, name, f'{state} aria-invalid="true"', "error ")
+        return self._choice(text, name, state)
 
     def _critical(self, text: dict[str, str], name: str, ticked: bool) -> str:
         """Return the box for a critical right below the one it needs, or nothing."""
