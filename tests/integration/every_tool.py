@@ -99,6 +99,11 @@ def use_every_tool(
     changed = data(call("set_flags", {"ids": [mid], "flagged": True}, mode))
     assert changed["results"] == [{"id": mid, "status": "done"}]
 
+    if not released:  # 0.4.0 has no labels
+        assert "work" in data(call("list_labels", {"folder": folder}, mode))["standard"]
+        labelled = data(call("set_labels", {"ids": [mid], "add": ["work"]}, mode))
+        assert labelled["results"] == [{"id": mid, "status": "done"}]
+
     draft = {"text": "Ja, gern", "reply_to_id": mid}
     assert data(call("save_draft", draft, mode))["status"] == "saved"
 
