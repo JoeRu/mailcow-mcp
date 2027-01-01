@@ -1137,10 +1137,14 @@ def _check_series(event: Event, repeat: Repeat) -> None:
         found = occurrences(event, start, end, max_steps=MAX_STEPS, max_occurrences=MAX_STEPS)
         return None if found.not_expanded else found.times
 
-    if not calculated(start + timedelta(seconds=1)):
+    try:
+        soon = start + timedelta(seconds=1)
+        # Only with a number of times is everything calculated from the start.
+        end = _LATEST if repeat.times else start + (_MAX_YEARS + 1) * 366 * _DAY
+    except OverflowError:
+        raise InvalidInput(_TOO_LATE) from None
+    if not calculated(soon):
         raise InvalidInput("'start' must be the first time of 'repeat', such as on its weekday.")
-    # Only with a number of times is everything calculated from the start.
-    end = _LATEST if repeat.times else start + (_MAX_YEARS + 1) * 366 * _DAY
     times = calculated(end)
     if times is None or (repeat.times and len(times) != repeat.times):
         raise InvalidInput(
@@ -1292,6 +1296,30 @@ _RULE_DOES_NOT_FIT = (
 )
 
 
+_LATER_TIME = (
+    "The series begins on {first}. With this 'start', its first times would be lost. With scope "
+    "'all', 'start' is the first time of the series, not the one that the user looks at: it must "
+    "be {day} with the new hour, or another time before the second one of the series. Nothing was "
+    "changed."
+)
+_TOO_LATE = "A series cannot be calculated at the last year there is. Nothing was changed."
+_FIXED_ALARMS = (
+    "The event has other alarms. Those alarms at a fixed time stay as they were, and did not move "
+    "with it. Tell the user."
+)
+_CLASS_MAY_BE_HIDDEN = (
+    "The event is in a calendar of somebody else. Its class may be hidden: SOGo does not say if "
+    "it is private. So it is not known who can read it."
+)
+
+
+def _readers(event: results.EventDetails) -> str:
+    """Say who can read the event. SOGo shows a private one of others without its class."""
+    if event.calendar_kind != "own" and event.visibility == "public":
+        return _CLASS_MAY_BE_HIDDEN
+    return _READERS[event.visibility]
+
+
 class StoredEvent(Arguments):
     """Which event, or what of a series, is to be changed or deleted."""
 
@@ -1325,8 +1353,9 @@ class ChangeEvent(StoredEvent):
         Field(
             max_length=19,
             description="Local time in time_zone without an offset, YYYY-MM-DDTHH:MM; of whole "
-            "days the first, YYYY-MM-DD. With scope 'all', the first time of the series. Without "
-            "end, the length stays.",
+            "days the first, YYYY-MM-DD. With scope 'all', the first time of the series, which "
+            "get_event shows without occurrence: its date with the new hour, not the date of a "
+            "later time. Without end, the length stays.",
         ),
     ] = None
     end: Annotated[
@@ -1534,6 +1563,52 @@ def _check_kept_rule(old: Event, new: Event) -> None:
         raise InvalidInput(_RULE_DOES_NOT_FIT)
 
 
+def _check_first_time(old: Event, new: Event) -> None:
+    """Refuse a new start that is meant for a later time of the old series: those before it would
+    be gone.
+
+    A start on the day of the second time counts as one, unless it is nearer to the first time:
+    then the series only moves past midnight.
+    """
+    if old.dtstart is None or new.dtstart is None:
+        return
+    start = local_time(new.dtstart, UTC)
+    if start is None:
+        raise InvalidInput(_NEED_BOTH)
+    first = local_time(old.dtstart, UTC)
+    zone = start.tzinfo if first and is_zoned(old.dtstart) and is_zoned(new.dtstart) else None
+    days = old.all_day or new.all_day
+
+    def shown(time: datetime) -> datetime:
+        """As on the clock of the new start, which the user thinks in."""
+        time = (time.astimezone(zone) if zone else time).replace(tzinfo=None)
+        return datetime.combine(time, datetime.min.time()) if days else time
+
+    try:
+        if first is None:  # an unknown zone
+            first = datetime(*old.dtstart.when.timetuple()[:6])
+            times, unclear = [first], True
+        else:
+            times, unclear = occurrences(
+                old, first, _LATEST, max_steps=MAX_STEPS, max_occurrences=2
+            )
+        begin, wanted = shown(first), shown(start)
+        if wanted <= begin:
+            return
+        if len(times) > 1:
+            second = shown(times[1])
+        elif unclear:  # no series here has times that are closer
+            second = begin + _DAY
+        else:
+            return
+    except OverflowError:
+        raise InvalidInput(_NEED_BOTH) from None
+    same_day = wanted.date() == second.date() and second - wanted < wanted - begin
+    if wanted >= second or same_day:
+        text = begin.date().isoformat() if days else begin.strftime("%Y-%m-%dT%H:%M")
+        raise InvalidInput(_LATER_TIME.format(first=text, day=begin.date().isoformat()))
+
+
 _SKIPPED = (
     "The change to summer time skips the time of this occurrence, so it cannot be changed on "
     "its own here. Delete it and create a new appointment, or change it in SOGo."
@@ -1560,7 +1635,10 @@ def _changed(opened: _Opened, a: ChangeEvent) -> ICalendar:
     if "repeat" in a.remove:
         fields["rrule"] = ""
     if a.repeat and event.dtstart:
-        fields["rrule"] = _rule(a.repeat, event.dtstart)
+        try:
+            fields["rrule"] = _rule(a.repeat, event.dtstart)
+        except OverflowError:
+            raise InvalidInput(_TOO_LATE) from None
     event = replace(event, **fields)
     if event.recurrence_id is not None:
         others = (e for e in parsed.overrides if e.recurrence_id != event.recurrence_id)
@@ -1569,6 +1647,8 @@ def _changed(opened: _Opened, a: ChangeEvent) -> ICalendar:
     if (event.dtstart, event.dtend, event.duration, event.rrule) != before:
         if old.exdates or old.rdates or parsed.overrides:
             raise SeriesHasExceptions
+        if old.rrule and event.rrule and event.dtstart != old.dtstart:
+            _check_first_time(old, event)
         if a.repeat:
             _check_series(event, a.repeat)
         elif event.rrule and event.dtstart != old.dtstart:
@@ -1647,8 +1727,10 @@ async def change_event(call: Call, arguments: ChangeEvent) -> Answer:
                 if_match=raw.etag,
                 allow_shared=opened.shared,
             )
-        readers = _READERS[previous.visibility]
-        written = result("changed", results.UNTRUSTED, _CHANGE_NOT_READ_AGAIN, readers)
+        notes = [results.UNTRUSTED, _CHANGE_NOT_READ_AGAIN, _readers(previous)]
+        if previous.other_alarms and (arguments.start or arguments.end):
+            notes.append(_FIXED_ALARMS)
+        written = result("changed", *notes)
         answer = Answer(result=written, count=1)
         call.known.begin(answer)
         try:
@@ -1656,12 +1738,14 @@ async def change_event(call: Call, arguments: ChangeEvent) -> Answer:
             event = _details(calendar, call.grant, again, arguments.occurrence)
         except MailError:
             return answer
-        notes = [results.UNTRUSTED, _READERS[event.visibility]]
+        notes = [results.UNTRUSTED, _readers(event)]
         differs = _differs(data, again.data or b"")
         if differs:
             notes.append(_DIFFERS)
         if arguments.scope == "all" and opened.parsed.overrides:
             notes.append(_OWN_VALUES)
+        if event.other_alarms and (event.start, event.end) != (previous.start, previous.end):
+            notes.append(_FIXED_ALARMS)
         if event.shortened or previous.shortened:
             notes.append(_SHORTENED)
         return Answer(result=result("changed", *notes, event=event, differs=differs), count=1)

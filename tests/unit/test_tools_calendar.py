@@ -1527,6 +1527,110 @@ def test_change_all_of_a_series(mcp: McpSite, stored: dict[str, str]) -> None:
     assert any("their own values" in note for note in result["notes"])
 
 
+EVERY_WEEK = (*TIMES, "RRULE:FREQ=WEEKLY")
+
+
+@pytest.mark.parametrize(
+    "lines, more",
+    [
+        (EVERY_WEEK, {"start": "2027-02-02T15:00"}),
+        (EVERY_WEEK, {"start": "2027-01-12T10:00"}),
+        (EVERY_WEEK, {"start": "2027-01-12T08:00"}),  # the second day, although before its hour
+        (EVERY_WEEK, {"start": "2027-01-12T00:30", "time_zone": "Europe/Helsinki"}),
+        (EVERY_WEEK, {"start": "2027-02-02T15:00", "end": "2027-02-02T16:00"}),
+        (
+            EVERY_WEEK,
+            {"start": "2027-02-02", "end": "2027-02-02", "all_day": True, "time_zone": None},
+        ),
+        ((*TIMES, "RRULE:FREQ=WEEKLY;COUNT=10"), {"start": "2027-02-02T15:00"}),
+        ((*TIMES, "RRULE:FREQ=WEEKLY;UNTIL=20270302T225959Z"), {"start": "2027-02-02T15:00"}),
+        ((*TIMES, "RRULE:FREQ=DAILY"), {"start": "2027-01-06T10:00"}),
+        (EVERY_WEEK, {"start": "2027-02-02T15:00", "repeat": {"frequency": "weekly"}}),
+        (SERIES, {"start": "2027-01-07T15:00", "repeat": {"frequency": "daily", "times": 3}}),
+        # Its times cannot be calculated here.
+        (
+            (*TIMES, "RRULE:FREQ=DAILY;BYHOUR=10"),
+            {"start": "2027-01-07T15:00", "repeat": {"frequency": "daily"}},
+        ),
+    ],
+)
+def test_change_does_not_lose_the_first_times(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], lines: Any, more: Any, capsys: Any
+) -> None:
+    more = {"time_zone": "Europe/Berlin", **more}
+    more = {name: value for name, value in more.items() if value is not None}
+    message = error(change(mcp, stored, one(*lines), scope="all", **more))
+    assert "begins on 2027-01-05" in message and "with the new hour" in message
+    assert outcome(capsys) == ("change_event", 0, "invalid_input") and sent(dav) == []
+
+
+@pytest.mark.parametrize(
+    "lines, more",
+    [
+        (EVERY_WEEK, {"start": "2027-01-05T23:00"}),
+        (EVERY_WEEK, {"start": "2027-01-06T10:00"}),
+        (EVERY_WEEK, {"start": "2026-12-01T10:00"}),
+        ((*TIMES, "RRULE:FREQ=WEEKLY;COUNT=10"), {"start": "2027-01-07T10:00"}),
+        ((*TIMES, "RRULE:FREQ=DAILY"), {"start": "2027-01-05T23:00"}),
+        # Two hours later is the next day.
+        ((f"DTSTART{ZONE}20270105T230000", "RRULE:FREQ=DAILY"), {"start": "2027-01-06T01:00"}),
+        (EVERY_WEEK, {"start": "2027-01-06T10:00", "repeat": {"frequency": "daily"}}),
+        ((*TIMES, "RRULE:FREQ=WEEKLY;COUNT=1"), {"start": "2027-02-02T10:00"}),
+        # Only one time is wanted, so nothing is lost without a word.
+        (EVERY_WEEK, {"start": "2027-02-02T10:00", "remove": ["repeat"]}),
+    ],
+)
+def test_change_moves_a_whole_series(
+    mcp: McpSite, stored: dict[str, str], lines: Any, more: Any
+) -> None:
+    result = data(change(mcp, stored, one(*lines), scope="all", time_zone="Europe/Berlin", **more))
+    assert result["event"]["start"][:16] == more["start"]
+
+
+@pytest.mark.parametrize(
+    "start", ["DTSTART:99990105T090000Z", "DTSTART:99991231T235959Z", "DTSTART;VALUE=DATE:99991231"]
+)
+@pytest.mark.parametrize("more", [{}, {"until": "9999-12-31"}, {"times": 2}])
+def test_change_repeat_at_the_last_year(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str], start: str, more: Any, capsys: Any
+) -> None:
+    repeat = {"frequency": "yearly", **more}
+    result = change(mcp, stored, one(start), repeat=repeat)
+    if more.get("until") and start != "DTSTART:99991231T235959Z":
+        return  # it may be possible, but must not fail in another way
+    assert error(result)
+    assert outcome(capsys) == ("change_event", 0, "invalid_input") and sent(dav) == []
+
+
+def test_change_says_that_fixed_alarms_stay(mcp: McpSite, stored: dict[str, str]) -> None:
+    alarm = (
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "TRIGGER;VALUE=DATE-TIME:20270105T080000Z",
+        "DESCRIPTION:x",
+        "END:VALARM",
+    )
+
+    def noted(result: Any) -> bool:
+        return any("alarms at a fixed time" in note for note in data(result)["notes"])
+
+    assert noted(change(mcp, stored, one(*TIMES, *alarm), **MOVED))
+    assert "TRIGGER;VALUE=DATE-TIME:20270105T080000Z" in stored["0.ics"]
+    assert not noted(change(mcp, stored, title="New"))
+    assert not noted(change(mcp, stored, one(*TIMES), **MOVED))
+
+
+def test_change_does_not_say_who_reads_a_hidden_class(
+    mcp: McpSite, dav: DavServer, stored: dict[str, str]
+) -> None:
+    team = dav.books["team"][1]
+    shared = token(mcp, "write", shared=True)
+    text = one(*TIMES, title="(Private event)")
+    notes = data(change(mcp, team, text, location="x", calendar="team", access=shared))["notes"]
+    assert not any("not private" in note for note in notes)
+    assert any("class may be hidden" in note for note in notes)
+
+
 @pytest.mark.parametrize(
     "start, end",
     [

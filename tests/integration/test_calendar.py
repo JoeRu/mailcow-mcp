@@ -2,7 +2,10 @@
 
 SOGo mails the participants of an event by itself. So the first test shows that such a mail
 arrives; without it, "no mail" in the others would mean nothing. For the same reason, Watch ends
-each of them with an invitation that must arrive.
+each of them with an invitation that must arrive, and that must be in Postfix's log.
+
+Watch counts every message that Postfix takes, to any address. So nothing else may send mail in the
+test mailcow meanwhile, such as a second run of run.sh.
 
 Lines with "[measured]" are what SOGo does, for the design. They do not fail a test.
 
@@ -29,7 +32,7 @@ from zoneinfo import ZoneInfo
 import books
 import kinds
 import pytest
-from helpers import ALICE, BOB
+from helpers import ALICE, BOB, postfix_mails
 
 from mailcow_mcp.config import Grant, Permission, Settings
 from mailcow_mcp.dav.client import CalendarSession
@@ -286,12 +289,31 @@ class World:
 
 
 class Watch:
-    """Whether anything reached Bob, or a mail Alice, since it was made."""
+    """Whether Postfix took any message, or anything reached Bob, or a mail Alice, since it was
+    made."""
 
     def __init__(self, world: World) -> None:
         self._world = world
         self._entries = world.bob.entries()
         self._alice, self._bob = world.alice_mail.uids(), world.bob_mail.uids()
+        self._log, self._mails = self._quiet()
+
+    def _quiet(self) -> tuple[set[tuple[str, str]], set[str]]:
+        """Wait until Postfix takes no more messages, such as those of the test before."""
+        settings = self._world.alice.settings
+        before = postfix_mails(settings)
+        for _ in range(20):
+            time.sleep(2)
+            now = postfix_mails(settings)
+            if now[1] <= before[1]:
+                return now
+            before = now
+        pytest.fail("Postfix takes messages all the time: does something else send mail?")
+
+    def _new_mails(self) -> set[str]:
+        lines, mails = postfix_mails(self._world.alice.settings)
+        assert lines & self._log, "Postfix's log has no line from before, so some can be missing"
+        return mails - self._mails
 
     def _unexpected(self, subject: str, sentinel: str) -> bool:
         # Cancellations from the cleanup of the test before can still arrive.
@@ -302,10 +324,14 @@ class Watch:
         """An invitation that is sent now must arrive, and be the only thing that does."""
         world = self._world
         assert world.bob.entries() == self._entries, "Bob's calendar was changed"
+        time.sleep(2)  # the log comes through Redis
+        new = self._new_mails()
+        assert not new, f"Postfix took {len(new)} new messages: {sorted(new)}"
         sentinel = f"{world.token}-invited-last"
         world.invite(sentinel, ORGANIZER, ATTENDEE)
         world.wait_for_mail(sentinel, self._bob)
         time.sleep(2)
+        assert self._new_mails(), "SOGo's mail is not in Postfix's log, so the check means nothing"
         for mail, before in ((world.bob_mail, self._bob), (world.alice_mail, self._alice)):
             found = [s for s in mail.subjects(before) if self._unexpected(s, sentinel)]
             assert not found, f"SOGo sent mail: {found}"
