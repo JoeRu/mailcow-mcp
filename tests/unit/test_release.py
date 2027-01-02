@@ -140,8 +140,7 @@ def test_released_image_is_pulled_if_missing(release: Start, tmp_path: Path, reg
     expected = ["image", "pull"][: 1 + (registry == "works")]
     assert [call.split()[0] for call in calls] == 3 * expected
     images = [call.split()[-1].partition("@sha256:") for call in calls]
-    pinned = [digest for name, _, digest in images if not name.endswith(":0.5.0")]  # not yet
-    assert all(re.fullmatch("[0-9a-f]{64}", digest) for digest in pinned)
+    assert all(re.fullmatch("[0-9a-f]{64}", digest) for _, _, digest in images)
     assert [name for name, *_ in images] == [
         f"ghcr.io/joeru/mailcow-mcp:{version}"
         for version in ("0.3.0", "0.4.0", "0.5.0")

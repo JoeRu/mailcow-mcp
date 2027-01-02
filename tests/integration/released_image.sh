@@ -7,7 +7,7 @@ set -euo pipefail
 images=(
   ghcr.io/joeru/mailcow-mcp:0.3.0@sha256:052d47adec099d9bbb5b63b47d535c6084d762cb050a4f1a349f094a64ca52a6
   ghcr.io/joeru/mailcow-mcp:0.4.0@sha256:69466ae4a7bb2eb678f37874bac38ee341c4878d5dd82b298c1fff4918ec8ffe
-  ghcr.io/joeru/mailcow-mcp:0.5.0 # to be pinned by its digest, like the others
+  ghcr.io/joeru/mailcow-mcp:0.5.0@sha256:ee1300069d47995e1d05a4a46cec50fc74f92f4811ad1733a6fa97ec817f1e8a
 )
 
 for image in "${images[@]}"; do
