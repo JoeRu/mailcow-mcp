@@ -31,7 +31,7 @@ bash
 
 ### 1.1 Look at the version of mailcow
 
-The add-on was tested with mailcow 2026-12a only. In your mailcow directory (change the path if yours is different):
+The add-on was tested with mailcow 2026-12c only. In your mailcow directory (change the path if yours is different):
 
 ```bash
 cd /opt/mailcow-dockerized
@@ -42,7 +42,7 @@ grep MAILCOW_GIT_VERSION data/web/inc/app_info.inc.php
 echo "2ffad5bc51b7898e60c844759955cb0a4a99e3f93f7b91e9d72e830000dbde98  data/conf/dovecot/auth/passwd-verify.lua" | sha256sum -c
 ```
 
-**Expected:** `2026-12a`, and `OK` for the file. It decides how mailcow checks app passwords, and the add-on relies on that.
+**Expected:** `2026-12c`, and `OK` for the file. It decides how mailcow checks app passwords, and the add-on relies on that.
 
 **If it says `FAILED`, stop: do not install the add-on.** Your mailcow checks passwords in another way than the tested one. [Open an issue](https://github.com/JoeRu/mailcow-mcp/issues) with your version, and wait for the answer. If only the version is different and the file is `OK`, sign-in should work, but the rest is untested. Be more careful.
 
@@ -60,7 +60,7 @@ grep -rhs '^Unattended-Upgrade::Automatic-Reboot' /etc/apt/apt.conf.d
 ### 1.3 Get the files
 
 ```bash
-git clone --branch v0.5.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
+git clone --branch v0.6.0 https://github.com/JoeRu/mailcow-mcp /opt/mailcow-mcp
 ```
 
 ### 1.4 Write down the values
@@ -88,7 +88,7 @@ cd "$MAILCOW" || return 1
 [ -f mailcow.conf ] || echo "mailcow.conf is missing! Run: restore mailcow.conf"
 PILOT=/root/mailcow-mcp-pilot
 SRC=/opt/mailcow-mcp/deploy
-IMAGE=ghcr.io/joeru/mailcow-mcp:0.5.0
+IMAGE=ghcr.io/joeru/mailcow-mcp:0.6.0
 MAIL_HOST=$(sed -n 's/^MAILCOW_HOSTNAME=//p' mailcow.conf)
 PROJECT=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' mailcow.conf)
 NET=$(sed -n 's/^IPV4_NETWORK=//p' mailcow.conf)
@@ -302,7 +302,7 @@ This copies `docker-compose.mailcow-mcp.yml`, with the add-on and [its gate](../
 add_service
 ```
 
-If it prints `STOP`, add the file [by hand](../README.md#3-add-the-service), with the tag `0.5.0` instead of `latest`.
+If it prints `STOP`, add the file [by hand](../README.md#3-add-the-service), with the tag `0.6.0` instead of `latest`.
 
 Allow nothing more than organising at first, then check:
 

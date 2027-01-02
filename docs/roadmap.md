@@ -6,7 +6,7 @@ Plans, not promises. There are no dates.
 
 1. **0.4.0:** the gate, a second container between the add-on and mailcow ([design](superpowers/specs/2026-12-26-gate-design.md)). Done.
 2. **0.5.0:** contacts, read only ([design](superpowers/specs/2026-12-26-contacts-design.md)). Done.
-3. **0.6.0:** critical rights that the user can switch on, among them moving into and out of shared folders, and taking over the filters of the webmail (SOGo) ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)). Built, not released yet. Writing contacts in the user's own address books, with boxes of its own for existing e-mail addresses and deleting ([design](superpowers/specs/2026-12-29-contacts-write-design.md)). Also built. Organising many mails, listed under "Version 2" below ([design](superpowers/specs/2026-12-26-mail-organisation-design.md)). Also built. The calendar, reading and writing ([design](superpowers/specs/2026-12-26-calendar-design.md)). Also built. Inviting people to appointments is not built, and comes after 0.6.0.
+3. **0.6.0:** critical rights that the user can switch on, among them moving into and out of shared folders, and taking over the filters of the webmail (SOGo) ([design](superpowers/specs/2026-12-26-sogo-rules-design.md)). Done. Writing contacts in the user's own address books, with boxes of its own for existing e-mail addresses and deleting ([design](superpowers/specs/2026-12-29-contacts-write-design.md)). Also built. Organising many mails, listed under "Version 2" below ([design](superpowers/specs/2026-12-26-mail-organisation-design.md)). Also built. The calendar, reading and writing ([design](superpowers/specs/2026-12-26-calendar-design.md)). Also built. Inviting people to appointments is not built, and comes after 0.6.0.
 
 ## Later
 
@@ -15,7 +15,7 @@ Plans, not promises. There are no dates.
 
 ## Version 2: organising mail
 
-Done for 0.6.0 (not released yet):
+Done for 0.6.0:
 
 - Moving and marking many messages at once, up to 1,000 through a [selection](../README.md#many-messages-at-once), with a way back
 - [Labels](../README.md#labels): the standard ones and those that a folder has already

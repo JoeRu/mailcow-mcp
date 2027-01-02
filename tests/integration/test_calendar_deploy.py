@@ -25,20 +25,23 @@ import pytest
 import test_contacts_deploy as contacts
 import test_deploy as deploy
 from e2e import Account, Accounts
-from kinds import ADDON, ADDRESS, GATE, WITH_GATE, Installed, inspect
+from kinds import ADDON, ADDRESS, GATE, IMAGE, WITH_GATE, Installed, inspect, wait_until
 from test_calendar import _ACL, _XML, User
 from test_contacts_deploy import (
     LOGS,
     PRIVATE,
     WORDS,
     browser_tokens,
+    client_metadata_works,
     dav_settings,
     deployed,
     mailcow_conf,
     mcp_call,
     outcomes,
+    own_card,
     postfix_is_ready,
     recreate,
+    released_image,
     show,
     tool,
     tool_names,
@@ -369,6 +372,86 @@ class TestCalendar:
                 check_gate("no", OWN_PORTS)
         finally:
             recreate(installed)  # mailcow.conf is as before
+
+
+def test_gate_0_5_0_with_the_new_addon(installed: Installed, accounts: Accounts) -> None:
+    """That gate opens the way to nginx for contacts only, and does not know the setting for
+    calendars. So these work if contacts are on, too. Otherwise they answer "temporary", until
+    the gate is new as well. Mail always works."""
+    old = released_image("0.5.0")
+    account = with_contacts(accounts("calgate"))
+    recipient = accounts("calgate-to")
+
+    def versions(gate: str) -> None:
+        assert inspect(GATE)["Config"]["Image"] == gate
+        assert inspect(ADDON)["Config"]["Image"] == IMAGE
+
+    def ports() -> list[int]:
+        return list(python("exec", "-i", ADDON, code=SCAN, given="mailcow-mcp-gate"))
+
+    def mail_works(tokens: dict[str, Any]) -> None:
+        assert "INBOX" in folders(tokens)
+        subject = f"e2e-{secrets.token_hex(6)}"
+        tool(tokens, "send_message", to=[recipient.mailbox], subject=subject, text="old gate")
+        wait_until(lambda: recipient.count(subject) == 1, 60)
+
+    def sign_in_fails(*boxes: str) -> str:
+        """Return the reason in the add-on's log."""
+        page = Browser()
+        page.open()
+        reply = page.submit(account.password, mailbox=account.mailbox, permission=list(boxes))
+        assert 'http-equiv="refresh"' not in reply.text
+        [failed] = [
+            each for each in deploy.events("signin_failed") if each.get("ip") == page.address
+        ]
+        return str(failed["reason"])
+
+    query = own_card(account)
+    title = new_title()
+    installed.gate_image = old
+    try:
+        with deployed(installed, MCP_ALLOW_CONTACTS="true", MCP_ALLOW_CALENDAR="write"):
+            versions(old)
+            assert ports() == sorted([*OWN_PORTS, 443])
+            postfix_is_ready(account)
+            rights = ("organise", "send", "contacts", "calendar", "calendar_write")
+            _, tokens, _ = browser_tokens(account, *rights)
+            mail_works(tokens)
+            [hit] = tool(tokens, "find_contacts", query=query)["contacts"]
+            WORDS.add(hit["id"])
+            assert tool(tokens, "list_calendars")["calendars"]
+            event_id = create(tokens, title)
+            assert [each["id"] for each in find(tokens, title)] == [event_id]
+            client_metadata_works()
+            show("gate 0.5.0, new add-on, contacts on", mail="works", calendars="work")
+
+            with mailcow_conf(MCP_ALLOW_CONTACTS="false"):
+                recreate(installed)
+                versions(old)
+                assert ports() == OWN_PORTS
+                names = tool_names(tokens)
+                assert names >= READING | WRITING and "find_contacts" not in names
+                days = {"from": DAY.isoformat(), "to": DAY.isoformat()}
+                assert refusal(tokens, account, "list_calendars") == "temporary"
+                assert refusal(tokens, account, "find_events", **days) == "temporary"
+                new = {"title": title, **times(12)}
+                assert refusal(tokens, account, "create_event", **new) == "temporary"
+                assert sign_in_fails("calendar") == "temporary"
+                mail_works(tokens)
+                _, without, _ = browser_tokens(account, "organise", "send")
+                assert "INBOX" in folders(without)
+                show("gate 0.5.0, new add-on, contacts off", mail="works", calendars="temporary")
+
+                installed.gate_image = None
+                recreate(installed)
+                versions(IMAGE)
+                # The same connection. What was refused has changed nothing.
+                [event] = find(tokens, title)
+                assert event["id"] == event_id and starts([event]) == [at(10)]
+                wanted = {"id": event_id, "version": version(tokens, event_id)}
+                assert tool(tokens, "delete_event", **wanted)["status"] == "deleted"
+    finally:
+        installed.gate_image = None
 
 
 def test_logs_have_nothing_private() -> None:

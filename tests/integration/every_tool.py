@@ -50,9 +50,9 @@ def use_every_tool(
 ) -> str:
     """Use all tools but trash_messages on the conversation. One call must fail, the one with
     a stale ID. target must be empty. Leaves an empty folder in Trash, whose name begins with
-    that of folder. Return the current ID of the first message. released: the add-on is 0.4.0,
-    which counts all matches before it answers
-    and has no select_messages."""
+    that of folder. Return the current ID of the first message. released: the add-on is 0.4.0
+    or 0.5.0, which count all matches before they answer and have no select_messages and no
+    labels."""
     folders = data(call("list_folders", {}, mode))["folders"]
     found = next(each for each in folders if each["untrusted_name"] == target)
     assert (found["total"], found["selectable"]) == (0, True)
@@ -99,7 +99,7 @@ def use_every_tool(
     changed = data(call("set_flags", {"ids": [mid], "flagged": True}, mode))
     assert changed["results"] == [{"id": mid, "status": "done"}]
 
-    if not released:  # 0.4.0 has no labels
+    if not released:  # 0.4.0 and 0.5.0 have no labels
         assert "work" in data(call("list_labels", {"folder": folder}, mode))["standard"]
         labelled = data(call("set_labels", {"ids": [mid], "add": ["work"]}, mode))
         assert labelled["results"] == [{"id": mid, "status": "done"}]

@@ -115,18 +115,20 @@ def test_a_quote_gives_no_other_card(dav: Settings, alice: str) -> None:
             session.card("personal", "q1.vcf'x")
 
 
-def test_sogo_still_answers_a_quote_with_another_card(dav: Settings, alice: str, book: str) -> None:
-    """Without the client. If this fails, SOGo has changed and the protection can be looked at.
-
-    SOGo answers with the first card of the book by name, which may also be a deleted one. So the
-    book is a new one.
+def test_sogo_no_longer_answers_a_quote_with_another_card(
+    dav: Settings, alice: str, book: str
+) -> None:
+    """Without the client. Up to SOGo 5.12.14 (mailcow 2026-12a) the answer was the first card of
+    the book by name, somebody else's. 5.12.15 (2026-12c) says 404. The client keeps its
+    protection for installations with an older mailcow. The book is a new one, because the old
+    answer could also be a deleted card.
     """
     books.put(dav, ALICE, alice, book, "a.vcf", vcard("somebody else"))
     books.put(dav, ALICE, alice, book, "q1.vcf", vcard("q1"))
     target = books.path(ALICE, book) + "/q1.vcf%27x"
     status, body = books.request(dav, ALICE, alice, "GET", target)
-    assert status == 200
-    assert b"UID:somebody else" in body and b"UID:q1" not in body
+    assert status == 404
+    assert b"UID:somebody else" not in body
 
 
 def test_a_shared_book(dav: Settings, alice: str, book: str, credentials: dict[str, str]) -> None:

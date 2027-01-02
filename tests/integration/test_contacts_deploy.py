@@ -86,9 +86,11 @@ WORDS: set[str] = set()
 """Names, addresses and search terms, none of which may be in those logs."""
 
 
-def released_image() -> str:
-    """The last release without contacts. release.sh has fetched it at its start."""
-    return run(str(REPO / "tests/integration/released_image.sh")).splitlines()[1]
+def released_image(version: str) -> str:
+    """One of the releases that release.sh has fetched at its start."""
+    images = run(str(REPO / "tests/integration/released_image.sh")).splitlines()
+    [image] = [each for each in images if each.partition("@")[0].endswith(f":{version}")]
+    return image
 
 
 def show(what: str, **values: Any) -> None:
@@ -1015,7 +1017,7 @@ def client_metadata_works() -> None:
 
 def test_old_gate_with_the_new_addon(installed: Installed, accounts: Accounts) -> None:
     """With the setting. Contacts answer "temporary", all else works."""
-    old = released_image()
+    old = released_image("0.4.0")  # the last one without contacts
     account = with_contacts(accounts("oldgate"))
     recipient = accounts("recipient")
     with deployed(installed, MCP_ALLOW_CONTACTS="true"):
@@ -1055,7 +1057,7 @@ def test_old_gate_with_the_new_addon(installed: Installed, accounts: Accounts) -
 
 def test_new_gate_with_the_released_addon(accounts: Accounts, tmp_path: Path) -> None:
     """All of 0.4.0 works, also with the setting for contacts in mailcow.conf."""
-    image = released_image()
+    image = released_image("0.4.0")
     ready = accounts("ready")
     # A new name each time: mailcow keeps a mailbox's Sieve scripts when the test removes it.
     account = accounts(f"released-{secrets.token_hex(3)}")
@@ -1093,6 +1095,64 @@ def test_new_gate_with_the_released_addon(accounts: Accounts, tmp_path: Path) ->
         use_every_filter_tool(call, target, f"e2e-{secrets.token_hex(4)}", mode)
         client_metadata_works()
         show("new gate, add-on 0.4.0", tools="all work", metadata="works")
+
+
+def test_new_gate_with_the_addon_0_5_0(accounts: Accounts, tmp_path: Path) -> None:
+    """All of 0.5.0 works, with contacts. What is new in 0.6.0 is in mailcow.conf, too: 0.5.0
+    ignores it, and the gate opens the same port for both."""
+    image = released_image("0.5.0")
+    ready = accounts("ready")
+    # A new name each time: mailcow keeps a mailbox's Sieve scripts when the test removes it.
+    account = accounts(f"released-{secrets.token_hex(3)}")
+    account.password = account.add_password(
+        "imap_access", "smtp_access", "sieve_access", "dav_access"
+    )
+    recipient = accounts("recipient")
+    released = Installed(tmp_path, "gate", image, gate_image=IMAGE)
+    new = {"MCP_ALLOW_CONTACT_WRITE": "true", "MCP_ALLOW_CALENDAR": "write"}
+    with deployed(released, MCP_ALLOW_CONTACTS="true", **new):
+        assert inspect(ADDON)["Config"]["Image"] == image
+        assert inspect(GATE)["Config"]["Image"] == IMAGE
+        [started] = deploy.events("started")
+        assert (started["version"], started["allow_contacts"]) == ("0.5.0", True)
+        # The password of account has Sieve, so that "send" alone would be refused.
+        postfix_is_ready(ready)
+        page = Browser()
+        page.open()
+        text = page.send("GET", page.page).text
+        assert 'value="contacts"' in text
+        assert 'value="write"' not in text and 'value="calendar"' not in text
+
+        query = own_card(account)
+        client = sign_in(account, "organise", "send", "filters", "contacts")
+        names = set(client.tools())
+        assert {"find_contacts", "get_contact"} <= names
+        assert not names & {"create_contact", "list_calendars", "select_messages", "set_labels"}
+        [hit] = found(client, query)["contacts"]
+        WORDS.add(hit["id"])
+        contact = data(client.call("get_contact", {"id": hit["id"]}))
+        assert contact["untrusted_name"] == "Dagmar Oyelaran"
+        assert contact["untrusted_emails"] == ["dagmar@example.org"]
+
+        folder, target = (f"e2e {secrets.token_hex(4)}" for _ in range(2))
+        session = account.session()
+        for name in (folder, target):
+            session._imap.start(30)
+            session._client.create_folder(name)
+        subject = f"e2e-{secrets.token_hex(6)} Größe"
+        put_conversation(session, folder, subject)
+        session.close()
+
+        def call(name: str, arguments: dict[str, Any], mode: str) -> Any:
+            return client.call(name, arguments, mode)
+
+        mode = "2026-07-28"
+        mid = use_every_tool(call, folder, target, subject, recipient.mailbox, mode, released=True)
+        [trashed] = data(call("trash_messages", {"ids": [mid]}, mode))["results"]
+        assert trashed["status"] == "done"
+        use_every_filter_tool(call, target, f"e2e-{secrets.token_hex(4)}", mode)
+        client_metadata_works()
+        show("new gate, add-on 0.5.0", tools="all work", contacts="work", metadata="works")
 
 
 def test_kind_without_a_gate(accounts: Accounts, tmp_path: Path) -> None:

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 - unreleased
+## 0.6.0 - 2027-01-04
 
 - **Three new rights, each with a box of its own on the sign-in page, none ticked:** filters may forward mail (only to addresses that the user lists there), filters may delete or reject mail (`discard`, `reject`, `ereject`), and mail may be moved into and out of shared folders. Existing connections get none of them; they need a new sign-in. `reject` and `ereject` make the mail server send a bounce, also without **Send**
 - Into a shared folder, messages are moved only by their IDs, at most 50 per call, and only if the user may add and read messages there (`folder_right_missing`). The answer names the folder and says that others may read the messages now

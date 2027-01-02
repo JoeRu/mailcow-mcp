@@ -132,17 +132,19 @@ def test_each_part_gets_its_own_settings(release: Start, tmp_path: Path) -> None
 
 @pytest.mark.parametrize("registry", ["there", "works"])
 def test_released_image_is_pulled_if_missing(release: Start, tmp_path: Path, registry: str) -> None:
-    """Exactly the two images, and before anything else."""
+    """Exactly the three images, and before anything else."""
     process = release(REGISTRY=registry)
     process.communicate(timeout=30)
     assert process.returncode == 0 and len(lines(tmp_path / "calls")) == 22
     calls = lines(tmp_path / "docker")
     expected = ["image", "pull"][: 1 + (registry == "works")]
-    assert [call.split()[0] for call in calls] == 2 * expected
+    assert [call.split()[0] for call in calls] == 3 * expected
     images = [call.split()[-1].partition("@sha256:") for call in calls]
-    assert all(re.fullmatch("[0-9a-f]{64}", digest) for *_, digest in images)
+    assert all(re.fullmatch("[0-9a-f]{64}", digest) for _, _, digest in images)
     assert [name for name, *_ in images] == [
-        f"ghcr.io/joeru/mailcow-mcp:{version}" for version in ("0.3.0", "0.4.0") for _ in expected
+        f"ghcr.io/joeru/mailcow-mcp:{version}"
+        for version in ("0.3.0", "0.4.0", "0.5.0")
+        for _ in expected
     ]
 
 
