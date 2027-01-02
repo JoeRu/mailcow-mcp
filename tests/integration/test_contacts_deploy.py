@@ -1101,6 +1101,7 @@ def test_new_gate_with_the_addon_0_5_0(accounts: Accounts, tmp_path: Path) -> No
     """All of 0.5.0 works, with contacts. What is new in 0.6.0 is in mailcow.conf, too: 0.5.0
     ignores it, and the gate opens the same port for both."""
     image = released_image("0.5.0")
+    ready = accounts("ready")
     # A new name each time: mailcow keeps a mailbox's Sieve scripts when the test removes it.
     account = accounts(f"released-{secrets.token_hex(3)}")
     account.password = account.add_password(
@@ -1114,7 +1115,8 @@ def test_new_gate_with_the_addon_0_5_0(accounts: Accounts, tmp_path: Path) -> No
         assert inspect(GATE)["Config"]["Image"] == IMAGE
         [started] = deploy.events("started")
         assert (started["version"], started["allow_contacts"]) == ("0.5.0", True)
-        postfix_is_ready(account)
+        # The password of account has Sieve, so that "send" alone would be refused.
+        postfix_is_ready(ready)
         page = Browser()
         page.open()
         text = page.send("GET", page.page).text
