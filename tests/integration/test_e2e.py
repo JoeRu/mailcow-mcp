@@ -21,6 +21,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from functools import cache
 from pathlib import Path
@@ -924,7 +925,8 @@ class TestLargeMail:
                 assert not client.call(tool, arguments).is_error
                 counts[tool] += 1
 
-        words = {"folder": "INBOX", "body": "word", "since": "2026-01-01", "limit": 50}
+        since = (datetime.now(UTC) - timedelta(days=30)).date().isoformat()  # at most 366 back
+        words = {"folder": "INBOX", "body": "word", "since": since, "limit": 50}
         file = {"id": mid, "part": "2"}
         others: list[Callable[[], None]] = [lambda: repeat(reader, "get_attachment", file)] * 3
         others += [lambda: repeat(searcher, "search_messages", words)] * 6
